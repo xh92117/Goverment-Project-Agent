@@ -82,9 +82,66 @@ load_or_create_secret() {
 load_or_create_secret "BETTER_AUTH_SECRET" "$AGENT_BASE_HOME/.better-auth-secret" "agent-base-frontend"
 load_or_create_secret "AGENT_BASE_INTERNAL_AUTH_TOKEN" "$AGENT_BASE_HOME/.internal-auth-token" "agent-base-gateway"
 
+detect_sandbox_mode() {
+    local sandbox_use=""
+    local provisioner_url=""
+
+    sandbox_use="$(awk '
+        /^[[:space:]]*sandbox:[[:space:]]*$/ { in_sandbox=1; next }
+        in_sandbox && /^[^[:space:]#]/ { in_sandbox=0 }
+        in_sandbox && /^[[:space:]]*use:[[:space:]]*/ {
+            line=$0; sub(/^[[:space:]]*use:[[:space:]]*/, "", line); print line; exit
+        }
+    ' "$AGENT_BASE_CONFIG_PATH")"
+
+    provisioner_url="$(awk '
+        /^[[:space:]]*sandbox:[[:space:]]*$/ { in_sandbox=1; next }
+        in_sandbox && /^[^[:space:]#]/ { in_sandbox=0 }
+        in_sandbox && /^[[:space:]]*provisioner_url:[[:space:]]*/ {
+            line=$0; sub(/^[[:space:]]*provisioner_url:[[:space:]]*/, "", line); print line; exit
+        }
+    ' "$AGENT_BASE_CONFIG_PATH")"
+
+    if [[ "$sandbox_use" == *"deerflow.community.aio_sandbox:AioSandboxProvider"* ]] && [ -n "$provisioner_url" ]; then
+        echo "provisioner"
+    elif [[ "$sandbox_use" == *"deerflow.community.aio_sandbox:AioSandboxProvider"* ]]; then
+        echo "aio"
+    else
+        echo "local"
+    fi
+}
+
 cd "$REPO_ROOT"
-exec docker compose \
+compose_command=(docker compose \
     --env-file "$REPO_ROOT/.env" \
     -p agent-base \
-    -f "$COMPOSE_FILE" \
-    "$@"
+    -f "$COMPOSE_FILE")
+compose_args=("$@")
+
+if [ "${compose_args[0]:-}" = "up" ]; then
+    has_explicit_service=false
+    for arg in "${compose_args[@]}"; do
+        case "$arg" in
+            nginx|frontend|gateway|provisioner)
+                has_explicit_service=true
+                break
+                ;;
+        esac
+    done
+
+    if [ "$has_explicit_service" = false ]; then
+        sandbox_mode="$(detect_sandbox_mode)"
+        server_services=(frontend gateway nginx)
+        if [ "$sandbox_mode" = "provisioner" ]; then
+            server_services+=(provisioner)
+        else
+            # A provisioner left by an older deployment must not keep restarting
+            # when the active sandbox mode does not use Kubernetes.
+            "${compose_command[@]}" stop provisioner >/dev/null 2>&1 || true
+        fi
+        echo "Server sandbox mode: $sandbox_mode"
+        compose_args+=("${server_services[@]}")
+    fi
+fi
+
+exec "${compose_command[@]}" "${compose_args[@]}"

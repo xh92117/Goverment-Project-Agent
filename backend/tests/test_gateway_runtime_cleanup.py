@@ -167,6 +167,23 @@ def test_server_compose_wrapper_owns_paths_and_persistent_secrets():
     assert '-f "$COMPOSE_FILE"' in wrapper
 
 
+def test_server_compose_starts_provisioner_only_for_kubernetes_mode():
+    wrapper = _read("scripts/server-compose.sh")
+
+    assert "detect_sandbox_mode()" in wrapper
+    assert "server_services=(frontend gateway nginx)" in wrapper
+    assert "server_services+=(provisioner)" in wrapper
+    assert '"${compose_command[@]}" stop provisioner' in wrapper
+
+
+def test_backend_runtime_uses_configurable_docker_cli_stage():
+    dockerfile = _read("backend/Dockerfile")
+
+    copy_instruction = "COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker"
+    assert dockerfile.count(copy_instruction) == 2
+    assert "COPY --from=docker:cli" not in dockerfile
+
+
 def test_provisioner_compose_exposes_user_scoped_host_root():
     content = _read("docker/docker-compose.yaml")
     provisioner_section = content.split("container_name: agent-base-provisioner", 1)[1].split("env_file:", 1)[0]
