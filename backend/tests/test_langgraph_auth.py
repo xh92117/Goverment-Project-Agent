@@ -89,7 +89,7 @@ def test_token_version_mismatch_raises_401():
         with pytest.raises(Auth.exceptions.HTTPException) as exc:
             asyncio.run(authenticate(_req({"access_token": token})))
         assert exc.value.status_code == 401
-        assert "revoked" in str(exc.value.detail).lower()
+        assert exc.value.detail["code"] == "session_replaced"
 
 
 def test_valid_token_returns_user_id():

@@ -409,6 +409,37 @@ def test_update_user_raises_when_row_concurrently_deleted(tmp_path):
     asyncio.run(_run())
 
 
+def test_rotate_token_version_returns_unique_versions_for_concurrent_logins(tmp_path):
+    """Concurrent successful logins must never receive the same session version."""
+    import asyncio
+
+    from app.gateway.auth.repositories.sqlite import SQLiteUserRepository
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
+
+    async def _run() -> None:
+        url = f"sqlite+aiosqlite:///{tmp_path}/session-rotation.db"
+        await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path), include_auth_models=True)
+        try:
+            repo = SQLiteUserRepository(get_session_factory())
+            user = await repo.create_user(
+                User(email="single-session@test.com", password_hash="fakehash")
+            )
+
+            versions = await asyncio.gather(
+                repo.rotate_token_version(str(user.id)),
+                repo.rotate_token_version(str(user.id)),
+            )
+
+            assert sorted(versions) == [1, 2]
+            refreshed = await repo.get_user_by_id(str(user.id))
+            assert refreshed is not None
+            assert refreshed.token_version == 2
+        finally:
+            await close_engine()
+
+    asyncio.run(_run())
+
+
 # ── Token Versioning ───────────────────────────────────────────────────────
 
 
@@ -463,7 +494,7 @@ def test_token_version_mismatch_rejects():
         with pytest.raises(HTTPException) as exc_info:
             asyncio.run(get_current_user_from_request(mock_request))
         assert exc_info.value.status_code == 401
-        assert "revoked" in str(exc_info.value.detail).lower()
+        assert exc_info.value.detail["code"] == "session_replaced"
 
 
 # ── change-password extension ──────────────────────────────────────────────

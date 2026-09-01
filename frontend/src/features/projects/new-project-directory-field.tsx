@@ -1,6 +1,6 @@
 "use client";
 
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   CheckCircle2Icon,
   FolderIcon,
@@ -8,7 +8,10 @@ import {
   Loader2Icon,
 } from "lucide-react";
 
-import { selectNewProjectDirectory } from "@/features/projects/api";
+import {
+  getProjectDirectorySelectionCapability,
+  selectNewProjectDirectory,
+} from "@/features/projects/api";
 import type { NewProjectDirectoryMode } from "@/features/projects/new-project-directory";
 
 interface NewProjectDirectoryFieldProps {
@@ -24,6 +27,11 @@ export function NewProjectDirectoryField({
   disabled = false,
   onChange,
 }: NewProjectDirectoryFieldProps) {
+  const directorySelectionCapability = useQuery({
+    queryKey: ["project-directory-selection-capability"],
+    queryFn: getProjectDirectorySelectionCapability,
+    staleTime: Number.POSITIVE_INFINITY,
+  });
   const selectDirectory = useMutation({
     mutationFn: () => selectNewProjectDirectory(rootPath || null),
     onSuccess: (result) => {
@@ -34,6 +42,12 @@ export function NewProjectDirectoryField({
   });
 
   const isDisabled = disabled || selectDirectory.isPending;
+  const customDirectoryUnavailable =
+    directorySelectionCapability.data?.available === false;
+  const isCustomDisabled =
+    isDisabled ||
+    directorySelectionCapability.isLoading ||
+    customDirectoryUnavailable;
 
   return (
     <div className="new-project-directory-field">
@@ -68,13 +82,17 @@ export function NewProjectDirectoryField({
               ? "new-project-path-option active"
               : "new-project-path-option"
           }
-          disabled={isDisabled}
+          disabled={isCustomDisabled}
           onClick={() => onChange("custom", rootPath)}
         >
           <FolderOpenIcon size={18} />
           <span>
             <b>选择自定义路径</b>
-            <small>保存到电脑上的指定文件夹</small>
+            <small>
+              {customDirectoryUnavailable
+                ? "远程部署无法直接写入浏览器所在电脑"
+                : "仅适用于应用与浏览器运行在同一台电脑"}
+            </small>
           </span>
           {mode === "custom" ? <CheckCircle2Icon size={17} /> : null}
         </button>
@@ -103,6 +121,12 @@ export function NewProjectDirectoryField({
             {rootPath || "尚未选择文件夹"}
           </span>
         </div>
+      ) : null}
+
+      {customDirectoryUnavailable ? (
+        <p className="new-project-directory-error">
+          服务器无法访问您电脑上的文件夹，请使用系统管理的默认路径。项目文件可在创建后下载到本地。
+        </p>
       ) : null}
 
       {selectDirectory.isError ? (

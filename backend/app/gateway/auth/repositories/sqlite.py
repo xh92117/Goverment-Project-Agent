@@ -14,7 +14,7 @@ from __future__ import annotations
 from datetime import UTC
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -104,9 +104,27 @@ class SQLiteUserRepository(UserRepository):
             row.oauth_provider = user.oauth_provider
             row.oauth_id = user.oauth_id
             row.needs_setup = user.needs_setup
-            row.token_version = user.token_version
+            # Session versions are monotonic. A stale object from an
+            # opportunistic password rehash must never revive older JWTs.
+            row.token_version = max(row.token_version, user.token_version)
             await session.commit()
         return user
+
+    async def rotate_token_version(self, user_id: str) -> int:
+        stmt = (
+            update(UserRow)
+            .where(UserRow.id == user_id)
+            .values(token_version=UserRow.token_version + 1)
+            .returning(UserRow.token_version)
+        )
+        async with self._sf() as session:
+            result = await session.execute(stmt)
+            token_version = result.scalar_one_or_none()
+            if token_version is None:
+                await session.rollback()
+                raise UserNotFoundError(f"User {user_id} no longer exists")
+            await session.commit()
+            return int(token_version)
 
     async def count_users(self) -> int:
         stmt = select(func.count()).select_from(UserRow)

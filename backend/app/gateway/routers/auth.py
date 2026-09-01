@@ -293,7 +293,8 @@ async def login_local(
         )
 
     _record_login_success(client_ip)
-    token = create_access_token(str(user.id), token_version=user.token_version)
+    token_version = await get_local_provider().rotate_token_version(str(user.id))
+    token = create_access_token(str(user.id), token_version=token_version)
     _set_session_cookie(response, token, request)
 
     return LoginResponse(

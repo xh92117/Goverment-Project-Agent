@@ -10,7 +10,16 @@ export type AuthState =
   | { kind: "disabled" }
   | { kind: "setup-required" }
   | { kind: "anonymous" }
+  | { kind: "session-replaced" }
   | { kind: "authenticated"; user: User };
+
+function isSessionReplaced(error: unknown) {
+  if (!(error instanceof ApiError) || error.status !== 401) return false;
+  if (typeof error.detail !== "object" || !error.detail) return false;
+  const body = error.detail as { detail?: unknown };
+  if (typeof body.detail !== "object" || !body.detail) return false;
+  return (body.detail as { code?: unknown }).code === "session_replaced";
+}
 
 export function safeWorkspaceDestination(value: string | null | undefined) {
   if (!value || !value.startsWith("/workspace") || value.startsWith("//")) {
@@ -36,6 +45,10 @@ export function authDestination(
     return surface === "workspace" ? null : WORKSPACE_HOME;
   }
 
+  if (state.kind === "session-replaced") {
+    return surface === "setup" ? "/login" : null;
+  }
+
   if (surface === "workspace") {
     const next = safeWorkspaceDestination(currentPath);
     return `/login?next=${encodeURIComponent(next)}`;
@@ -58,6 +71,7 @@ export async function probeAuthState(): Promise<AuthState> {
   try {
     return { kind: "authenticated", user: await me() };
   } catch (error) {
+    if (isSessionReplaced(error)) return { kind: "session-replaced" };
     if (error instanceof ApiError && error.status === 401) return { kind: "anonymous" };
     throw error;
   }

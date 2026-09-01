@@ -16,6 +16,7 @@ class AuthErrorCode(StrEnum):
     INVALID_CREDENTIALS = "invalid_credentials"
     TOKEN_EXPIRED = "token_expired"
     TOKEN_INVALID = "token_invalid"
+    SESSION_REPLACED = "session_replaced"
     USER_NOT_FOUND = "user_not_found"
     EMAIL_ALREADY_EXISTS = "email_already_exists"
     PROVIDER_NOT_FOUND = "provider_not_found"

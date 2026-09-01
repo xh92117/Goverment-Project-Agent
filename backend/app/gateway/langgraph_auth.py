@@ -18,7 +18,7 @@ import secrets
 
 from langgraph_sdk import Auth
 
-from app.gateway.auth.errors import TokenError
+from app.gateway.auth.errors import AuthErrorCode, AuthErrorResponse, TokenError
 from app.gateway.auth.jwt import decode_token
 from app.gateway.deps import get_local_provider
 
@@ -89,7 +89,10 @@ async def authenticate(request):
     if user.token_version != payload.ver:
         raise Auth.exceptions.HTTPException(
             status_code=401,
-            detail="Token revoked (password changed)",
+            detail=AuthErrorResponse(
+                code=AuthErrorCode.SESSION_REPLACED,
+                message="This account was signed in on another device. Please sign in again.",
+            ).model_dump(),
         )
 
     return payload.sub

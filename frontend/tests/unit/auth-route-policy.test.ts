@@ -1,10 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   authDestination,
+  probeAuthState,
   safeWorkspaceDestination,
   type AuthState,
 } from "@/features/auth/route-policy";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 describe("auth route policy", () => {
   it("keeps the existing workspace flow when local auth is disabled", () => {
@@ -29,6 +34,32 @@ describe("auth route policy", () => {
     expect(authDestination("login", state)).toBeNull();
     expect(authDestination("register", state)).toBeNull();
     expect(authDestination("setup", state)).toBe("/login");
+  });
+
+  it("distinguishes a session replaced by a newer login", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({ needs_setup: false }),
+        )
+        .mockResolvedValueOnce(
+          Response.json(
+            {
+              detail: {
+                code: "session_replaced",
+                message: "This account was signed in on another device. Please sign in again.",
+              },
+            },
+            { status: 401 },
+          ),
+        ),
+    );
+
+    await expect(probeAuthState()).resolves.toEqual({ kind: "session-replaced" });
+    expect(authDestination("workspace", { kind: "session-replaced" })).toBeNull();
+    expect(authDestination("login", { kind: "session-replaced" })).toBeNull();
   });
 
   it("keeps authenticated users out of public authentication pages", () => {

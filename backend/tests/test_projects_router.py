@@ -215,6 +215,20 @@ def test_new_project_directory_select_reports_picker_errors(tmp_path, monkeypatc
     assert selected["error"] == "picker failed"
 
 
+def test_remote_deployment_disables_desktop_directory_selection(tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "strict_user_context_enabled", lambda: True)
+
+    with _client(tmp_path, monkeypatch) as client:
+        capability = client.get("/api/projects/directory/select/capability")
+        started = client.post("/api/projects/directory/select", json={})
+
+    assert capability.status_code == 200, capability.text
+    assert capability.json()["available"] is False
+    assert "browser user's computer" in capability.json()["reason"]
+    assert started.status_code == 409, started.text
+    assert "browser user's computer" in started.json()["detail"]
+
+
 def test_project_draft_roundtrip_and_file_tree(tmp_path, monkeypatch):
     with _client(tmp_path, monkeypatch) as client:
         project = client.post("/api/projects", json={"name": "申报项目"}).json()

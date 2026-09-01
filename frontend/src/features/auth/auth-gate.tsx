@@ -25,7 +25,14 @@ export function AuthGate({
     queryFn: probeAuthState,
     retry: false,
     staleTime: 0,
+    refetchInterval: (query) =>
+      surface === "workspace" && query.state.data?.kind !== "session-replaced"
+        ? 5_000
+        : false,
+    refetchIntervalInBackground: true,
+    refetchOnWindowFocus: true,
   });
+  const sessionReplaced = authState.data?.kind === "session-replaced";
 
   const destination = authState.data
     ? authDestination(
@@ -62,6 +69,43 @@ export function AuthGate({
           <span>正在验证访问权限…</span>
         </div>
       </div>
+    );
+  }
+
+  if (sessionReplaced && surface === "workspace") {
+    return (
+      <>
+        {children}
+        <div className="modal-mask open">
+          <section
+            className="modal session-replaced-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="session-replaced-title"
+            aria-describedby="session-replaced-description"
+          >
+            <div className="modal-head">
+              <ShieldCheckIcon aria-hidden="true" />
+              <h2 className="modal-title" id="session-replaced-title">
+                账号已在其他设备登录
+              </h2>
+            </div>
+            <div className="modal-body" id="session-replaced-description">
+              当前登录已失效。为保护账号安全，同一账号仅允许一个设备在线，请重新登录。
+            </div>
+            <div className="modal-foot">
+              <Button
+                type="button"
+                variant="primary"
+                autoFocus
+                onClick={() => router.replace("/login?reason=session-replaced")}
+              >
+                重新登录
+              </Button>
+            </div>
+          </section>
+        </div>
+      </>
     );
   }
 

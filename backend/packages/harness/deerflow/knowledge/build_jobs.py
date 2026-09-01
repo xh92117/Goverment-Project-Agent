@@ -1,12 +1,14 @@
-"""Persistent process-local background jobs for knowledge-index builds."""
+"""Persistent background jobs with orphan recovery for knowledge-index builds."""
 
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 from time import time
 
@@ -24,8 +26,13 @@ from deerflow.utils.time import now_iso
 
 _JOB_ID_LENGTH = 32
 _STALE_LOCK_SECONDS = 6 * 60 * 60
+_HEARTBEAT_INTERVAL_SECONDS = 15.0
+_STALE_JOB_SECONDS = 5 * 60.0
 _MAX_RETAINED_JOBS = 50
 _TERMINAL_STATES = {"completed", "completed_with_warnings", "failed"}
+_ORPHANED_JOB_ERROR = "后台构建进程已退出或心跳超时，请重新发起构建。"
+
+logger = logging.getLogger(__name__)
 
 
 class KnowledgeBuildJobConflictError(RuntimeError):
@@ -94,7 +101,7 @@ class KnowledgeBuildJobManager:
         try:
             current_job_id = lock_path.read_text(encoding="utf-8").strip()
             current = cls._read_persisted(root, current_job_id)
-            stale = current.state in _TERMINAL_STATES or time() - lock_path.stat().st_mtime > _STALE_LOCK_SECONDS
+            stale = current.state in _TERMINAL_STATES
         except (OSError, KeyError, ValueError, json.JSONDecodeError):
             stale = time() - lock_path.stat().st_mtime > _STALE_LOCK_SECONDS
         if not stale:
@@ -120,16 +127,137 @@ class KnowledgeBuildJobManager:
             if job.state in _TERMINAL_STATES:
                 path.unlink(missing_ok=True)
 
+    @classmethod
+    def _heartbeat_timestamp(cls, root: Path, job: KnowledgeBuildJob) -> float:
+        if job.heartbeat_at:
+            try:
+                return datetime.fromisoformat(job.heartbeat_at).timestamp()
+            except ValueError:
+                pass
+        try:
+            return cls._job_path(root, job.job_id).stat().st_mtime
+        except (OSError, KeyError):
+            return time()
+
+    @classmethod
+    def _is_stale(cls, root: Path, job: KnowledgeBuildJob) -> bool:
+        return job.state not in _TERMINAL_STATES and time() - cls._heartbeat_timestamp(root, job) > _STALE_JOB_SECONDS
+
+    def _recover_stale_job(self, root: Path, job: KnowledgeBuildJob) -> KnowledgeBuildJob:
+        if not self._is_stale(root, job):
+            return job
+        key = (str(root), job.job_id)
+        with self._lock:
+            latest = self._read_persisted(root, job.job_id)
+            if not self._is_stale(root, latest):
+                self._jobs[key] = latest
+                return latest
+            failed = latest.model_copy(
+                update={
+                    "state": "failed",
+                    "error": _ORPHANED_JOB_ERROR,
+                    "finished_at": now_iso(),
+                    "progress": latest.progress.model_copy(
+                        update={"stage": "failed", "message": _ORPHANED_JOB_ERROR}
+                    ),
+                }
+            )
+            self._jobs[key] = failed
+            self._persist(root, failed)
+        self._release_root_lock(root, job.job_id)
+        return failed
+
+    def _recover_locked_job(self, root: Path) -> None:
+        try:
+            job_id = self._lock_path(root).read_text(encoding="utf-8").strip()
+            job = self._read_persisted(root, job_id)
+        except (OSError, KeyError, ValueError, json.JSONDecodeError):
+            return
+        self._recover_stale_job(root, job)
+
+    def _touch_heartbeat(self, root: Path, job_id: str) -> bool:
+        key = (str(root), job_id)
+        with self._lock:
+            current = self._read_persisted(root, job_id)
+            if current.state in _TERMINAL_STATES:
+                self._jobs[key] = current
+                return False
+            updated = current.model_copy(update={"heartbeat_at": now_iso()})
+            self._jobs[key] = updated
+            self._persist(root, updated)
+            return True
+
+    def _heartbeat_loop(self, root: Path, job_id: str, stop: threading.Event) -> None:
+        while not stop.wait(_HEARTBEAT_INTERVAL_SECONDS):
+            try:
+                if not self._touch_heartbeat(root, job_id):
+                    return
+            except KeyError:
+                return
+            except (OSError, ValueError):
+                logger.exception("Failed to persist heartbeat for knowledge build job %s", job_id)
+
+    def _track_future(
+        self,
+        root: Path,
+        job_id: str,
+        key: tuple[str, str],
+        future: Future[None],
+    ) -> None:
+        stop = threading.Event()
+        self._futures[key] = future
+        future.add_done_callback(
+            lambda completed, job_root=root, tracked_job_id=job_id, job_key=key, heartbeat_stop=stop: self._complete_future(
+                job_root,
+                tracked_job_id,
+                job_key,
+                heartbeat_stop,
+                completed,
+            )
+        )
+        threading.Thread(
+            target=self._heartbeat_loop,
+            args=(root, job_id, stop),
+            name=f"knowledge-build-heartbeat-{job_id[:8]}",
+            daemon=True,
+        ).start()
+
+    def _complete_future(
+        self,
+        root: Path,
+        job_id: str,
+        key: tuple[str, str],
+        stop: threading.Event,
+        completed: Future[None],
+    ) -> None:
+        stop.set()
+        with self._lock:
+            if self._futures.get(key) is completed:
+                self._futures.pop(key, None)
+        try:
+            exc = completed.exception()
+        except Exception as callback_exc:
+            exc = callback_exc
+        if exc is not None:
+            try:
+                self._fail_build(root, job_id, exc)
+            except Exception:
+                logger.exception("Failed to persist worker exception for knowledge build job %s", job_id)
+        self._release_root_lock(root, job_id)
+
     def submit(self, request: KnowledgeIndexBuildRequest, *, user_id: str | None) -> KnowledgeBuildJob:
         root = _knowledge_root_path(user_id=user_id)
         root.mkdir(parents=True, exist_ok=True)
         job_id = uuid.uuid4().hex
+        self._recover_locked_job(root)
         self._claim_root_lock(root, job_id)
+        created_at = now_iso()
         job = KnowledgeBuildJob(
             job_id=job_id,
             operation="build",
             request=request,
-            created_at=now_iso(),
+            created_at=created_at,
+            heartbeat_at=created_at,
             progress=KnowledgeBuildJobProgress(message="构建任务已排队。"),
         )
         key = (str(root), job_id)
@@ -139,8 +267,7 @@ class KnowledgeBuildJobManager:
                 self._persist(root, job)
                 self._cleanup_old_jobs(root)
                 future = self._executor.submit(self._run_build, root, job_id, request, user_id)
-                self._futures[key] = future
-                future.add_done_callback(lambda completed, job_key=key: self._forget_future(job_key, completed))
+                self._track_future(root, job_id, key, future)
         except Exception:
             self._release_root_lock(root, job_id)
             raise
@@ -157,6 +284,7 @@ class KnowledgeBuildJobManager:
         root = _knowledge_root_path(user_id=user_id)
         root.mkdir(parents=True, exist_ok=True)
         job_id = uuid.uuid4().hex
+        self._recover_locked_job(root)
         self._claim_root_lock(root, job_id)
         index_request = KnowledgeIndexBuildRequest(
             folder_path=request.folder_path,
@@ -167,11 +295,13 @@ class KnowledgeBuildJobManager:
             max_files=request.max_files,
             incremental=request.incremental,
         )
+        created_at = now_iso()
         job = KnowledgeBuildJob(
             job_id=job_id,
             operation="organize_and_build",
             request=index_request,
-            created_at=now_iso(),
+            created_at=created_at,
+            heartbeat_at=created_at,
             progress=KnowledgeBuildJobProgress(message="整理与构建任务已排队。"),
         )
         key = (str(root), job_id)
@@ -188,22 +318,20 @@ class KnowledgeBuildJobManager:
                     index_request,
                     user_id,
                 )
-                self._futures[key] = future
-                future.add_done_callback(lambda completed, job_key=key: self._forget_future(job_key, completed))
+                self._track_future(root, job_id, key, future)
         except Exception:
             self._release_root_lock(root, job_id)
             raise
         return job.model_copy(deep=True)
 
-    def _forget_future(self, key: tuple[str, str], completed: Future[None]) -> None:
-        with self._lock:
-            if self._futures.get(key) is completed:
-                self._futures.pop(key, None)
-
     def _update(self, root: Path, job_id: str, **updates: object) -> KnowledgeBuildJob:
         key = (str(root), job_id)
         with self._lock:
-            current = self._jobs.get(key) or self._read_persisted(root, job_id)
+            current = self._read_persisted(root, job_id)
+            if current.state in _TERMINAL_STATES:
+                self._jobs[key] = current
+                return current
+            updates.setdefault("heartbeat_at", now_iso())
             updated = current.model_copy(update=updates)
             self._jobs[key] = updated
             self._persist(root, updated)
@@ -280,14 +408,14 @@ class KnowledgeBuildJobManager:
         request: KnowledgeIndexBuildRequest,
         user_id: str | None,
     ) -> None:
-        self._update(
-            root,
-            job_id,
-            state="running",
-            started_at=now_iso(),
-            progress=KnowledgeBuildJobProgress(stage="initializing", percent=0.0, message="构建任务已启动。"),
-        )
         try:
+            self._update(
+                root,
+                job_id,
+                state="running",
+                started_at=now_iso(),
+                progress=KnowledgeBuildJobProgress(stage="initializing", percent=0.0, message="构建任务已启动。"),
+            )
             self._finish_build(root, job_id, self._build_index(root, job_id, request, user_id))
         except Exception as exc:
             self._fail_build(root, job_id, exc)
@@ -302,14 +430,6 @@ class KnowledgeBuildJobManager:
         index_request: KnowledgeIndexBuildRequest,
         user_id: str | None,
     ) -> None:
-        self._update(
-            root,
-            job_id,
-            state="running",
-            started_at=now_iso(),
-            progress=KnowledgeBuildJobProgress(stage="organizing", percent=1.0, message="正在准备待入库文件。"),
-        )
-
         def organize_progress(current: int, total: int, percent: float, message: str) -> None:
             self._update(
                 root,
@@ -324,6 +444,13 @@ class KnowledgeBuildJobManager:
             )
 
         try:
+            self._update(
+                root,
+                job_id,
+                state="running",
+                started_at=now_iso(),
+                progress=KnowledgeBuildJobProgress(stage="organizing", percent=1.0, message="正在准备待入库文件。"),
+            )
             if request.organize_incoming:
                 report = organize_incoming_files(
                     organize_options_from_config(request.model_dump(mode="json")),
@@ -361,11 +488,9 @@ class KnowledgeBuildJobManager:
 
     def get(self, job_id: str, *, user_id: str | None) -> KnowledgeBuildJob:
         root = _knowledge_root_path(user_id=user_id)
-        key = (str(root), job_id)
         with self._lock:
-            job = self._jobs.get(key)
-            if job is None:
-                job = self._read_persisted(root, job_id)
+            job = self._read_persisted(root, job_id)
+        job = self._recover_stale_job(root, job)
         return job.model_copy(deep=True)
 
     def list(self, *, user_id: str | None, limit: int = 20) -> list[KnowledgeBuildJob]:
@@ -377,8 +502,9 @@ class KnowledgeBuildJobManager:
         jobs: list[KnowledgeBuildJob] = []
         for path in paths[:limit]:
             try:
-                jobs.append(KnowledgeBuildJob.model_validate_json(path.read_text(encoding="utf-8")))
-            except (OSError, ValueError):
+                job = KnowledgeBuildJob.model_validate_json(path.read_text(encoding="utf-8"))
+                jobs.append(self._recover_stale_job(root, job))
+            except (OSError, KeyError, ValueError):
                 continue
         return jobs
 

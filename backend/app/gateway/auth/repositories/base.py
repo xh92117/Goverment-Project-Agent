@@ -79,6 +79,18 @@ class UserRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    async def rotate_token_version(self, user_id: str) -> int:
+        """Atomically increment and return the user's active token version.
+
+        Concurrent successful logins must receive distinct versions so only
+        the latest database value remains valid.
+
+        Raises:
+            UserNotFoundError: If the user no longer exists.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
     async def count_users(self) -> int:
         """Return total number of registered users."""
         raise NotImplementedError

@@ -366,11 +366,15 @@ async def get_current_user_from_request(request: Request):
             detail=AuthErrorResponse(code=AuthErrorCode.USER_NOT_FOUND, message="User not found").model_dump(),
         )
 
-    # Token version mismatch → password was changed, token is stale
+    # Every successful login rotates token_version, so a mismatch means a
+    # newer browser/device session (or credential reset) replaced this one.
     if user.token_version != payload.ver:
         raise HTTPException(
             status_code=401,
-            detail=AuthErrorResponse(code=AuthErrorCode.TOKEN_INVALID, message="Token revoked (password changed)").model_dump(),
+            detail=AuthErrorResponse(
+                code=AuthErrorCode.SESSION_REPLACED,
+                message="This account was signed in on another device. Please sign in again.",
+            ).model_dump(),
         )
 
     return user

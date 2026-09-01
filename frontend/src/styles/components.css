@@ -185,6 +185,10 @@
   animation: modalIn 0.22s ease;
 }
 
+.session-replaced-modal {
+  width: min(420px, 92vw);
+}
+
 @keyframes modalIn {
   from {
     transform: translateY(12px) scale(0.98);

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import mimetypes
 import os
 import re
@@ -42,6 +43,10 @@ from deerflow.uploads.manager import (
     normalize_filename,
     open_upload_file_no_symlink,
 )
+
+logger = logging.getLogger(__name__)
+
+_REMOTE_DIRECTORY_SELECTION_ERROR = "A remote server cannot select or write to a directory on the browser user's computer. Use the managed default project directory instead."
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -119,6 +124,11 @@ class ProjectDirectorySelectResponse(BaseModel):
     root_path: str | None = None
     selected: bool = False
     error: str | None = None
+
+
+class ProjectDirectorySelectCapabilityResponse(BaseModel):
+    available: bool
+    reason: str | None = None
 
 
 class NewProjectDirectorySelectRequest(BaseModel):
@@ -934,6 +944,11 @@ def _directory_selection_response(job: _DirectorySelectionJob) -> ProjectDirecto
     try:
         selected = job.future.result()
     except Exception as exc:  # noqa: BLE001 - desktop integration boundary
+        logger.exception(
+            "Project directory selection failed: selection_id=%s project_id=%s",
+            job.selection_id,
+            job.project_id,
+        )
         return ProjectDirectorySelectResponse(
             selection_id=job.selection_id,
             status="error",
@@ -969,6 +984,14 @@ def _start_directory_selection(
     *,
     project_id: str | None = None,
 ) -> ProjectDirectorySelectResponse:
+    if strict_user_context_enabled():
+        logger.warning(
+            "Rejected desktop directory selection in remote deployment: project_id=%s user_id=%s",
+            project_id,
+            get_effective_user_id(),
+        )
+        raise HTTPException(status_code=409, detail=_REMOTE_DIRECTORY_SELECTION_ERROR)
+
     owner_id = get_effective_user_id()
     now = monotonic()
     with _DIRECTORY_SELECTION_LOCK:
@@ -1002,6 +1025,19 @@ def _read_directory_selection(selection_id: str) -> ProjectDirectorySelectRespon
     if job is None or job.owner_id != owner_id:
         raise HTTPException(status_code=404, detail="Directory selection was not found.")
     return _directory_selection_response(job)
+
+
+@router.get(
+    "/directory/select/capability",
+    response_model=ProjectDirectorySelectCapabilityResponse,
+    summary="Get Project Directory Selection Capability",
+)
+async def get_project_directory_selection_capability() -> ProjectDirectorySelectCapabilityResponse:
+    available = not strict_user_context_enabled()
+    return ProjectDirectorySelectCapabilityResponse(
+        available=available,
+        reason=None if available else _REMOTE_DIRECTORY_SELECTION_ERROR,
+    )
 
 
 @router.post(

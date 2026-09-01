@@ -26,4 +26,16 @@ describe("authentication forms", () => {
     expect(setup).toContain("initializeAdmin");
     expect(setup).toContain("confirmPassword");
   });
+
+  it("polls active sessions and renders a forced-login dialog when replaced", () => {
+    const authGate = readFileSync(
+      new URL("../../src/features/auth/auth-gate.tsx", import.meta.url),
+      "utf8",
+    );
+
+    expect(authGate).toContain("refetchIntervalInBackground: true");
+    expect(authGate).toContain('authState.data?.kind === "session-replaced"');
+    expect(authGate).toContain('role="alertdialog"');
+    expect(authGate).toContain("账号已在其他设备登录");
+  });
 });

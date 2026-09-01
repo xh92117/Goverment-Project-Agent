@@ -13,6 +13,7 @@ def test_auth_error_code_values():
     assert AuthErrorCode.INVALID_CREDENTIALS == "invalid_credentials"
     assert AuthErrorCode.TOKEN_EXPIRED == "token_expired"
     assert AuthErrorCode.NOT_AUTHENTICATED == "not_authenticated"
+    assert AuthErrorCode.SESSION_REPLACED == "session_replaced"
 
 
 def test_token_error_values():

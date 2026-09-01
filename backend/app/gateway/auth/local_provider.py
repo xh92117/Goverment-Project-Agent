@@ -99,6 +99,10 @@ class LocalAuthProvider(AuthProvider):
         """Update an existing user."""
         return await self._repo.update_user(user)
 
+    async def rotate_token_version(self, user_id: str) -> int:
+        """Atomically replace every older login session for this user."""
+        return await self._repo.rotate_token_version(user_id)
+
     async def get_user_by_email(self, email: str) -> User | None:
         """Get user by email."""
         return await self._repo.get_user_by_email(email)

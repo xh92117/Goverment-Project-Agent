@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from os import utime
 from pathlib import Path
 from time import sleep
 
@@ -9,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.gateway.routers import knowledge as knowledge_router
+from deerflow.knowledge import build_jobs as knowledge_build_jobs
 from deerflow.knowledge import generator as knowledge_generator
 from deerflow.knowledge import storage as knowledge_storage
 from deerflow.knowledge.build_jobs import (
@@ -17,6 +19,8 @@ from deerflow.knowledge.build_jobs import (
 )
 from deerflow.knowledge.quality import evaluate_knowledge_build_quality
 from deerflow.knowledge.schemas import (
+    KnowledgeBuildJob,
+    KnowledgeBuildJobProgress,
     KnowledgeIncrementalUpdateRequest,
     KnowledgeIndexBuildRequest,
     KnowledgeIndexBuildResponse,
@@ -198,6 +202,103 @@ def test_background_build_records_failures(
     assert failed.state == "failed"
     assert failed.progress.stage == "failed"
     assert failed.error == "embedding service unavailable"
+
+
+def test_stale_persisted_build_job_is_failed_and_releases_root_lock(
+    knowledge_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = KnowledgeBuildJobManager(max_workers=1)
+    job_id = "a" * 32
+    stale_job = KnowledgeBuildJob(
+        job_id=job_id,
+        state="running",
+        request=KnowledgeIndexBuildRequest(),
+        progress=KnowledgeBuildJobProgress(stage="syncing", percent=91.5, message="正在写入索引。"),
+        created_at="2026-08-26T05:55:00+00:00",
+        started_at="2026-08-26T05:55:01+00:00",
+    )
+    manager._persist(knowledge_root, stale_job)
+    lock_path = manager._lock_path(knowledge_root)
+    lock_path.write_text(job_id, encoding="utf-8")
+    job_path = manager._job_path(knowledge_root, job_id)
+    utime(job_path, (0, 0))
+    monkeypatch.setattr(knowledge_build_jobs, "_STALE_JOB_SECONDS", 0.01)
+
+    recovered = KnowledgeBuildJobManager(max_workers=1).list(user_id="alice", limit=10)[0]
+
+    assert recovered.state == "failed"
+    assert recovered.progress.stage == "failed"
+    assert recovered.progress.percent == 91.5
+    assert recovered.finished_at is not None
+    assert recovered.error is not None and "心跳" in recovered.error
+    assert not lock_path.exists()
+
+
+def test_active_build_heartbeat_prevents_false_stale_recovery(
+    knowledge_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    knowledge_root.mkdir()
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_build(*_args, **_kwargs) -> KnowledgeIndexBuildResponse:
+        started.set()
+        assert release.wait(timeout=5)
+        return KnowledgeIndexBuildResponse(
+            root_path=str(knowledge_root),
+            scanned_files=0,
+            created=0,
+            updated=0,
+            skipped=0,
+        )
+
+    monkeypatch.setattr(knowledge_build_jobs, "_HEARTBEAT_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(knowledge_build_jobs, "_STALE_JOB_SECONDS", 0.05)
+    monkeypatch.setattr(knowledge_build_jobs, "build_knowledge_index_from_folder", blocking_build)
+    manager = KnowledgeBuildJobManager(max_workers=1)
+    submitted = manager.submit(KnowledgeIndexBuildRequest(), user_id="alice")
+    assert started.wait(timeout=5)
+
+    try:
+        sleep(0.15)
+        observed = KnowledgeBuildJobManager(max_workers=1).get(submitted.job_id, user_id="alice")
+        assert observed.state == "running"
+        assert observed.heartbeat_at is not None
+    finally:
+        release.set()
+
+    assert manager.wait(submitted.job_id, user_id="alice").state == "completed"
+
+
+def test_uncaught_worker_exception_is_persisted_and_releases_root_lock(
+    knowledge_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    knowledge_root.mkdir()
+    crashed = threading.Event()
+
+    def crashed_worker(*_args, **_kwargs) -> None:
+        crashed.set()
+        raise RuntimeError("worker bootstrap crashed")
+
+    monkeypatch.setattr(KnowledgeBuildJobManager, "_run_build", crashed_worker)
+    manager = KnowledgeBuildJobManager(max_workers=1)
+    submitted = manager.submit(KnowledgeIndexBuildRequest(), user_id="alice")
+    assert crashed.wait(timeout=5)
+
+    failed = None
+    for _ in range(100):
+        failed = manager.get(submitted.job_id, user_id="alice")
+        if failed.state == "failed":
+            break
+        sleep(0.01)
+
+    assert failed is not None
+    assert failed.state == "failed"
+    assert failed.error == "worker bootstrap crashed"
+    assert not manager._lock_path(knowledge_root).exists()
 
 
 def test_background_build_api_returns_accepted_job_and_pollable_result(knowledge_root: Path) -> None:

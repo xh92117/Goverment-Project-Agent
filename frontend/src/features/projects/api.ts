@@ -74,6 +74,11 @@ interface ProjectDirectorySelection {
   error?: string | null;
 }
 
+export interface ProjectDirectorySelectionCapability {
+  available: boolean;
+  reason?: string | null;
+}
+
 const DIRECTORY_SELECTION_POLL_MS = 300;
 
 async function waitForProjectDirectorySelection(
@@ -165,6 +170,12 @@ export async function selectNewProjectDirectory(initialPath?: string | null) {
     },
   );
   return waitForProjectDirectorySelection(selection);
+}
+
+export function getProjectDirectorySelectionCapability() {
+  return apiJson<ProjectDirectorySelectionCapability>(
+    "/api/projects/directory/select/capability",
+  );
 }
 
 export function openProjectDirectory(projectId: string) {

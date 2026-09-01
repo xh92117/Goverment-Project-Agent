@@ -467,6 +467,7 @@ class KnowledgeBuildJob(BaseModel):
     error: str | None = None
     created_at: str
     started_at: str | None = None
+    heartbeat_at: str | None = None
     finished_at: str | None = None
 
 

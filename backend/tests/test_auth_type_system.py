@@ -598,6 +598,44 @@ def test_api_login_success_no_token_in_body():
     assert "access_token" in resp.cookies
 
 
+def test_second_login_invalidates_the_first_browser_session():
+    """The latest successful login is the only token version accepted by the API."""
+    _setup_config()
+    client = _get_auth_client()
+    email = _unique_email("single-session")
+    password = "Tr0ub4dor3a"
+    registered = client.post("/api/v1/auth/register", json={"email": email, "password": password})
+    assert registered.status_code == 201
+
+    first_login = client.post(
+        "/api/v1/auth/login/local",
+        data={"username": email, "password": password},
+    )
+    assert first_login.status_code == 200
+    first_token = first_login.cookies["access_token"]
+
+    second_login = client.post(
+        "/api/v1/auth/login/local",
+        data={"username": email, "password": password},
+    )
+    assert second_login.status_code == 200
+    second_token = second_login.cookies["access_token"]
+    assert first_token != second_token
+
+    client.cookies.clear()
+    client.cookies.set("access_token", first_token)
+    replaced = client.get("/api/v1/auth/me")
+    assert replaced.status_code == 401
+    assert replaced.json()["detail"] == {
+        "code": "session_replaced",
+        "message": "This account was signed in on another device. Please sign in again.",
+    }
+
+    client.cookies.clear()
+    client.cookies.set("access_token", second_token)
+    assert client.get("/api/v1/auth/me").status_code == 200
+
+
 def test_api_register_duplicate_returns_structured_400():
     """Register with duplicate email → 400 with {code: 'email_already_exists'}."""
     _setup_config()

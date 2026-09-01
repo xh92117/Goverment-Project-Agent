@@ -312,6 +312,8 @@ Configuration priority:
 
 FastAPI application on port 8001 with health check at `GET /health`. Set `GATEWAY_ENABLE_DOCS=false` to disable `/docs`, `/redoc`, and `/openapi.json` in production (default: enabled). Built-in local auth is optional in Agent Base: set `GATEWAY_ENABLE_LOCAL_AUTH=true` to mount `/api/v1/auth`, initialize the `users` table, enable admin setup, and enforce owner isolation. Set frontend `NEXT_PUBLIC_ENABLE_LOCAL_AUTH=true` at the same time so Web routes use the login/setup flow.
 
+Local password accounts use a last-login-wins session contract. After password verification, `SQLiteUserRepository.rotate_token_version()` atomically increments `users.token_version`; only the JWT carrying the latest value is accepted across all Gateway workers. Older cookies receive structured `401 {code: "session_replaced"}` responses. The workspace auth gate polls `/api/v1/auth/me` every five seconds, including background tabs, and shows a blocking re-login dialog when another browser/device replaces the session. Password changes and admin resets keep the same monotonic version invariant. Do not replace the atomic database update with a read-modify-write sequence, which would allow concurrent logins to share one version.
+
 CORS is same-origin by default when requests enter through nginx on port 2026. Split-origin or port-forwarded browser clients must opt in with `GATEWAY_CORS_ORIGINS` (comma-separated exact origins). When built-in local auth is enabled, Gateway `CORSMiddleware` and `CSRFMiddleware` both read that variable so browser CORS and auth-origin checks stay aligned.
 
 **Routers**:
@@ -858,11 +860,16 @@ its fully indexed document body to avoid a duplicate chunk.
   Poll the returned job through `GET /api/knowledge/index/build-jobs/{job_id}`;
   list recent jobs through `GET /api/knowledge/index/build-jobs`, and use those
   persisted snapshots to restore UI state after refresh. Snapshots live below
-  `.index/build_jobs/`, include the organization summary when applicable, and
-  intentionally omit the full `entries` array. A root-level `.index/build.lock`
-  prevents two writers from rebuilding one library at once. The executor is
-  process-local even though snapshots are file-backed, so a horizontally scaled
-  deployment needs a shared durable queue for worker or server-restart failover.
+  `.index/build_jobs/`, include the organization summary and worker heartbeat
+  when applicable, and intentionally omit the full `entries` array. Active jobs
+  persist a heartbeat every 15 seconds. Any job read or new submission treats a
+  non-terminal snapshot with no heartbeat for five minutes as orphaned, marks it
+  failed, and releases its root-level `.index/build.lock`; legacy snapshots use
+  their file modification time as the fallback heartbeat. Future callbacks also
+  persist unexpected worker-entry exceptions before releasing the lock. The
+  executor remains process-local, so recovery makes later retries possible but
+  cannot resume interrupted work; resumable horizontal or restart failover still
+  requires a shared durable queue.
   Register the static `GET /index/build-jobs` route before
   `GET /index/{index_id}`; otherwise Starlette treats `build-jobs` as an index
   ID and returns a misleading knowledge-entry 404.

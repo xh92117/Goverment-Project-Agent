@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createProject,
   downloadProjectFile,
+  getProjectDirectorySelectionCapability,
   selectNewProjectDirectory,
 } from "@/features/projects/api";
 
@@ -12,6 +13,25 @@ afterEach(() => {
 });
 
 describe("projects api", () => {
+  it("reads whether desktop directory selection is available", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      Response.json({
+        available: false,
+        reason: "remote deployment",
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(getProjectDirectorySelectionCapability()).resolves.toEqual({
+      available: false,
+      reason: "remote deployment",
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/projects/directory/select/capability",
+      expect.objectContaining({ credentials: "include" }),
+    );
+  });
+
   it("sends a custom root path while creating a project", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       Response.json({
