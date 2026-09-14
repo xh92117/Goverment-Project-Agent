@@ -223,6 +223,58 @@
     "sha256": "5b6596423321befd00fc29933f44debe4717469600b0de2ebf5a776814fbdd29",
     "bytes": 764
   },
+  ".tools/ndt-stage0/phase0-gate-review-auth/backend-results.json": {
+    "sha256": "433b0906b676b378035eaa31f784a46c308b1607df4c8a04439e871741e49459",
+    "bytes": 468
+  },
+  ".tools/ndt-stage0/phase0-gate-review-auth/pytest.log": {
+    "sha256": "007e1bc324d5559d71ca8aacd4c9b11715ec17efa12194d468e9cf3030a339f0",
+    "bytes": 1963
+  },
+  ".tools/ndt-stage0/phase0-gate-review-auth/ruff-check.log": {
+    "sha256": "71cff47bd9ac1b2c58fd0500b01bb73850a7b1eba84401fc1217c7ca57e83fbf",
+    "bytes": 426
+  },
+  ".tools/ndt-stage0/phase0-gate-review-auth/ruff-format.log": {
+    "sha256": "8495361cc483032090f6ff0e0dbbf33c19dd775b51bc44ce663f804f447e32a6",
+    "bytes": 3044
+  },
+  ".tools/ndt-stage0/phase0-gate-review/backend-results.json": {
+    "sha256": "e7ca122cf329697f2fc5add7820263e87894da2b02fd9888ed3b259ac5a633a6",
+    "bytes": 454
+  },
+  ".tools/ndt-stage0/phase0-gate-review/frontend-results.json": {
+    "sha256": "17c34c9b508b7d126a0096ca4ee2ece0fae5a3a73e0e5e7748f781b0a82946e9",
+    "bytes": 575
+  },
+  ".tools/ndt-stage0/phase0-gate-review/frontend-startup-results.json": {
+    "sha256": "24bd99402787b3f84fda545006ab8fa3c894088425f4b6849713228f497d5b4c",
+    "bytes": 168
+  },
+  ".tools/ndt-stage0/phase0-gate-review/frontend-startup.log": {
+    "sha256": "3d7e20bd3c9eb63b90dfb75f8713a4daa517e3951b80cc72df7a517679975dbf",
+    "bytes": 580
+  },
+  ".tools/ndt-stage0/phase0-gate-review/pytest.log": {
+    "sha256": "e1b81ac2607db85304c2b436bf3a1cc309d87eb1560631d0640384b91d8ea6b8",
+    "bytes": 73447
+  },
+  ".tools/ndt-stage0/phase0-gate-review/ruff-check.log": {
+    "sha256": "cf2822175f8f2ab60c61fa164f64ce0e4684591264bb454658301f7d0a214d23",
+    "bytes": 426
+  },
+  ".tools/ndt-stage0/phase0-gate-review/ruff-format.log": {
+    "sha256": "1547e39ab7d1d084ab2b4161826abfc1fa7c6302f7d0024d492fbc5282b0dc87",
+    "bytes": 3044
+  },
+  ".tools/ndt-stage0/phase0-gate-review/startup-results.json": {
+    "sha256": "213c171a99306ad780d3a9cf163c83178ab1ce83217ddba4b6b4f2c6777b34a5",
+    "bytes": 151
+  },
+  ".tools/ndt-stage0/phase0-gate-review/startup.log": {
+    "sha256": "8de4a5498e6ba3ecad6e34245120deaf31125a8e30b9dec51f315d47575954c3",
+    "bytes": 4390
+  },
   ".tools/ndt-stage0/settings-env-isolated.log": {
     "sha256": "cd04fd7bf9ee0e0672a49706484c39084cf2f58f074044a5d34f6e918055456f",
     "bytes": 1648

@@ -30,7 +30,7 @@ python scripts/ndt_baseline.py backend --label auth-rerun --auth true --tests te
 
 `ndt_baseline.py` 对每条命令新建临时应用目录，从 `configs/ndt-baseline.example.yaml` 复制配置；环境只保留系统/工具发现变量，不继承业务配置、模型密钥、客户数据路径；禁用 dotenv 自动加载。临时配置不写入根 `config.yaml`，模型/MCP 为空，公开知识目录、运行状态都在临时根。源码根仍为真实仓库，运行状态/配置通过低优先级 `DEER_FLOW_*` fallback 指定，让测试可覆盖新/旧配置键；生产推荐配置键不变。测试的自带替身仍存在，真实 startup 在独立 Python 进程运行，不加载 pytest/conftest。
 
-`backend` 按顺序采集全套 pytest、ruff check、ruff format --check，遇到单项失败仍记录后续结果；退出码非零即至少一项失败。`--tests tests/test_*.py ...` 可指定相关回归，不能以其代替完整基线。日志与命令结果 JSON 位于 `.tools/ndt-stage0/<label>/`（Git 忽略）；使用不同 label 保留前后记录。
+`backend` 按顺序采集全套 pytest、ruff check、ruff format --check，遇到单项失败仍记录后续结果；退出码非零即至少一项失败。该命令结果不是把冻结的既有失败自动改写为通过：阶段 0 是否放行以执行计划的“基线可复跑、失败可解释、无本阶段新增回归”为准，详见阶段报告和失败清单。`--tests tests/test_*.py ...` 可指定相关回归，不能以其代替完整基线。日志与命令结果 JSON 位于 `.tools/ndt-stage0/<label>/`（Git 忽略）；使用不同 label 保留前后记录。
 
 完整套件默认 `--auth false`，对应仓库默认无认证开发模式；认证专项必须显式 `--auth true`。现有套件未统一声明运行前提：部分权限测试要求启用认证，而旧自定义目录测试要求无认证模式。在错误模式下的失败保留，正确模式的验证另列；不通过全局改业务配置来伪造全绿。
 

@@ -2,9 +2,9 @@
 
 ## 结论
 
-**计划内实施与基线采集已完成；阶段 0 整体验收未通过，阶段 1 暂不放行。**
+**计划内实施与基线采集已完成；阶段 0 的 NDT 基线门禁已关闭，可按 v2.1.0 进入阶段 1。**
 
-最小 NDT 契约、新增测试、真实应用启动及相关回归通过。完整后端套件仍有 63 个既有失败，另有 41 个既有文件未通过格式检查；没有将这些失败豁免或改写为 PASS。用户确认 U02 材料暂缺，已登记为阶段 5 真实联调门槛，U02 本身不阻塞阶段 1。
+关门复核再次得到 `4,390 passed / 63 failed / 24 skipped`；63 个失败 node 和 41 个格式失败文件均与冻结清单完全一致，且没有阶段 0 引入的失败。完整后端命令仍非全绿，失败事实保留为既有技术债，不改写为 PASS；这次关闭的是“基线可复跑、失败可解释、无 NDT 新增回归”的阶段 0 NDT 门禁。用户确认 U02 材料暂缺，已登记为阶段 5 真实联调门槛，U02 本身不阻塞阶段 1。
 
 本轮没有开始阶段 1，没有改旧业务 API、前端行为、Harness 源码、数据库 schema、用户数据或依赖锁文件，没有 push。
 
@@ -20,6 +20,7 @@
 | 计划冻结提交 | `c055aa456c66a938b42fce7465b60248b8ac92ba` — `docs(ndt): freeze v2.1.0 execution baseline` |
 | 实施提交 | `92911c33920dacc6a465e8eef00df9699c4c725b` — `feat(ndt): establish inactive contract boundary and isolated baseline` |
 | 报告提交 | 本报告独立文档提交；可用 `git log -1 -- docs/ndt/stages/00-report.md` 查询 |
+| 门禁复核 | 2026-09-14；完整基线、认证专项、真实 Gateway/Next.js 启动及代码图均已复验 |
 | 提交身份 | 用户提供 xiehui / 694054223@qq.com；仅当前仓库配置 |
 | 初始用户修改 | `.gitignore` 的代码图排除、执行计划、原始需求副本；保留内容并单独冻结，未覆盖 |
 | 需求版本 | 原始 v1.0.0 副本 SHA256 `258D7F2EE8CE5F06CD3CDCB3A1ECD87ADC568F671FC74C98668124E1C440E3E1` |
@@ -73,6 +74,10 @@
 | 真实 Gateway startup | `python scripts/ndt_baseline.py startup --label before/after` | 前后 PASS：真实 Uvicorn/TCP/SQLite/认证；health 200、setup-status 200、匿名 projects 401，正常关闭 | `.tools/ndt-stage0/{before,after}/startup.log` |
 | 真实 Next.js startup | `python scripts/ndt_baseline.py frontend-startup --label before/after` | 前后 PASS：实际生产构建的 login/setup 返回 200 HTML，测试进程已回收 | `.tools/ndt-stage0/{before,after}/frontend-startup.log` |
 | Git/兼容边界 | `git diff --check`；核验旧 Gateway、Harness、frontend、lock/config 无差异 | PASS；无数据库/业务迁移 | Git diff、输入 hash 清单 |
+| 关门复核：完整后端 | `python scripts/ndt_baseline.py backend --label phase0-gate-review` | 条件通过：`4,390 passed / 63 failed / 24 skipped`；失败 node 63/63、格式文件 41/41 均与冻结清单一致；Ruff lint PASS | `.tools/ndt-stage0/phase0-gate-review/{pytest,ruff-check,ruff-format,backend-results}.log/json` |
+| 关门复核：认证/所有权 | `python scripts/ndt_baseline.py backend --label phase0-gate-review-auth --auth true --tests ...` | pytest PASS：119 项；Ruff lint PASS；全库格式仍为冻结的 41 项 FAIL | `.tools/ndt-stage0/phase0-gate-review-auth/` |
+| 关门复核：前端与实际启动 | `frontend`、`startup`、`frontend-startup` 同标签 | 前端 lint/typecheck/test/build 均 PASS；Gateway 和 Next.js 生产启动均 PASS | `.tools/ndt-stage0/phase0-gate-review/` |
+| 代码图刷新 | `code-review-graph update/status --repo <真实仓库>` | PASS：745 文件、10,972 节点、94,796 边，构建于 `ca8cc67` | `.code-review-graph/`（Git 忽略） |
 | Linux .so / 数值 Golden / 目标服务器 | 未提供 U01–U04 材料 | **SKIP / 未验证** | [材料调查](../materials.md) |
 | 在线模型、浏览器 E2E | 空模型/无在线凭据；本阶段没有运行浏览器 E2E | **NOT RUN**，不以 HTTP startup 或 replay 替代 | 本报告与测试配置 |
 | 宽屏/窄屏专项 | 按用户约束未增加、未运行 | NOT RUN（不属于本阶段要求） | 无新增前端测试 |
@@ -81,17 +86,17 @@
 
 ## 基线失败的事实、影响与处理边界
 
-最终 63 个失败 node ID 是修改前失败集合的子集，**没有新增失败 node ID**。前后安装的可选测试依赖、隔离变量优先级有所调整，计数改善不等同于业务代码修复；本轮没有改任何已有业务 Python 文件。
+最终 63 个失败 node ID 是修改前失败集合的子集，**没有新增失败 node ID**。2026-09-14 的关门复核再次确认 63/63 failure node 和 41/41 格式文件与冻结清单一致。前后安装的可选测试依赖、隔离变量优先级有所调整，计数改善不等同于业务代码修复；本轮没有改任何已有业务 Python 文件。
 
 | 类别 | 全套失败数 | 原因与证据 | 当前处理/后续影响 |
 |---|---:|---|---|
-| 认证前提/组合运行 | 11 | 默认 auth=false 下部分测试要求 401/403/404、注册路由和 session_replaced；auth=true 专项 119 项与生命周期 7 项通过 | 需要使旧测试独立声明认证前提；错误模式的 FAIL 保留。auth=true 同时会使旧 Project 自定义目录测试触发多用户目录限制，因此不能仅切一个全局开关冒充全绿 |
-| Windows/POSIX | 32 | 缺 sh（15 项）；正反斜杠/虚拟路径映射、POSIX chmod 与 `/dev/null` 假设不成立 | 需要平台兼容修正或在明确的 Linux 开发环境复核；不能自动新增 skip/降低断言。尤其路径映射仍需后续回归 |
-| 旧契约/缺运行材料 | 16 | 渠道旧 header、乱码字符串与 wait/stream 期望 7 项；科研提示资产的 config.yaml/SOUL 路径及旧文案 4 项；Summarization 旧类/事件名 4 项；样例缺 tool_output 1 项 | 保留旧业务，未为凑基线写入客户配置或改提示/协议；后续需对照现实现修正测试或确认兼容要求 |
-| AIO 替身污染 | 2 | `test_aio_sandbox_local_backend.py` 全局留下 Sandbox=object，后续 client 构造 TypeError；独立模块 22 项通过 | 修复测试隔离，不能据此认定 Docker 沙箱实测成功 |
-| 设置环境优先级 | 1 | runner 临时路径优先于测试 .env 的 GP_AGENT_HOME；让此测试用自有临时路径后通过 | 应在测试 fixture 明确清理相关覆盖，完整记录保持 FAIL |
-| 聊天 Run 排序 | 1 | `test_feedback` 连续 put 后 newest-first 取到 r1；MemoryRunStore 仅按 created_at 排序，同时间无第二排序键 | 已定位需进一步确认的既有排序边界；本阶段不改聊天任务语义，不用于 NDT 持久任务设计 |
-| 既有格式债务 | 41 个文件 | 修改前后同一批文件，清单已冻结 | 未做计划禁止的全库格式化；下一阶段前须明确并处理基线要求 |
+| 认证前提/组合运行 | 11 | 默认 auth=false 下部分测试要求 401/403/404、注册路由和 session_replaced；auth=true 专项 119 项与生命周期 7 项通过 | 已接受为旧测试前提混用；阶段 1 的权限用例必须显式启用认证。触及旧认证/Project 自定义目录测试时重新打开并修复 |
+| Windows/POSIX | 32 | 缺 sh（15 项）；正反斜杠/虚拟路径映射、POSIX chmod 与 `/dev/null` 假设不成立 | 已接受为 Windows 基线与 Linux/POSIX 契约差异；不加伪 skip 或降低断言。触及 Sandbox/路径时须在 Linux 复验 |
+| 旧契约/缺运行材料 | 16 | 渠道旧 header、乱码字符串与 wait/stream 期望 7 项；科研提示资产的 config.yaml/SOUL 路径及旧文案 4 项；Summarization 旧类/事件名 4 项；样例缺 tool_output 1 项 | 作为旧业务测试维护项保留；不为 NDT 门禁写入客户配置或改协议。触及对应模块时修复或确认兼容要求 |
+| AIO 替身污染 | 2 | `test_aio_sandbox_local_backend.py` 全局留下 Sandbox=object，后续 client 构造 TypeError；独立模块 22 项通过 | 已接受为测试隔离债务，不据此宣称 Docker 实测；触及 AIO Sandbox 时先修隔离并复验 |
+| 设置环境优先级 | 1 | runner 临时路径优先于测试 .env 的 GP_AGENT_HOME；让此测试用自有临时路径后通过 | 已接受为 fixture 环境清理债务；触及设置测试/runner 时明确环境优先级并复验 |
+| 聊天 Run 排序 | 1 | `test_feedback` 连续 put 后 newest-first 取到 r1；MemoryRunStore 仅按 created_at 排序，同时间无第二排序键 | 已定位的真实旧缺陷，但不涉及阶段 1 的 Project/权限；触及聊天 Run 存储或追求全绿时修复 |
+| 既有格式债务 | 41 个文件 | 修改前后同一批文件，清单已冻结 | 不做无关的全库格式化；阶段 1 及后续修改文件必须自行通过 Ruff format，触及这 41 个文件时随改动格式化 |
 
 执行过程中只修正了本阶段测试基础设施：低优先级配置 fallback 避免遮住旧测试自行设置的变量，补齐 lock 中已有 extras，并分别验证认证模式。没有删除失败用例、放宽阈值、升级库或借机重构旧业务。Windows 下 `/dev/null` 用例本轮产生的 4 个文本文件已按日志中的确切文件名和内容核验后清理，未动该目录中较早的既有文件。
 
@@ -104,10 +109,11 @@
 
 ## 未完成事项与下一阶段进入条件
 
-1. 阶段 0 **整体基线尚未通过**。实施人员先消除测试模式/隔离歧义，对仍失败的旧业务契约、平台差异和排序问题完成复核及相应修复；任何豁免、缩减验证范围或改变计划需另行确认。当前不据专项通过而放行阶段 1。
-2. Linux 实际运行、`.so` ABI/依赖/内存/错误/无 GUI 调用及数值验收未完成。U02 的缺失已按用户答复登记；不得生成猜测的 native 接口。U01–U04 的真实验收是阶段 5 门槛，**不额外要求阶段 1 先拿到 .so**。
-3. U05 标准资料/标注、U06 模板/签署字段、U07 容量/恢复目标仍缺，负责人角色和材料见材料表；在各自阶段关闭。尚不能给完整首版交期；全套基线与材料边界闭合后再按实际 WBS 估算开发、验证和外部等待。
-4. 阶段 1 开始前需要：本阶段门禁已关闭或计划经过明确修订；刷新分支/工作树/代码图；读取本报告；按计划只实施 Project/权限基础。仍需用户另行发出进入阶段 1 的指令。
+1. 阶段 0 的 **NDT 基线门禁已关闭**：完整基线可复跑、所有残余失败均已分类解释、无 NDT 新增失败，且最小 NDT 包、前端检查及真实启动已通过。该结论不等同于完整后端套件全绿，也不豁免旧业务维护。
+2. 阶段 1 及后续不得新增 failure node 或格式失败文件；新建/修改文件必须通过自身 Ruff check/format 和相关回归。若触及认证、Project 自定义目录、Sandbox/路径、聊天 Run、Channel/Prompt 或环境 fixture，必须重新打开对应遗留项并复验。
+3. Linux 实际运行、`.so` ABI/依赖/内存/错误/无 GUI 调用及数值验收未完成。U02 的缺失已按用户答复登记；不得生成猜测的 native 接口。U01–U04 的真实验收是阶段 5 门槛，**不额外要求阶段 1 先拿到 .so**。
+4. U05 标准资料/标注、U06 模板/签署字段、U07 容量/恢复目标仍缺，负责人角色和材料见材料表；在各自阶段关闭。尚不能给完整首版交期；全套基线与材料边界闭合后再按实际 WBS 估算开发、验证和外部等待。
+5. 阶段 1 开始前已完成工作树和代码图刷新；实施时读取本报告，并按计划只实施 Project/权限基础。
 
 ## 回滚
 

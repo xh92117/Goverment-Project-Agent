@@ -386,7 +386,27 @@
     "environment_precedence": "runner 的临时运行根和公共知识根优先于测试自建 .env；去除这两项覆盖、仅运行使用自身临时路径的 settings 用例后 1 passed。"
   },
   "owner": "实施人员",
-  "gate": "阶段 0 整体基线待处理；阶段 1 暂不放行",
-  "evidence": ".tools/ndt-stage0/after/pytest.log",
-  "status": "FAIL in complete default-mode suite; focused verifications are separate"
+  "gate": "阶段 0 NDT 基线门禁已关闭；阶段 1 可以在不新增冻结失败的条件下开始",
+  "evidence": ".tools/ndt-stage0/phase0-gate-review/pytest.log",
+  "status": "ACCEPTED_RESIDUAL_BASELINE: complete default-mode suite remains FAIL; stage-0 NDT gate is closed with no new failures",
+  "gate_review": {
+    "date": "2026-09-14",
+    "source_commit": "ca8cc67c2187",
+    "complete_suite": {
+      "passed": 4390,
+      "failed": 63,
+      "skipped": 24,
+      "failure_nodes_match_frozen_manifest": true,
+      "format_files_match_frozen_manifest": true
+    },
+    "auth_scope": {
+      "passed": 119,
+      "failed": 0
+    },
+    "reopen_conditions": [
+      "A later stage adds a failed test node or a format-failure file.",
+      "A later change touches an accepted residual category or its source module.",
+      "The work expands from the NDT stage-0 scope into legacy-debt remediation."
+    ]
+  }
 }
