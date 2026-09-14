@@ -199,6 +199,13 @@ new file store, cache, background queue, session pool, or resource ID is added.
 
 ### Harness / App Split
 
+NDT phase work follows `../docs/NDT_AGENT_REFACTOR_EXECUTION_PLAN.md` v2.1.0
+and `../docs/ndt/stages/00-report.md`. The stage-0 `app.ndt` package is an
+inactive, version-only contract boundary; it must not register routes or load
+native libraries on import. Its generated schema is in `../contracts/ndt/`.
+Run `python scripts/ndt_baseline.py` from the repository root with the check
+name documented in `../docs/ndt/README.md` to use disposable state.
+
 The backend is split into two layers with a strict dependency direction:
 
 - **Harness** (`packages/harness/deerflow/`): Publishable agent framework package (`deerflow-harness`). Import prefix: `deerflow.*`. Contains agent orchestration, tools, sandbox, models, MCP, skills, config — everything needed to build and run agents.

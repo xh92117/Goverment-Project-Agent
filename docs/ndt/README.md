@@ -1,0 +1,43 @@
+# NDT 阶段文档
+
+- [执行计划 v2.1.0](../NDT_AGENT_REFACTOR_EXECUTION_PLAN.md)
+- [模块图与 ADR-0001](architecture.md)
+- [材料调查与 U01–U07](materials.md)
+- [冻结输入清单](baseline-inputs.json)
+- [阶段 0 报告](stages/00-report.md)
+
+## 复跑阶段 0 基线
+
+从真实仓库根执行（Windows PowerShell）：
+
+```powershell
+$env:UV_PROJECT_ENVIRONMENT = Join-Path (Get-Location) '.venv'
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
+Set-Location backend
+uv sync --frozen --all-packages --extra mcp --extra documents --extra search --extra channels --extra acp --extra sandbox-kubernetes
+Set-Location ../frontend
+pnpm install --frozen-lockfile
+Set-Location ..
+python scripts/ndt_baseline.py backend --label rerun
+python scripts/ndt_baseline.py frontend --label rerun
+python scripts/ndt_baseline.py startup --label rerun
+python scripts/ndt_baseline.py frontend-startup --label rerun
+python scripts/ndt_baseline.py backend --label auth-rerun --auth true --tests tests/test_auth.py tests/test_auth_middleware.py tests/test_uploads_router.py::test_upload_limits_endpoint_requires_thread_access tests/test_owner_isolation.py tests/test_shared_admin_boundaries.py tests/test_knowledge_scope_isolation.py
+```
+
+基础 `uv sync --frozen` 安装成功，但完整测试还需要已有锁文件中的 MCP、文档、检索、渠道、ACP、Kubernetes extras；这些是既有测试依赖，未引入新产品依赖或修改 lock。pnpm 在仓库内使用 packageManager 指定的 10.26.2。Linux 将环境设置改为 shell 对应写法，不能将 Windows 结果视为 Linux 验收。
+
+`ndt_baseline.py` 对每条命令新建临时应用目录，从 `configs/ndt-baseline.example.yaml` 复制配置；环境只保留系统/工具发现变量，不继承业务配置、模型密钥、客户数据路径；禁用 dotenv 自动加载。临时配置不写入根 `config.yaml`，模型/MCP 为空，公开知识目录、运行状态都在临时根。源码根仍为真实仓库，运行状态/配置通过低优先级 `DEER_FLOW_*` fallback 指定，让测试可覆盖新/旧配置键；生产推荐配置键不变。测试的自带替身仍存在，真实 startup 在独立 Python 进程运行，不加载 pytest/conftest。
+
+`backend` 按顺序采集全套 pytest、ruff check、ruff format --check，遇到单项失败仍记录后续结果；退出码非零即至少一项失败。`--tests tests/test_*.py ...` 可指定相关回归，不能以其代替完整基线。日志与命令结果 JSON 位于 `.tools/ndt-stage0/<label>/`（Git 忽略）；使用不同 label 保留前后记录。
+
+完整套件默认 `--auth false`，对应仓库默认无认证开发模式；认证专项必须显式 `--auth true`。现有套件未统一声明运行前提：部分权限测试要求启用认证，而旧自定义目录测试要求无认证模式。在错误模式下的失败保留，正确模式的验证另列；不通过全局改业务配置来伪造全绿。
+
+`startup` 使用实际 Gateway/Uvicorn、临时 SQLite、真实认证与严格身份上下文：检查 health=200、setup-status=200、未认证 projects=401，然后正常关闭。模型、渠道调用与目标服务器均不在这个 smoke 的覆盖内；配置未指定 checkpointer 时线程 store 为内存，不能据此证明聊天持久化恢复。
+
+`frontend-startup` 要求先完成 build，运行实际 Next.js 生产服务并通过 HTTP 检查现有登录/初始化页，再回收该测试进程；这是 HTTP 启动检查，不是浏览器 E2E。没有新增/执行宽屏或窄屏专项测试。
+
+## 契约检查
+
+阶段 0 的 `backend/app/ndt` 只提供版本检查，不注册 API、数据库表、业务任务或 native 适配。初始 schema/示例位于 `contracts/ndt/`；阶段 1 才冻结业务对象与 API。具体检查结果、既有失败及下一阶段条件以阶段报告为准。

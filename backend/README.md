@@ -68,5 +68,10 @@ Local password login enforces one active browser session per account. Each succe
 
 ## Documentation
 
+NDT preparation is tracked in [the stage records](../docs/ndt/README.md).
+The inactive `app.ndt` package only validates the initial contract version;
+it adds no routes, native calls, database tables, or user workflows.
+Use the isolated baseline runner documented there before starting a new stage.
+
 See `../docs/README_AGENT_BASE.md` and `../docs/AGENT_BASE_CLEANUP_MANIFEST.md` for
 the refactor scope and cleanup decisions.

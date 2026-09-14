@@ -1,0 +1,62 @@
+{
+  "plan_version": "2.1.0",
+  "source_commit": "c2887342d352474a5a8c2009e04501692bb20d0b",
+  "plan_commit": "c055aa456c66a938b42fce7465b60248b8ac92ba",
+  "repository": "D:\\program flies\\智能体开发\\NDT AGENT\\Goverment-Project-Agent",
+  "initial_branch": "main",
+  "work_branch": "feature/ndt-stage-0",
+  "initial_changes": [
+    ".gitignore",
+    "docs/NDT_AGENT_REFACTOR_EXECUTION_PLAN.md",
+    "docs/reference/NDT_AGENT_REFACTOR_PLAN_CODEX.v1.md"
+  ],
+  "sha256": {
+    "backend/uv.lock": "fb9eefce2f4fcb1bfb92307f3ee5e4a6d0231b82b417a76b45401869f0ee8f9a",
+    "frontend/pnpm-lock.yaml": "286160ac209b3ccdeeb2994c5915488ab9b8a89645e91181624a5805fb75d618",
+    "config.example.yaml": "057343a9ddfc15c120dc46658267c6e5598048950282e1665407f1fe681a6586",
+    "configs/ndt-baseline.example.yaml": "e0971a7a8a0e48c51837401948b8084f04713380f3efd51fe12de0cd7291ae91",
+    "docs/reference/NDT_AGENT_REFACTOR_PLAN_CODEX.v1.md": "258d7f2ee8ce5f06cd3cdcb3a1ecd87adc568f671fc74c98668124e1c440e3e1",
+    "docs/NDT_AGENT_REFACTOR_EXECUTION_PLAN.md": "74b78796d1a9774497ef235f07ab7808432fc4524edf256ab2b0ffea86a76ea3"
+  },
+  "reference_ui": {
+    "path": "D:\\program flies\\智能体开发\\NDT AGENT\\NDT Agentic UI\\NDT Agentic UI\\ndt-agent-ui",
+    "sha256": {
+      "package-lock.json": "523c6e9d38d54d9d14fd49c1da6ee7ea0404e4e0befcd3b1814c7dbe504eb2fd",
+      "package.json": "157d793d6f046c0a8cf79bea31db4a0d2fb301875131c529906f4d6a04283020",
+      "src/api/mock.ts": "4bddffe5d73cb5280e8a86a93dedd0409f578e1577b14172f6764ab24fab3080",
+      "src/App.tsx": "d64dde52b27c7c9624bd13fdbdd50448399ea056fc87d8c7c9f83e93c790a8fd",
+      "src/assets/hero.png": "881ffbcaafc212e49addad08846a5b82761355fa20624253af3477ba33262c5c",
+      "src/assets/vite.svg": "5be21acd42eb7b896e517f4e0f0f11eb5c5d9e54fbbcebe9453f033008fcca6f",
+      "src/components/ChatInput.tsx": "5fab6c918b8d0bcd5dcabcf4ad00cdc6b69264c5844a8cf585d0933fb1b4178d",
+      "src/components/ExportDialog.tsx": "71bb2bdfa30654515b94bfaf99cda328855b7222fe2147a64748bd50220095ca",
+      "src/components/MarkdownView.tsx": "77596d72e1f86f58cfb0b91b41aed8432820c67e51a47985f013bca4db7c8688",
+      "src/components/MessageActions.tsx": "8f5d2922b8a356a2ca5385b7fb3cb875f766e5759d20e4d26695846cd8cba490",
+      "src/components/ReactECharts.tsx": "f73fc627dfbf063dbfc643dba31b6610f291e8e2621b6c79512867917aead56e",
+      "src/layouts/MainLayout.tsx": "fa11d5031c0adfcd4c6f5bb0869601a6395d503c17938abbe4ce8f2bd5c6140d",
+      "src/main.tsx": "d859c53326280033dc211b00b5ed099bedfeb4dd4911983246bdfa2c27a20621",
+      "src/pages/Achievements/index.tsx": "e76fc3a4a3144eb2732bc66d17970ae140d3cb7e3424c2521d3f148dc5c4e3a7",
+      "src/pages/DataReport/index.tsx": "3ab1f0767fc879b2df64f7ff42a8d9d26dfb3171fe031c4d136efe4310b3d717",
+      "src/pages/Knowledge/index.tsx": "c1703d427d8e2cd1cabc4bc3d30796eb5b2b1d17bb11dd16fb9de9f8e161d2d0",
+      "src/pages/Login.tsx": "aeb5b0cdf894f9a2872cae6d30a699768eedf8b07d276a831900b497039c6452",
+      "src/pages/Profile/index.tsx": "d8dcf3279873749c56e24eddf357576be6f3c036c147b05e6bdf0146f17d0c4b",
+      "src/pages/Settings/index.tsx": "75e741460176a1fa39c798ab87d573d626abce0de532ca34f340543922e52027",
+      "src/pages/Workbench/HomeCards.tsx": "8711e39377e7ed3d54a542b0071c683da43f7d4a468d4a6f9cbf5d716e919350",
+      "src/pages/Workbench/index.tsx": "ce6e54821762703c9755f020d6e611499f8c7699bcf3d1bb7a9978bc568a7802",
+      "src/stores/auth.ts": "2da13221645de61a36fa92189638cf7fa24173fe1b1616c5edd4660818b6203c",
+      "src/stores/chat.ts": "f519f998abf1254ec99abe750ded501746d54e7edfb57553a136764bafde3909",
+      "src/stores/theme.ts": "ef2304f869ff45b69af30b21d207ecc3c99b58fa8cc72cef2c33e83ee4c6954e",
+      "src/styles/global.css": "f5fb852398ce0f59571663489eb544b99b38af0aea590d5083b771ed8a3feed0",
+      "src/types/index.ts": "747aabf8f107d29a15987fdb8eb4af130990b9a67443886bc057710918a7bf43",
+      "src/utils/fft.ts": "0fb4280d082fa53e48125a6eaeaca3fec8b6013b474e29077bd4bcd52198bb0d",
+      "src/utils/signal.ts": "f802ae78a46105582108d1c896e515ecc5e7742ad26d5b6d13d850bcb3fbeeb6"
+    }
+  },
+  "versions": {
+    "python_runner": "3.12.14",
+    "python_project_venv": "3.12.13",
+    "uv": "0.11.20",
+    "node": "24.19.0",
+    "pnpm_project": "10.26.2"
+  },
+  "native_materials": "U02 missing; confirmed by user; no ABI or real invocation validated"
+}

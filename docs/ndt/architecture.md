@@ -1,0 +1,54 @@
+# NDT 阶段 0：模块图与 ADR-0001
+
+依据：执行计划 v2.1.0；源码基线 `c2887342d352474a5a8c2009e04501692bb20d0b`。
+状态：接受架构边界；真实 native 接口可行性未验证。此文不是后续阶段已实施的声明。
+
+## 真实模块与调用关系
+
+```mermaid
+flowchart LR
+    FE[Next.js src/app + features] --> API[shared/api/client.ts]
+    API --> GW[app/gateway/app.py]
+    GW --> AUTH[auth_middleware + authz + user_context]
+    GW --> PR[routers/projects.py]
+    GW --> DR[routers/proposal_drafts.py + docx_export.py]
+    GW --> KB[routers/knowledge.py]
+    KB --> KNOW[deerflow/knowledge storage + SQLite index]
+    GW --> HR[deerflow/runtime RunManager + worker]
+    HR --> TOOLS[deerflow/tools + configured tools + MCP]
+    GW --> DB[deerflow/persistence engine + repositories]
+    NDT[app/ndt: 未注册的契约包]
+```
+
+| 责任 | 已核实位置/事实 | 后续复用边界 |
+|---|---|---|
+| 页面/请求 | `frontend/src/{app,features,shared,styles}`，`shared/api/client.ts` | 保留 Next.js、cookie/CSRF；旧 README 的 core/components 路径不作为新落点 |
+| 应用启动 | `backend/app/gateway/app.py` 的 `create_app/lifespan`，`deps.py::langgraph_runtime` | 一个 Gateway；新增领域包本阶段不注册 Router、任务或启动钩子 |
+| 身份 | `auth_middleware.py` 将真实认证用户写入 request.state 和 ContextVar；`authz.py` 控制权限 | 客户端/模型不得指定 owner；后台必须保存可信身份快照，不能假设跨进程继承 ContextVar |
+| Project | `routers/projects.py` 的 CRUD 与 `.project.json` 保存 owner_id、type、metadata | 阶段 1 仅提取必要共用 service，旧 API 与新 API 使用同一身份记录；领域服务不调用 Router |
+| 草稿/Word | `routers/proposal_drafts.py`、`gateway/docx_export.py` | 复用渲染；现有 Markdown 版本不是 NDT 审签版本 |
+| 文件 | `routers/uploads.py/artifacts.py`，thread 的可删除工作目录 | NDT 原件和正式结果必须另有受控不可变存储，不能依赖聊天生命周期 |
+| 知识 | `knowledge/storage.py::search_knowledge_index_entries_combined` | 当前用户 private + public；管理员公共库权限不扩张为私有库读取权 |
+| 数据库 | `persistence/engine.py`，`config/database_config.py` | 复用 SQLAlchemy/SQLite WAL；单机不默认新增 Redis/Celery/Postgres |
+| 任务 | 现有聊天 Run 与知识 build executor 具有各自生命周期 | NDT AnalysisRequest 是单一持久事实来源，不能直接把聊天 Run 当分析任务 |
+| 部署 | `docker/docker-compose.server.yaml` 默认 Gateway 4 workers | 内存锁不足以实现多进程认领；阶段 5/6 用数据库条件更新与 attempt 约束 |
+| 参考 UI | 仓库外 `../NDT Agentic UI/NDT Agentic UI/ndt-agent-ui/` | 仅页面组织/交互；已核实 mock 认证、Math.random 信号、浏览器 FFT，均不是生产实现来源 |
+
+代码图 status 在本阶段开始时验证为 740 文件、10,957 节点、94,598 边，与基线 commit 一致；图的社区结果用于定位上述边界，再查源码核实。图中测试产生的大量耦合边不是缺陷证明。最终刷新统计见阶段报告；缓存保持 Git 忽略。
+
+## 决策
+
+1. **依赖方向**：`app.ndt` 可使用 Harness 通用设施；Harness 不静态依赖 `app.*`；NDT 不依赖 Gateway Router。工具通过配置装配，后续测试真实加载。阶段 0 只建立版本契约，无业务 API。
+2. **复用项目与认证**：复用现有 project_id/owner/账号和 public/private/auto 语义。后续添加版本化 metadata，不自动转换科研项目，不新增组织租户或跨账号共享。普通 Project 文件写入不得形成 NDT 权威结果/审签状态的旁路。
+3. **不可变对象**：原始 Dataset、结果、Evidence 快照、审签版本独立登记 ID/hash/owner/父对象；下载 URL 仅是访问入口。暂存、校验、发布、关联可恢复；不宣称文件系统和数据库有跨系统原子事务。
+4. **单一持久任务**：AnalysisRequest 保存稳定 analysis_id、幂等键、revision 和每次 attempt。同 owner 幂等键约束、数据库认领与结果接纳只维护一份。不另建 MCP 队列。
+5. **Linux native 执行**：页面或 Agent → 同一 NDT service → 持久任务 → 独立 Linux worker → 最小适配 → 现有 C++ .so。Gateway 事件循环或线程池均不加载计算库。已有绑定优先；只有实证 C ABI 才声明 ctypes 签名；C++ API 的薄封装待真实头文件评估。
+6. **目录与资源隔离**：管理员只读配置库与依赖；任务输入只读、每 attempt 独立工作目录和输出暂存。模型不能提供宿主路径、函数名或任意命令。权限、配额、软件内部线程与 worker 数按 U01/U07 冻结。
+7. **native 并发与恢复**：未证明可重入前每计算进程串行。取消须证明 native 已停止；lease 过期不代表进程停止；attempt/revision 拒绝迟到结果，未知状态进入 needs_attention。崩溃/超时/截断输出均不得伪报成功，真实数值和进程故障分层验收。
+8. **本人审核**：创建者可本人复核、批准、定稿；Agent 只能产生草稿与 findings。版本/content_hash/人类身份/审计绑定，修改后重审，旧 final 不变。技术检查不会自动批准。
+
+## 接入门槛与影响
+
+U02 已由用户确认为材料暂未提供。当前无法判断 ABI、依赖、使用条件、无 GUI 执行或数值可行性；不创建 native 函数、模拟软件成果或猜测波速/采样率。阶段 5 必须关闭 U01–U04 对应条件；详见 [材料调查](materials.md)。MCP 对外接入、跨主机计算、GUI 自动化、自研算法均不由本 ADR 自动授权。
+
+最小包可直接撤回，不影响启动、旧 API 或用户数据；阶段 1 的 Project/数据库/API 实施必须另行启动。
