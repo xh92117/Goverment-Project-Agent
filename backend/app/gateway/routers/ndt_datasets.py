@@ -4,7 +4,7 @@ import errno
 from typing import Annotated, NoReturn
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.exc import OperationalError
 
 from app.gateway.routers.ndt_projects import IdempotencyKey, _raise_domain_error, get_ndt_service
@@ -12,6 +12,7 @@ from app.gateway.routers.uploads import _get_upload_limits
 from app.ndt.dataset_schemas import DatasetPreview, DatasetResponse, DatasetValidationRequest
 from app.ndt.datasets import DatasetIntegrityError, DatasetService, DatasetTooLargeError
 from app.ndt.repositories import NdtRepository
+from app.ndt.waveforms import export_csv
 from deerflow.config.app_config import get_app_config
 from deerflow.config.paths import get_paths
 from deerflow.persistence.engine import get_session_factory
@@ -80,9 +81,28 @@ async def validate_dataset(project_id: str, dataset_id: str, body: DatasetValida
 
 
 @router.get("/{dataset_id}/preview", response_model=DatasetPreview)
-async def preview_dataset(project_id: str, dataset_id: str, version: Annotated[int | None, Query(ge=1)] = None) -> DatasetPreview:
+async def preview_dataset(
+    project_id: str, dataset_id: str, version: Annotated[int | None, Query(ge=1)] = None, record: Annotated[int, Query(ge=0)] = 0, channel: Annotated[int, Query(ge=0, le=1)] = 0, limit: Annotated[int, Query(ge=2, le=2048)] = 1024
+) -> DatasetPreview:
     try:
-        return await get_dataset_service().preview(project_id, dataset_id, version=version)
+        return await get_dataset_service().preview(project_id, dataset_id, version=version, record=record, channel=channel, limit=limit)
+    except Exception as exc:
+        _error(exc)
+
+
+@router.get("/{dataset_id}/exchange")
+async def download_exchange(project_id: str, dataset_id: str, version: Annotated[int | None, Query(ge=1)] = None) -> StreamingResponse:
+    try:
+        service = get_dataset_service()
+        snapshot = await service.get(project_id, dataset_id, version=version)
+        if snapshot.validation_status != "valid" or snapshot.waveform is None or snapshot.source_format != "bin-oac-f32le-v1":
+            raise HTTPException(status_code=409, detail="Exchange export requires a validated BIN revision.")
+        path = await service.raw_path(snapshot)
+        return StreamingResponse(
+            export_csv(path, snapshot.waveform),
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="{snapshot.dataset_id}-v{snapshot.version}.csv"', "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        )
     except Exception as exc:
         _error(exc)
 

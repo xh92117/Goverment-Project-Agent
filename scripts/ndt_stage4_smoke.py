@@ -1,6 +1,8 @@
 """Real Gateway Dataset probe, using identities established by the NDT smoke."""
 
 import hashlib
+import json
+import struct
 
 import httpx
 
@@ -49,6 +51,20 @@ async def datasets_probe(client: httpx.AsyncClient, sessions: dict) -> None:
             for suffix in ("", "/raw", "/preview"):
                 await call("GET", url + suffix, expected=404)
             await call("POST", url + "/validate", expected=404, json={"expected_version": 1}, headers={"Idempotency-Key": "denied"})
+    client.cookies = httpx.Cookies(sessions["owner-a"])
+    wave = b"".join(struct.pack("<ff", i / 8192, -i / 8192) for i in range(8192))
+    created = (await call("POST", base, params={"filename": "synthetic.bin"}, content=wave, headers={"Idempotency-Key": "wave", "Content-Type": "application/octet-stream"})).json()
+    url = base + "/" + created["dataset_id"]
+    oac = json.dumps({"SmpInfo_Scan": 8192, "SmpInfo_Channels": 2, "SmpInfo_SmpDatatype": 1351, "SmpInfo_dataformat": 0, "SmpInfo_SmpClk": 4, "SmpInfo_DetDataSaveCounter": 1})
+    validated = (await call("POST", url + "/validate", json={"expected_version": 1, "waveform_format": {"kind": "bin-oac-f32le-v1", "oac_text": oac}}, headers={"Idempotency-Key": "wave-validate"})).json()
+    assert validated["validation_status"] == "valid" and not validated["analysis_ready"]
+    preview = (await call("GET", url + "/preview", params={"channel": 1, "limit": 32})).json()
+    assert len(preview["points"]) == 32 and preview["points"][-1]["voltage"] == -8191 / 8192
+    exchange = await call("GET", url + "/exchange")
+    assert exchange.content.startswith(b"record,sample,time_us,sensor_1_v,sensor_2_v")
+    assert (await call("GET", url + "/preview", params={"version": 1})).json()["points"] == []
+    client.cookies = httpx.Cookies(sessions["admin"])
+    await call("GET", url + "/exchange", expected=404)
     client.cookies.clear()
     await call("GET", base, expected=401)
     print("PASS real Gateway Dataset: three identities including admin, same-name raw, hash, replay, versions, thread deletion, cross-owner denial and CSRF", flush=True)

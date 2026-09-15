@@ -1,4 +1,4 @@
-"""Owner-scoped raw intake. U03 deliberately gates all numeric interpretation."""
+"""Owner-scoped raw intake and confirmed waveform decoding, without analysis."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from uuid import uuid4
 from app.ndt.dataset_schemas import DatasetPreview, DatasetResponse, DatasetValidationRequest
 from app.ndt.repositories import NdtRepository
 from app.ndt.services import NdtConflictError, NdtNotFoundError, NdtProjectService, _request_hash
+from app.ndt.waveforms import preview_points, validate_waveform
 from deerflow.config.paths import Paths
 from deerflow.uploads.manager import normalize_filename, open_upload_file_no_symlink, validate_path_traversal
 
@@ -178,22 +179,50 @@ class DatasetService:
         errors = ["empty_file"] if current.size_bytes == 0 else ["U03_format_and_parameter_mapping_required"]
         status = "invalid" if current.size_bytes == 0 else "needs_parameters"
         try:
-            await self.raw_path(current)
+            path = await self.raw_path(current)
+            if body.waveform_format is not None:
+                waveform, status, errors = await asyncio.to_thread(validate_waveform, path, current.size_bytes, body.waveform_format)
+                snapshot.update(waveform=waveform.model_dump(mode="json") if waveform else None)
         except DatasetIntegrityError:
             status, errors = "invalid", ["raw_integrity_failed"]
+            snapshot["waveform"] = None
+        if body.waveform_format is None:
+            snapshot["waveform"] = None
+        snapshot.update(
+            waveform_format=body.waveform_format.model_dump(mode="json") if body.waveform_format else None,
+            source_format=body.waveform_format.kind if body.waveform_format else "unconfirmed",
+            validator_version="waveform-v1" if body.waveform_format else "raw-intake-v1",
+        )
         snapshot.update(version=body.expected_version + 1, parameters=body.model_dump(mode="json")["parameters"], validation_status=status, errors=errors, updated_at=datetime.now(UTC).isoformat())
+        payload = body.model_dump(mode="json")
+        if body.waveform_format is None:
+            # Preserve pre-waveform validation retry hashes across upgrades.
+            payload.pop("waveform_format")
         result = await self.repository.validate_dataset_idempotently(
             self.owner,
             project_id,
             dataset_id,
             expected_revision=body.expected_version,
             idempotency_key=key,
-            request_hash=_request_hash({"project_id": project_id, "dataset_id": dataset_id, **body.model_dump(mode="json")}),
+            request_hash=_request_hash({"project_id": project_id, "dataset_id": dataset_id, **payload}),
             snapshot=snapshot,
         )
         return DatasetResponse.model_validate(result)
 
-    async def preview(self, project_id: str, dataset_id: str, *, version: int | None = None) -> DatasetPreview:
+    async def preview(self, project_id: str, dataset_id: str, *, version: int | None = None, record: int = 0, channel: int = 0, limit: int = 1024) -> DatasetPreview:
         snapshot = await self.get(project_id, dataset_id, version=version)
-        await self.raw_path(snapshot)
-        return DatasetPreview(dataset_id=dataset_id, version=snapshot.version)
+        path = await self.raw_path(snapshot)
+        response = DatasetPreview(dataset_id=dataset_id, version=snapshot.version, record=record, channel=channel)
+        if snapshot.waveform_format is None:
+            return response
+        if snapshot.validation_status != "valid" or snapshot.waveform is None:
+            response.status = snapshot.validation_status
+            response.reason = "Complete waveform validation before preview."
+            return response
+        points = await asyncio.to_thread(preview_points, path, snapshot.waveform_format, snapshot.waveform, record, channel, limit)
+        response = DatasetPreview(
+            dataset_id=dataset_id, version=snapshot.version, record=record, channel=channel, status="ready", points=points, reason="Sample-index decimation of original volts; time zero is record start, not trigger. Not an analysis result."
+        )
+        while len(response.model_dump_json().encode("utf-8")) > 128 * 1024:
+            response.points = response.points[:-1:2] + response.points[-1:]
+        return response

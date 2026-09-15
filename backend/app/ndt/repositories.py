@@ -394,7 +394,8 @@ class NdtRepository:
                 .values(
                     revision=expected_revision + 1,
                     updated_at=_utcnow(),
-                    metadata_json={"filename": snapshot["filename"], "parameters": snapshot["parameters"]},
+                    source_format=snapshot["source_format"],
+                    metadata_json={"filename": snapshot["filename"], "parameters": snapshot["parameters"], "waveform_format": snapshot["waveform_format"], "waveform": snapshot["waveform"]},
                     validation_status=snapshot["validation_status"],
                     validation_json={"errors": snapshot["errors"], "validator_version": snapshot["validator_version"]},
                 )
