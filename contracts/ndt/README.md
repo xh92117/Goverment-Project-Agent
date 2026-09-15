@@ -15,3 +15,9 @@ Phase 1 adds the owner-scoped Project and Deliverable draft contract in
 is `backend/app/ndt/schemas.py`; the frontend mirrors its narrow client types
 in `frontend/src/features/ndt/api.ts`. These contracts intentionally exclude
 Dataset import, native analysis, review/finalization, and four-mode UI work.
+
+Phase 2 standards ingestion/publication is documented in
+[phase2-standards.md](phase2-standards.md). Phase 3 adds exact/filtered search,
+immutable EvidenceRef/Evidence Pack, status revisions and fixed evaluation in
+[phase3-retrieval.md](phase3-retrieval.md). The request schemas are owned by
+`backend/app/ndt/kb/schemas.py`; real-corpus acceptance still requires U05.

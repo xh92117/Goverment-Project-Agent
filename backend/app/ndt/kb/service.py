@@ -9,7 +9,7 @@ import shutil
 from pathlib import Path
 from typing import Literal
 
-from app.ndt.kb.schemas import StandardImport, StandardLicense
+from app.ndt.kb.schemas import StandardImport, StandardLicense, StandardStatus, StatusUpdate
 from deerflow.config.paths import get_paths
 from deerflow.knowledge.generations import GenerationConflict, KnowledgeGenerations, write_snapshot_file
 from deerflow.knowledge.schemas import KnowledgeIndexEntry
@@ -161,8 +161,34 @@ class StandardsService:
                 continue
             metadata = legacy_standard_metadata(entry)
             metadata["license"] = self._license(metadata).model_dump(mode="json")
+            metadata["current_status"] = self.current_status(metadata)
             versions.append(metadata)
         return {**state, "generation": pinned, "scope": self.scope, "versions": versions, "generations": self.store.list()}
+
+    def current_status(self, metadata: dict) -> dict:
+        return self.store.policy("status:" + metadata["standard_id"]) or {key: metadata.get(key) for key in ("status", "status_source", "status_checked_on")}
+
+    def get_version(self, standard_id: str, generation: str) -> dict:
+        catalog = self.catalog(generation)
+        metadata = next((item for item in catalog["versions"] if item["standard_id"] == standard_id), None)
+        if metadata is None:
+            raise KeyError(standard_id)
+        return {"generation": catalog["generation"], "scope": self.scope, "metadata": metadata}
+
+    def update_status(self, standard_id: str, request: StatusUpdate, *, key: str) -> dict:
+        if not any(self._has_standard(standard_id, record["id"]) for record in self.store.list() if record["status"] == "ready"):
+            raise KeyError(standard_id)
+        status = StandardStatus.model_validate(request.model_dump(exclude={"expected_version"})).model_dump(mode="json")
+        payload = {"operation": "status", "standard_id": standard_id, **request.model_dump(mode="json")}
+
+        def update(connection):
+            connection.execute("INSERT INTO policies VALUES (?,?) ON CONFLICT(resource_id) DO UPDATE SET policy=excluded.policy", ("status:" + standard_id, json.dumps(status)))
+            return {"standard_id": standard_id, "current_status": status}
+
+        return self.store.mutate(f"{self.owner}:status:{key}", payload, update)
+
+    def _has_standard(self, standard_id: str, generation: str) -> bool:
+        return any(entry.index_id == standard_id for entry in self.store.entries(generation)[1])
 
     def _license(self, metadata: dict) -> StandardLicense:
         original = StandardLicense(**metadata["license"])

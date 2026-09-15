@@ -6,7 +6,8 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 
 from app.gateway.admin import require_admin_user
-from app.ndt.kb.schemas import GenerationActivation, LicenseUpdate, StandardImport
+from app.ndt.kb.retrieval import read_evidence, search_standards
+from app.ndt.kb.schemas import EvidenceRead, GenerationActivation, LicenseUpdate, StandardImport, StandardsSearch, StatusUpdate
 from app.ndt.kb.service import StandardsService
 from deerflow.knowledge.generations import GenerationConflict
 from deerflow.runtime.user_context import get_effective_user_id
@@ -59,6 +60,16 @@ async def read_clause(clause_id: str, request: Request, generation: str = Query(
     return await _run(service.read_clause, clause_id, generation)
 
 
+@router.post("/search")
+async def search(body: StandardsSearch):
+    return await _run(search_standards, get_effective_user_id(), body)
+
+
+@router.post("/evidence/read")
+async def evidence(body: EvidenceRead):
+    return await _run(read_evidence, get_effective_user_id(), body)
+
+
 @router.get("/clauses/{clause_id}/export")
 async def export_clause(clause_id: str, request: Request, generation: str = Query(min_length=1), scope: Scope = "private"):
     service = await _service(request, scope)
@@ -75,3 +86,15 @@ async def clauses(standard_id: str, request: Request, generation: str = Query(mi
 async def update_license(standard_id: str, body: LicenseUpdate, request: Request, idempotency_key: Key, scope: Scope = "private"):
     service = await _service(request, scope, write=True)
     return await _run(service.update_license, standard_id, body.license, expected_version=body.expected_version, key=idempotency_key)
+
+
+@router.patch("/{standard_id}/status")
+async def update_status(standard_id: str, body: StatusUpdate, request: Request, idempotency_key: Key, scope: Scope = "private"):
+    service = await _service(request, scope, write=True)
+    return await _run(service.update_status, standard_id, body, key=idempotency_key)
+
+
+@router.get("/{standard_id}")
+async def get_version(standard_id: str, request: Request, generation: str = Query(min_length=1), scope: Scope = "private"):
+    service = await _service(request, scope)
+    return await _run(service.get_version, standard_id, generation)

@@ -69,7 +69,7 @@ def isolated_environment(state: Path) -> dict[str, str]:
     return env
 
 
-async def gateway_probe() -> None:
+async def gateway_probe(*, ndt_smoke: bool = False) -> None:
     """Exercise real ASGI import, TCP serving, SQLite/auth startup and shutdown."""
     import httpx
     import uvicorn
@@ -91,6 +91,10 @@ async def gateway_probe() -> None:
                 response = await client.get(path)
                 assert response.status_code == expected, (path, response.status_code, response.text)
                 print(f"PASS GET {path}: {response.status_code}", flush=True)
+            if ndt_smoke:
+                from ndt_stage3_smoke import standards_probe
+
+                await standards_probe(client)
         from deerflow.config.database_config import DatabaseConfig
 
         database = Path(DatabaseConfig(backend="sqlite").sqlite_path)
@@ -132,13 +136,14 @@ def frontend_probe() -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("check", choices=["backend", "frontend", "startup", "frontend-startup", "gateway-probe", "frontend-probe"])
+    parser.add_argument("check", choices=["backend", "frontend", "startup", "ndt-startup", "frontend-startup", "gateway-probe", "frontend-probe"])
+    parser.add_argument("--ndt-smoke", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--label", default="baseline")
     parser.add_argument("--tests", nargs="+", default=["tests/"], help="Backend pytest paths; defaults to the complete suite")
     parser.add_argument("--auth", choices=["true", "false"], default="false", help="Backend test mode; startup always enables real auth")
     args = parser.parse_args()
     if args.check == "gateway-probe":
-        asyncio.run(gateway_probe())
+        asyncio.run(gateway_probe(ndt_smoke=args.ndt_smoke))
         return 0
     if args.check == "frontend-probe":
         frontend_probe()
@@ -164,6 +169,8 @@ def main() -> int:
         commands = [("frontend-startup", [str(python), str(Path(__file__).resolve()), "frontend-probe"])]
     else:
         commands = [("startup", [str(python), str(Path(__file__).resolve()), "gateway-probe"])]
+        if args.check == "ndt-startup":
+            commands[0][1].append("--ndt-smoke")
 
     results = []
     for name, command in commands:
@@ -173,7 +180,7 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="ndt-stage0-") as temporary:
             env = isolated_environment(Path(temporary))
             env["GATEWAY_ENABLE_LOCAL_AUTH"] = args.auth
-            if args.check == "startup":
+            if args.check in {"startup", "ndt-startup"}:
                 env.update({"GATEWAY_ENABLE_LOCAL_AUTH": "true", "AGENT_BASE_STRICT_USER_CONTEXT": "true"})
             cwd = ROOT / ("frontend" if args.check == "frontend" else "backend")
             log = logs / f"{name}.log"

@@ -554,9 +554,13 @@ def _sql_in_clause(column: str, values: Sequence[str]) -> tuple[str, list[str]]:
     return f"{column} IN ({placeholders})", list(values)
 
 
-def _base_filters(request: KnowledgeIndexSearchRequest) -> tuple[list[str], list[Any]]:
+def _base_filters(request: KnowledgeIndexSearchRequest, allowed_index_ids: set[str] | None = None) -> tuple[list[str], list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
+    if allowed_index_ids is not None:
+        # One JSON parameter avoids SQLite's bound-variable limit for large ACLs.
+        clauses.append("e.index_id IN (SELECT value FROM json_each(?))")
+        params.append(json.dumps(sorted(allowed_index_ids)))
 
     if request.entry_types:
         clause, values = _sql_in_clause("e.entry_type", request.entry_types)
@@ -635,12 +639,13 @@ def _fetch_fts_entries(
     request: KnowledgeIndexSearchRequest,
     *,
     limit: int,
+    allowed_index_ids: set[str] | None = None,
 ) -> list[KnowledgeIndexCandidate]:
     match_query = _fts_query(request.query)
     if not match_query:
         return []
 
-    clauses, params = _base_filters(request)
+    clauses, params = _base_filters(request, allowed_index_ids)
     clauses.append("index_entries_fts MATCH ?")
     params.append(match_query)
     params.append(limit)
@@ -665,8 +670,9 @@ def _fetch_like_entries(
     request: KnowledgeIndexSearchRequest,
     *,
     limit: int,
+    allowed_index_ids: set[str] | None = None,
 ) -> list[KnowledgeIndexCandidate]:
-    clauses, params = _base_filters(request)
+    clauses, params = _base_filters(request, allowed_index_ids)
     terms = _query_terms(request.query)
     if terms:
         like_clauses = []
@@ -695,6 +701,7 @@ def _fetch_semantic_entries(
     request: KnowledgeIndexSearchRequest,
     *,
     limit: int,
+    allowed_index_ids: set[str] | None = None,
 ) -> list[KnowledgeIndexCandidate]:
     if not request.query.strip():
         return []
@@ -707,7 +714,7 @@ def _fetch_semantic_entries(
     query_vector = embed_query_for_signature(request.query, signature)
     if query_vector is None:
         return []
-    clauses, params = _base_filters(request)
+    clauses, params = _base_filters(request, allowed_index_ids)
     where_sql = _where_sql(clauses)
     rows = connection.execute(
         f"""
@@ -752,6 +759,7 @@ def search_sqlite_knowledge_index_candidates(
     *,
     root: Path,
     readonly: bool = False,
+    allowed_index_ids: set[str] | None = None,
 ) -> list[KnowledgeIndexCandidate] | None:
     """Return SQLite-backed candidates, or None when the sidecar is unavailable."""
 
@@ -764,16 +772,16 @@ def search_sqlite_knowledge_index_candidates(
         if not readonly:
             _ensure_schema(connection)
         if not request.query.strip():
-            return _fetch_like_entries(connection, request, limit=limit)
+            return _fetch_like_entries(connection, request, limit=limit, allowed_index_ids=allowed_index_ids)
 
         entries: list[KnowledgeIndexCandidate] = []
         positions: dict[str, int] = {}
         try:
-            fts_entries = _fetch_fts_entries(connection, request, limit=limit)
+            fts_entries = _fetch_fts_entries(connection, request, limit=limit, allowed_index_ids=allowed_index_ids)
         except sqlite3.Error:
             fts_entries = []
-        like_entries = _fetch_like_entries(connection, request, limit=limit)
-        semantic_entries = [] if request.search_mode == "keyword" else _fetch_semantic_entries(connection, request, limit=limit)
+        like_entries = _fetch_like_entries(connection, request, limit=limit, allowed_index_ids=allowed_index_ids)
+        semantic_entries = [] if request.search_mode == "keyword" else _fetch_semantic_entries(connection, request, limit=limit, allowed_index_ids=allowed_index_ids)
         if request.search_mode == "semantic":
             ordered_sources = [*semantic_entries, *fts_entries, *like_entries]
         else:

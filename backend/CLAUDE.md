@@ -226,9 +226,29 @@ including ancestor roots, so generic Project files cannot bypass source licenses
 Each content read rechecks current purpose-specific license restrictions, including
 historical generations after rollback. Source hashes identify canonical extracted
 page snapshots, not unprovided PDF originals. Builds never call remote models or
-embedding providers. Stage 3 ranking/Evidence and stage 7 Agent registration remain
-out of scope. Run `tests/test_ndt_stage2.py` plus existing Knowledge and isolation
+embedding providers. Stage 7 Agent registration remains out of scope.
+Run `tests/test_ndt_stage2.py` plus existing Knowledge and isolation
 regressions; U05 still blocks real-corpus acceptance.
+
+Phase 3 adds `app.ndt.kb.retrieval`, strict `StandardsSearch`/`EvidenceRef`,
+`POST /api/ndt/standards/search`, `POST /evidence/read`, version metadata GET,
+and status PATCH. Select authenticated private/public roots first; apply all
+license/status/applicability constraints before passing `allowed_index_ids` to
+SQLite FTS/LIKE/vector candidate selection. The optional allowlist defaults to
+None for legacy callers; an empty set denies all. Use readonly generation files
+and existing lexical/Feature Hash scores, with pinned JSON fallback only on
+SQLite unavailability. Every Evidence read verifies hashes and current purpose
+permissions; status policies use `status:<standard_id>` in the existing catalog,
+leaving original metadata unchanged. No new database, provider or vector store.
+`NDT_SEARCH_ENABLED`, `NDT_SEARCH_RANKING`, `NDT_SEARCH_SEMANTIC_WEIGHT` configure
+only this facade. Stage 3 output is source facts/applicability/uncertainty;
+engineering interpretation stays empty until its assigned Agent/report phases.
+Run `tests/test_ndt_stage3.py` and the existing Knowledge/auth/MCP regressions.
+`python scripts/ndt_baseline.py ndt-startup --label <label>` runs real Gateway,
+cookie identities and CSRF in disposable state. The existing search evaluator
+supports `--ndt-synthetic` and `--ndt`; do not substitute retrieval hits for expert
+claim-support labels. Full HTTP/schema/metric semantics are in
+`../contracts/ndt/phase3-retrieval.md`; U05 and >=100 expert questions remain open.
 
 The backend is split into two layers with a strict dependency direction:
 

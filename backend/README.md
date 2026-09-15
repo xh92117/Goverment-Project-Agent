@@ -10,6 +10,9 @@ The backend contains the Agent Base gateway and harness runtime. It provides:
 - NDT standards ingestion and immutable generation publication under
   `/api/ndt/standards`; private content is owner-scoped and public writes are
   admin-only. See [phase 2 contracts](../contracts/ndt/phase2-standards.md).
+- NDT exact/filtered retrieval and fixed-generation Evidence Packs through
+  `/api/ndt/standards/search` and `/evidence/read`, with per-read licensing and
+  current-status warnings. See [phase 3 contracts](../contracts/ndt/phase3-retrieval.md).
 
 ## Run Locally
 

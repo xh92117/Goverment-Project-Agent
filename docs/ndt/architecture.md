@@ -72,3 +72,11 @@ U02 已由用户确认为材料暂未提供。当前无法判断 ABI、依赖、
 - 现有通用 JSON 和 SQLite 过滤共用精确匹配函数；SQLite 在候选数量截断前应用 metadata 条件，保留 null、对象和数组的旧语义。
 
 阶段 2 不实现阶段 3 Evidence Pack/排序，也不注册阶段 7 NDT Agent 工具。端点、故障状态、许可与回滚见 [阶段 2 契约](../../contracts/ndt/phase2-standards.md)。
+
+## 阶段 3 增量：授权检索与不可变引用
+
+`ndt_standards` Router → `app.ndt.kb.retrieval` → `StandardsService` 固定授权根/generation → metadata/许可/状态筛选 → 通用 SQLite allowed_index_ids 候选约束 → 既有词法/Feature Hash → 再验许可 → Evidence Pack。Harness 不导入应用层；原 Knowledge API 未改为 NDT 路由。
+
+EvidenceRef 指向已有 generation 内的来源与条款 hash，不新建证据正文存储。当前状态放在现有 catalog policies 的 status 命名空间，与许可和发布共用 revision 事务；读取把原始 metadata 和 current_status 分开，不重写旧报告依据。排序开关只是当前候选的顺序选择，不构建远程 reranker。
+
+合成与真实 Golden 分开；结构化 answer 包含来源事实、空的工程解释区、请求适用条件与不确定性。Agent 注册/工程生成仍按后续阶段实施。字段、错误和固定指标见 [阶段 3 契约](../../contracts/ndt/phase3-retrieval.md)。
