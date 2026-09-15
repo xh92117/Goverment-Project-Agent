@@ -1,0 +1,213 @@
+import { expect, test, type Page } from "@playwright/test";
+
+async function fixture(page: Page) {
+  let replaced = false;
+  let loggedOut = false;
+  let created = false;
+  let revision = 1;
+  let content = "# A 项目候选方案\n\n校准信息待确认。";
+  let findings = "";
+  const writes: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const draft = () => ({
+    deliverable_id: "d1",
+    project_id: "A",
+    kind: "plan",
+    title: "A 方案",
+    status: "draft",
+    version: revision,
+    content,
+    content_hash: "a".repeat(64),
+    created_at: "2026-09-15T00:00:00Z",
+    updated_at: "2026-09-15T00:00:00Z",
+  });
+  await page.route("**/api/**", async (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    const body = req.postDataJSON() as Record<string, unknown> | null;
+    const json = (data: unknown, status = 200) =>
+      route.fulfill({ status, json: data });
+    if (path.endsWith("/setup-status")) return json({ needs_setup: false });
+    if (path.endsWith("/auth/me"))
+      return replaced
+        ? json({ detail: { code: "session_replaced" } }, 401)
+        : loggedOut
+          ? json({}, 401)
+          : json({
+              id: "alice",
+              email: "alice@example.test",
+              system_role: "user",
+            });
+    if (path.endsWith("/auth/logout")) {
+      loggedOut = true;
+      return json({});
+    }
+    if (path === "/api/ndt/projects")
+      return json(
+        ["A", "B"].map((id) => ({
+          project_id: id,
+          name: `${id} 检测项目`,
+          type: "ndt-impact-echo",
+          version: 1,
+          metadata: { schema_version: "1.0.0", method: "impact_echo" },
+        })),
+      );
+    if (path === "/api/threads/search") return json([]);
+    if (path === "/api/threads") {
+      writes.push({ path, body: body! });
+      return json({ thread_id: body!.thread_id, metadata: body!.metadata });
+    }
+    if (path.endsWith("/runs/stream")) {
+      writes.push({ path, body: body! });
+      return route.fulfill({
+        contentType: "text/event-stream",
+        body: 'event: updates\ndata: {"type":"tool","name":"ndt_action","tool_call_id":"call","content":"{\\"state\\":\\"waiting_parameters\\",\\"error_code\\":null}"}\n\nevent: messages\ndata: [{"type":"ai","content":"请补充校准资料。"}]\n\n',
+      });
+    }
+    if (path.endsWith("/deliverables/candidate")) {
+      created = true;
+      writes.push({ path, body: body! });
+      return json(draft());
+    }
+    if (path === "/api/ndt/projects/A/deliverables")
+      return json(created ? [draft()] : []);
+    if (path === "/api/ndt/projects/B/deliverables") return json([]);
+    if (path === "/api/ndt/deliverables/d1") {
+      if (req.method() === "PATCH") {
+        writes.push({ path, body: body! });
+        content = String(body!.content);
+        revision++;
+      }
+      return json(draft());
+    }
+    if (path.endsWith("/d1/versions"))
+      return json([{ ...draft(), version_id: "v1" }]);
+    if (path.endsWith("/d1/readiness"))
+      return json({
+        version: revision,
+        version_id: "v1",
+        can_approve: false,
+        can_finalize: false,
+        blockers: ["U06: 模板与签署字段待确认"],
+        current_reviews: findings ? ["r1"] : [],
+        reviews: findings
+          ? [
+              {
+                review_id: "r1",
+                reviewer_id: "alice",
+                version_id: "v1",
+                findings,
+                created_at: "2026-09-15T00:00:00Z",
+              },
+            ]
+          : [],
+      });
+    if (path.endsWith("/d1/review")) {
+      writes.push({ path, body: body! });
+      findings = String(body!.findings);
+      revision++;
+      return json({});
+    }
+    if (path.endsWith("/export"))
+      return route.fulfill({ contentType: "text/markdown", body: content });
+    if (path.endsWith("/analyses")) return json([]);
+    if (path === "/api/ndt/capabilities")
+      return json({
+        analysis_available: false,
+        recipes: [],
+        blockers: ["U01", "U02", "U03b", "U04"],
+      });
+    return json([]);
+  });
+  return {
+    writes,
+    replace: () => {
+      replaced = true;
+    },
+  };
+}
+
+test("four modes, bound conversation, candidate review and version export", async ({
+  page,
+}) => {
+  const { writes } = await fixture(page);
+  await page.goto("/workspace/ndt");
+  await page.getByLabel("当前项目").selectOption("A");
+  await page.getByLabel("发送给 NDT 助手").fill("读取项目资料");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect(
+    page.getByText("请补充校准资料。", { exact: true }),
+  ).toBeVisible();
+  expect(
+    writes.find((item) => item.path.endsWith("/runs/stream"))?.body,
+  ).toMatchObject({ assistant_id: "ndt", context: { project_id: "A" } });
+  await page.getByRole("button", { name: "检测方案", exact: true }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("button", { name: "检测方案", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "生成候选方案" }).click();
+  await expect(page.getByLabel("正文版本")).toBeVisible();
+  await page.getByLabel("本人复核意见").fill("补充设备校准有效期");
+  await page.getByRole("button", { name: "记录复核意见" }).click();
+  await expect(
+    page.getByText("本人复核意见已记录，成果仍为草稿。"),
+  ).toBeVisible();
+  expect(
+    writes.find((item) => item.path.endsWith("/review"))?.body,
+  ).toMatchObject({
+    expected_version: 1,
+    version_id: "v1",
+    content_hash: "a".repeat(64),
+  });
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "下载 Markdown 草稿" }).click();
+  expect((await download).suggestedFilename()).toBe("NDT-v1.md");
+  await page.getByRole("button", { name: "编辑当前草稿" }).click();
+  await page.getByLabel("草稿正文").fill("# 新版\n现场资料仍待确认。");
+  await page.getByRole("button", { name: "保存新版本" }).click();
+  await expect(page.getByText("已保存新正文版本，需重新复核。")).toBeVisible();
+  expect(
+    writes.find((item) => item.path === "/api/ndt/deliverables/d1")?.body
+      .expected_version,
+  ).toBe(2);
+  await page.getByRole("button", { name: "检测报告", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "生成候选报告" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "数据分析", exact: true }).click();
+  await expect(page.getByText(/分析提交与重试暂不可用/)).toBeVisible();
+  await page.screenshot({
+    path: "../.tools/ndt-stage0/stage9-mock-ui.png",
+    fullPage: true,
+  });
+});
+
+test("project switch and replaced/logout sessions remove private content", async ({
+  page,
+}) => {
+  const fixtureState = await fixture(page);
+  await page.goto("/workspace/ndt");
+  await page.getByLabel("当前项目").selectOption("A");
+  await page.getByLabel("发送给 NDT 助手").fill("A 项目未提交私密输入");
+  await page.getByLabel("当前项目").selectOption("B");
+  await expect(page.getByLabel("发送给 NDT 助手")).toHaveValue("");
+  fixtureState.replace();
+  await expect(
+    page.getByRole("heading", { name: "账号已在其他设备登录" }),
+  ).toBeVisible({ timeout: 12000 });
+  await expect(page.getByLabel("当前项目")).toHaveCount(0);
+});
+
+test("logout clears NDT workbench and legacy navigation remains available", async ({
+  page,
+}) => {
+  await fixture(page);
+  await page.goto("/workspace/ndt");
+  await page.getByLabel("当前项目").selectOption("A");
+  await expect(page.getByRole("link", { name: "标准知识库" })).toHaveAttribute(
+    "href",
+    "/workspace/knowledge",
+  );
+  await page.locator(".workspace-account-trigger").click();
+  await page.getByRole("button", { name: "退出登录" }).click();
+  await expect(page).toHaveURL(/\/login/);
+  await expect(page.getByLabel("当前项目")).toHaveCount(0);
+});

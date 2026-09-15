@@ -65,6 +65,14 @@ src/
 
 ## Ownership Notes
 
+- `/workspace/ndt` and `src/features/ndt/{workbench,conversation,deliverables,analysis-list}`
+  own the project-bound four-mode NDT surface. Keep owner/project-scoped queries,
+  abort requests on unmount, and retain server material gates. The shared chat
+  transport defaults to the legacy agent; NDT explicitly passes `agentId: "ndt"`.
+  Never route NDT threads into the declaration chat. `NEXT_PUBLIC_NDT_ENABLED=false`
+  disables the entry on the next build without deleting data. Real browser smoke:
+  root `.venv/Scripts/python.exe scripts/ndt_stage9_smoke.py` after frontend build.
+
 - `src/app/workspace/agents/government-project-declaration/chats/[thread_id]/page.tsx` owns the proposal-assistant chat flow.
 - `src/app/workspace/knowledge/page.tsx` owns LLM-Wiki knowledge-base management.
 - `src/features/ndt/standards-panel.tsx` extends the existing Knowledge page with

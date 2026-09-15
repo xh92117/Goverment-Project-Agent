@@ -302,14 +302,14 @@ export function WorkspaceShell({ children }: Readonly<{ children: React.ReactNod
   }, [threads.data]);
 
   const [pinnedProjects, historyProjects] = useMemo(() => {
-    const allProjects = projects.data ?? [];
+    const allProjects = (projects.data ?? []).filter((project) => project.type !== "ndt-impact-echo");
     const pinned = allProjects.filter((project) => metadataBoolean(project, "pinned"));
     return [pinned, allProjects.filter((project) => !pinned.includes(project))];
   }, [projects.data]);
 
   const looseThreads = useMemo(
     () =>
-      threadsWithoutAvailableProject(threads.data ?? [], projects.data ?? []),
+      threadsWithoutAvailableProject((threads.data ?? []).filter((thread) => thread.metadata?.source !== "ndt-workbench"), projects.data ?? []),
     [projects.data, threads.data],
   );
 
@@ -656,6 +656,11 @@ export function WorkspaceShell({ children }: Readonly<{ children: React.ReactNod
 
         <div className="sl-foot">
           <WorkspaceAccount />
+          {process.env.NEXT_PUBLIC_NDT_ENABLED !== "false" ? (
+            <Link className={`foot-btn${pathname.startsWith("/workspace/ndt") ? " active" : ""}`} href="/workspace/ndt">
+              <FolderIcon />NDT 工作台
+            </Link>
+          ) : null}
           <Link className={`foot-btn${pathname.startsWith("/workspace/knowledge") ? " active" : ""}`} href="/workspace/knowledge">
             <BookOpenIcon />
             知识库

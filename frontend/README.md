@@ -157,3 +157,22 @@ src/
 ## License
 
 MIT License. See [LICENSE](../LICENSE) for details.
+# NDT 四模式工作台
+
+`/workspace/ndt` 使用真实账号、项目绑定、NDT Agent 流式对话、候选方案/报告、
+正文版本编辑、本人复核、Markdown/Word 草稿下载和分析任务查询/取消请求。
+知识库、设置和账号菜单沿用原工作台；科研申报路由继续保留。
+
+当前软件未联调，不能提交/重试分析、展示权威结果图表或批准/定稿。
+导出选择的是不可变正文版本，复核后 head 修订号可与正文版本号不同。
+切换项目或模式会断开当前前端订阅；已接受的后台运行继续，可从项目对话重新读取。
+这不等于取消后台计算。分析取消以服务端状态为准。
+
+`NEXT_PUBLIC_NDT_ENABLED=false` 在重新构建后关闭入口。没有新增依赖或数据库变更。
+运行 `pnpm lint`、`pnpm typecheck`、`pnpm test`、`pnpm build`；
+`pnpm exec playwright test tests/e2e/ndt-workbench.spec.ts` 使用 HTTP 替身验证 UI 状态。
+真实 Gateway 页面检查从仓库根运行 `.venv/Scripts/python.exe scripts/ndt_stage9_smoke.py`，
+使用临时账号/数据库，需先构建前端并安装 Playwright Chromium；也可设置
+`$env:PLAYWRIGHT_CHANNEL="msedge"` 使用已有 Edge，并用
+`pnpm exec playwright test --config=playwright.ndt.config.ts` 运行替身 UI。
+详见 [阶段 9 报告](../docs/ndt/stages/09-report.md)。

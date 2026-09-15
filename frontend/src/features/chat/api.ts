@@ -452,6 +452,38 @@ function extractToolResultFromRecord(
     return null;
   const toolName = asString(record.name) ?? asString(nested?.name) ?? undefined;
   const content = "content" in record ? record.content : nested?.content;
+  if (toolName === "ndt_action") {
+    let result = asRecord(content);
+    if (typeof content === "string") {
+      try {
+        result = asRecord(JSON.parse(content));
+      } catch {
+        /* Leave unknown output unconfirmed. */
+      }
+    }
+    const state = asString(result?.state);
+    const labels: Record<string, string> = {
+      running: "执行中",
+      succeeded: "操作成功",
+      waiting_parameters: "等待补充参数",
+      blocked: "操作受阻",
+      failed: "操作失败",
+      interrupted: "操作已中断",
+    };
+    return {
+      id: `tool:${toolCallId}`,
+      kind: "tool",
+      toolName,
+      status:
+        state === "succeeded"
+          ? "completed"
+          : ["blocked", "failed", "interrupted"].includes(state ?? "")
+            ? "error"
+            : "running",
+      title: state ? (labels[state] ?? `操作状态：${state}`) : "操作结果待确认",
+      detail: asString(result?.error_code) ?? undefined,
+    };
+  }
   const contentText = compactText(content, 180);
   const isError =
     Boolean(asRecord(record.additional_kwargs)?.error) ||
@@ -583,6 +615,7 @@ export async function streamRun({
   onText,
   onRunId,
   onAction,
+  agentId = GOVERNMENT_PROJECT_ASSISTANT_ID,
 }: {
   threadId: string;
   content: string;
@@ -591,6 +624,7 @@ export async function streamRun({
   onText: (chunk: string) => void;
   onRunId?: (runId: string) => void;
   onAction?: (action: StreamAction) => void;
+  agentId?: "ndt" | typeof GOVERNMENT_PROJECT_ASSISTANT_ID;
 }) {
   const response = await apiFetch(
     `/api/threads/${encodeURIComponent(threadId)}/runs/stream`,
@@ -599,9 +633,12 @@ export async function streamRun({
       signal,
       headers: { "Content-Type": "application/json" },
       body: jsonBody({
-        assistant_id: GOVERNMENT_PROJECT_ASSISTANT_ID,
+        assistant_id: agentId,
         input: { messages: [{ type: "human", content }] },
-        context: withGovernmentProjectRuntimeContext(context),
+        context:
+          agentId === "ndt"
+            ? context
+            : withGovernmentProjectRuntimeContext(context),
         stream_mode: ["messages", "updates", "custom"],
         if_not_exists: "create",
         on_disconnect: "continue",
@@ -688,7 +725,12 @@ export async function streamRun({
   }
 
   for (const action of latestActions.values()) {
-    if (action.status !== "running" || action.kind !== "tool") continue;
+    if (
+      agentId === "ndt" ||
+      action.status !== "running" ||
+      action.kind !== "tool"
+    )
+      continue;
     emitAction({
       ...action,
       status: "completed",

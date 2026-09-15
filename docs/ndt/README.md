@@ -74,3 +74,8 @@ python scripts/ndt_baseline.py backend --label auth-rerun --auth true --tests te
 新增候选方案/报告、本人草稿复核和版本化草稿导出；业务验收仍受材料门槛限制。
 见 [契约](../../contracts/ndt/phase8-drafts.md) 和 [阶段报告](stages/08-report.md)。
 使用 `tests/test_ndt_stage8.py` 及 `ndt-startup` 的真实 Cookie/CSRF 探针验证。
+# 阶段 9 工作台
+
+新增 `/workspace/ndt`，已接通现有可用的四模式、候选成果、复核和草稿版本下载。
+实现范围、验收记录及上游材料限制见 [阶段 9 报告](stages/09-report.md)。
+真实分析、结果图表、正式审批及首版完整业务验收仍待上游门槛关闭。
