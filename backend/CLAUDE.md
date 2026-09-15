@@ -250,6 +250,21 @@ supports `--ndt-synthetic` and `--ndt`; do not substitute retrieval hits for exp
 claim-support labels. Full HTTP/schema/metric semantics are in
 `../contracts/ndt/phase3-retrieval.md`; U05 and >=100 expert questions remain open.
 
+Phase 4 enables raw `/api/ndt/projects/{project_id}/datasets` intake through
+`app.ndt.datasets`, metadata/validation snapshots and verified downloads. Reuse
+the existing upload limits and path helpers; do not convert raw data to Markdown.
+U03 is still missing: source_format remains unconfirmed, analysis_ready is false,
+and no numeric parser/preview is enabled. Parameter declarations require explicit
+value/unit/source; each validation is an immutable version with expected_version
+and Idempotency-Key. `ndt-phase-4` only adds `ndt_dataset_versions`; preserve all
+phase 1 tables and revisions. Raw bytes live in the reserved owner `ndt/datasets`
+root, outside Project/thread/Agent roots. Never delete published bytes after an
+ambiguous SQL commit. Unregistered crash remnants are retained pending U07 cleanup
+policy; retries safely recover the business request. `NDT_DATASET_IMPORT_ENABLED=false`
+closes new intake without deleting history. Run `tests/test_ndt_stage4.py`, existing
+upload/auth/path regressions and `ndt-startup` for real HTTP/CSRF/thread-deletion
+coverage. See `../contracts/ndt/phase4-datasets.md`; stage 5 remains gated.
+
 The backend is split into two layers with a strict dependency direction:
 
 - **Harness** (`packages/harness/deerflow/`): Publishable agent framework package (`deerflow-harness`). Import prefix: `deerflow.*`. Contains agent orchestration, tools, sandbox, models, MCP, skills, config — everything needed to build and run agents.

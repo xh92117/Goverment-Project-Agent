@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.ndt.models import NdtBase, NdtSchemaRevisionRow
 
-SCHEMA_REVISION = "ndt-phase-1"
+SCHEMA_REVISION = "ndt-phase-4"
 _POSTGRES_MIGRATION_LOCK = 1_316_736_561
 
 

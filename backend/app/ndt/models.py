@@ -121,6 +121,27 @@ class NdtDatasetRow(NdtBase):
     )
 
 
+class NdtDatasetVersionRow(NdtBase):
+    """Append-only Dataset metadata/validation response, pinned by revision."""
+
+    __tablename__ = "ndt_dataset_versions"
+
+    owner_user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    dataset_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    snapshot_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["owner_user_id", "project_id", "dataset_id"],
+            ["ndt_datasets.owner_user_id", "ndt_datasets.project_id", "ndt_datasets.dataset_id"],
+            ondelete="RESTRICT",
+            name="fk_ndt_dataset_versions_dataset",
+        ),
+    )
+
+
 class NdtAnalysisRequestRow(NdtBase):
     """The sole durable analysis task record; worker execution comes later."""
 
@@ -515,6 +536,7 @@ __all__ = [
     "NdtArtifactRow",
     "NdtBase",
     "NdtDatasetRow",
+    "NdtDatasetVersionRow",
     "NdtDeliverableRow",
     "NdtDeliverableVersionAnalysisResultRow",
     "NdtDeliverableVersionArtifactRow",

@@ -59,3 +59,6 @@ async def standards_probe(client: httpx.AsyncClient) -> None:
     await call("PATCH", base + f"/{ref['standard_id']}/license", json={"license": {"authorization_source": "synthetic revocation"}, "expected_version": 2}, headers={"Idempotency-Key": "revoke"})
     await call("POST", base + "/evidence/read", expected=403, json={"reference": ref})
     print("PASS real Gateway: three cookie identities, public/private search, clause/Evidence ACL, CSRF, status snapshot and license revocation", flush=True)
+    from ndt_stage4_smoke import datasets_probe
+
+    await datasets_probe(client, sessions)

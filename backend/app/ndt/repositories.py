@@ -22,6 +22,7 @@ from app.ndt.models import (
     NdtAnalysisRequestRow,
     NdtArtifactRow,
     NdtDatasetRow,
+    NdtDatasetVersionRow,
     NdtDeliverableRow,
     NdtDeliverableVersionRow,
     NdtEvidenceRefRow,
@@ -313,6 +314,97 @@ class NdtRepository:
 
     async def get_dataset(self, owner_user_id: str, project_id: str, dataset_id: str) -> NdtDatasetRow | None:
         return await self._get_scoped(NdtDatasetRow, owner_user_id, project_id, "dataset_id", dataset_id)
+
+    async def list_datasets(self, owner_user_id: str, project_id: str, *, limit: int, offset: int) -> list[NdtDatasetRow]:
+        stmt = select(NdtDatasetRow).where(NdtDatasetRow.owner_user_id == owner_user_id, NdtDatasetRow.project_id == project_id).order_by(NdtDatasetRow.created_at.desc(), NdtDatasetRow.dataset_id).limit(limit).offset(offset)
+        async with self._sf() as session:
+            return list((await session.scalars(stmt)).all())
+
+    async def get_dataset_version(self, owner_user_id: str, project_id: str, dataset_id: str, revision: int) -> dict | None:
+        async with self._sf() as session:
+            row = await session.get(NdtDatasetVersionRow, (owner_user_id, project_id, dataset_id, revision))
+            return row.snapshot_json if row else None
+
+    async def import_dataset_idempotently(
+        self,
+        owner_user_id: str,
+        project_id: str,
+        *,
+        idempotency_key: str,
+        request_hash: str,
+        snapshot: dict,
+        publish_raw: Callable[[], None],
+    ) -> dict:
+        """Publish bytes before atomically recording Artifact, Dataset, revision and replay.
+
+        A crash between filesystem publish and SQL commit can leave an orphan.
+        Never delete published bytes after an ambiguous commit; a retry is safe.
+        """
+        async with self._sf() as session:
+            claim = await self._claim_in_session(session, owner_user_id=owner_user_id, operation="ndt.dataset.import", idempotency_key=idempotency_key, request_hash=request_hash)
+            if not claim.claimed:
+                if claim.record.state == "completed" and isinstance(claim.record.response_json, dict):
+                    return claim.record.response_json
+                raise NdtRepositoryError("Dataset import is still being recovered.")
+            publish_raw()
+            artifact = NdtArtifactRow(
+                artifact_id=snapshot["raw_artifact_id"],
+                owner_user_id=owner_user_id,
+                project_id=project_id,
+                purpose="dataset_raw",
+                artifact_schema_version="ndt-raw-v1",
+                storage_key=f"{snapshot['raw_artifact_id']}/raw",
+                sha256=snapshot["raw_sha256"],
+                size_bytes=snapshot["size_bytes"],
+                mime_type="application/octet-stream",
+                state="ready",
+            )
+            session.add(artifact)
+            await session.flush()
+            row = NdtDatasetRow(
+                dataset_id=snapshot["dataset_id"],
+                owner_user_id=owner_user_id,
+                project_id=project_id,
+                raw_artifact_id=artifact.artifact_id,
+                raw_sha256=artifact.sha256,
+                source_format="unconfirmed",
+                source_method="impact_echo",
+                dataset_schema_version="ndt-dataset-v1",
+                metadata_json={"filename": snapshot["filename"], "parameters": snapshot["parameters"]},
+                validation_status=snapshot["validation_status"],
+                validation_json={"errors": snapshot["errors"], "validator_version": snapshot["validator_version"]},
+            )
+            session.add(row)
+            await session.flush()
+            session.add(NdtDatasetVersionRow(owner_user_id=owner_user_id, project_id=project_id, dataset_id=row.dataset_id, revision=1, snapshot_json=snapshot))
+            self._complete_in_session(claim.record, resource_kind="dataset", resource_id=row.dataset_id, resource_revision=1, response_json=snapshot)
+            await session.commit()
+            return snapshot
+
+    async def validate_dataset_idempotently(self, owner_user_id: str, project_id: str, dataset_id: str, *, expected_revision: int, idempotency_key: str, request_hash: str, snapshot: dict) -> dict:
+        async with self._sf() as session:
+            claim = await self._claim_in_session(session, owner_user_id=owner_user_id, operation="ndt.dataset.validate", idempotency_key=idempotency_key, request_hash=request_hash)
+            if not claim.claimed:
+                if claim.record.state == "completed" and isinstance(claim.record.response_json, dict):
+                    return claim.record.response_json
+                raise NdtRepositoryError("Dataset validation is still being recovered.")
+            changed = await session.execute(
+                update(NdtDatasetRow)
+                .where(NdtDatasetRow.owner_user_id == owner_user_id, NdtDatasetRow.project_id == project_id, NdtDatasetRow.dataset_id == dataset_id, NdtDatasetRow.revision == expected_revision)
+                .values(
+                    revision=expected_revision + 1,
+                    updated_at=_utcnow(),
+                    metadata_json={"filename": snapshot["filename"], "parameters": snapshot["parameters"]},
+                    validation_status=snapshot["validation_status"],
+                    validation_json={"errors": snapshot["errors"], "validator_version": snapshot["validator_version"]},
+                )
+            )
+            if changed.rowcount != 1:
+                raise NdtRepositoryError("Dataset has changed; reload before validating.")
+            session.add(NdtDatasetVersionRow(owner_user_id=owner_user_id, project_id=project_id, dataset_id=dataset_id, revision=expected_revision + 1, snapshot_json=snapshot))
+            self._complete_in_session(claim.record, resource_kind="dataset", resource_id=dataset_id, resource_revision=expected_revision + 1, response_json=snapshot)
+            await session.commit()
+            return snapshot
 
     async def create_analysis_request(
         self,

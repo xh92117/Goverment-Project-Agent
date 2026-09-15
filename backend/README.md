@@ -78,8 +78,10 @@ NDT preparation is tracked in [the stage records](../docs/ndt/README.md).
 Phase 1 registers owner-scoped `/api/ndt` Project and draft Deliverable routes.
 Their validated metadata, immutable content snapshots, idempotency records, and
 expand-only application tables are separate from the legacy Project generic
-metadata/filesystem APIs. NDT still has no Dataset import, native library call,
-analysis worker, review/finalization, or workspace UI. Use the isolated baseline
+metadata/filesystem APIs. Phase 4 adds raw Dataset intake, hash-verified downloads
+and immutable metadata/validation revisions; U03 still gates every numeric parser
+and valid analytical input. See [phase 4 contracts](../contracts/ndt/phase4-datasets.md).
+NDT still has no native library call, analysis worker, review/finalization, or workspace UI. Use the isolated baseline
 runner documented there before starting another stage.
 
 The legacy `/api/projects` create/patch/delete paths reject the reserved NDT
