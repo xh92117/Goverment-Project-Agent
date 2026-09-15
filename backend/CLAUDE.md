@@ -1,5 +1,9 @@
 # CLAUDE.md
 
+## NDT local runtime update
+
+`app/ndt/experts.py` composes SubagentExecutor with scoped NdtTools and scope middleware. Harness accepts optional `extra_middlewares` without importing app modules. Server subagent enablement, concurrency, timeout and recursion budgets apply; children never receive the delegation callback. Child model requests and parent result acceptance revalidate evidence. `ndt_mode` selects the task focus. Prompt assets remain code-owned. Regression: `tests/test_ndt_runtime.py`; real-model Windows check: `scripts/ndt_local_smoke.py` (explicit opt-in, synthetic question, local account credentials saved outside Git).
+
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## Project Overview

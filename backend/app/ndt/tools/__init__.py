@@ -66,8 +66,14 @@ class SubmitInput(StrictInput):
     idempotency_key: str = Field(min_length=1, max_length=255)
 
 
+class DelegateInput(StrictInput):
+    operation: Literal["delegate"]
+    expert: Literal["ndt-standards-expert", "ndt-policy-expert", "ndt-plan-engineer", "ndt-data-analyst", "ndt-report-writer", "ndt-quality-reviewer"]
+    task: str = Field(min_length=1, max_length=12000)
+
+
 class ActionInput(StrictInput):
-    action: Annotated[ReadInput | DatasetInput | StatusInput | SearchInput | EvidenceInput | ResumeInput | PlanInput | SubmitInput, Field(discriminator="operation")]
+    action: Annotated[ReadInput | DatasetInput | StatusInput | SearchInput | EvidenceInput | ResumeInput | PlanInput | SubmitInput | DelegateInput, Field(discriminator="operation")]
 
 
 def dataset_summary(value):
@@ -83,6 +89,7 @@ class NdtTools:
         self.thread_id = thread_id
         self.project_id = project_id
         self.analysis = AnalysisService(datasets)
+        self.delegate = None
 
     async def authorize(self):
         if str(require_current_user().id) != self.owner:
@@ -178,6 +185,11 @@ class NdtTools:
 
     async def dispatch(self, action, refs):
         op = action.operation
+        if op == "delegate":
+            if self.delegate is None:
+                raise PermissionError("Delegation unavailable")
+            refs["expert"] = action.expert
+            return await self.delegate(action.expert, action.task)
         if op == "project":
             project = await self.authorize()
             return project.model_dump(mode="json", include={"project_id", "name", "metadata", "version", "status"})
@@ -240,6 +252,7 @@ class NdtTools:
             description=(
                 "NDT project facts, standards evidence, Dataset metadata and analysis service. "
                 "Record a role plan; persist wait_parameters before asking, then resume by action_id. "
+                "Delegate a professional task with operation=delegate, expert and task when specialists are enabled. "
                 "No raw waveforms, arbitrary files, commands, metrics editing or approval."
             ),
             args_schema=ActionInput,

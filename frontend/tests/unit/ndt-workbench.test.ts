@@ -14,6 +14,19 @@ import {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("NDT workbench contracts", () => {
+  it("restores the specialist name with its completed operation", () => {
+    const actions = extractStreamActions({
+      type: "tool",
+      name: "ndt_action",
+      tool_call_id: "expert",
+      content: JSON.stringify({
+        state: "succeeded",
+        data: { expert: "ndt-plan-engineer", answer: "草稿" },
+      }),
+    });
+    expect(actions[0]?.status).toBe("completed");
+    expect(actions[0]?.detail).toBe("方案专家");
+  });
   it("restores persisted waiting tool events without exposing tool payload as prose", () => {
     const messages = normalizeNdtMessages([
       { type: "human", content: "检查参数" },

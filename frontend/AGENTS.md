@@ -2,6 +2,8 @@
 
 ## Overview
 
+NDT is the default home/auth destination unless NEXT_PUBLIC_NDT_ENABLED=false. `workspace-shell.tsx` suppresses declaration project/thread controls on the NDT route. MessageList accepts assistantName and NDT supplies its streaming state. `chat/api.ts` maps delegate results to specialist labels. Four mode contexts are consumed by the backend NDT factory.
+
 The frontend is now the government research project declaration workspace. It
 keeps the shared LangGraph-compatible chat runtime, artifacts, uploads, memory,
 skills, model configuration, and settings, while the visible product surface is

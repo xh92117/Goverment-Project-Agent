@@ -1,4 +1,14 @@
-# 政府项目申报智能体
+# NDT 无损检测智能体
+
+## 当前 Windows 运行入口
+
+默认进入 `/workspace/ndt`。主智能体按需调用标准、政策、方案、数据、报告与质量复核六类专家；检测软件、真实标准和正式报告验收可后续补齐，不阻塞一般问答和草稿准备。
+
+Windows：在仓库根运行 `start.bat`，或 `.venv/Scripts/python.exe start_web_agent.py --no-open-browser`。前端 http://127.0.0.1:9527，Gateway http://127.0.0.1:10086。参考 `configs/ndt.local.example.yaml` 配置 `config.yaml`，在 `.env` 设置模型密钥、独立 `GP_AGENT_HOME`、`GATEWAY_ENABLE_LOCAL_AUTH=true`、`AGENT_BASE_STRICT_USER_CONTEXT=true`；首次进入创建管理员。两份本机配置均被 Git 忽略。
+
+主提示词：`configs/ndt.SOUL.example.md`；专家提示词：`configs/ndt.experts.yaml`；流程：`skills/public/ndt-workflow/SKILL.md`。全局 `subagents.enabled=false` 或单次 `subagent_enabled=false` 可关闭委派；专家不能继续委派。会话检查点及事件使用 SQLite/db 持久化。NDT 使用固定授权工具，通用 MCP、记忆与旧申报工具不自动加入。
+
+本轮验证见 [Windows 基础运行报告](docs/ndt/stages/runtime-report.md)。以下保留旧申报业务说明及兼容入口。
 
 面向政府科研项目、科技计划项目、专项资金项目等申报场景的本地 Web 智能体。
 

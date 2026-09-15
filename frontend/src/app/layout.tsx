@@ -6,16 +6,23 @@ import { ThemeScript } from "@/shared/theme/theme-script";
 import "@/styles/globals.css";
 
 export const metadata: Metadata = {
-  title: "升拓·科研项目申报助手",
-  description: "面向政府科研项目申报的智能体工作台",
+  title: "升拓·无损检测助手",
+  description: "工程结构无损检测智能体工作台",
   icons: {
     icon: "/favicon.svg",
   },
 };
 
-export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
+export default function RootLayout({
+  children,
+}: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="zh-CN" data-theme="dark" className="dark" suppressHydrationWarning>
+    <html
+      lang="zh-CN"
+      data-theme="dark"
+      className="dark"
+      suppressHydrationWarning
+    >
       <head>
         <ThemeScript />
       </head>

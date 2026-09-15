@@ -326,6 +326,7 @@ class SubagentExecutor:
         thread_id: str | None = None,
         trace_id: str | None = None,
         runtime_context: dict[str, Any] | None = None,
+        extra_middlewares: list[Any] | None = None,
     ):
         """Initialize the executor.
 
@@ -356,6 +357,7 @@ class SubagentExecutor:
         self.thread_data = thread_data
         self.thread_id = thread_id
         self.runtime_context = dict(runtime_context or {})
+        self.extra_middlewares = list(extra_middlewares or [])
         # Generate trace_id if not provided (for top-level calls)
         self.trace_id = trace_id or str(uuid.uuid4())[:8]
 
@@ -389,6 +391,7 @@ class SubagentExecutor:
 
         # Reuse shared middleware composition with lead agent.
         middlewares = build_subagent_runtime_middlewares(app_config=app_config, model_name=self.model_name, lazy_init=True, deferred_setup=deferred_setup)
+        middlewares.extend(self.extra_middlewares)
 
         # system_prompt is included in initial state messages (see _build_initial_state)
         # to avoid multiple SystemMessages which some LLM APIs don't support.

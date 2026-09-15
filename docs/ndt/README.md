@@ -1,5 +1,7 @@
 # NDT 阶段文档
 
+- [Windows 基础运行版：真实模型、六类专家、默认 NDT 入口](stages/runtime-report.md)。用户确认业务材料可后补，先运行智能体；阶段 11 的生产/完整业务验收限制仍保留。
+
 - [执行计划 v2.1.1（v2.1.0 基线的后置软件修订）](../NDT_AGENT_REFACTOR_EXECUTION_PLAN.md)
 - [模块图与 ADR-0001](architecture.md)
 - [材料调查与 U01–U07](materials.md)

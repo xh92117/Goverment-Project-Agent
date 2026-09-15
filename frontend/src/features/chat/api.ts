@@ -321,7 +321,17 @@ export function extractMessageContent(payload: unknown): string | null {
   return null;
 }
 
+const NDT_EXPERT_LABELS: Record<string, string> = {
+  "ndt-standards-expert": "标准专家",
+  "ndt-policy-expert": "政策专家",
+  "ndt-plan-engineer": "方案专家",
+  "ndt-data-analyst": "数据专家",
+  "ndt-report-writer": "报告专家",
+  "ndt-quality-reviewer": "质量复核专家",
+};
+
 const TOOL_LABELS: Record<string, string> = {
+  ndt_action: "处理 NDT 项目任务",
   web_search: "检索网页",
   web_fetch: "读取网页",
   web_extract: "提取网页字段",
@@ -350,6 +360,15 @@ function toolTitle(toolName: string | undefined, status: StreamActionStatus) {
 
 function toolCallDetail(toolName: string | undefined, args: unknown) {
   const record = asRecord(args);
+  if (toolName === "ndt_action") {
+    const action = asRecord(record?.action);
+    if (action?.operation === "delegate")
+      return compactText(
+        `${NDT_EXPERT_LABELS[String(action.expert)] ?? String(action.expert)}：${asString(action.task) ?? ""}`,
+        150,
+      );
+    return asString(action?.operation) ?? undefined;
+  }
   const primary =
     asString(record?.query) ??
     asString(record?.url) ??
@@ -481,7 +500,10 @@ function extractToolResultFromRecord(
             ? "error"
             : "running",
       title: state ? (labels[state] ?? `操作状态：${state}`) : "操作结果待确认",
-      detail: asString(result?.error_code) ?? undefined,
+      detail:
+        asString(result?.error_code) ??
+        NDT_EXPERT_LABELS[String(asRecord(result?.data)?.expert)] ??
+        undefined,
     };
   }
   const contentText = compactText(content, 180);

@@ -269,7 +269,7 @@ def warm_frontend_routes(args: argparse.Namespace) -> None:
         f"{frontend_base}/workspace/drafts",
         f"{frontend_base}/workspace/settings",
         f"{frontend_base}/workspace/chat",
-        f"{frontend_base}/workspace/agents/government-project-declaration/chats/new",
+        f"{frontend_base}/workspace/ndt",
     ]
     try:
         project_id, thread_id = first_project_and_thread(args.host, args.backend_port, timeout=min(args.warmup_timeout, 10.0))

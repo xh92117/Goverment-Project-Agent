@@ -1,11 +1,13 @@
 """NDT graph assembly; Harness stays independent of application modules."""
 
+import yaml
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage
 
 from app.gateway.project_store import make_project_store
 from app.ndt.datasets import DatasetService
+from app.ndt.experts import make_delegate
 from app.ndt.repositories import NdtRepository
 from app.ndt.services import NdtProjectService
 from app.ndt.tools import NdtTools
@@ -62,7 +64,20 @@ def make_ndt_agent(config, *, app_config=None):
     # The shipped policy and Skill are code-reviewed, not user-editable SOUL/tool overrides.
     root = project_root()
     prompt = (root / "configs/ndt.SOUL.example.md").read_text(encoding="utf-8")
-    prompt += "\n" + (root / "skills/public/ndt-workflow/SKILL.md").read_text(encoding="utf-8")
+    workflow = (root / "skills/public/ndt-workflow/SKILL.md").read_text(encoding="utf-8")
+    prompt += "\n" + workflow
+    mode = cfg.get("ndt_mode", "qa")
+    modes = {"qa": "标准与专业问答", "plan": "检测方案编写", "analysis": "数据校验与结果解释", "report": "报告草稿编写与复核"}
+    if mode not in modes:
+        raise ValueError("Unknown NDT mode")
+    prompt += f"\n当前工作模式：{modes[mode]}。以用户当前请求为准。"
+    if app_config.subagents.enabled and cfg.get("subagent_enabled", True):
+        prompts = yaml.safe_load((root / "configs/ndt.experts.yaml").read_text(encoding="utf-8"))
+        child_tools = NdtTools(datasets, factory, thread_id=thread_id, project_id=project_id)
+        tools.delegate = make_delegate(child_tools, prompts=prompts, policy=workflow, app_config=app_config, model_name=model_name, middleware=NdtScopeMiddleware)
+        prompt += "\n可用专家：\n" + "\n".join(f"{name}: {description}" for name, description in prompts.items())
+    else:
+        prompt += "\n本次专家委派已关闭，请直接处理；不要调用 delegate。"
     return create_agent(
         model=create_chat_model(
             name=model_name, thinking_enabled=bool(cfg.get("thinking_enabled", True) and app_config.get_model_config(model_name).supports_thinking), reasoning_effort=cfg.get("reasoning_effort"), app_config=app_config, attach_tracing=False

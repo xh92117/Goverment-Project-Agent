@@ -244,6 +244,7 @@ function ProjectGroup({
 
 export function WorkspaceShell({ children }: Readonly<{ children: React.ReactNode }>) {
   const pathname = usePathname();
+  const isNdt = pathname.startsWith("/workspace/ndt");
   const searchParams = useSearchParams();
   const router = useRouter();
   const queryClient = useQueryClient();
@@ -546,12 +547,13 @@ export function WorkspaceShell({ children }: Readonly<{ children: React.ReactNod
           </button>
         </div>
 
-        <button type="button" className="new-chat" onClick={() => setNewChatOpen(true)} disabled={createChat.isPending}>
+        <button type="button" className="new-chat" onClick={() => isNdt ? router.push("/workspace/ndt") : setNewChatOpen(true)} disabled={createChat.isPending}>
           <PlusIcon />
-          {createChat.isPending ? "创建中" : "新对话"}
+          {isNdt ? "检测工作台" : createChat.isPending ? "创建中" : "新对话"}
         </button>
 
         <div className="nav-sections">
+          {!isNdt && <>
           <div className="list-section">
             <button
               type="button"
@@ -652,6 +654,7 @@ export function WorkspaceShell({ children }: Readonly<{ children: React.ReactNod
               </div>
             ) : null}
           </div>
+          </>}
         </div>
 
         <div className="sl-foot">

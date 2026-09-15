@@ -1,5 +1,7 @@
 # Agent Base Backend
 
+NDT local runtime: `assistant_id=ndt` consumes `context.ndt_mode` (qa/plan/analysis/report), a selected project and an authenticated identity. Six specialist prompts in `configs/ndt.experts.yaml` use the existing SubagentExecutor via strict `ndt_action` delegation. Scope/evidence middleware runs before child model calls; children cannot delegate. See `configs/ndt.local.example.yaml` and `docs/ndt/stages/runtime-report.md` for Windows setup and real-model validation.
+
 The backend contains the Agent Base gateway and harness runtime. It provides:
 
 - LangGraph-compatible HTTP routes for web and retained IM channels.

@@ -250,7 +250,12 @@ export function NdtConversation({
       {!messages.length && !loading && (
         <p>围绕当前项目进行{modes[mode]}。缺失参数会由助手请求补充。</p>
       )}
-      <MessageList messages={messages} endRef={endRef} />
+      <MessageList
+        messages={messages}
+        endRef={endRef}
+        isRunning={busy || !!remoteRun}
+        assistantName="NDT 助手"
+      />
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       <form

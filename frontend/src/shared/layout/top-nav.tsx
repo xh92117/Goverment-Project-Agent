@@ -11,9 +11,15 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect } from "react";
 
+import { WORKSPACE_HOME } from "@/features/auth/route-policy";
 import { useThemeMode } from "@/shared/theme/use-theme";
 
 const nav = [
+  ...(process.env.NEXT_PUBLIC_NDT_ENABLED === "false"
+    ? []
+    : [
+        { href: "/workspace/ndt", label: "检测工作台", icon: FolderKanbanIcon },
+      ]),
   { href: "/workspace/projects", label: "项目", icon: FolderKanbanIcon },
   { href: "/workspace/knowledge", label: "知识库", icon: BookOpenIcon },
   { href: "/workspace/settings", label: "设置", icon: Settings2Icon },
@@ -32,11 +38,11 @@ export function TopNav() {
 
   return (
     <header className="topbar">
-      <Link className="brand" href="/workspace/projects">
-        <div className="brand-seal">策</div>
+      <Link className="brand" href={WORKSPACE_HOME}>
+        <div className="brand-seal">检</div>
         <div className="brand-meta">
-          <div className="brand-name">智策 · GovDecl</div>
-          <div className="brand-tag">AI 申报助手</div>
+          <div className="brand-name">升拓 · NDT</div>
+          <div className="brand-tag">无损检测助手</div>
         </div>
       </Link>
 
@@ -47,7 +53,7 @@ export function TopNav() {
           return (
             <Link
               key={item.href}
-              className={`main-nav-item${active ? " active" : ""}`}
+              className={`main-nav-item${active ? "active" : ""}`}
               href={item.href}
               prefetch
               onFocus={() => router.prefetch(item.href)}
@@ -74,4 +80,3 @@ export function TopNav() {
     </header>
   );
 }
-

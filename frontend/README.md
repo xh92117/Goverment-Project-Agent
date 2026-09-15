@@ -1,4 +1,8 @@
-# Government Project Declaration Agent Frontend
+# NDT Agent Frontend
+
+The default home and post-login destination are `/workspace/ndt` (`NEXT_PUBLIC_NDT_ENABLED=false` restores the legacy home). Four modes stream to the real NDT agent; specialist labels survive history reload. The NDT sidebar avoids opening declaration conversations. Shared login/settings/knowledge pages remain available. NDT messages show the correct assistant name and streaming state. See `docs/ndt/stages/runtime-report.md` for Windows verification.
+
+The following sections describe retained legacy functionality.
 
 The frontend is a Next.js workspace for the government research project
 declaration agent. It focuses on proposal preparation workflows: topic planning,

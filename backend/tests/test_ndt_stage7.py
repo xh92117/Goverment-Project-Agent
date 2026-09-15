@@ -153,7 +153,7 @@ def test_factory_routing_and_fixed_tools(ndt, monkeypatch):
     graph = agent.make_ndt_agent({"context": {"project_id": "ndt-project", "thread_id": "thread-a", "subagent_enabled": True, "is_bootstrap": True}}, app_config=config)
     assert {tool.name for tool in graph["tools"]} == {"ndt_action", "ask_clarification"}
     assert all(type(m).__name__ not in {"UploadsMiddleware", "MemoryMiddleware", "ViewImageMiddleware"} for m in graph["middleware"])
-    assert "ndt-prompt-v1" in graph["system_prompt"]
+    assert "ndt-prompt-v2" in graph["system_prompt"]
 
 
 def test_compiled_agent_executes_only_registered_tools(ndt, monkeypatch):

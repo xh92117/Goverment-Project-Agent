@@ -1,5 +1,9 @@
 import { redirect } from "next/navigation";
 
 export default function HomePage() {
-  redirect("/workspace/projects");
+  redirect(
+    process.env.NEXT_PUBLIC_NDT_ENABLED === "false"
+      ? "/workspace/projects"
+      : "/workspace/ndt",
+  );
 }

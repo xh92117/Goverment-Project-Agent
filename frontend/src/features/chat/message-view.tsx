@@ -156,6 +156,7 @@ function CitationList({ citations }: { citations: AssistantCitation[] }) {
 }
 
 function AssistantMessage({
+  assistantName,
   message,
   userPrompt,
   assistantIds,
@@ -163,6 +164,7 @@ function AssistantMessage({
   onRegenerate,
   onCopied,
 }: {
+  assistantName: string;
   message: LocalMessage;
   userPrompt?: string;
   assistantIds: string[];
@@ -178,11 +180,11 @@ function AssistantMessage({
 
   return (
     <div className={`msg ai${isStreaming ? " streaming" : ""}`}>
-      <div className="msg-avatar">策</div>
+      <div className="msg-avatar">{assistantName === "NDT 助手" ? "检" : "策"}</div>
       <div className="msg-body">
         <div className="answer-box">
           <div className="answer-head">
-            <div className="msg-name">智策助手</div>
+            <div className="msg-name">{assistantName}</div>
             <div className="answer-actions">
               <button type="button" title="复制回答" onClick={() => copyText(message.content, onCopied)}>
                 <CopyIcon />
@@ -218,12 +220,14 @@ function AssistantMessage({
 }
 
 export function MessageList({
+  assistantName = "智策助手",
   messages,
   endRef,
   isRunning = false,
   onRegenerate,
   onDeleteMessages,
 }: {
+  assistantName?: string;
   messages: LocalMessage[];
   endRef?: RefObject<HTMLDivElement | null>;
   isRunning?: boolean;
@@ -265,6 +269,7 @@ export function MessageList({
           ) : null}
           {turn.assistant ? (
             <AssistantMessage
+              assistantName={assistantName}
               message={turn.assistant}
               userPrompt={turn.user?.content}
               assistantIds={turn.assistantIds}

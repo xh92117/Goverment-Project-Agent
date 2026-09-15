@@ -2,7 +2,10 @@ import { me, setupStatus } from "@/features/auth/api";
 import type { User } from "@/features/auth/api";
 import { ApiError } from "@/shared/api/client";
 
-export const WORKSPACE_HOME = "/workspace/projects";
+export const WORKSPACE_HOME =
+  process.env.NEXT_PUBLIC_NDT_ENABLED === "false"
+    ? "/workspace/projects"
+    : "/workspace/ndt";
 
 export type AuthSurface = "workspace" | "login" | "register" | "setup";
 
@@ -62,7 +65,8 @@ export async function probeAuthState(): Promise<AuthState> {
   try {
     status = await setupStatus();
   } catch (error) {
-    if (error instanceof ApiError && error.status === 404) return { kind: "disabled" };
+    if (error instanceof ApiError && error.status === 404)
+      return { kind: "disabled" };
     throw error;
   }
 
@@ -72,7 +76,8 @@ export async function probeAuthState(): Promise<AuthState> {
     return { kind: "authenticated", user: await me() };
   } catch (error) {
     if (isSessionReplaced(error)) return { kind: "session-replaced" };
-    if (error instanceof ApiError && error.status === 401) return { kind: "anonymous" };
+    if (error instanceof ApiError && error.status === 401)
+      return { kind: "anonymous" };
     throw error;
   }
 }
