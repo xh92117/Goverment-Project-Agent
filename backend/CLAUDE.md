@@ -200,9 +200,15 @@ new file store, cache, background queue, session pool, or resource ID is added.
 ### Harness / App Split
 
 NDT phase work follows `../docs/NDT_AGENT_REFACTOR_EXECUTION_PLAN.md` v2.1.0
-and `../docs/ndt/stages/00-report.md`. The stage-0 `app.ndt` package is an
-inactive, version-only contract boundary; it must not register routes or load
-native libraries on import. Its generated schema is in `../contracts/ndt/`.
+and the stage reports in `../docs/ndt/stages/`. Phase 1 activates only
+owner-scoped `/api/ndt` Project and draft Deliverable contracts. `app.ndt` may
+use Harness facilities, but Harness must never import `app.*`; NDT services
+must not import Gateway routers. NDT profile/status/version data is stored in
+application-owned expand-only tables, never legacy Project generic metadata or
+ordinary project files. All NDT writes use `Idempotency-Key`; version-sensitive
+writes also use `expected_version`. Legacy Project create/patch/delete must not
+bypass these NDT rules. Do not add native-library loading, Dataset
+import, review/finalization, or workspace UI before their assigned stages.
 Run `python scripts/ndt_baseline.py` from the repository root with the check
 name documented in `../docs/ndt/README.md` to use disposable state.
 

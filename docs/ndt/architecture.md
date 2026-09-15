@@ -17,13 +17,14 @@ flowchart LR
     GW --> HR[deerflow/runtime RunManager + worker]
     HR --> TOOLS[deerflow/tools + configured tools + MCP]
     GW --> DB[deerflow/persistence engine + repositories]
-    NDT[app/ndt: 未注册的契约包]
+    GW --> NDT[app/ndt services + /api/ndt router]
+    NDT --> NDTDB[NDT application tables]
 ```
 
 | 责任 | 已核实位置/事实 | 后续复用边界 |
 |---|---|---|
 | 页面/请求 | `frontend/src/{app,features,shared,styles}`，`shared/api/client.ts` | 保留 Next.js、cookie/CSRF；旧 README 的 core/components 路径不作为新落点 |
-| 应用启动 | `backend/app/gateway/app.py` 的 `create_app/lifespan`，`deps.py::langgraph_runtime` | 一个 Gateway；新增领域包本阶段不注册 Router、任务或启动钩子 |
+| 应用启动 | `backend/app/gateway/app.py` 的 `create_app/lifespan`，`deps.py::langgraph_runtime` | 一个 Gateway；阶段 1 注册 `/api/ndt` 并在已有 engine 后运行仅新增表的 NDT migration |
 | 身份 | `auth_middleware.py` 将真实认证用户写入 request.state 和 ContextVar；`authz.py` 控制权限 | 客户端/模型不得指定 owner；后台必须保存可信身份快照，不能假设跨进程继承 ContextVar |
 | Project | `routers/projects.py` 的 CRUD 与 `.project.json` 保存 owner_id、type、metadata | 阶段 1 仅提取必要共用 service，旧 API 与新 API 使用同一身份记录；领域服务不调用 Router |
 | 草稿/Word | `routers/proposal_drafts.py`、`gateway/docx_export.py` | 复用渲染；现有 Markdown 版本不是 NDT 审签版本 |
@@ -38,7 +39,7 @@ flowchart LR
 
 ## 决策
 
-1. **依赖方向**：`app.ndt` 可使用 Harness 通用设施；Harness 不静态依赖 `app.*`；NDT 不依赖 Gateway Router。工具通过配置装配，后续测试真实加载。阶段 0 只建立版本契约，无业务 API。
+1. **依赖方向**：`app.ndt` 可使用 Harness 通用设施；Harness 不静态依赖 `app.*`；NDT 服务不依赖 Gateway Router。阶段 1 的 Router 只作 HTTP 适配，调用 NDT service；Harness 仍不知道 NDT ORM。
 2. **复用项目与认证**：复用现有 project_id/owner/账号和 public/private/auto 语义。后续添加版本化 metadata，不自动转换科研项目，不新增组织租户或跨账号共享。普通 Project 文件写入不得形成 NDT 权威结果/审签状态的旁路。
 3. **不可变对象**：原始 Dataset、结果、Evidence 快照、审签版本独立登记 ID/hash/owner/父对象；下载 URL 仅是访问入口。暂存、校验、发布、关联可恢复；不宣称文件系统和数据库有跨系统原子事务。
 4. **单一持久任务**：AnalysisRequest 保存稳定 analysis_id、幂等键、revision 和每次 attempt。同 owner 幂等键约束、数据库认领与结果接纳只维护一份。不另建 MCP 队列。
@@ -51,4 +52,11 @@ flowchart LR
 
 U02 已由用户确认为材料暂未提供。当前无法判断 ABI、依赖、使用条件、无 GUI 执行或数值可行性；不创建 native 函数、模拟软件成果或猜测波速/采样率。阶段 5 必须关闭 U01–U04 对应条件；详见 [材料调查](materials.md)。MCP 对外接入、跨主机计算、GUI 自动化、自研算法均不由本 ADR 自动授权。
 
-最小包可直接撤回，不影响启动、旧 API 或用户数据；阶段 1 的 Project/数据库/API 实施必须另行启动。
+## 阶段 1 落地补充
+
+- Legacy Project 的 owner-scoped `.project.json` 是唯一项目身份记录。`app.gateway.project_store` 是它的中性复用层；旧 Project Router 与 NDT service 都调用它，NDT 不反向导入 Router。
+- NDT `metadata`、draft status/revision、不可变 DeliverableVersion、Dataset/Analysis/Artifact/Evidence 引用与 owner-scoped idempotency 记录位于 `app.ndt.models.NdtBase` 的独立 application schema。迁移在数据库级锁内只扩展缺失表，写 revision 前校验现有同名表的列、主键、复合外键、唯一约束和索引；不扫描、转换或删除旧 `.project.json`。
+- `/api/ndt` 的写入都要求 `Idempotency-Key`；Project/Deliverable 编辑还要求 `expected_version`。纯 SQL 资源写入与幂等响应同事务提交；Project 身份文件用同目录原子替换，项目更新先持有数据库写锁再改身份文件，提交中断后可用原请求安全重试。跨 owner/project 的复合外键和 owner 过滤共同阻止错误关联。管理员身份不自动获得其他用户私有 NDT 对象读取权。
+- Legacy Project API 对历史项目保持原行为，但不能创建保留的 NDT 类型，并拒绝对 NDT Project 的 generic PATCH/DELETE。普通文件和原有草稿不承载 NDT 权威 metadata、状态、内容版本或审签记录。
+
+阶段 1 没有启动 native 库、Dataset import、Analysis worker、审批/定稿或前端工作台；这些仍遵循原计划后续阶段与 U02 等材料门槛。

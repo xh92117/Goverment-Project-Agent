@@ -1,0 +1,371 @@
+"""NDT domain operations shared by the HTTP facade and later agent tools.
+
+The service is intentionally unaware of FastAPI routes. It receives a
+server-derived owner and the shared Project store, then keeps NDT authority in
+the application database rather than legacy generic Project metadata.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import UTC, datetime
+from uuid import NAMESPACE_URL, uuid5
+
+from fastapi import HTTPException
+
+from app.gateway.project_store import ProjectResponse, ProjectStore
+from app.ndt.models import NdtDeliverableRow, NdtDeliverableVersionRow, NdtProjectProfileRow
+from app.ndt.repositories import NdtIdempotencyConflict, NdtRepository, NdtRepositoryError
+from app.ndt.schemas import (
+    NDT_PROJECT_TYPE,
+    NdtDeliverableCreateRequest,
+    NdtDeliverablePatchRequest,
+    NdtDeliverableResponse,
+    NdtDeliverableVersionResponse,
+    NdtProjectCreateRequest,
+    NdtProjectMetadata,
+    NdtProjectPatchRequest,
+    NdtProjectResponse,
+)
+from deerflow.persistence.engine import get_session_factory
+
+
+class NdtNotFoundError(RuntimeError):
+    """An owner-scoped resource does not exist or is not visible to this user."""
+
+
+class NdtConflictError(RuntimeError):
+    """A safe business conflict, including stale optimistic writes."""
+
+
+def _iso(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.isoformat()
+
+
+def _request_hash(payload: dict) -> str:
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class NdtProjectService:
+    """Phase 1 owner-scoped Project and Deliverable operations."""
+
+    def __init__(self, *, owner_user_id: str, repository: NdtRepository, project_store: ProjectStore) -> None:
+        self._owner_user_id = str(owner_user_id)
+        self._repository = repository
+        self._project_store = project_store
+
+    async def list_projects(self) -> list[NdtProjectResponse]:
+        responses: list[NdtProjectResponse] = []
+        for profile in await self._repository.list_project_profiles(self._owner_user_id):
+            try:
+                project = self._project_store.get_owned(profile.project_id)
+                responses.append(self._project_response(profile, project))
+            except NdtNotFoundError:
+                continue
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    raise
+        return responses
+
+    async def create_project(self, body: NdtProjectCreateRequest, *, idempotency_key: str) -> NdtProjectResponse:
+        metadata = body.metadata.model_dump(mode="json")
+        payload = {"name": body.name, "project_id": body.project_id, "metadata": metadata}
+        request_hash = _request_hash(payload)
+        operation = "ndt.project.create"
+        project_id = (
+            body.project_id
+            or uuid5(
+                NAMESPACE_URL,
+                f"{self._owner_user_id}:{operation}:{idempotency_key}",
+            ).hex
+        )
+        claim = await self._repository.claim_project_create_intent(
+            self._owner_user_id,
+            operation,
+            idempotency_key,
+            request_hash=request_hash,
+            project_id=project_id,
+        )
+        if not claim.claimed and claim.record.state == "completed":
+            if not isinstance(claim.record.response_json, dict):
+                raise NdtRepositoryError("Completed project request has no replay response.")
+            return NdtProjectResponse.model_validate(claim.record.response_json)
+
+        project = self._ensure_project_identity(project_id, body.name)
+        result = await self._repository.finalize_project_create_intent(
+            self._owner_user_id,
+            operation,
+            idempotency_key,
+            request_hash=request_hash,
+            project_id=project_id,
+            project_type=NDT_PROJECT_TYPE,
+            metadata_schema_version=body.metadata.schema_version,
+            metadata_json=metadata,
+            status="draft",
+            response_json_factory=lambda profile: self._project_response(profile, project).model_dump(mode="json"),
+        )
+        return NdtProjectResponse.model_validate(self._success_json(result.response_json))
+
+    async def get_project(self, project_id: str) -> NdtProjectResponse:
+        profile = await self._repository.get_project_profile(self._owner_user_id, project_id)
+        if profile is None:
+            raise NdtNotFoundError("NDT project not found.")
+        project = self._project_store.get_owned(project_id)
+        return self._project_response(profile, project)
+
+    async def update_project(
+        self,
+        project_id: str,
+        body: NdtProjectPatchRequest,
+        *,
+        idempotency_key: str,
+    ) -> NdtProjectResponse:
+        metadata_json = body.metadata.model_dump(mode="json") if body.metadata is not None else None
+        request_hash = _request_hash({"project_id": project_id, **body.model_dump(mode="json")})
+        operation = "ndt.project.update"
+
+        def apply_legacy_project() -> ProjectResponse:
+            if body.name is None:
+                return self._project_store.get_owned(project_id)
+            return self._project_store.patch_legacy_owned(project_id, name=body.name)
+
+        def response_json(profile: NdtProjectProfileRow, legacy_project: object) -> dict:
+            if not isinstance(legacy_project, ProjectResponse):
+                raise NdtRepositoryError("Project identity update returned an invalid record.")
+            return self._project_response(profile, legacy_project).model_dump(mode="json")
+
+        result = await self._repository.update_project_profile_idempotently(
+            self._owner_user_id,
+            project_id,
+            expected_revision=body.expected_version,
+            metadata_json=metadata_json,
+            operation=operation,
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+            apply_legacy_project=apply_legacy_project,
+            response_json_factory=response_json,
+        )
+        self._raise_project_write_failure(result.outcome)
+        return NdtProjectResponse.model_validate(self._success_json(result.response_json))
+
+    async def list_deliverables(self, project_id: str) -> list[NdtDeliverableResponse]:
+        await self.get_project(project_id)
+        rows = await self._repository.list_deliverables(self._owner_user_id, project_id)
+        return [await self._deliverable_response(row) for row in rows]
+
+    async def create_deliverable(
+        self,
+        project_id: str,
+        body: NdtDeliverableCreateRequest,
+        *,
+        idempotency_key: str,
+    ) -> NdtDeliverableResponse:
+        await self.get_project(project_id)
+        request_hash = _request_hash({"project_id": project_id, **body.model_dump(mode="json")})
+        result = await self._repository.create_deliverable_idempotently(
+            self._owner_user_id,
+            project_id,
+            deliverable_type=body.kind,
+            title=body.title,
+            content=body.content,
+            operation="ndt.deliverable.create",
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+            response_json_factory=lambda row, version: self._deliverable_response_from_version(row, version).model_dump(mode="json"),
+        )
+        return NdtDeliverableResponse.model_validate(self._success_json(result.response_json))
+
+    async def get_deliverable(self, deliverable_id: str) -> NdtDeliverableResponse:
+        row = await self._repository.get_deliverable_by_id(self._owner_user_id, deliverable_id)
+        if row is None:
+            raise NdtNotFoundError("NDT deliverable not found.")
+        await self.get_project(row.project_id)
+        return await self._deliverable_response(row)
+
+    async def update_deliverable(
+        self,
+        deliverable_id: str,
+        body: NdtDeliverablePatchRequest,
+        *,
+        idempotency_key: str,
+    ) -> NdtDeliverableResponse:
+        row = await self._repository.get_deliverable_by_id(self._owner_user_id, deliverable_id)
+        if row is None:
+            raise NdtNotFoundError("NDT deliverable not found.")
+        request_hash = _request_hash({"deliverable_id": deliverable_id, **body.model_dump(mode="json")})
+        result = await self._repository.update_deliverable_idempotently(
+            self._owner_user_id,
+            row.project_id,
+            deliverable_id,
+            expected_revision=body.expected_version,
+            title=body.title,
+            content=body.content,
+            operation="ndt.deliverable.update",
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+            response_json_factory=lambda head, version: self._deliverable_response_from_version(head, version).model_dump(mode="json"),
+        )
+        self._raise_deliverable_write_failure(result.outcome)
+        return NdtDeliverableResponse.model_validate(self._success_json(result.response_json))
+
+    async def list_deliverable_versions(self, deliverable_id: str) -> list[NdtDeliverableVersionResponse]:
+        row = await self._deliverable_head_or_raise(deliverable_id)
+        versions = await self._repository.list_deliverable_versions(
+            self._owner_user_id,
+            row.project_id,
+            row.deliverable_id,
+        )
+        return [self._version_response(version) for version in versions]
+
+    async def create_deliverable_version(
+        self,
+        deliverable_id: str,
+        *,
+        expected_version: int,
+        idempotency_key: str,
+    ) -> NdtDeliverableVersionResponse:
+        row = await self._deliverable_head_or_raise(deliverable_id)
+        request_hash = _request_hash({"deliverable_id": deliverable_id, "expected_version": expected_version})
+        result = await self._repository.create_deliverable_version_idempotently(
+            self._owner_user_id,
+            row.project_id,
+            deliverable_id,
+            expected_revision=expected_version,
+            operation="ndt.deliverable.version.create",
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+            response_json_factory=lambda _head, version: self._version_response(version).model_dump(mode="json"),
+        )
+        self._raise_deliverable_write_failure(result.outcome)
+        return NdtDeliverableVersionResponse.model_validate(self._success_json(result.response_json))
+
+    async def get_deliverable_version(self, deliverable_id: str, version_id: str) -> NdtDeliverableVersionResponse:
+        row = await self._deliverable_head_or_raise(deliverable_id)
+        version = await self._repository.get_deliverable_version(
+            self._owner_user_id,
+            row.project_id,
+            deliverable_id,
+            version_id,
+        )
+        if version is None:
+            raise NdtNotFoundError("NDT deliverable version not found.")
+        return self._version_response(version)
+
+    def _ensure_project_identity(self, project_id: str, name: str) -> ProjectResponse:
+        try:
+            project = self._project_store.get_owned(project_id)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            return self._project_store.create_owned(
+                name=name,
+                project_id=project_id,
+                project_type=NDT_PROJECT_TYPE,
+                metadata={},
+            )
+        if project.type != NDT_PROJECT_TYPE or project.name != name.strip() or project.metadata:
+            raise NdtConflictError("Project ID is already used by another project identity.")
+        return project
+
+    def _project_response(self, profile: NdtProjectProfileRow, project: ProjectResponse) -> NdtProjectResponse:
+        if project.type != NDT_PROJECT_TYPE or profile.project_type != NDT_PROJECT_TYPE or profile.status != "draft":
+            raise NdtNotFoundError("NDT project not found.")
+        return NdtProjectResponse(
+            project_id=project.project_id,
+            name=project.name,
+            type=NDT_PROJECT_TYPE,
+            status="draft",
+            metadata=NdtProjectMetadata.model_validate(profile.metadata_json),
+            version=profile.revision,
+            created_at=_iso(profile.created_at),
+            updated_at=_iso(profile.updated_at),
+        )
+
+    async def _deliverable_response(self, row: NdtDeliverableRow) -> NdtDeliverableResponse:
+        version = await self._repository.get_current_deliverable_version(self._owner_user_id, row.project_id, row)
+        if version is None:
+            raise NdtNotFoundError("NDT deliverable not found.")
+        return self._deliverable_response_from_version(row, version)
+
+    @staticmethod
+    def _deliverable_response_from_version(
+        row: NdtDeliverableRow,
+        version: NdtDeliverableVersionRow,
+    ) -> NdtDeliverableResponse:
+        if row.status != "draft" or row.deliverable_type not in {"plan", "report"}:
+            raise NdtNotFoundError("NDT deliverable not found.")
+        return NdtDeliverableResponse(
+            deliverable_id=row.deliverable_id,
+            project_id=row.project_id,
+            kind=row.deliverable_type,
+            status="draft",
+            title=row.title,
+            content=version.content,
+            content_hash=version.content_hash,
+            version=row.revision,
+            created_at=_iso(row.created_at),
+            updated_at=_iso(row.updated_at),
+        )
+
+    @staticmethod
+    def _version_response(row: NdtDeliverableVersionRow) -> NdtDeliverableVersionResponse:
+        return NdtDeliverableVersionResponse(
+            version_id=row.deliverable_version_id,
+            deliverable_id=row.deliverable_id,
+            project_id=row.project_id,
+            version=row.version_number,
+            content=row.content,
+            content_hash=row.content_hash,
+            created_at=_iso(row.created_at),
+        )
+
+    async def _deliverable_head_or_raise(self, deliverable_id: str) -> NdtDeliverableRow:
+        row = await self._repository.get_deliverable_by_id(self._owner_user_id, deliverable_id)
+        if row is None:
+            raise NdtNotFoundError("NDT deliverable not found.")
+        await self.get_project(row.project_id)
+        return row
+
+    @staticmethod
+    def _success_json(response_json: dict | None) -> dict:
+        if not isinstance(response_json, dict):
+            raise NdtRepositoryError("Idempotent write has no replay response.")
+        return response_json
+
+    @staticmethod
+    def _raise_project_write_failure(outcome: str) -> None:
+        if outcome == "not_found":
+            raise NdtNotFoundError("NDT project not found.")
+        if outcome == "conflict":
+            raise NdtConflictError("NDT project has changed; reload before editing.")
+
+    @staticmethod
+    def _raise_deliverable_write_failure(outcome: str) -> None:
+        if outcome == "not_found":
+            raise NdtNotFoundError("NDT deliverable not found.")
+        if outcome == "conflict":
+            raise NdtConflictError("NDT deliverable has changed; reload before editing.")
+
+
+async def assert_legacy_project_mutation_allowed(owner_user_id: str, project_id: str) -> None:
+    """Reject generic mutation of a Project controlled by the NDT service."""
+
+    session_factory = get_session_factory()
+    if session_factory is None:
+        return
+    if await NdtRepository(session_factory).has_project_profile(owner_user_id, project_id):
+        raise NdtConflictError("NDT projects require the versioned NDT update workflow.")
+
+
+__all__ = [
+    "NdtConflictError",
+    "NdtIdempotencyConflict",
+    "NdtNotFoundError",
+    "NdtProjectService",
+    "NdtRepositoryError",
+    "assert_legacy_project_mutation_allowed",
+]

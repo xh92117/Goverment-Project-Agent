@@ -27,6 +27,14 @@ from pydantic import BaseModel, Field
 
 from app.gateway.deps import get_thread_store
 from app.gateway.docx_export import DocxFormatOptions, build_markdown_docx, docx_media_type
+from app.gateway.project_store import (
+    DEFAULT_PROJECT_TYPE,
+    PROJECT_META_FILE,
+    ProjectResponse,
+    ProjectStore,
+    now_iso,
+)
+from app.ndt.schemas import NDT_PROJECT_TYPE
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
 from deerflow.government_project_workspace import government_project_workspace_root
 from deerflow.knowledge.export_images import (
@@ -50,9 +58,8 @@ _REMOTE_DIRECTORY_SELECTION_ERROR = "A remote server cannot select or write to a
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
-_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_PROJECT_META_FILE = ".project.json"
-_DEFAULT_PROJECT_TYPE = "government-project-declaration"
+_PROJECT_META_FILE = PROJECT_META_FILE
+_DEFAULT_PROJECT_TYPE = DEFAULT_PROJECT_TYPE
 _PROJECT_UPLOAD_CHUNK_SIZE = 8192
 _PROJECT_MAX_UPLOAD_FILES = 20
 _PROJECT_MAX_FILE_SIZE = 80 * 1024 * 1024
@@ -86,17 +93,6 @@ class ProjectPatchRequest(BaseModel):
     name: str | None = Field(default=None, max_length=120)
     status: str | None = Field(default=None, max_length=40)
     metadata: dict[str, object] | None = Field(default=None)
-
-
-class ProjectResponse(BaseModel):
-    project_id: str
-    name: str
-    type: str
-    status: str = "active"
-    root_path: str
-    created_at: str
-    updated_at: str
-    metadata: dict[str, object] = Field(default_factory=dict)
 
 
 class ProjectDirectoryResponse(BaseModel):
@@ -269,34 +265,34 @@ class ProjectDraftVersionReadResponse(BaseModel):
 
 
 def _now_iso() -> str:
-    return datetime.now(UTC).isoformat()
+    return now_iso()
+
+
+def _project_store(*, owner_id: str | None = None) -> ProjectStore:
+    effective_owner_id = str(owner_id or get_effective_user_id())
+    strict_context = strict_user_context_enabled()
+    return ProjectStore(
+        owner_id=effective_owner_id,
+        paths=get_paths(),
+        strict_user_context=strict_context,
+        workspace_root_factory=None if strict_context else government_project_workspace_root,
+    )
 
 
 def _projects_root() -> Path:
-    root = get_paths().user_projects_dir(get_effective_user_id()).resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+    return _project_store().projects_root()
 
 
 def _validate_project_id(project_id: str) -> str:
-    if not _PROJECT_ID_RE.fullmatch(project_id):
-        raise HTTPException(status_code=400, detail="Invalid project_id.")
-    return project_id
+    return ProjectStore.validate_project_id(project_id)
 
 
 def _project_dir(project_id: str) -> Path:
-    root = _projects_root()
-    safe_id = _validate_project_id(project_id)
-    path = (root / safe_id).resolve()
-    try:
-        path.relative_to(root)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="Invalid project path.") from exc
-    return path
+    return _project_store().project_dir(project_id)
 
 
 def _project_meta_path(project_id: str) -> Path:
-    return _project_dir(project_id) / _PROJECT_META_FILE
+    return _project_store().project_meta_path(project_id)
 
 
 def _repo_root() -> Path:
@@ -304,39 +300,15 @@ def _repo_root() -> Path:
 
 
 def _default_project_root(project_id: str) -> Path:
-    return _project_dir(project_id).resolve()
+    return _project_store().default_project_root(project_id)
 
 
 def _default_workspace_root() -> Path:
-    if strict_user_context_enabled():
-        root = get_paths().user_projects_dir(get_effective_user_id()).resolve()
-    else:
-        root = government_project_workspace_root().resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+    return _project_store().default_workspace_root()
 
 
 def _ensure_external_project_root(path: Path) -> Path:
-    resolved = path.expanduser().resolve()
-    if strict_user_context_enabled():
-        user_root = get_paths().user_dir(get_effective_user_id()).resolve()
-        try:
-            resolved.relative_to(user_root)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail="Project directory must stay inside the current user's storage root.",
-            ) from exc
-        return resolved
-    code_root = _repo_root().resolve()
-    try:
-        resolved.relative_to(code_root)
-    except ValueError:
-        return resolved
-    raise HTTPException(
-        status_code=400,
-        detail="Project directory must be outside the source-code tree.",
-    )
+    return _project_store().ensure_external_project_root(path)
 
 
 def _resolve_project_root_path(
@@ -345,16 +317,11 @@ def _resolve_project_root_path(
     *,
     use_workspace_default: bool = False,
 ) -> Path:
-    if isinstance(value, str) and value.strip():
-        path = Path(value.strip())
-    elif use_workspace_default:
-        path = _default_workspace_root()
-    else:
-        path = _default_project_root(project_id)
-    resolved = _ensure_external_project_root(path)
-    if resolved.exists() and not resolved.is_dir():
-        raise HTTPException(status_code=400, detail="Project directory path is not a directory.")
-    return resolved
+    return _project_store().resolve_project_root_path(
+        value,
+        project_id,
+        use_workspace_default=use_workspace_default,
+    )
 
 
 def _project_root_path(project: ProjectResponse | str) -> Path:
@@ -364,64 +331,15 @@ def _project_root_path(project: ProjectResponse | str) -> Path:
 
 
 def _ensure_project_dirs(project_dir: Path) -> None:
-    for name in ("inputs", "drafts", "outputs", "versions", "files"):
-        (project_dir / name).mkdir(parents=True, exist_ok=True)
+    ProjectStore.ensure_project_dirs(project_dir)
 
 
 def _read_project(project_id: str) -> ProjectResponse:
-    project_dir = _project_dir(project_id)
-    meta_path = project_dir / _PROJECT_META_FILE
-    if not project_dir.exists() or not meta_path.is_file():
-        raise HTTPException(status_code=404, detail="Project not found.")
-
-    try:
-        import json
-
-        raw = json.loads(meta_path.read_text(encoding="utf-8"))
-    except Exception as exc:  # noqa: BLE001 - request boundary
-        raise HTTPException(status_code=500, detail="Project metadata is not readable.") from exc
-
-    if not isinstance(raw, dict):
-        raise HTTPException(status_code=500, detail="Project metadata is invalid.")
-
-    owner_id = raw.get("owner_id")
-    if owner_id is not None and str(owner_id) != get_effective_user_id():
-        raise HTTPException(status_code=404, detail="Project not found.")
-
-    project_root = _resolve_project_root_path(raw.get("root_path"), project_id)
-    project_root.mkdir(parents=True, exist_ok=True)
-    _ensure_project_dirs(project_root)
-
-    return ProjectResponse(
-        project_id=str(raw.get("project_id") or project_id),
-        name=str(raw.get("name") or project_id),
-        type=str(raw.get("type") or _DEFAULT_PROJECT_TYPE),
-        status=str(raw.get("status") or "active"),
-        root_path=str(project_root),
-        created_at=str(raw.get("created_at") or ""),
-        updated_at=str(raw.get("updated_at") or ""),
-        metadata=dict(raw.get("metadata") or {}),
-    )
+    return _project_store().get_owned(project_id)
 
 
 def _write_project(project: ProjectResponse, *, owner_id: str | None = None) -> ProjectResponse:
-    project_dir = _project_dir(project.project_id)
-    project_dir.mkdir(parents=True, exist_ok=True)
-    project_root = _resolve_project_root_path(project.root_path, project.project_id)
-    project_root.mkdir(parents=True, exist_ok=True)
-    _ensure_project_dirs(project_root)
-    data = project.model_dump()
-    data["root_path"] = str(project_root)
-    if owner_id:
-        data["owner_id"] = owner_id
-
-    import json
-
-    (project_dir / _PROJECT_META_FILE).write_text(
-        json.dumps(data, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    return _read_project(project.project_id)
+    return _project_store(owner_id=owner_id).write_owned(project, owner_id=owner_id)
 
 
 def _safe_relative_file_path(value: str) -> Path:
@@ -742,76 +660,48 @@ async def _write_project_upload_file(
 
 @router.get("", response_model=list[ProjectResponse], summary="List Projects")
 async def list_projects() -> list[ProjectResponse]:
-    owner_id = get_effective_user_id()
-    projects: list[ProjectResponse] = []
-    for candidate in _projects_root().iterdir():
-        if not candidate.is_dir():
-            continue
-        meta_path = candidate / _PROJECT_META_FILE
-        if not meta_path.is_file():
-            continue
-        try:
-            import json
-
-            raw = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if raw.get("owner_id") not in (None, owner_id):
-            continue
-        try:
-            projects.append(_read_project(candidate.name))
-        except HTTPException:
-            continue
-    projects.sort(key=lambda item: item.updated_at or item.created_at, reverse=True)
-    return projects
+    return _project_store().list_owned()
 
 
 @router.post("", response_model=ProjectResponse, summary="Create Project")
 async def create_project(body: ProjectCreateRequest) -> ProjectResponse:
-    project_id = _validate_project_id(body.project_id or uuid4().hex)
-    project_dir = _project_dir(project_id)
-    if (project_dir / _PROJECT_META_FILE).exists():
-        raise HTTPException(status_code=409, detail="Project already exists.")
-
-    name = body.name.strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="Project name is required.")
-    now = _now_iso()
-    project_root = _resolve_project_root_path(body.root_path, project_id) if body.root_path else project_dir
-    project = ProjectResponse(
-        project_id=project_id,
-        name=name,
-        type=body.type.strip() or _DEFAULT_PROJECT_TYPE,
-        status="active",
-        root_path=str(project_root),
-        created_at=now,
-        updated_at=now,
+    if body.type.strip() == NDT_PROJECT_TYPE:
+        raise HTTPException(status_code=409, detail="Use the NDT Project API for this project type.")
+    return _project_store().create_owned(
+        name=body.name,
+        project_id=body.project_id,
+        project_type=body.type,
+        root_path=body.root_path,
         metadata=body.metadata,
     )
-    return _write_project(project, owner_id=get_effective_user_id())
 
 
 @router.get("/{project_id}", response_model=ProjectResponse, summary="Get Project")
 async def get_project(project_id: str) -> ProjectResponse:
-    return _read_project(project_id)
+    return _project_store().get_owned(project_id)
 
 
 @router.patch("/{project_id}", response_model=ProjectResponse, summary="Update Project")
 async def update_project(project_id: str, body: ProjectPatchRequest) -> ProjectResponse:
-    project = _read_project(project_id)
-    metadata = dict(project.metadata)
-    if body.metadata:
-        metadata.update(body.metadata)
-    updated = ProjectResponse(
-        **{
-            **project.model_dump(),
-            "name": body.name.strip() if isinstance(body.name, str) and body.name.strip() else project.name,
-            "status": body.status.strip() if isinstance(body.status, str) and body.status.strip() else project.status,
-            "metadata": metadata,
-            "updated_at": _now_iso(),
-        }
+    store = _project_store()
+    await _assert_legacy_mutation_allowed(store.get_owned(project_id))
+    return store.patch_legacy_owned(
+        project_id,
+        name=body.name,
+        status=body.status,
+        metadata=body.metadata,
     )
-    return _write_project(updated, owner_id=get_effective_user_id())
+
+
+async def _assert_legacy_mutation_allowed(project: ProjectResponse) -> None:
+    if project.type == NDT_PROJECT_TYPE:
+        raise HTTPException(status_code=409, detail="Use the versioned NDT workflow for this Project.")
+    from app.ndt.services import NdtConflictError, assert_legacy_project_mutation_allowed
+
+    try:
+        await assert_legacy_project_mutation_allowed(get_effective_user_id(), project.project_id)
+    except NdtConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 def _directory_response(project: ProjectResponse) -> ProjectDirectoryResponse:
@@ -1126,7 +1016,11 @@ async def open_project_directory(project_id: str) -> ProjectDirectoryOpenRespons
 
 @router.delete("/{project_id}", status_code=204, summary="Delete Project")
 async def delete_project(project_id: str) -> None:
-    _read_project(project_id)
+    project = _read_project(project_id)
+    # NDT authority is stored outside the legacy workspace. Deleting only the
+    # .project.json directory would leave a profile whose ID could later be
+    # hijacked by recreating a generic Project with the same tenant-local ID.
+    await _assert_legacy_mutation_allowed(project)
     project_dir = _project_dir(project_id)
     if not project_dir.exists():
         raise HTTPException(status_code=404, detail="Project not found.")

@@ -5,6 +5,8 @@
 - [材料调查与 U01–U07](materials.md)
 - [冻结输入清单](baseline-inputs.json)
 - [阶段 0 报告](stages/00-report.md)
+- [阶段 1 报告](stages/01-report.md)
+- [阶段 1 API 契约](../../contracts/ndt/phase1-api.md)
 
 ## 复跑阶段 0 基线
 
@@ -40,4 +42,4 @@ python scripts/ndt_baseline.py backend --label auth-rerun --auth true --tests te
 
 ## 契约检查
 
-阶段 0 的 `backend/app/ndt` 只提供版本检查，不注册 API、数据库表、业务任务或 native 适配。初始 schema/示例位于 `contracts/ndt/`；阶段 1 才冻结业务对象与 API。具体检查结果、既有失败及下一阶段条件以阶段报告为准。
+阶段 1 已冻结并注册 owner-scoped NDT Project 与 Deliverable 草稿/版本 API。领域 metadata、状态、版本、幂等记录和引用表存于应用层的 expand-only schema；旧 Project 的 generic metadata、普通文件和旧草稿 API 不能修改 NDT 权威对象。初始 header schema/示例及阶段 1 HTTP 契约均位于 `contracts/ndt/`。Dataset import、native analysis、审签和四模式页面尚未实施，具体检查结果、既有基线失败及下一阶段条件以阶段报告为准。

@@ -1,4 +1,4 @@
-# Initial NDT contract
+# NDT contracts
 
 Stage 0 freezes only a required `schema_version` header (`1.0.0`). This is the
 contract version, independent of execution-plan v2.1.0 and the future library
@@ -10,4 +10,8 @@ headers cannot be mutated. No default silently upgrades an unversioned object.
 `header.schema.json` is its Pydantic-generated JSON Schema; `header.example.json`
 is the only initial example. `test_ndt_contracts.py` checks drift, invalid input,
 immutability, and import without filesystem writes/network/process/native loading.
-New business schemas are defined and versioned in their assigned stages.
+Phase 1 adds the owner-scoped Project and Deliverable draft contract in
+[phase1-api.md](phase1-api.md). The Pydantic request/response source of truth
+is `backend/app/ndt/schemas.py`; the frontend mirrors its narrow client types
+in `frontend/src/features/ndt/api.ts`. These contracts intentionally exclude
+Dataset import, native analysis, review/finalization, and four-mode UI work.

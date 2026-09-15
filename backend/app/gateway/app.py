@@ -19,6 +19,7 @@ from app.gateway.routers import (
     mcp,
     memory,
     models,
+    ndt_projects,
     projects,
     proposal_drafts,
     runs,
@@ -310,6 +311,10 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
                 "description": "Manage project workspaces and project-scoped files",
             },
             {
+                "name": "ndt",
+                "description": "Manage owner-scoped NDT projects and draft deliverables",
+            },
+            {
                 "name": "skills",
                 "description": "Manage skills and their configurations",
             },
@@ -389,6 +394,10 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
 
     # Projects API is mounted at /api/projects
     app.include_router(projects.router)
+
+    # NDT API is mounted at /api/ndt; its authoritative metadata is separate
+    # from the legacy project's generic filesystem metadata.
+    app.include_router(ndt_projects.router)
 
     # Exports API is mounted at /api/exports
     app.include_router(exports.router)

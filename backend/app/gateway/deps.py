@@ -165,7 +165,7 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         async with langgraph_runtime(app, startup_config):
             yield
     """
-    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine_from_config
     from deerflow.runtime import make_store, make_stream_bridge
     from deerflow.runtime.checkpointer.async_provider import make_checkpointer
     from deerflow.runtime.events.store import make_run_event_store
@@ -183,6 +183,15 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             config.database,
             include_auth_models=get_gateway_config().enable_local_auth,
         )
+
+        # NDT owns a separate application metadata registry so Harness stays
+        # independently importable. Its migration is expand-only and never
+        # reads or rewrites legacy Project metadata.
+        persistence_engine = get_engine()
+        if persistence_engine is not None:
+            from app.ndt.migrations import ensure_schema
+
+            await ensure_schema(persistence_engine)
 
         app.state.checkpointer = await stack.enter_async_context(make_checkpointer(config))
         app.state.store = await stack.enter_async_context(make_store(config))

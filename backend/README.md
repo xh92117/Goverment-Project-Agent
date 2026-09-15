@@ -69,9 +69,16 @@ Local password login enforces one active browser session per account. Each succe
 ## Documentation
 
 NDT preparation is tracked in [the stage records](../docs/ndt/README.md).
-The inactive `app.ndt` package only validates the initial contract version;
-it adds no routes, native calls, database tables, or user workflows.
-Use the isolated baseline runner documented there before starting a new stage.
+Phase 1 registers owner-scoped `/api/ndt` Project and draft Deliverable routes.
+Their validated metadata, immutable content snapshots, idempotency records, and
+expand-only application tables are separate from the legacy Project generic
+metadata/filesystem APIs. NDT still has no Dataset import, native library call,
+analysis worker, review/finalization, or workspace UI. Use the isolated baseline
+runner documented there before starting another stage.
+
+The legacy `/api/projects` create/patch/delete paths reject the reserved NDT
+type or an existing NDT Project. Use `/api/ndt` so idempotency and optimistic
+version checks remain authoritative.
 
 See `../docs/README_AGENT_BASE.md` and `../docs/AGENT_BASE_CLEANUP_MANIFEST.md` for
 the refactor scope and cleanup decisions.
