@@ -528,3 +528,9 @@ Golden Set 评测提高召回质量，并减少历史材料污染当前政策结
 请同时遵守仓库 `LICENSE`、第三方依赖许可证及所使用模型和数据服务的条款。
 
 DeerFlow 上游项目：<https://github.com/bytedance/deer-flow>
+
+## NDT 阶段 8 候选成果
+
+支持候选方案/报告、绑定版本和 hash 的本人草稿复核、Markdown/DOCX 草稿导出。
+正式批准、定稿、权威数值和证据绑定仍待材料验收。详见
+[阶段 8 契约](contracts/ndt/phase8-drafts.md) 与 [阶段报告](docs/ndt/stages/08-report.md)。

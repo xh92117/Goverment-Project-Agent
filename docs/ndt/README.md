@@ -68,3 +68,9 @@ python scripts/ndt_baseline.py backend --label auth-rerun --auth true --tests te
 `python scripts/ndt_baseline.py ndt-startup --label stage4-real-http` 在临时状态中运行真实 Gateway + 三账号 Cookie/CSRF，核查标准检索、条款、Evidence、状态变更及许可撤销，并验证 Dataset 原件、版本、权限和聊天删除。标准搜索评测复用 `scripts/evaluate_search_quality.py --ndt-synthetic`；真实人工标注结果用 `--ndt`，缺失 claim 复核的指标为 N/A，详见阶段 3 契约。
 
 阶段 1 已冻结并注册 owner-scoped NDT Project 与 Deliverable 草稿/版本 API。领域 metadata、状态、版本、幂等记录和引用表存于应用层的 expand-only schema；旧 Project 的 generic metadata、普通文件和旧草稿 API 不能修改 NDT 权威对象。初始 header schema/示例及阶段 1 HTTP 契约均位于 `contracts/ndt/`。native analysis、审签和四模式页面尚未实施，具体检查结果、既有基线失败及下一阶段条件以阶段报告为准。
+
+## 阶段 8 当前进度
+
+新增候选方案/报告、本人草稿复核和版本化草稿导出；业务验收仍受材料门槛限制。
+见 [契约](../../contracts/ndt/phase8-drafts.md) 和 [阶段报告](stages/08-report.md)。
+使用 `tests/test_ndt_stage8.py` 及 `ndt-startup` 的真实 Cookie/CSRF 探针验证。

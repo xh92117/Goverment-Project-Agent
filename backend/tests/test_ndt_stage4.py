@@ -295,21 +295,21 @@ def test_expand_only_upgrade_from_phase1(tmp_path):
     from test_ndt_stage1 import _engine
 
     from app.ndt.migrations import upgrade_schema
-    from app.ndt.models import NdtActionRow, NdtAgentThreadRow, NdtBase, NdtDatasetVersionRow, NdtSchemaRevisionRow
+    from app.ndt.models import NdtActionRow, NdtAgentThreadRow, NdtBase, NdtDatasetVersionRow, NdtDeliverableReviewRow, NdtSchemaRevisionRow
 
     async def run():
         engine = _engine(tmp_path / "old.db")
         try:
-            added = {NdtDatasetVersionRow.__table__, NdtActionRow.__table__, NdtAgentThreadRow.__table__}
+            added = {NdtDatasetVersionRow.__table__, NdtActionRow.__table__, NdtAgentThreadRow.__table__, NdtDeliverableReviewRow.__table__}
             old_tables = [table for table in NdtBase.metadata.tables.values() if table not in added]
             async with engine.begin() as conn:
                 await conn.run_sync(lambda connection: NdtBase.metadata.create_all(connection, tables=old_tables))
                 await conn.execute(NdtSchemaRevisionRow.__table__.insert().values(revision="ndt-phase-1"))
             result = await upgrade_schema(engine)
-            assert result.created_tables == ("ndt_agent_actions", "ndt_agent_threads", "ndt_dataset_versions")
+            assert result.created_tables == ("ndt_agent_actions", "ndt_agent_threads", "ndt_dataset_versions", "ndt_deliverable_reviews")
             factory = async_sessionmaker(engine)
             async with factory() as session:
-                assert set(await session.scalars(select(NdtSchemaRevisionRow.revision))) == {"ndt-phase-1", "ndt-phase-7"}
+                assert set(await session.scalars(select(NdtSchemaRevisionRow.revision))) == {"ndt-phase-1", "ndt-phase-8"}
             assert not (await upgrade_schema(engine)).created_tables
         finally:
             await engine.dispose()

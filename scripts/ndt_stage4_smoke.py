@@ -95,6 +95,9 @@ async def datasets_probe(client: httpx.AsyncClient, sessions: dict) -> None:
     from ndt_stage6_smoke import tasks_probe
 
     await tasks_probe(client, sessions, originals)
+    from ndt_stage8_smoke import deliverables_probe
+
+    await deliverables_probe(client, sessions)
     from ndt_stage7_smoke import agent_probe
 
     await agent_probe(client, sessions)

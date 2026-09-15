@@ -199,6 +199,19 @@ new file store, cache, background queue, session pool, or resource ID is added.
 
 ### Harness / App Split
 
+Phase 8 starts with candidate templates in `app.ndt.deliverables`, shared draft
+operations in `NdtProjectService`, and the existing ndt_projects HTTP facade.
+`ndt-phase-8` adds append-only owner/version-bound review records. Reviews use
+the same database revision condition as editing; they keep draft status and
+increment the head revision without creating a content version. Approval and
+finalization fail closed pending U04/U05/U06 and real analysis acceptance.
+NDT Word export MUST pass `allow_images=False`: never resolve arbitrary Markdown
+paths or legacy evidence images. Existing Word consumers retain their default.
+Exports are draft-only and do not constitute registered formal Export/Artifact
+records. Do not expose review or approval through Agent tools. See
+`../contracts/ndt/phase8-drafts.md`, `tests/test_ndt_stage8.py` and the real HTTP
+probe `../scripts/ndt_stage8_smoke.py`. No frontend or native work in this phase.
+
 Phase 7 uses `app.ndt.agent` through the Gateway factory resolver, after runtime
 options and authenticated identity are merged. Only `ndt_action` and
 `ask_clarification` are bound; never load generic sandbox/MCP/delegation, uploads,

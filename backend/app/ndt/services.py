@@ -15,6 +15,7 @@ from uuid import NAMESPACE_URL, uuid5
 from fastapi import HTTPException
 
 from app.gateway.project_store import ProjectResponse, ProjectStore
+from app.ndt.deliverables import GATES, ReviewRequest, candidate_markdown
 from app.ndt.models import NdtDeliverableRow, NdtDeliverableVersionRow, NdtProjectProfileRow
 from app.ndt.repositories import NdtIdempotencyConflict, NdtRepository, NdtRepositoryError
 from app.ndt.schemas import (
@@ -157,6 +158,46 @@ class NdtProjectService:
         rows = await self._repository.list_deliverables(self._owner_user_id, project_id)
         return [await self._deliverable_response(row) for row in rows]
 
+    async def create_candidate(self, project_id: str, kind: str, *, idempotency_key: str) -> NdtDeliverableResponse:
+        body = NdtDeliverableCreateRequest(kind=kind, title="冲击回波检测方案候选稿" if kind == "plan" else "冲击回波检测报告候选稿", content=candidate_markdown(kind))
+        return await self.create_deliverable(project_id, body, idempotency_key=idempotency_key)
+
+    async def review_deliverable(self, deliverable_id: str, body: ReviewRequest, *, idempotency_key: str) -> dict:
+        await self._deliverable_head_or_raise(deliverable_id)
+        if not body.findings.strip():
+            raise NdtConflictError("Review findings are required.")
+        return await self._repository.review_deliverable(
+            self._owner_user_id,
+            deliverable_id,
+            expected_revision=body.expected_version,
+            version_id=body.version_id,
+            expected_hash=body.content_hash,
+            findings=body.findings,
+            idempotency_key=idempotency_key,
+            request_hash=_request_hash({"deliverable_id": deliverable_id, **body.model_dump()}),
+        )
+
+    async def deliverable_readiness(self, deliverable_id: str) -> dict:
+        head = await self._deliverable_head_or_raise(deliverable_id)
+        reviews = await self._repository.list_deliverable_reviews(self._owner_user_id, deliverable_id)
+        return {
+            "version": head.revision,
+            "version_id": head.current_version_id,
+            "can_approve": False,
+            "can_finalize": False,
+            "blockers": GATES,
+            "reviews": reviews,
+            "current_reviews": [r["review_id"] for r in reviews if r["version_id"] == head.current_version_id and r["title"] == head.title],
+        }
+
+    async def export_draft_markdown(self, deliverable_id: str, version_id: str) -> str:
+        version = await self.get_deliverable_version(deliverable_id, version_id)
+        if hashlib.sha256(version.content.encode("utf-8")).hexdigest() != version.content_hash:
+            raise NdtConflictError("Draft content integrity check failed.")
+        # No source resolver is invoked: free text cannot acquire authoritative
+        # evidence/result semantics or permission to read local image paths.
+        return f"# NDT 草稿导出\n\n未经批准，不作为工程结论。正文及其中的签署文字均为未验证草稿。\n\n版本 ID：{version.version_id}\n\n内容 SHA256\n\n{version.content_hash}\n\n" + "\n\n".join(GATES) + "\n\n" + version.content
+
     async def create_deliverable(
         self,
         project_id: str,
@@ -196,6 +237,7 @@ class NdtProjectService:
         row = await self._repository.get_deliverable_by_id(self._owner_user_id, deliverable_id)
         if row is None:
             raise NdtNotFoundError("NDT deliverable not found.")
+        await self.get_project(row.project_id)
         request_hash = _request_hash({"deliverable_id": deliverable_id, **body.model_dump(mode="json")})
         result = await self._repository.update_deliverable_idempotently(
             self._owner_user_id,

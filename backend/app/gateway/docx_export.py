@@ -173,15 +173,19 @@ def build_markdown_docx(
     base_dir: Path | None = None,
     include_title: bool = False,
     format_options: DocxFormatOptions | None = None,
+    allow_images: bool = True,
 ) -> bytes:
     """Build a formatted proposal DOCX from Markdown content."""
 
-    cleaned_markdown, cited_evidence_ids = _prepare_evidence_citations(markdown)
+    cleaned_markdown, cited_evidence_ids = _prepare_evidence_citations(markdown) if allow_images else (markdown, [])
     blocks: list[MarkdownBlock] = []
     if include_title and title.strip():
         blocks.append(ParagraphBlock(_strip_markdown_inline(title), "h1"))
     blocks.extend(_blocks_from_markdown(cleaned_markdown))
-    _append_cited_evidence_images(blocks, cited_evidence_ids)
+    if allow_images:
+        _append_cited_evidence_images(blocks, cited_evidence_ids)
+    else:
+        blocks = [ParagraphBlock(f"[图片未嵌入：{block.alt}]", "image_placeholder") if isinstance(block, ImageBlock) else block for block in blocks]
     heading_start_level = format_options.heading_start_level if format_options else 1
     return _build_docx_package(
         title or "申报书",

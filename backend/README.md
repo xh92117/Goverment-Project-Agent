@@ -7,6 +7,9 @@ The backend contains the Agent Base gateway and harness runtime. It provides:
 - Sandbox-backed file/workspace execution.
 - Memory, skills, MCP, guardrails, tracing, and persistence hooks.
 - Optional local auth, disabled by default for a neutral base runtime.
+- NDT candidate plan/report drafts, version/hash-bound owner review and draft
+  Markdown/DOCX downloads. Approval/finalization remain closed pending real
+  analysis, evidence and confirmed templates. See [phase 8](../contracts/ndt/phase8-drafts.md).
 - Authenticated NDT Agent via the existing thread-run API (`assistant_id=ndt`,
   `context.project_id`): restricted tools, model-use evidence licensing,
   version-checked parameter waits and durable action records. Real native

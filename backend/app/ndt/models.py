@@ -509,6 +509,30 @@ class NdtDeliverableVersionArtifactRow(NdtBase):
     )
 
 
+class NdtDeliverableReviewRow(NdtBase):
+    """Append-only owner review of an exact draft snapshot, never approval."""
+
+    __tablename__ = "ndt_deliverable_reviews"
+    review_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    deliverable_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    version_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    findings: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["owner_user_id", "project_id", "deliverable_id", "version_id"],
+            ["ndt_deliverable_versions.owner_user_id", "ndt_deliverable_versions.project_id", "ndt_deliverable_versions.deliverable_id", "ndt_deliverable_versions.deliverable_version_id"],
+            ondelete="RESTRICT",
+        ),
+        Index("ix_ndt_review_scope", "owner_user_id", "project_id", "deliverable_id"),
+    )
+
+
 class NdtAgentThreadRow(NdtBase):
     """Immutable project binding for an authenticated NDT conversation."""
 

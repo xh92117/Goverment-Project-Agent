@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Annotated, NoReturn
+import asyncio
+import hashlib
+from typing import Annotated, Literal, NoReturn
 
 from fastapi import APIRouter, Header, HTTPException
+from fastapi.responses import Response
 
+from app.gateway.docx_export import build_markdown_docx, docx_media_type
 from app.gateway.project_store import make_project_store
+from app.ndt.deliverables import CandidateRequest, ReviewRequest
 from app.ndt.repositories import NdtIdempotencyConflict, NdtRepository, NdtRepositoryError
 from app.ndt.schemas import (
     NdtDeliverableCreateRequest,
@@ -20,7 +25,7 @@ from app.ndt.schemas import (
 )
 from app.ndt.services import NdtConflictError, NdtNotFoundError, NdtProjectService
 from deerflow.persistence.engine import get_session_factory
-from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.runtime.user_context import get_current_user, get_effective_user_id
 
 router = APIRouter(prefix="/api/ndt", tags=["ndt"])
 IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=255)]
@@ -50,6 +55,58 @@ def _raise_domain_error(exc: Exception) -> NoReturn:
 
 # Static collection and nested paths are registered before the dynamic
 # /{id} routes so future additions cannot be shadowed by an identifier.
+@router.post("/projects/{project_id}/deliverables/candidate")
+async def create_ndt_candidate(project_id: str, body: CandidateRequest, idempotency_key: IdempotencyKey):
+    try:
+        return await get_ndt_service().create_candidate(project_id, body.kind, idempotency_key=idempotency_key)
+    except (NdtNotFoundError, NdtConflictError, NdtRepositoryError) as exc:
+        _raise_domain_error(exc)
+
+
+@router.get("/deliverables/{deliverable_id}/readiness")
+async def ndt_deliverable_readiness(deliverable_id: str):
+    try:
+        return await get_ndt_service().deliverable_readiness(deliverable_id)
+    except (NdtNotFoundError, NdtConflictError, NdtRepositoryError) as exc:
+        _raise_domain_error(exc)
+
+
+@router.post("/deliverables/{deliverable_id}/review")
+async def review_ndt_deliverable(deliverable_id: str, body: ReviewRequest, idempotency_key: IdempotencyKey):
+    if get_current_user() is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    try:
+        return await get_ndt_service().review_deliverable(deliverable_id, body, idempotency_key=idempotency_key)
+    except (NdtNotFoundError, NdtConflictError, NdtRepositoryError) as exc:
+        _raise_domain_error(exc)
+
+
+@router.post("/deliverables/{deliverable_id}/approve")
+@router.post("/deliverables/{deliverable_id}/finalize")
+async def gate_ndt_approval(deliverable_id: str, body: NdtDeliverableVersionCreateRequest, idempotency_key: IdempotencyKey):
+    if get_current_user() is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    try:
+        readiness = await get_ndt_service().deliverable_readiness(deliverable_id)
+        raise HTTPException(status_code=409, detail={"code": "ndt_materials_required", "blockers": readiness["blockers"]})
+    except (NdtNotFoundError, NdtConflictError, NdtRepositoryError) as exc:
+        _raise_domain_error(exc)
+
+
+@router.get("/deliverables/{deliverable_id}/versions/{version_id}/export")
+async def export_ndt_draft(deliverable_id: str, version_id: str, format: Literal["md", "docx"] = "md"):
+    try:
+        markdown = await get_ndt_service().export_draft_markdown(deliverable_id, version_id)
+        payload = markdown.encode("utf-8") if format == "md" else await asyncio.to_thread(build_markdown_docx, "NDT 草稿", markdown, allow_images=False)
+        return Response(
+            payload,
+            media_type="text/markdown; charset=utf-8" if format == "md" else docx_media_type(),
+            headers={"Content-Disposition": f'attachment; filename="ndt-draft.{format}"', "Cache-Control": "no-store", "X-Content-SHA256": hashlib.sha256(payload).hexdigest()},
+        )
+    except (NdtNotFoundError, NdtConflictError, NdtRepositoryError) as exc:
+        _raise_domain_error(exc)
+
+
 @router.get("/projects", response_model=list[NdtProjectResponse], summary="List NDT Projects")
 async def list_ndt_projects() -> list[NdtProjectResponse]:
     try:
