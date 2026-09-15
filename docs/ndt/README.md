@@ -15,6 +15,8 @@
 - [阶段 4 原件与 Dataset 契约](../../contracts/ndt/phase4-datasets.md)
 - [阶段 5 启动报告](stages/05-report.md)
 - [阶段 5 分析能力与提交门禁](../../contracts/ndt/phase5-analysis.md)
+- [阶段 6 启动报告](stages/06-report.md)
+- [阶段 6 任务查询与取消请求](../../contracts/ndt/phase6-task-control.md)
 
 ## 复跑阶段 0 基线
 

@@ -14,11 +14,12 @@ from datetime import UTC, datetime
 from typing import Literal, TypeVar
 from uuid import uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import case, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ndt.models import (
+    NdtAnalysisAttemptRow,
     NdtAnalysisRequestRow,
     NdtArtifactRow,
     NdtDatasetRow,
@@ -448,6 +449,97 @@ class NdtRepository:
         analysis_id: str,
     ) -> NdtAnalysisRequestRow | None:
         return await self._get_scoped(NdtAnalysisRequestRow, owner_user_id, project_id, "analysis_id", analysis_id)
+
+    @staticmethod
+    def _analysis_status_query(owner_user_id: str, project_id: str):
+        # One SELECT keeps the request and latest attempt in the same read snapshot.
+        latest = (
+            select(NdtAnalysisAttemptRow.attempt_id)
+            .where(
+                NdtAnalysisAttemptRow.owner_user_id == NdtAnalysisRequestRow.owner_user_id,
+                NdtAnalysisAttemptRow.project_id == NdtAnalysisRequestRow.project_id,
+                NdtAnalysisAttemptRow.analysis_id == NdtAnalysisRequestRow.analysis_id,
+            )
+            .order_by(NdtAnalysisAttemptRow.attempt_number.desc())
+            .limit(1)
+            .correlate(NdtAnalysisRequestRow)
+            .scalar_subquery()
+        )
+        return (
+            select(NdtAnalysisRequestRow, NdtAnalysisAttemptRow)
+            .outerjoin(NdtAnalysisAttemptRow, NdtAnalysisAttemptRow.attempt_id == latest)
+            .where(NdtAnalysisRequestRow.owner_user_id == owner_user_id, NdtAnalysisRequestRow.project_id == project_id)
+        )
+
+    @staticmethod
+    def _analysis_snapshot(row: NdtAnalysisRequestRow, attempt: NdtAnalysisAttemptRow | None) -> dict:
+        return {
+            "analysis_id": row.analysis_id,
+            "project_id": row.project_id,
+            "dataset_id": row.dataset_id,
+            "dataset_version": row.dataset_revision,
+            "raw_sha256": row.raw_sha256,
+            "recipe_id": row.recipe_id,
+            "recipe_version": row.recipe_version,
+            "state": row.state,
+            "revision": row.revision,
+            "attempt": None if attempt is None else {"attempt_id": attempt.attempt_id, "attempt_number": attempt.attempt_number, "state": attempt.state},
+            "progress": None,
+        }
+
+    async def get_analysis_status(self, owner_user_id: str, project_id: str, analysis_id: str) -> dict | None:
+        async with self._sf() as session:
+            rows = (await session.execute(self._analysis_status_query(owner_user_id, project_id).where(NdtAnalysisRequestRow.analysis_id == analysis_id))).one_or_none()
+            return self._analysis_snapshot(*rows) if rows is not None else None
+
+    async def list_analysis_statuses(self, owner_user_id: str, project_id: str, *, limit: int, offset: int) -> list[dict]:
+        async with self._sf() as session:
+            query = self._analysis_status_query(owner_user_id, project_id).order_by(NdtAnalysisRequestRow.created_at, NdtAnalysisRequestRow.analysis_id).limit(limit).offset(offset)
+            return [self._analysis_snapshot(*rows) for rows in (await session.execute(query)).all()]
+
+    async def cancel_analysis_idempotently(self, owner_user_id: str, project_id: str, analysis_id: str, *, expected_revision: int, idempotency_key: str, request_hash: str) -> dict:
+        """Record intent only; an executing attempt requires later stop confirmation."""
+        async with self._sf() as session:
+            claim = await self._claim_in_session(session, owner_user_id=owner_user_id, operation="ndt.analysis.cancel", idempotency_key=idempotency_key, request_hash=request_hash)
+            if not claim.claimed:
+                if claim.record.state == "completed" and isinstance(claim.record.response_json, dict):
+                    return claim.record.response_json
+                raise NdtRepositoryError("Analysis cancellation is still being recovered.")
+            # Until the worker supplies a verified stop/retry contract, only a queued
+            # request with no attempt can be declared cancelled here.
+            has_attempt = (
+                select(NdtAnalysisAttemptRow.attempt_id)
+                .where(
+                    NdtAnalysisAttemptRow.owner_user_id == owner_user_id,
+                    NdtAnalysisAttemptRow.project_id == project_id,
+                    NdtAnalysisAttemptRow.analysis_id == analysis_id,
+                )
+                .exists()
+            )
+            transition = NdtAnalysisRequestRow.state.in_(("queued", "running"))
+            changed = await session.execute(
+                update(NdtAnalysisRequestRow)
+                .where(
+                    NdtAnalysisRequestRow.owner_user_id == owner_user_id,
+                    NdtAnalysisRequestRow.project_id == project_id,
+                    NdtAnalysisRequestRow.analysis_id == analysis_id,
+                    NdtAnalysisRequestRow.revision == expected_revision,
+                    NdtAnalysisRequestRow.state.in_(("queued", "running", "cancel_requested", "cancelled")),
+                    (NdtAnalysisRequestRow.state != "queued") | ~has_attempt,
+                )
+                .values(
+                    state=case((NdtAnalysisRequestRow.state == "queued", "cancelled"), (NdtAnalysisRequestRow.state == "running", "cancel_requested"), else_=NdtAnalysisRequestRow.state),
+                    revision=case((transition, NdtAnalysisRequestRow.revision + 1), else_=NdtAnalysisRequestRow.revision),
+                    updated_at=case((transition, _utcnow()), else_=NdtAnalysisRequestRow.updated_at),
+                )
+            )
+            if changed.rowcount != 1:
+                raise NdtRepositoryError("Analysis changed or cannot be safely cancelled; reload its status.")
+            rows = (await session.execute(self._analysis_status_query(owner_user_id, project_id).where(NdtAnalysisRequestRow.analysis_id == analysis_id))).one()
+            snapshot = self._analysis_snapshot(*rows)
+            self._complete_in_session(claim.record, resource_kind="analysis", resource_id=analysis_id, resource_revision=snapshot["revision"], response_json=snapshot)
+            await session.commit()
+            return snapshot
 
     async def create_evidence_ref(
         self,

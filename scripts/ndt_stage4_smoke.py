@@ -92,3 +92,6 @@ async def datasets_probe(client: httpx.AsyncClient, sessions: dict) -> None:
     await call("POST", "/api/ndt/projects/raw-smoke/analyses", expected=403, json={}, headers={"Idempotency-Key": "anonymous"})
     print("PASS real Gateway analysis admission: empty capabilities, valid-file gate, cross-owner/admin denial, anonymous denial and CSRF", flush=True)
     print("PASS real Gateway Dataset: three identities including admin, same-name raw, hash, replay, versions, thread deletion, cross-owner denial and CSRF", flush=True)
+    from ndt_stage6_smoke import tasks_probe
+
+    await tasks_probe(client, sessions, originals)

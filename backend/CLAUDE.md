@@ -280,6 +280,21 @@ native worker against the existing analysis tables after real materials arrive.
 Run `tests/test_ndt_stage5.py` and the extended `ndt-startup` Cookie/CSRF probe.
 See `../contracts/ndt/phase5-analysis.md`; this is not full Phase 5 acceptance.
 
+Phase 6 starts with owner-scoped analysis list/status/cancel on the same tables.
+`AnalysisService` rechecks Project and task ownership before cancellation replay.
+`NdtRepository.cancel_analysis_idempotently` commits a conditional revision/state
+update and its replay snapshot in one transaction. A queued request can become
+cancelled only when it has no attempt; running becomes cancel_requested without
+altering an attempt or claiming a process has stopped. Preserve unknown states.
+Never use this endpoint as proof of native termination. The eventual worker must
+share the request revision boundary and add attempt/lease fencing and stop proof.
+No admission unlock, new queue, migration or production capacity defaults are
+introduced; U07 remains explicitly TBD. Run `tests/test_ndt_stage6.py`, related NDT
+and auth regressions, and `ndt-startup`. Its `ndt_stage6_smoke.py` probe uses two
+real Gateway processes sharing disposable SQLite, real Cookie/CSRF and synthetic
+task records; it does not verify a native worker. See
+`../contracts/ndt/phase6-task-control.md` and `../docs/ndt/stages/06-report.md`.
+
 The backend is split into two layers with a strict dependency direction:
 
 - **Harness** (`packages/harness/deerflow/`): Publishable agent framework package (`deerflow-harness`). Import prefix: `deerflow.*`. Contains agent orchestration, tools, sandbox, models, MCP, skills, config — everything needed to build and run agents.
