@@ -270,6 +270,16 @@ closes new intake without deleting history. Run `tests/test_ndt_stage4.py`,
 upload/auth/path regressions and `ndt-startup` for real HTTP/CSRF/thread-deletion
 coverage. See `../contracts/ndt/phase4-datasets.md`; stage 5 remains gated.
 
+Phase 5 starts with `app.ndt.analysis` admission only, under plan v2.1.1 D11.
+`GET /api/ndt/capabilities` advertises no recipes; authenticated submission at
+`POST /api/ndt/projects/{project_id}/analyses` resolves the exact owner-scoped
+Dataset version and verifies its raw object before rejecting invalid inputs or
+unavailable software. U01/U02/U03b/U04 remain open. No flag may unlock execution,
+and rejected calls create no task/idempotency/result records. Implement the later
+native worker against the existing analysis tables after real materials arrive.
+Run `tests/test_ndt_stage5.py` and the extended `ndt-startup` Cookie/CSRF probe.
+See `../contracts/ndt/phase5-analysis.md`; this is not full Phase 5 acceptance.
+
 The backend is split into two layers with a strict dependency direction:
 
 - **Harness** (`packages/harness/deerflow/`): Publishable agent framework package (`deerflow-harness`). Import prefix: `deerflow.*`. Contains agent orchestration, tools, sandbox, models, MCP, skills, config — everything needed to build and run agents.

@@ -1,6 +1,6 @@
 # NDT 阶段文档
 
-- [执行计划 v2.1.0](../NDT_AGENT_REFACTOR_EXECUTION_PLAN.md)
+- [执行计划 v2.1.1（v2.1.0 基线的后置软件修订）](../NDT_AGENT_REFACTOR_EXECUTION_PLAN.md)
 - [模块图与 ADR-0001](architecture.md)
 - [材料调查与 U01–U07](materials.md)
 - [冻结输入清单](baseline-inputs.json)
@@ -13,6 +13,8 @@
 - [阶段 3 检索与证据契约](../../contracts/ndt/phase3-retrieval.md)
 - [阶段 4 报告](stages/04-report.md)
 - [阶段 4 原件与 Dataset 契约](../../contracts/ndt/phase4-datasets.md)
+- [阶段 5 启动报告](stages/05-report.md)
+- [阶段 5 分析能力与提交门禁](../../contracts/ndt/phase5-analysis.md)
 
 ## 复跑阶段 0 基线
 
@@ -47,6 +49,10 @@ python scripts/ndt_baseline.py backend --label auth-rerun --auth true --tests te
 `frontend-startup` 要求先完成 build，运行实际 Next.js 生产服务并通过 HTTP 检查现有登录/初始化页，再回收该测试进程；这是 HTTP 启动检查，不是浏览器 E2E。没有新增/执行宽屏或窄屏专项测试。
 
 ## 契约检查
+
+阶段 5 已按用户指令启动不依赖软件的能力查询与提交门禁。用户再次确认软件材料暂缺；
+有效文件提交返回 analysis_unavailable，未创建可执行任务。真实 worker、Recipe、
+数值与成果链仍待 U01/U02/U03b/U04，不将本轮入口验证视为阶段 5 整体验收通过。
 
 阶段 3 按用户本次明确指令启动，实现精确/筛选检索、Evidence Pack、当前状态复核与固定口径评测。真实标准资料 U05 仍缺失，因此软件及合成验证不等于真实标准问答达标；不自动进入阶段 4。详细验证与回滚见阶段 3 报告。阶段 2 的资料摄取、许可与 generation 发布继续沿用。
 

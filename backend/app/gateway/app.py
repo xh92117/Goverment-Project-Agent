@@ -19,6 +19,7 @@ from app.gateway.routers import (
     mcp,
     memory,
     models,
+    ndt_analysis,
     ndt_datasets,
     ndt_projects,
     ndt_standards,
@@ -401,6 +402,7 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     # from the legacy project's generic filesystem metadata.
     app.include_router(ndt_projects.router)
     app.include_router(ndt_datasets.router)
+    app.include_router(ndt_analysis.router)
     app.include_router(ndt_standards.router)
 
     # Exports API is mounted at /api/exports
