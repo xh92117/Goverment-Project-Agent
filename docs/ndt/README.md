@@ -50,8 +50,8 @@ python scripts/ndt_baseline.py backend --label auth-rerun --auth true --tests te
 
 阶段 3 按用户本次明确指令启动，实现精确/筛选检索、Evidence Pack、当前状态复核与固定口径评测。真实标准资料 U05 仍缺失，因此软件及合成验证不等于真实标准问答达标；不自动进入阶段 4。详细验证与回滚见阶段 3 报告。阶段 2 的资料摄取、许可与 generation 发布继续沿用。
 
-阶段 4 已按用户新指令启动通用原件接收，新增 Dataset 列表/详情、SHA-256 复核下载、参数来源和不可变校验版本。U03 未提供，正式格式及软件输入映射未冻结，所有原件均不能进入分析，预览不生成数值点。详见阶段 4 报告；不自动进入阶段 5。
+阶段 4 已完成通用原件、版本校验、样本限定 BIN/OAC 解码、双传感器原始预览与逐点 CSV 交换。用户确认 4 微秒、V，121 份同格式真实样本通过；检测软件按计划 v2.1.1 后置，analysis_ready 保持 false。详见 [最终格式验收](stages/04-format-report.md)。
 
 `python scripts/ndt_baseline.py ndt-startup --label stage4-real-http` 在临时状态中运行真实 Gateway + 三账号 Cookie/CSRF，核查标准检索、条款、Evidence、状态变更及许可撤销，并验证 Dataset 原件、版本、权限和聊天删除。标准搜索评测复用 `scripts/evaluate_search_quality.py --ndt-synthetic`；真实人工标注结果用 `--ndt`，缺失 claim 复核的指标为 N/A，详见阶段 3 契约。
 
-阶段 1 已冻结并注册 owner-scoped NDT Project 与 Deliverable 草稿/版本 API。领域 metadata、状态、版本、幂等记录和引用表存于应用层的 expand-only schema；旧 Project 的 generic metadata、普通文件和旧草稿 API 不能修改 NDT 权威对象。初始 header schema/示例及阶段 1 HTTP 契约均位于 `contracts/ndt/`。正式 Dataset 格式解析、native analysis、审签和四模式页面尚未实施，具体检查结果、既有基线失败及下一阶段条件以阶段报告为准。
+阶段 1 已冻结并注册 owner-scoped NDT Project 与 Deliverable 草稿/版本 API。领域 metadata、状态、版本、幂等记录和引用表存于应用层的 expand-only schema；旧 Project 的 generic metadata、普通文件和旧草稿 API 不能修改 NDT 权威对象。初始 header schema/示例及阶段 1 HTTP 契约均位于 `contracts/ndt/`。native analysis、审签和四模式页面尚未实施，具体检查结果、既有基线失败及下一阶段条件以阶段报告为准。

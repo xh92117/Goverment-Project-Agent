@@ -79,8 +79,9 @@ Phase 1 registers owner-scoped `/api/ndt` Project and draft Deliverable routes.
 Their validated metadata, immutable content snapshots, idempotency records, and
 expand-only application tables are separate from the legacy Project generic
 metadata/filesystem APIs. Phase 4 adds raw Dataset intake, hash-verified downloads
-and immutable metadata/validation revisions; U03 still gates every numeric parser
-and valid analytical input. See [phase 4 contracts](../contracts/ndt/phase4-datasets.md).
+and immutable metadata/validation revisions. Explicit BIN/OAC and waveform CSV
+validation and raw previews are available; analysis_ready stays false pending
+deferred software integration. See [phase 4 contracts](../contracts/ndt/phase4-datasets.md).
 NDT still has no native library call, analysis worker, review/finalization, or workspace UI. Use the isolated baseline
 runner documented there before starting another stage.
 
