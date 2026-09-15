@@ -126,6 +126,78 @@ async function fixture(page: Page) {
   };
 }
 
+test("dataset upload retry retains its key and late A detail cannot appear in B", async ({
+  page,
+}) => {
+  await fixture(page);
+  const keys: string[] = [];
+  let releaseDetail!: () => void;
+  const detailGate = new Promise<void>((resolve) => {
+    releaseDetail = resolve;
+  });
+  let detailStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    detailStarted = resolve;
+  });
+  const item = {
+    dataset_id: "private-a",
+    project_id: "A",
+    filename: "A-private.bin",
+    version: 1,
+    validation_status: "needs_parameters",
+    parameters: {},
+    waveform: null,
+    waveform_format: null,
+    errors: [],
+    raw_sha256: "a".repeat(64),
+    raw_artifact_id: "raw-a",
+    size_bytes: 3,
+    validator_version: "raw-intake-v1",
+  };
+  await page.route("**/api/ndt/projects/*/datasets**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "POST") {
+      keys.push(request.headers()["idempotency-key"]!);
+      if (keys.length === 1) return route.abort("connectionfailed");
+      return route.fulfill({ json: item });
+    }
+    if (path.endsWith("/private-a")) {
+      detailStarted();
+      await detailGate;
+      await route.fulfill({ json: item }).catch(() => undefined);
+      return;
+    }
+    return route.fulfill({
+      json: path.includes("/A/") && keys.length > 1 ? [item] : [],
+    });
+  });
+  await page.goto("/workspace/ndt");
+  await page.getByLabel("当前项目").selectOption("A");
+  await page.getByRole("button", { name: "数据分析", exact: true }).click();
+  await page
+    .getByLabel("原始数据文件")
+    .setInputFiles({
+      name: "A-private.bin",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.from([0, 255, 3]),
+    });
+  await page.getByRole("button", { name: "上传原件", exact: true }).click();
+  await expect(
+    page.getByRole("alert").filter({ hasText: "上传未确认" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "上传原件", exact: true }).click();
+  await started;
+  expect(keys).toHaveLength(2);
+  expect(keys[1]).toBe(keys[0]);
+  await page.getByLabel("当前项目").selectOption("B");
+  releaseDetail();
+  await page.getByRole("button", { name: "数据分析", exact: true }).click();
+  await expect(page.getByText("此页没有检测数据。")).toBeVisible();
+  await expect(page.getByText(/A-private/)).toHaveCount(0);
+  await expect(page.getByLabel("数据版本详情")).toHaveCount(0);
+});
+
 test("four modes, bound conversation, candidate review and version export", async ({
   page,
 }) => {
@@ -142,7 +214,9 @@ test("four modes, bound conversation, candidate review and version export", asyn
   ).toMatchObject({ assistant_id: "ndt", context: { project_id: "A" } });
   await page.getByRole("button", { name: "检测方案", exact: true }).focus();
   await page.keyboard.press("Enter");
-  await expect(page.getByRole("button", { name: "检测方案", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(
+    page.getByRole("button", { name: "检测方案", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
   await page.getByRole("button", { name: "生成候选方案" }).click();
   await expect(page.getByLabel("正文版本")).toBeVisible();
   await page.getByLabel("本人复核意见").fill("补充设备校准有效期");

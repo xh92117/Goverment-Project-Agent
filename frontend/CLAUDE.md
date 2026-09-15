@@ -15,6 +15,13 @@ settings.
 
 ## Commands
 
+Stage 10 extends the NDT analysis mode through `features/ndt/datasets.tsx` and
+`datasets-api.ts`: raw byte upload, versioned format validation, history, native
+authenticated downloads and server-decimated SVG preview. The browser does no
+authoritative DSP. See `../contracts/ndt/phase10-datasets-ui.md` for deferred
+Recipe/result contracts and rollback. The existing real UI runner accepts
+`--label stage10` to keep new run logs separate from stage 9.
+
 | Command          | Purpose                                           |
 | ---------------- | ------------------------------------------------- |
 | `pnpm dev`       | Dev server with Turbopack (http://localhost:3000) |

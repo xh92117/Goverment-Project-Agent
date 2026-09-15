@@ -65,6 +65,14 @@ src/
 
 ## Ownership Notes
 
+- `src/features/ndt/datasets.tsx` and `datasets-api.ts` own stage 10 raw intake,
+  explicit format validation, immutable dataset history and bounded original
+  waveform preview. Keep retry keys after uncertain uploads, preserve declared
+  parameters on validation, and bind preview queries to version/record/channel.
+  Recipe and formal result schemas remain blocked; never infer them from preview.
+  `NEXT_PUBLIC_NDT_DATASET_IMPORT_ENABLED=false` hides upload after rebuild.
+  Run the real browser smoke with `scripts/ndt_stage9_smoke.py --label stage10`.
+
 - `/workspace/ndt` and `src/features/ndt/{workbench,conversation,deliverables,analysis-list}`
   own the project-bound four-mode NDT surface. Keep owner/project-scoped queries,
   abort requests on unmount, and retain server material gates. The shared chat

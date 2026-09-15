@@ -148,3 +148,33 @@
 .empty {
   padding: 56px 0;
 }
+.datasets {
+  margin-bottom: 28px;
+  padding-bottom: 24px;
+  border-bottom: 1px solid var(--c-border);
+}
+.datasets h3,
+.datasets legend {
+  margin: 20px 0 12px;
+  font-size: 16px;
+  font-weight: 600;
+}
+.datasets fieldset {
+  min-width: 0;
+}
+.datasetControls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+}
+.waveform {
+  width: 100%;
+  height: auto;
+  background: var(--c-surface);
+  color: var(--c-ink);
+}
+.waveform text {
+  fill: currentColor;
+  font-size: 14px;
+}

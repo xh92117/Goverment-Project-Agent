@@ -176,3 +176,16 @@ MIT License. See [LICENSE](../LICENSE) for details.
 `$env:PLAYWRIGHT_CHANNEL="msedge"` 使用已有 Edge，并用
 `pnpm exec playwright test --config=playwright.ndt.config.ts` 运行替身 UI。
 详见 [阶段 9 报告](../docs/ndt/stages/09-report.md)。
+
+## 阶段 10 检测数据
+
+数据分析模式现支持原件上传、显式 BIN/OAC 或逐点 CSV 校验、数据历史版本、
+记录/传感器选择、原始波形预览及原件/CSV 下载。原始预览最多请求 1024 个抽样点，
+不代表正式软件结果。格式校验通过后仍需等待真实 Recipe 与软件联调，不能据此生成
+工程指标或已分析报告。上传不确定时可原样重试；版本冲突时读取最新版本核对。
+
+`NEXT_PUBLIC_NDT_DATASET_IMPORT_ENABLED=false` 重新构建后隐藏上传入口，已有数据可读；
+关闭服务端新导入请使用既有 `NDT_DATASET_IMPORT_ENABLED=false` 并重启后端。
+构建后运行 `.venv/Scripts/python.exe scripts/ndt_stage9_smoke.py --label stage10`（仓库根）。
+详见 [阶段 10 契约](../contracts/ndt/phase10-datasets-ui.md) 与
+[阶段 10 报告](../docs/ndt/stages/10-report.md)。

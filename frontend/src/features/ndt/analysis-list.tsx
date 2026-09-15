@@ -19,6 +19,7 @@ const labels: Record<string, string> = {
   cancelled: "已取消",
   succeeded: "已完成",
   failed: "失败",
+  needs_attention: "待人工核查",
   waiting_parameters: "等待参数",
 };
 export function AnalysisList({

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
 import socket
@@ -24,7 +25,10 @@ def free_port() -> int:
 
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
-    logs = ROOT / ".tools/ndt-stage0/stage9-real-ui"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--label", choices=("stage9", "stage10"), default="stage9")
+    args = parser.parse_args()
+    logs = ROOT / f".tools/ndt-stage0/{args.label}-real-ui"
     logs.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="ndt-stage9-") as temporary:
         env = isolated_environment(Path(temporary))

@@ -79,3 +79,9 @@ python scripts/ndt_baseline.py backend --label auth-rerun --auth true --tests te
 新增 `/workspace/ndt`，已接通现有可用的四模式、候选成果、复核和草稿版本下载。
 实现范围、验收记录及上游材料限制见 [阶段 9 报告](stages/09-report.md)。
 真实分析、结果图表、正式审批及首版完整业务验收仍待上游门槛关闭。
+
+## 阶段 10 检测数据界面
+
+新增原件上传、显式格式校验、历史版本、双传感器有界原始预览与认证下载。
+Recipe/正式结果接口未就绪，真实软件闭环与全量阶段验收继续后置。
+见 [消费契约](../../contracts/ndt/phase10-datasets-ui.md) 和 [阶段报告](stages/10-report.md)。

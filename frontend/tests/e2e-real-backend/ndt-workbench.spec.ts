@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 
 import { expect, test } from "@playwright/test";
 
+import { checkDatasets } from "./ndt-datasets.flow";
+
 test("real Gateway cookie/CSRF, project isolation, version review, DOCX and logout", async ({
   page,
   context,
@@ -29,7 +31,7 @@ test("real Gateway cookie/CSRF, project isolation, version review, DOCX and logo
     })),
   );
   // Transport-only proxy to the disposable Gateway; every response is produced by real services.
-  await page.route("**/api/**", async (route) => {
+  await context.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
     const response = await route.fetch({
       url: `${gateway}${url.pathname}${url.search}`,
@@ -72,7 +74,6 @@ test("real Gateway cookie/CSRF, project isolation, version review, DOCX and logo
       await other.get(`/api/ndt/deliverables/${candidate.deliverable_id}`)
     ).status(),
   ).toBe(404);
-  await other.dispose();
   await expect(page.getByLabel("正文版本")).toBeVisible();
   await page.getByRole("button", { name: "编辑当前草稿" }).click();
   await page
@@ -104,6 +105,8 @@ test("real Gateway cookie/CSRF, project isolation, version review, DOCX and logo
   ).toBeVisible();
   await page.getByRole("button", { name: "数据分析", exact: true }).click();
   await expect(page.getByText(/分析提交与重试暂不可用/)).toBeVisible();
+  await checkDatasets(page, api, other, projectA);
+  await other.dispose();
   await page.locator(".workspace-account-trigger").click();
   await page.getByRole("button", { name: "退出登录", exact: true }).click();
   await expect(page).toHaveURL(/\/login/);

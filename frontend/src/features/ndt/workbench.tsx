@@ -11,6 +11,7 @@ import { apiJson, jsonBody } from "@/shared/api/client";
 import { AnalysisList } from "./analysis-list";
 import type { NdtProject } from "./api";
 import { NdtConversation } from "./conversation";
+import { Datasets } from "./datasets";
 import { Deliverables } from "./deliverables";
 import { useNdtQuery, useNdtScope } from "./hooks";
 
@@ -171,7 +172,10 @@ function ProjectWorkbench({
         <section className={styles.primary} aria-label={modes[mode]}>
           <h2>{modes[mode]}</h2>
           {mode === "analysis" ? (
-            <AnalysisList owner={owner} project={project.project_id} />
+            <>
+              <Datasets owner={owner} project={project.project_id} />
+              <AnalysisList owner={owner} project={project.project_id} />
+            </>
           ) : null}
           <NdtConversation
             key={mode}
