@@ -52,7 +52,7 @@ license 包含 `store_full_text/display/snippets/export/external_model/external_
 ## 发布、读取与故障
 
 1. 持久登记 incomplete，再写唯一暂存目录。意外退出可遗留 incomplete，表示尚未通过质量检查，不冒充运行中/可续算。
-2. 同步已有 SQLite，禁止外部 provider；检查索引非空、ID 唯一、JSON/SQLite 完整一致、SQLite integrity_check，关闭连接并 checkpoint，fsync 文件及 Linux 目录，保存完整文件 hash manifest，标记 ready。
+2. 同步已有 SQLite，禁止外部 provider；检查索引非空、ID/条款路径唯一、条款正文完整且未被索引配置截断、JSON/SQLite 完整一致、SQLite integrity_check；关闭连接并 checkpoint，保存 quality.json，fsync 文件及 Linux 目录，保存完整文件 hash manifest，标记 ready。
 3. 发布前复核 manifest；通过 SQLite BEGIN IMMEDIATE 和 expected_version 事务性修改单一 active 指针、revision、幂等响应。至少两个进程竞争只能一个成功。
 4. reader 只解析一次 generation；后续文件和条款都读取该不可变目录。SQLite 查询使用 readonly=True，禁止修改已封存索引的 journal/schema。损坏不回退到其他版本拼接内容。
 5. 构建失败标记 failed；崩溃残留 incomplete 可以保留调查，用新幂等键重建。旧目录、失败记录和引用全部保留，当前阶段不提供自动清理。

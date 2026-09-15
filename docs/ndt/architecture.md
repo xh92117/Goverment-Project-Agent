@@ -60,3 +60,15 @@ U02 已由用户确认为材料暂未提供。当前无法判断 ABI、依赖、
 - Legacy Project API 对历史项目保持原行为，但不能创建保留的 NDT 类型，并拒绝对 NDT Project 的 generic PATCH/DELETE。普通文件和原有草稿不承载 NDT 权威 metadata、状态、内容版本或审签记录。
 
 阶段 1 没有启动 native 库、Dataset import、Analysis worker、审批/定稿或前端工作台；这些仍遵循原计划后续阶段与 U02 等材料门槛。
+
+## 阶段 2 落地补充
+
+- `app.ndt.kb` 持有标准枚举、来源/状态/许可校验与确定性条款切分；产物仍为已有 `KnowledgeIndexEntry`，领域数据在 `metadata.ndt` 中，Harness 不导入 NDT。
+- `deerflow.knowledge.generations` 复用已有 SQLite/Feature Hash，封存 JSON、SQLite、源页、条款与质量记录，再通过一个 SQLite catalog 事务修改活动指针。reader 固定一个 generation；readonly SQLite 查询不能写 journal/schema。没有为标准重建独立向量数据库或模型链。
+- 标准采用专用的 owner-scoped `users/{owner}/ndt/standards` 与公共 `ndt_public/standards`。ProjectStore 拒绝与这些保留目录及其祖先/子目录重叠的自定义根，防止旧文件 API 绕过许可。普通项目和旧 Knowledge 继续使用原存储。
+- 所有构建只使用本地 embedding。标准许可在每次读取时按用途重验；新增 generation 时也不能复制全文保存许可已撤销的条款。索引回滚不会回滚许可限制。
+- 源 hash 标识 `ndt-pages-v1` 规范页快照，未知页码/标准状态保持 unknown；未接收的 PDF 原件、标准状态核验和专家业务验收不被合成测试替代。标准号/edition 的 ID 必须与 generation、source_sha256 合用才是完整证据来源。
+- 本阶段为小规模、单服务器资料使用完整快照复制及读取前 hash 校验，成本随资料量和保留 generation 增长；U07 容量目标确认后再评估共享不可变源对象和有验证依据的缓存。不得擅自清理历史引用。
+- 现有通用 JSON 和 SQLite 过滤共用精确匹配函数；SQLite 在候选数量截断前应用 metadata 条件，保留 null、对象和数组的旧语义。
+
+阶段 2 不实现阶段 3 Evidence Pack/排序，也不注册阶段 7 NDT Agent 工具。端点、故障状态、许可与回滚见 [阶段 2 契约](../../contracts/ndt/phase2-standards.md)。
