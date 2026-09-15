@@ -7,6 +7,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterable, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ from deerflow.knowledge.embeddings import (
     embed_query_for_signature,
     embed_texts_locally,
 )
-from deerflow.knowledge.schemas import KnowledgeIndexEntry, KnowledgeIndexSearchRequest
+from deerflow.knowledge.schemas import KnowledgeIndexEntry, KnowledgeIndexSearchRequest, knowledge_metadata_matches
 from deerflow.knowledge.vector_search import cosine_similarity
 
 _SCHEMA_VERSION = "4"
@@ -52,13 +53,24 @@ def sqlite_knowledge_index_exists(root: Path) -> bool:
     return sqlite_knowledge_index_path(root).exists()
 
 
-def _connect(path: Path) -> sqlite3.Connection:
-    connection = sqlite3.connect(path)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute("PRAGMA synchronous=NORMAL")
-    connection.execute("PRAGMA temp_store=MEMORY")
-    return connection
+@contextmanager
+def _connect(path: Path, *, readonly: bool = False):
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True) if readonly else sqlite3.connect(path)
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.create_function("knowledge_metadata_matches", 3, _matches_metadata_json, deterministic=True)
+        if not readonly:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
+        connection.execute("PRAGMA temp_store=MEMORY")
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
+
+def _matches_metadata_json(payload: str, key: str, expected: str) -> bool:
+    return knowledge_metadata_matches(json.loads(payload).get("metadata", {}).get(key), json.loads(expected))
 
 
 def _ensure_schema(connection: sqlite3.Connection) -> None:
@@ -306,7 +318,7 @@ def _insert_fts_entry(connection: sqlite3.Connection, entry: KnowledgeIndexEntry
     )
 
 
-def sync_sqlite_knowledge_index(entries: Iterable[KnowledgeIndexEntry], *, root: Path) -> dict[str, Any]:
+def sync_sqlite_knowledge_index(entries: Iterable[KnowledgeIndexEntry], *, root: Path, local_only: bool = False) -> dict[str, Any]:
     """Replace the sidecar while reusing vectors whose semantic input is unchanged."""
 
     entry_list = list(entries)
@@ -329,7 +341,7 @@ def sync_sqlite_knowledge_index(entries: Iterable[KnowledgeIndexEntry], *, root:
                 _embedding_fingerprint(embedding_text),
             )
         )
-    desired_signature = configured_embedding_signature()
+    desired_signature = LOCAL_HASH_SIGNATURE if local_only else configured_embedding_signature()
     reused_count = 0
     generated_count = 0
 
@@ -361,7 +373,8 @@ def sync_sqlite_knowledge_index(entries: Iterable[KnowledgeIndexEntry], *, root:
 
         embedding_signature = desired_signature
         if pending:
-            pending_vectors, embedding_signature = embed_documents_with_signature([embedding_text for _, embedding_text in pending])
+            texts = [embedding_text for _, embedding_text in pending]
+            pending_vectors, embedding_signature = (embed_texts_locally(texts), LOCAL_HASH_SIGNATURE) if local_only else embed_documents_with_signature(texts)
             if embedding_signature == desired_signature:
                 for (index_id, _), vector in zip(pending, pending_vectors, strict=True):
                     vectors_by_id[index_id] = vector
@@ -586,6 +599,11 @@ def _base_filters(request: KnowledgeIndexSearchRequest) -> tuple[list[str], list
         clauses.append("e.confidentiality_level != ?")
         params.append("restricted")
 
+    # Apply metadata constraints before any bounded FTS/LIKE/vector candidate list.
+    for key, value in request.metadata_filters.items():
+        clauses.append("knowledge_metadata_matches(e.entry_json, ?, ?)")
+        params.extend([key, json.dumps(value, ensure_ascii=False)])
+
     return clauses, params
 
 
@@ -733,6 +751,7 @@ def search_sqlite_knowledge_index_candidates(
     request: KnowledgeIndexSearchRequest,
     *,
     root: Path,
+    readonly: bool = False,
 ) -> list[KnowledgeIndexCandidate] | None:
     """Return SQLite-backed candidates, or None when the sidecar is unavailable."""
 
@@ -741,8 +760,9 @@ def search_sqlite_knowledge_index_candidates(
         return None
 
     limit = _candidate_limit(request.limit)
-    with _connect(path) as connection:
-        _ensure_schema(connection)
+    with _connect(path, readonly=readonly) as connection:
+        if not readonly:
+            _ensure_schema(connection)
         if not request.query.strip():
             return _fetch_like_entries(connection, request, limit=limit)
 

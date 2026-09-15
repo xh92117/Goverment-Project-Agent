@@ -212,6 +212,24 @@ import, review/finalization, or workspace UI before their assigned stages.
 Run `python scripts/ndt_baseline.py` from the repository root with the check
 name documented in `../docs/ndt/README.md` to use disposable state.
 
+Phase 2 also enables `/api/ndt/standards` and `app.ndt.kb`: explicit standard
+metadata/license schemas, deterministic numbered-clause/page/table/figure/annex
+ingestion, and fixed-generation authorized reads. `deerflow.knowledge.generations`
+reuses KnowledgeIndexEntry and SQLite indexing with `local_only=True`; it seals
+JSON, SQLite, sources, clauses and quality results before a single catalog
+transaction activates them. Use `readonly=True` for sealed SQLite searches.
+Never publish NDT snapshots through the legacy JSON-then-sidecar writer. Private
+standards are stored under `Paths.user_dir(owner)/ndt/standards`; public standards
+under `Paths.base_dir/ndt_public/standards`, outside generic file/Agent roots.
+ProjectStore rejects custom roots overlapping these reserved NDT directories,
+including ancestor roots, so generic Project files cannot bypass source licenses.
+Each content read rechecks current purpose-specific license restrictions, including
+historical generations after rollback. Source hashes identify canonical extracted
+page snapshots, not unprovided PDF originals. Builds never call remote models or
+embedding providers. Stage 3 ranking/Evidence and stage 7 Agent registration remain
+out of scope. Run `tests/test_ndt_stage2.py` plus existing Knowledge and isolation
+regressions; U05 still blocks real-corpus acceptance.
+
 The backend is split into two layers with a strict dependency direction:
 
 - **Harness** (`packages/harness/deerflow/`): Publishable agent framework package (`deerflow-harness`). Import prefix: `deerflow.*`. Contains agent orchestration, tools, sandbox, models, MCP, skills, config — everything needed to build and run agents.

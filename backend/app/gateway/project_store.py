@@ -110,6 +110,11 @@ class ProjectStore:
 
     def ensure_external_project_root(self, path: Path) -> Path:
         resolved = path.expanduser().resolve()
+        protected_roots = (self._paths.user_dir(self._owner_id) / "ndt", self._paths.base_dir / "ndt_public")
+        for protected in protected_roots:
+            protected = protected.resolve()
+            if resolved.is_relative_to(protected) or protected.is_relative_to(resolved):
+                raise HTTPException(status_code=400, detail="Project directory must not overlap protected NDT storage.")
         if self._strict_user_context:
             user_root = self._paths.user_dir(self._owner_id).resolve()
             try:

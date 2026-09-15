@@ -20,6 +20,7 @@ from app.gateway.routers import (
     memory,
     models,
     ndt_projects,
+    ndt_standards,
     projects,
     proposal_drafts,
     runs,
@@ -398,6 +399,7 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     # NDT API is mounted at /api/ndt; its authoritative metadata is separate
     # from the legacy project's generic filesystem metadata.
     app.include_router(ndt_projects.router)
+    app.include_router(ndt_standards.router)
 
     # Exports API is mounted at /api/exports
     app.include_router(exports.router)

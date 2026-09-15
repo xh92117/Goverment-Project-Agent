@@ -5,6 +5,11 @@ declaration agent. It focuses on proposal preparation workflows: topic planning,
 knowledge-base assisted writing, proposal draft management, model configuration,
 artifacts, memory, uploads, and settings.
 
+The Knowledge page includes a collapsible impact-echo standards section for
+metadata, source permissions, text ingestion and staged publication/rollback.
+Pasted text has unknown page numbers. This is the phase 2 management entry point;
+NDT evidence Q&A and the four-mode workspace are later stages.
+
 ## Tech Stack
 
 - **Framework**: Next.js 16 with App Router

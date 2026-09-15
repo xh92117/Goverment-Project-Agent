@@ -67,6 +67,11 @@ src/
 
 - `src/app/workspace/agents/government-project-declaration/chats/[thread_id]/page.tsx` owns the proposal-assistant chat flow.
 - `src/app/workspace/knowledge/page.tsx` owns LLM-Wiki knowledge-base management.
+- `src/features/ndt/standards-panel.tsx` extends the existing Knowledge page with
+  standards metadata/license input, staged-build review and generation activation.
+  Its CSS module uses the existing `--c-*` workbench tokens; global unlayered
+  resets override many Tailwind spacing utilities on this surface. Scope changes
+  remount the panel; API calls retain cookie/CSRF and owner-scoped server checks.
 - `src/app/workspace/proposal-drafts/page.tsx` owns Markdown proposal draft management.
 - `src/features/projects/project-workspace-page.tsx` owns the project Word export
   modal, including the default direct-export path and the opt-in intelligent

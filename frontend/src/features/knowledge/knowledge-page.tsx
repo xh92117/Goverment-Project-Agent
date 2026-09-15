@@ -57,6 +57,7 @@ import {
   canReadPublicKnowledge,
   defaultKnowledgeScope,
 } from "@/features/knowledge/knowledge-access";
+import { StandardsPanel } from "@/features/ndt/standards-panel";
 import { modelProviderOptions } from "@/features/settings/model-providers";
 import { formatDateTime } from "@/shared/lib/format";
 
@@ -853,6 +854,8 @@ export function KnowledgePage() {
               我的知识库
             </div>
           )}
+
+          <StandardsPanel key={knowledgeScope} scope={knowledgeScope} canEdit={canEditKnowledge} />
 
           <div className="kb-process">
             <article className="kb-card kb-ingest-card">

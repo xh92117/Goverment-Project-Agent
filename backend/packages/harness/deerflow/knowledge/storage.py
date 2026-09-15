@@ -41,6 +41,9 @@ from deerflow.knowledge.schemas import (
     KnowledgeSearchResponse,
     KnowledgeSearchResult,
 )
+from deerflow.knowledge.schemas import (
+    knowledge_metadata_matches as _metadata_value_matches,
+)
 from deerflow.knowledge.semantic_search import expand_knowledge_index_search_request
 from deerflow.knowledge.sqlite_index import (
     KnowledgeIndexCandidate,
@@ -124,12 +127,6 @@ def _knowledge_root_path(*, user_id: str | None = None) -> Path:
     if user_id:
         return (get_paths().user_dir(user_id) / "knowledge_base").resolve()
     return government_project_knowledge_root().resolve()
-
-
-def _metadata_value_matches(actual: Any, expected: Any) -> bool:
-    if isinstance(actual, list):
-        return expected in actual
-    return actual == expected
 
 
 def _flatten_metadata(metadata: dict[str, Any]) -> str:

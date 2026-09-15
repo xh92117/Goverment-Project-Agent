@@ -7,6 +7,9 @@ The backend contains the Agent Base gateway and harness runtime. It provides:
 - Sandbox-backed file/workspace execution.
 - Memory, skills, MCP, guardrails, tracing, and persistence hooks.
 - Optional local auth, disabled by default for a neutral base runtime.
+- NDT standards ingestion and immutable generation publication under
+  `/api/ndt/standards`; private content is owner-scoped and public writes are
+  admin-only. See [phase 2 contracts](../contracts/ndt/phase2-standards.md).
 
 ## Run Locally
 

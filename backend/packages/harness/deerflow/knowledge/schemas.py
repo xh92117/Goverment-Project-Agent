@@ -23,6 +23,11 @@ KnowledgeVerificationStatus = Literal["needs_review", "human_verified", "rejecte
 KnowledgeExtractionStatus = Literal["pending", "partial", "completed", "failed"]
 
 
+def knowledge_metadata_matches(actual: Any, expected: Any) -> bool:
+    """Shared exact-match semantics for JSON and pre-limit SQLite filters."""
+    return expected in actual if isinstance(actual, list) else actual == expected
+
+
 class KnowledgeAsset(BaseModel):
     """A binary image asset kept outside the text-oriented LLM-Wiki map."""
 

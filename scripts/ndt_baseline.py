@@ -87,7 +87,7 @@ async def gateway_probe() -> None:
                     raise RuntimeError("Gateway exited before startup")
                 await asyncio.sleep(0.1)
         async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
-            for path, expected in [("/health", 200), ("/api/v1/auth/setup-status", 200), ("/api/projects", 401)]:
+            for path, expected in [("/health", 200), ("/api/v1/auth/setup-status", 200), ("/api/projects", 401), ("/api/ndt/standards", 401)]:
                 response = await client.get(path)
                 assert response.status_code == expected, (path, response.status_code, response.text)
                 print(f"PASS GET {path}: {response.status_code}", flush=True)
