@@ -199,6 +199,22 @@ new file store, cache, background queue, session pool, or resource ID is added.
 
 ### Harness / App Split
 
+Phase 7 uses `app.ndt.agent` through the Gateway factory resolver, after runtime
+options and authenticated identity are merged. Only `ndt_action` and
+`ask_clarification` are bound; never load generic sandbox/MCP/delegation, uploads,
+memory, image or editable-SOUL middleware into this graph. Reuse model factory,
+ThreadState, checkpointer, RunManager, journal and streaming. The shipped NDT
+Prompt/Skill are mandatory; user tool groups and bootstrap flags cannot widen
+the tool list. `ndt-phase-7` adds project-bound conversation/action tables only.
+`NdtTools` shares Project/Dataset/Analysis and standards services with HTTP;
+DatasetService with `max_file_bytes=None` denies intake for this read consumer.
+Each model call rechecks the external-model license for previously read evidence.
+Trace stores operational IDs/versions/status/timing, not source bodies or hidden
+reasoning. Interrupted processes may leave unknown running actions; do not infer
+success or automatically retry. See `../contracts/ndt/phase7-agent.md` and run
+`tests/test_ndt_stage7.py`; `ndt-startup` now includes a real Gateway/CSRF/stream
+probe with a local scripted OpenAI endpoint, not a production model evaluation.
+
 NDT phase work follows `../docs/NDT_AGENT_REFACTOR_EXECUTION_PLAN.md` v2.1.0
 and the stage reports in `../docs/ndt/stages/`. Phase 1 activates only
 owner-scoped `/api/ndt` Project and draft Deliverable contracts. `app.ndt` may

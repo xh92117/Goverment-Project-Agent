@@ -21,3 +21,8 @@ Phase 2 standards ingestion/publication is documented in
 immutable EvidenceRef/Evidence Pack, status revisions and fixed evaluation in
 [phase3-retrieval.md](phase3-retrieval.md). The request schemas are owned by
 `backend/app/ndt/kb/schemas.py`; real-corpus acceptance still requires U05.
+
+## 阶段 7
+
+受控 Agent、严格工具操作、项目绑定与持久执行记录见 [phase7-agent.md](phase7-agent.md)。
+软件依赖和真实模型/标准评测未通过，不代表完整阶段验收。

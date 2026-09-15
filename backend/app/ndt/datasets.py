@@ -28,8 +28,8 @@ class DatasetIntegrityError(RuntimeError):
 
 
 class DatasetService:
-    def __init__(self, *, owner: str, repository: NdtRepository, projects: NdtProjectService, paths: Paths, max_file_bytes: int):
-        if not owner or max_file_bytes <= 0:
+    def __init__(self, *, owner: str, repository: NdtRepository, projects: NdtProjectService, paths: Paths, max_file_bytes: int | None):
+        if not owner or (max_file_bytes is not None and max_file_bytes <= 0):
             raise ValueError("Authenticated owner and a positive upload limit are required.")
         self.owner = owner
         self.repository = repository
@@ -47,6 +47,8 @@ class DatasetService:
         return root
 
     async def import_raw(self, project_id: str, *, filename: str, chunks: AsyncIterable[bytes], key: str) -> DatasetResponse:
+        if self.max_file_bytes is None:
+            raise PermissionError("Dataset intake is disabled for this service consumer.")
         if os.getenv("NDT_DATASET_IMPORT_ENABLED", "true").lower() not in {"true", "1", "yes"}:
             raise NdtConflictError("Dataset import is disabled.")
         await self.projects.get_project(project_id)

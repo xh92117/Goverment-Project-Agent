@@ -23,6 +23,7 @@
 - NDT 标准检索与 Evidence Pack API：精确标准/条款号、适用条件筛选、固定版本引用和当前状态提示；权限在候选截断前校验。合成评测与真实业务验收分开，详见 [阶段 3 契约](contracts/ndt/phase3-retrieval.md)。
 - NDT 分析能力与提交门禁：软件接入后置期间返回空 Recipe 和明确阻塞原因；校验 Dataset 权限、版本及原件完整性，不创建不可执行任务。真实 Linux 分析尚不可用，详见 [阶段 5 契约](contracts/ndt/phase5-analysis.md)。
 - NDT 任务控制 API：按账号和项目查询持久状态、提交带版本和幂等键的取消请求；运行任务保持 cancel_requested，等待真实执行端确认停止。软件执行与容量目标仍待就绪，详见 [阶段 6 契约](contracts/ndt/phase6-task-control.md)。
+- NDT 独立 Agent：通过现有线程运行 API 选择 `assistant_id=ndt` 与项目，读取标准证据、数据状态和持久执行记录；参数等待恢复时重验版本。正式分析/报告仍待后续联调，详见 [阶段 7 契约](contracts/ndt/phase7-agent.md)。
 - 面向申报流程的技能、提示词、工具权限和证据追溯机制。
 
 本项目适合用于申报辅助、材料整理和合规检查。模型生成内容不能替代主管部门正式文件、

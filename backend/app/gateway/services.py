@@ -247,15 +247,19 @@ def inject_authenticated_user_context(config: dict[str, Any], request: Request) 
         runtime_context["system_role"] = str(getattr(user, "system_role", "user"))
 
 
-def resolve_agent_factory(assistant_id: str | None):
+def resolve_agent_factory(assistant_id: str | None, *, config: dict | None = None):
     """Resolve the agent factory callable from config.
 
     Custom agents are implemented as ``lead_agent`` + an ``agent_name``
     injected into ``configurable`` or ``context`` — see
-    :func:`build_run_config`.  All ``assistant_id`` values therefore map to the
-    same factory; the routing happens inside ``make_lead_agent`` when it reads
-    ``cfg["agent_name"]``.
+    :func:`build_run_config`. NDT uses the application-owned restricted factory;
+    other assistants retain the existing lead-agent factory.
     """
+    if assistant_id == "ndt" or (config and _runtime_container_value(config, "agent_name") == "ndt"):
+        from app.ndt.agent import make_ndt_agent
+
+        return make_ndt_agent
+
     from deerflow.agents.lead_agent.agent import make_lead_agent
 
     return make_lead_agent
@@ -418,7 +422,6 @@ async def start_run(
     except Exception:
         logger.warning("Failed to upsert thread_meta for %s (non-fatal)", sanitize_log_param(thread_id))
 
-    agent_factory = resolve_agent_factory(body.assistant_id)
     graph_input = normalize_input(body.input)
     config = build_run_config(thread_id, body.config, body.metadata, assistant_id=body.assistant_id)
 
@@ -429,6 +432,7 @@ async def start_run(
     merge_run_context_overrides(config, getattr(body, "context", None))
     apply_execution_mode_budget(config, run_ctx.app_config)
     inject_authenticated_user_context(config, request)
+    agent_factory = resolve_agent_factory(body.assistant_id, config=config)
 
     stream_modes = normalize_stream_modes(body.stream_mode)
 

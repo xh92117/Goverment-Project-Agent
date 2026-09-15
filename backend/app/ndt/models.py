@@ -509,6 +509,40 @@ class NdtDeliverableVersionArtifactRow(NdtBase):
     )
 
 
+class NdtAgentThreadRow(NdtBase):
+    """Immutable project binding for an authenticated NDT conversation."""
+
+    __tablename__ = "ndt_agent_threads"
+    owner_user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    thread_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    __table_args__ = (
+        ForeignKeyConstraint(["owner_user_id", "project_id"], ["ndt_project_profiles.owner_user_id", "ndt_project_profiles.project_id"], ondelete="RESTRICT"),
+        UniqueConstraint("owner_user_id", "project_id", "thread_id", name="uq_ndt_agent_thread_scope"),
+    )
+
+
+class NdtActionRow(NdtBase):
+    """Operational trace only: no messages, source text or hidden reasoning."""
+
+    __tablename__ = "ndt_agent_actions"
+    action_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    thread_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    operation: Mapped[str] = mapped_column(String(64), nullable=False)
+    tool_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(64), nullable=False)
+    references: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    elapsed_ms: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    __table_args__ = (
+        Index("ix_ndt_action_scope", "owner_user_id", "project_id", "thread_id"),
+        ForeignKeyConstraint(["owner_user_id", "project_id", "thread_id"], ["ndt_agent_threads.owner_user_id", "ndt_agent_threads.project_id", "ndt_agent_threads.thread_id"], ondelete="RESTRICT"),
+    )
+
+
 class NdtIdempotencyRecordRow(NdtBase):
     """Owner-scoped mutation replay record; the key is not globally reusable."""
 

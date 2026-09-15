@@ -52,6 +52,11 @@ python scripts/ndt_baseline.py backend --label auth-rerun --auth true --tests te
 
 ## 契约检查
 
+阶段 7 按用户指令启动可独立实施的 NDT Agent、严格工具集、项目绑定与持久操作记录。
+使用既有线程运行 API，详见 [契约](../../contracts/ndt/phase7-agent.md) 和
+[阶段报告](stages/07-report.md)。等待参数后重验 Dataset 版本；证据外发许可撤销后
+停止含旧资料的模型请求。真实模型/标准评测、native 分析和正式成果仍未验收。
+
 阶段 5 已按用户指令启动不依赖软件的能力查询与提交门禁。用户再次确认软件材料暂缺；
 有效文件提交返回 analysis_unavailable，未创建可执行任务。真实 worker、Recipe、
 数值与成果链仍待 U01/U02/U03b/U04，不将本轮入口验证视为阶段 5 整体验收通过。
