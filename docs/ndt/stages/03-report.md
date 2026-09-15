@@ -11,7 +11,7 @@
 | 执行计划 | v2.1.0，阶段 3；用户明确要求本轮启动 |
 | 仓库 | `D:/program flies/智能体开发/NDT AGENT/Goverment-Project-Agent` |
 | 分支 / 基线 | `feature/ndt-stage-0` / `54beb0b0af403b3be1ad487e34dbfef215696d9a`；初始工作树干净 |
-| 实施 commit | 待本地提交后回填 |
+| 实施 commit | `9c31aae5bf7937cd74f0ae768ac479fe074bc60e` — `feat(ndt): implement stage 3 retrieval evidence and evaluation` |
 | 环境 | Windows x64，Python 3.12.13，已锁定依赖，Ruff 0.15.12；全部测试使用临时状态，无客户数据/密钥 |
 | 契约 | `contracts/ndt/phase3-retrieval.md`；不改变阶段 1 header schema_version |
 | 合成资料 | `backend/tests/evals/ndt_retrieval_cases.yaml`，ndt-synthetic-v1，6 份标准 / 18 题 |
@@ -65,7 +65,7 @@
 | 独立评测 CLI | PASS（软件合成模式） | `--ndt-synthetic --cases backend/tests/evals/ndt_retrieval_cases.yaml --output .tools/ndt-stage3/cli-golden.json`；CLI 配置为 ndt-baseline.example.yaml |
 | 真实 Gateway HTTP | PASS，无 pytest/conftest mocks | `python scripts/ndt_baseline.py ndt-startup --label stage3-real-http`；真实注册/初始化、Cookie、CSRF、授权、状态与撤销，最后正常关闭 |
 | Git whitespace | PASS | `git diff --check`；提交前再次检查 cached diff |
-| 代码图 | 已刷新、待最终提交后记录统计 | code-review-graph 2.3.8；update/build/status，始终显式真实仓库根，缓存仍被 Git 忽略 |
+| 代码图 | PASS：766 文件、11325 节点、98488 边；built at `9c31aae5bf79` | code-review-graph 2.3.8；最终 build 后以 status 口径记录；始终显式真实仓库根，缓存仍被 Git 忽略 |
 | 真实标准/专家 claim 验收 | NOT RUN / BLOCKED | U05 缺失，不用合成结果替代 |
 | 前端、浏览器、宽窄屏专项 | NOT RUN | 本阶段无前端改动，后端 API 用真实 HTTP 验证；不增加宽窄屏专项 |
 | Linux/native、容量/生产部署 | NOT RUN | 不属于本轮软件结果，分别受 U01–U04/U07 及后续阶段约束 |
