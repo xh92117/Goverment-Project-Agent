@@ -26,7 +26,7 @@ def free_port() -> int:
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--label", choices=("stage9", "stage10"), default="stage9")
+    parser.add_argument("--label", choices=("stage9", "stage10", "stage11"), default="stage9")
     args = parser.parse_args()
     logs = ROOT / f".tools/ndt-stage0/{args.label}-real-ui"
     logs.mkdir(parents=True, exist_ok=True)

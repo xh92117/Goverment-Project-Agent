@@ -85,3 +85,9 @@ python scripts/ndt_baseline.py backend --label auth-rerun --auth true --tests te
 新增原件上传、显式格式校验、历史版本、双传感器有界原始预览与认证下载。
 Recipe/正式结果接口未就绪，真实软件闭环与全量阶段验收继续后置。
 见 [消费契约](../../contracts/ndt/phase10-datasets-ui.md) 和 [阶段报告](stages/10-report.md)。
+
+## 阶段 11 验收预检
+
+完成现有能力的权限回归和逐项验收缺口汇总，见 [阶段 11 报告](stages/11-report.md)。
+真实软件、标准 Golden、正式成果与故障矩阵仍被上游材料阻塞，阶段 11 未通过，不能进入阶段 12。
+真实浏览器回归使用 `scripts/ndt_stage9_smoke.py --label stage11`，独立保存本阶段日志。
