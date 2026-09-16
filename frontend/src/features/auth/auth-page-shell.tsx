@@ -1,13 +1,6 @@
 "use client";
 
-import {
-  DatabaseIcon,
-  MoonIcon,
-  ShieldCheckIcon,
-  SparklesIcon,
-  SunIcon,
-  UsersIcon,
-} from "lucide-react";
+import { MoonIcon, SunIcon } from "lucide-react";
 import Link from "next/link";
 import type { ReactNode } from "react";
 
@@ -57,43 +50,15 @@ export function AuthPageShell({
         </button>
       </header>
 
-      <div className="auth-layout">
-        <section className="auth-story" aria-label="平台能力">
-          <div className="auth-story-kicker">
-            <SparklesIcon aria-hidden="true" />
-            工程结构无损检测工作台
-          </div>
-          <h1>{admin ? "从安全的管理员账号开始" : "让每一次检测，更有依据"}</h1>
-          {admin ? (
-            <p>创建首位管理员后，项目文件、对话和个人知识将按账号隔离。</p>
-          ) : null}
-          <div className="auth-capabilities">
-            <div>
-              <span>
-                <UsersIcon aria-hidden="true" />
-              </span>
-              <strong>账号空间隔离</strong>
-            </div>
-            <div>
-              <span>
-                <DatabaseIcon aria-hidden="true" />
-              </span>
-              <strong>双层知识体系</strong>
-            </div>
-            <div>
-              <span>
-                <ShieldCheckIcon aria-hidden="true" />
-              </span>
-              <strong>会话安全保护</strong>
-            </div>
-          </div>
-        </section>
-
+      <div className="auth-layout auth-centered">
         <section className="auth-panel" aria-label={title}>
           <div className="auth-panel-heading">
             <span>{eyebrow}</span>
-            <h2>{title}</h2>
+            <h1>{title}</h1>
             {description ? <p>{description}</p> : null}
+            {admin && (
+              <p>创建首位管理员后，项目文件、对话和个人知识将按账号隔离。</p>
+            )}
           </div>
           {children}
         </section>

@@ -153,6 +153,47 @@
   padding-bottom: 24px;
   border-bottom: 1px solid var(--c-border);
 }
+.tableWrap {
+  width: 100%;
+  overflow: auto;
+  margin: 16px 0;
+}
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 13px;
+}
+.table th {
+  color: var(--c-muted);
+  background: var(--c-bg-2);
+  font-weight: 500;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--c-border);
+}
+.table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--c-border);
+  overflow-wrap: anywhere;
+}
+.table td:first-child {
+  width: 65%;
+}
+.workbench .table button {
+  text-align: left;
+  border-color: transparent;
+  background: transparent;
+  padding: 4px 0;
+  color: var(--c-primary);
+  margin: 0;
+  min-height: 28px;
+}
+.table tr:has(button[aria-pressed="true"]) {
+  background: var(--c-primary-50);
+}
+.datasetControls input[aria-label="搜索成果"] {
+  width: min(360px, 100%);
+}
 .datasets h3,
 .datasets legend {
   margin: 20px 0 12px;

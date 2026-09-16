@@ -44,12 +44,23 @@ test("real Gateway cookie/CSRF, project isolation, version review, DOCX and logo
     await route.fulfill({ response });
   });
   await page.goto("/workspace/ndt");
+  await page
+    .getByRole("banner")
+    .getByRole("button", { name: "创建项目", exact: true })
+    .click();
   await page.getByLabel("新项目名称").fill("真实接口 A 项目");
-  await page.getByRole("button", { name: "创建项目", exact: true }).click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "创建项目", exact: true })
+    .click();
   await expect(
     page.getByRole("button", { name: "标准问答", exact: true }),
   ).toBeVisible();
   const projectA = await page.getByLabel("当前项目").inputValue();
+  await page
+    .getByRole("navigation", { name: "主导航" })
+    .getByRole("link", { name: "成果中心", exact: true })
+    .click();
   await page.getByRole("button", { name: "检测方案", exact: true }).click();
   const candidateResponse = page.waitForResponse((response) =>
     response.url().endsWith("/deliverables/candidate"),
@@ -95,19 +106,34 @@ test("real Gateway cookie/CSRF, project isolation, version review, DOCX and logo
     path: "../.tools/ndt-stage0/stage9-real-ui/workbench.png",
     fullPage: true,
   });
+  await page
+    .getByRole("banner")
+    .getByRole("button", { name: "创建项目", exact: true })
+    .click();
   await page.getByLabel("新项目名称").fill("真实接口 B 项目");
-  await page.getByRole("button", { name: "创建项目", exact: true }).click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "创建项目", exact: true })
+    .click();
+  await page
+    .getByRole("navigation", { name: "主导航" })
+    .getByRole("link", { name: "成果中心", exact: true })
+    .click();
   await expect(page.getByText("此项目还没有方案或报告。")).toBeVisible();
   await expect(page.getByLabel("正文版本")).toHaveCount(0);
   await page.getByLabel("当前项目").selectOption(projectA);
+  await page.getByRole("button", { name: "检测方案", exact: true }).click();
   await expect(
     page.getByRole("button", { name: /冲击回波检测方案/ }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "数据分析", exact: true }).click();
+  await page.getByRole("link", { name: "数据报表中心", exact: true }).click();
   await expect(page.getByText(/分析提交与重试暂不可用/)).toBeVisible();
   await checkDatasets(page, api, other, projectA);
   await other.dispose();
-  await page.locator(".workspace-account-trigger").click();
+  await page
+    .getByRole("navigation", { name: "账号与设置" })
+    .getByRole("link", { name: "个人中心", exact: true })
+    .click();
   await page.getByRole("button", { name: "退出登录", exact: true }).click();
   await expect(page).toHaveURL(/\/login/);
   await expect(page.getByLabel("当前项目")).toHaveCount(0);

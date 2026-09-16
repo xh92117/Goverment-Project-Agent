@@ -21,14 +21,18 @@ import {
   type Readiness,
 } from "./workbench-api";
 
+import styles from "./workbench.module.css";
+
 export function Deliverables({
   owner,
   project,
   kind,
+  filterKind = false,
 }: {
   owner: string;
   project: string;
   kind: NdtDeliverableKind;
+  filterKind?: boolean;
 }) {
   const prefix = [...ndtKey(owner, project), "deliverables"];
   const items = useNdtQuery<NdtDeliverable[]>(
@@ -38,6 +42,12 @@ export function Deliverables({
   const [selected, setSelected] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [keyword, setKeyword] = useState("");
+  const filtered = items.data?.filter(
+    (item) =>
+      (!filterKind || item.kind === kind) &&
+      item.title.includes(keyword.trim()),
+  );
   const signal = useNdtScope(owner, `${project}:deliverables`);
   async function create() {
     const current = signal();
@@ -72,24 +82,50 @@ export function Deliverables({
           <button onClick={() => void items.refetch()}>重新读取</button>
         </p>
       )}
+      {filterKind && (
+        <div className={styles.datasetControls}>
+          <input
+            aria-label="搜索成果"
+            placeholder="搜索成果名称"
+            value={keyword}
+            onChange={(e) => setKeyword(e.target.value)}
+          />
+          <span>{filtered?.length ?? 0} 项成果</span>
+        </div>
+      )}
       {items.data?.length === 0 && <p>此项目还没有方案或报告。</p>}
-      <ul>
-        {items.data?.map((item) => (
-          <li key={item.deliverable_id}>
-            <button
-              aria-pressed={selected === item.deliverable_id}
-              onClick={() => setSelected(item.deliverable_id)}
-            >
-              {item.title}
-            </button>
-            <span>
-              {" "}
-              {item.kind === "plan" ? "方案" : "报告"} · 草稿 · 修订{" "}
-              {item.version}
-            </span>
-          </li>
-        ))}
-      </ul>
+      {!!items.data?.length && filtered?.length === 0 && (
+        <p>没有匹配的成果。</p>
+      )}
+      <div className={styles.tableWrap}>
+        <table className={styles.table}>
+          <thead>
+            <tr>
+              <th>成果名称</th>
+              <th>类型 / 版本</th>
+            </tr>
+          </thead>
+          <tbody>
+            {filtered?.map((item) => (
+              <tr key={item.deliverable_id}>
+                <td>
+                  <button
+                    aria-pressed={selected === item.deliverable_id}
+                    onClick={() => setSelected(item.deliverable_id)}
+                  >
+                    {item.title}
+                  </button>
+                </td>
+                <td>
+                  {" "}
+                  {item.kind === "plan" ? "方案" : "报告"} · 草稿 · 修订{" "}
+                  {item.version}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
       {selected &&
         items.data?.some((item) => item.deliverable_id === selected) && (
           <Draft

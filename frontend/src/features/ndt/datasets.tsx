@@ -112,19 +112,31 @@ export function Datasets({
       {items.isPending && <p role="status">正在读取数据集…</p>}
       {items.error && <p role="alert">{String(items.error)}</p>}
       {items.data?.length === 0 && <p>此页没有检测数据。</p>}
-      <ul>
-        {items.data?.map((item) => (
-          <li key={item.dataset_id}>
-            <button
-              aria-pressed={selected === item.dataset_id}
-              onClick={() => setSelected(item.dataset_id)}
-            >
-              {item.filename} · v{item.version}
-            </button>
-            <span>{statusLabel[item.validation_status]}</span>
-          </li>
-        ))}
-      </ul>
+      <div className={styles.tableWrap}>
+        <table className={styles.table}>
+          <thead>
+            <tr>
+              <th>数据文件</th>
+              <th>校验状态</th>
+            </tr>
+          </thead>
+          <tbody>
+            {items.data?.map((item) => (
+              <tr key={item.dataset_id}>
+                <td>
+                  <button
+                    aria-pressed={selected === item.dataset_id}
+                    onClick={() => setSelected(item.dataset_id)}
+                  >
+                    {item.filename} · v{item.version}
+                  </button>
+                </td>
+                <td>{statusLabel[item.validation_status]}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
       <button
         disabled={offset === 0 || items.isFetching}
         onClick={() => setOffset(Math.max(0, offset - 50))}

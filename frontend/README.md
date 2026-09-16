@@ -2,6 +2,29 @@
 
 The default home and post-login destination are `/workspace/ndt` (`NEXT_PUBLIC_NDT_ENABLED=false` restores the legacy home). Four modes stream to the real NDT agent; specialist labels survive history reload. The NDT sidebar avoids opening declaration conversations. Shared login/settings/knowledge pages remain available. NDT messages show the correct assistant name and streaming state. See `docs/ndt/stages/runtime-report.md` for Windows verification.
 
+## Agentic UI layout
+
+The NDT workspace uses the reference Agentic UI structure with the existing green
+light/dark theme: a global header, collapsible navigation, centered composer,
+project-scoped recent conversations and a collapsible artifact panel. The header
+selects the real project; its plus button creates a project. Composer model choices
+come from `/api/models`. The attachment button opens real dataset intake.
+
+- `/workspace/ndt`: four-mode conversation and real specialist execution history.
+- `/workspace/ndt/data`: upload, explicit format validation, waveform preview and downloads.
+- `/workspace/ndt/deliverables`: searchable plans/reports, versions, review and export.
+- `/workspace/ndt/profile`: authenticated account and logout.
+- Knowledge and settings keep their real services within the new shell.
+
+`project`, `mode`, `thread` and `session` URL parameters preserve navigation and
+history. Creating a thread updates its URL without interrupting the active stream.
+The reference demo login, mock data and browser-side algorithms are not imported.
+
+Checks: `pnpm check`, `pnpm test`, `pnpm build`; real Gateway browser regression:
+`.venv/Scripts/python.exe scripts/ndt_stage9_smoke.py --label stage11` from the repo
+root after building. Set `PLAYWRIGHT_CHANNEL=msedge` on Windows when needed.
+`NDT_UI_BASE_URL` can point the mocked UI regression at an already running frontend.
+
 The following sections describe retained legacy functionality.
 
 The frontend is a Next.js workspace for the government research project

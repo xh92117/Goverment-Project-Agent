@@ -92,7 +92,7 @@ export async function checkDatasets(
     fullPage: true,
   });
   await page
-    .getByRole("heading", { name: "NDT 工作台", exact: true })
+    .getByRole("heading", { name: "数据报表中心", exact: true })
     .scrollIntoViewIfNeeded();
   await page.screenshot({
     path: "../.tools/ndt-stage0/stage10-real-ui/intake.png",
@@ -102,7 +102,7 @@ export async function checkDatasets(
   const tab = await page.context().newPage();
   await tab.goto("/workspace/ndt");
   await tab.getByLabel("当前项目").selectOption(project);
-  await tab.getByRole("button", { name: "数据分析", exact: true }).click();
+  await tab.getByRole("link", { name: "数据报表中心", exact: true }).click();
   await tab
     .getByRole("button", { name: "stage10.bin · v2", exact: true })
     .click();
@@ -135,7 +135,6 @@ export async function checkDatasets(
   await tab.close();
   await page.reload();
   await page.getByLabel("当前项目").selectOption(project);
-  await page.getByRole("button", { name: "数据分析", exact: true }).click();
   await page
     .getByRole("button", { name: "stage10.bin · v3", exact: true })
     .click();

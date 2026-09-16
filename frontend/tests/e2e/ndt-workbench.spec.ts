@@ -52,6 +52,10 @@ async function fixture(page: Page) {
         })),
       );
     if (path === "/api/threads/search") return json([]);
+    if (path === "/api/models")
+      return json({
+        models: [{ name: "test-model", display_name: "测试模型" }],
+      });
     if (path === "/api/threads") {
       writes.push({ path, body: body! });
       return json({ thread_id: body!.thread_id, metadata: body!.metadata });
@@ -174,14 +178,12 @@ test("dataset upload retry retains its key and late A detail cannot appear in B"
   });
   await page.goto("/workspace/ndt");
   await page.getByLabel("当前项目").selectOption("A");
-  await page.getByRole("button", { name: "数据分析", exact: true }).click();
-  await page
-    .getByLabel("原始数据文件")
-    .setInputFiles({
-      name: "A-private.bin",
-      mimeType: "application/octet-stream",
-      buffer: Buffer.from([0, 255, 3]),
-    });
+  await page.getByRole("link", { name: "数据报表中心", exact: true }).click();
+  await page.getByLabel("原始数据文件").setInputFiles({
+    name: "A-private.bin",
+    mimeType: "application/octet-stream",
+    buffer: Buffer.from([0, 255, 3]),
+  });
   await page.getByRole("button", { name: "上传原件", exact: true }).click();
   await expect(
     page.getByRole("alert").filter({ hasText: "上传未确认" }),
@@ -192,7 +194,6 @@ test("dataset upload retry retains its key and late A detail cannot appear in B"
   expect(keys[1]).toBe(keys[0]);
   await page.getByLabel("当前项目").selectOption("B");
   releaseDetail();
-  await page.getByRole("button", { name: "数据分析", exact: true }).click();
   await expect(page.getByText("此页没有检测数据。")).toBeVisible();
   await expect(page.getByText(/A-private/)).toHaveCount(0);
   await expect(page.getByLabel("数据版本详情")).toHaveCount(0);
@@ -212,11 +213,17 @@ test("four modes, bound conversation, candidate review and version export", asyn
   expect(
     writes.find((item) => item.path.endsWith("/runs/stream"))?.body,
   ).toMatchObject({ assistant_id: "ndt", context: { project_id: "A" } });
+  await page.getByRole("button", { name: "新建对话", exact: true }).click();
   await page.getByRole("button", { name: "检测方案", exact: true }).focus();
   await page.keyboard.press("Enter");
   await expect(
     page.getByRole("button", { name: "检测方案", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("link", { name: "成果中心", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "成果中心", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "检测方案", exact: true }).click();
   await page.getByRole("button", { name: "生成候选方案" }).click();
   await expect(page.getByLabel("正文版本")).toBeVisible();
   await page.getByLabel("本人复核意见").fill("补充设备校准有效期");
@@ -246,7 +253,7 @@ test("four modes, bound conversation, candidate review and version export", asyn
   await expect(
     page.getByRole("button", { name: "生成候选报告" }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "数据分析", exact: true }).click();
+  await page.getByRole("link", { name: "数据报表中心", exact: true }).click();
   await expect(page.getByText(/分析提交与重试暂不可用/)).toBeVisible();
   await page.screenshot({
     path: "../.tools/ndt-stage0/stage9-mock-ui.png",
@@ -270,17 +277,76 @@ test("project switch and replaced/logout sessions remove private content", async
   await expect(page.getByLabel("当前项目")).toHaveCount(0);
 });
 
+test("history read can retry and a foreign-project thread stays hidden", async ({
+  page,
+}) => {
+  await fixture(page);
+  let failed = true;
+  await page.route("**/api/threads/saved", (route) => {
+    if (failed) {
+      return route.fulfill({
+        status: 503,
+        json: { detail: "temporary read failure" },
+      });
+    }
+    return route.fulfill({
+      json: {
+        thread_id: "saved",
+        metadata: {
+          project_id: "A",
+          source: "ndt-workbench",
+          ndt_mode: "qa",
+          title: "恢复测试",
+        },
+      },
+    });
+  });
+  await page.route("**/api/threads/saved/messages", (route) =>
+    route.fulfill({
+      json: [
+        { type: "human", content: "A 项目历史问题" },
+        { type: "ai", content: "A 项目历史回答" },
+      ],
+    }),
+  );
+  await page.goto("/workspace/ndt?project=A&thread=saved");
+  await expect(
+    page.getByRole("alert").filter({ hasText: "temporary read failure" }),
+  ).toBeVisible();
+  failed = false;
+  await page.getByRole("button", { name: "重新读取对话", exact: true }).click();
+  await expect(page.getByText("A 项目历史回答", { exact: true })).toBeVisible();
+  await page.getByLabel("发送给 NDT 助手").fill("继续");
+  await expect(
+    page.getByRole("button", { name: "发送", exact: true }),
+  ).toBeEnabled();
+  await page.goto("/workspace/ndt?project=B&thread=saved");
+  await expect(
+    page.getByRole("alert").filter({ hasText: "不属于当前项目" }),
+  ).toBeVisible();
+  await expect(page.getByText("A 项目历史回答", { exact: true })).toHaveCount(
+    0,
+  );
+  await page.getByLabel("发送给 NDT 助手").fill("继续");
+  await expect(
+    page.getByRole("button", { name: "发送", exact: true }),
+  ).toBeDisabled();
+});
+
 test("logout clears NDT workbench and legacy navigation remains available", async ({
   page,
 }) => {
   await fixture(page);
   await page.goto("/workspace/ndt");
   await page.getByLabel("当前项目").selectOption("A");
-  await expect(page.getByRole("link", { name: "标准知识库" })).toHaveAttribute(
+  await expect(page.getByRole("link", { name: "知识库系统" })).toHaveAttribute(
     "href",
-    "/workspace/knowledge",
+    "/workspace/knowledge?project=A",
   );
-  await page.locator(".workspace-account-trigger").click();
+  await page
+    .getByRole("navigation", { name: "账号与设置" })
+    .getByRole("link", { name: "个人中心", exact: true })
+    .click();
   await page.getByRole("button", { name: "退出登录" }).click();
   await expect(page).toHaveURL(/\/login/);
   await expect(page.getByLabel("当前项目")).toHaveCount(0);

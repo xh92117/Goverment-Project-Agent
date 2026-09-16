@@ -2,7 +2,17 @@
 
 ## Overview
 
-NDT is the default home/auth destination unless NEXT_PUBLIC_NDT_ENABLED=false. `workspace-shell.tsx` suppresses declaration project/thread controls on the NDT route. MessageList accepts assistantName and NDT supplies its streaming state. `chat/api.ts` maps delegate results to specialist labels. Four mode contexts are consumed by the backend NDT factory.
+NDT is the default home/auth destination unless NEXT_PUBLIC_NDT_ENABLED=false.
+`features/ndt/agentic-shell.tsx` owns the global header, real project selector,
+recent conversations and navigation for NDT/knowledge/settings. Legacy routes
+retain `workspace-shell.tsx`. `agentic.module.css` uses the existing `--c-*` theme
+tokens and takes geometry from the local NDT Agentic UI reference.
+`center-pages.tsx` owns the separate data, deliverables and profile pages.
+MessageList accepts assistantName and NDT supplies its streaming state.
+`chat/api.ts` maps delegate results to specialist labels. Four mode contexts are
+consumed by the backend NDT factory. Keep conversation component identity stable
+when publishing a newly created thread ID into the URL; explicit project/mode/session
+navigation remounts it. Revalidate thread project/source/mode before displaying history.
 
 The frontend is now the government research project declaration workspace. It
 keeps the shared LangGraph-compatible chat runtime, artifacts, uploads, memory,

@@ -1,4 +1,19 @@
 /* ================= Authentication ================= */
+.auth-layout.auth-centered {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  padding: 32px 24px;
+  margin: 0;
+}
+.auth-centered .auth-panel {
+  width: 420px;
+  max-width: 100%;
+  padding: 32px;
+}
+.auth-centered .auth-panel-heading { text-align: center; }
+.auth-centered .auth-panel-heading h1 { font-size: 26px; font-weight: 600; margin: 12px 0; }
 .auth-page {
   position: relative;
   isolation: isolate;
