@@ -21,6 +21,7 @@ import controls from "./workbench.module.css";
 function CenterProjectPicker() {
   const { user, project, createProject } = useNdtWorkspace();
   const pathname = usePathname();
+  const router = useRouter();
   const projects = useNdtQuery<NdtProject[]>(
     ["ndt", user.id, "projects"],
     "/api/ndt/projects",
@@ -36,11 +37,7 @@ function CenterProjectPicker() {
           onChange={(event) => {
             const query = new URLSearchParams();
             if (event.target.value) query.set("project", event.target.value);
-            window.history.pushState(
-              null,
-              "",
-              `${pathname}${query.size ? `?${query}` : ""}`,
-            );
+            router.push(`${pathname}${query.size ? `?${query}` : ""}`);
           }}
         >
           <option value="">

@@ -16,7 +16,7 @@ import {
   MessageSquare,
   X,
 } from "lucide-react";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import {
@@ -60,6 +60,7 @@ export function NdtConversation({
   initialThread?: string;
 }) {
   const { user, href, newChat } = useNdtWorkspace();
+  const router = useRouter();
   const params = useSearchParams();
   const client = useQueryClient();
   const models = useQuery({ queryKey: ["models"], queryFn: loadModels });
@@ -746,9 +747,7 @@ export function NdtConversation({
                   aria-label={modes[key]}
                   aria-pressed={mode === key}
                   onClick={() =>
-                    window.history.pushState(
-                      null,
-                      "",
+                    router.push(
                       href("/workspace/ndt", {
                         mode: key,
                         session: createId(),

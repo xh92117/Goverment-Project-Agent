@@ -151,10 +151,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
     });
     if (scope) query.set("project", scope);
     const destination = `/workspace/ndt?${query}`;
-    // These search parameters are client state; keep URL and scope atomic.
-    if (pathname === "/workspace/ndt")
-      window.history.pushState(null, "", destination);
-    else router.push(destination);
+    router.push(destination);
   }
   function newChat() {
     chooseChat(projectId);
@@ -334,9 +331,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
                           owner={user.id}
                           onDeleted={() => {
                             if (projectId === item.project_id) {
-                              if (pathname === "/workspace/ndt")
-                                window.history.replaceState(null, "", "/workspace/ndt");
-                              else router.replace("/workspace/ndt");
+                              router.replace("/workspace/ndt");
                             }
                           }}
                         />
