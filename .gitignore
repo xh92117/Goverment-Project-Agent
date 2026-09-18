@@ -140,6 +140,7 @@ htmlcov/
 /configs/README.md
 /skills/README.md
 /instrument-sdks/README.md
+/instrument-sdks/**/README.md
 /docker/provisioner/README.md
 
 # Local editor and code-graph metadata are not part of the server snapshot.
