@@ -3,6 +3,8 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
+import { createId } from "@/shared/lib/ids";
+
 import { useNdtScope } from "./hooks";
 import { importDatasetPair, pairSoftwareFiles } from "./software-api";
 import { ndtKey } from "./workbench-api";
@@ -100,7 +102,7 @@ export function SoftwarePairImport({
             setItems(
               paired.pairs.map((pair) => ({
                 ...pair,
-                key: crypto.randomUUID(),
+                key: createId(),
                 state: "pending",
               })),
             );

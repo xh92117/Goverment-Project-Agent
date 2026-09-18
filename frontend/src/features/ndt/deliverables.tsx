@@ -4,6 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 
 import { apiJson, jsonBody } from "@/shared/api/client";
+import { createId } from "@/shared/lib/ids";
 
 import type {
   NdtDeliverable,
@@ -60,7 +61,7 @@ export function Deliverables({
     const current = signal();
     const scope = `${owner}:${project}:${kind}`;
     if (createRequest.current?.scope !== scope)
-      createRequest.current = { scope, key: crypto.randomUUID() };
+      createRequest.current = { scope, key: createId() };
     setBusy(true);
     setError("");
     try {
@@ -253,7 +254,7 @@ function Draft({
       payload,
     ]);
     if (pendingRequest.current?.signature !== signature)
-      pendingRequest.current = { signature, key: crypto.randomUUID() };
+      pendingRequest.current = { signature, key: createId() };
     return pendingRequest.current.key;
   }
   const signal = useNdtScope(owner, `${project}:draft:${value}`);

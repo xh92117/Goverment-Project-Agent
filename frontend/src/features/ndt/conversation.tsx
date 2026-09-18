@@ -31,6 +31,7 @@ import { type LocalMessage } from "@/features/chat/message-utils";
 import { MessageList } from "@/features/chat/message-view";
 import { loadModels } from "@/features/settings/api";
 import { apiJson, jsonBody } from "@/shared/api/client";
+import { createId } from "@/shared/lib/ids";
 
 import { useNdtWorkspace } from "./agentic-shell";
 import {
@@ -292,7 +293,7 @@ export function NdtConversation({
     let currentThread = thread;
     try {
       if (!currentThread) {
-        currentThread = crypto.randomUUID();
+        currentThread = createId();
         const created = await apiJson<ThreadRecord>("/api/threads", {
           method: "POST",
           signal,
@@ -322,10 +323,10 @@ export function NdtConversation({
         });
         currentThread = created.thread_id;
       }
-      const answerId = crypto.randomUUID();
+      const answerId = createId();
       setMessages((items) => [
         ...items,
-        { id: crypto.randomUUID(), role: "user", content },
+        { id: createId(), role: "user", content },
         { id: answerId, role: "assistant", content: "" },
       ]);
       setInput("");
@@ -405,7 +406,7 @@ export function NdtConversation({
     const answer = saveAnswer;
     if (!project || !answer || busy || remoteRun || savingDraft) return;
     const signature = `${kind}:${answer.id}:${answer.content}`;
-    const key = draftKeys.current.get(signature) ?? crypto.randomUUID();
+    const key = draftKeys.current.get(signature) ?? createId();
     draftKeys.current.set(signature, key);
     setSavingDraft(true);
     setError("");
@@ -750,7 +751,7 @@ export function NdtConversation({
                       "",
                       href("/workspace/ndt", {
                         mode: key,
-                        session: crypto.randomUUID(),
+                        session: createId(),
                       }),
                     )
                   }

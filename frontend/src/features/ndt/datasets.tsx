@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 
 import { apiUrl } from "@/shared/api/client";
+import { createId } from "@/shared/lib/ids";
 
 import {
   datasetPath,
@@ -95,7 +96,7 @@ export function Datasets({
               disabled={busy}
               onChange={(event) => {
                 const file = event.target.files?.[0];
-                setUpload(file ? { file, key: crypto.randomUUID() } : null);
+                setUpload(file ? { file, key: createId() } : null);
                 setError("");
               }}
             />
@@ -270,7 +271,7 @@ function DatasetSnapshot({
     };
     const payload = JSON.stringify(format);
     if (retry.current?.payload !== payload)
-      retry.current = { payload, key: crypto.randomUUID() };
+      retry.current = { payload, key: createId() };
     setBusy(true);
     setError("");
     try {

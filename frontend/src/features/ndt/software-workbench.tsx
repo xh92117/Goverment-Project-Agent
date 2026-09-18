@@ -3,6 +3,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 
+import { createId } from "@/shared/lib/ids";
+
 import { listDatasets, validateDataset, type Dataset } from "./datasets-api";
 import { useNdtScope } from "./hooks";
 import { RawWaveform } from "./raw-waveform";
@@ -232,7 +234,7 @@ function OperationPanel({
           parameters,
         ]);
         const key =
-          parameterSaves.current.get(fingerprint) ?? crypto.randomUUID();
+          parameterSaves.current.get(fingerprint) ?? createId();
         parameterSaves.current.set(fingerprint, key);
         try {
           const updated = await validateDataset(
@@ -330,7 +332,7 @@ function OperationPanel({
         );
         const fingerprint = JSON.stringify(request);
         const submission = submissions.current.get(fingerprint) ?? {
-          key: crypto.randomUUID(),
+          key: createId(),
         };
         submissions.current.set(fingerprint, submission);
         try {

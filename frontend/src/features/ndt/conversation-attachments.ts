@@ -1,6 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useState } from "react";
 
+import { createId } from "@/shared/lib/ids";
+
 import { importDataset, type Dataset } from "./datasets-api";
 import { importDatasetPair } from "./software-api";
 
@@ -39,13 +41,13 @@ export function groupConversationFiles(files: File[]): ConversationUpload[] {
       used.add(binary);
       used.add(metadata);
       groups.push({
-        key: crypto.randomUUID(),
+        key: createId(),
         file: binary,
         companion: metadata,
       });
     } else {
       used.add(file);
-      groups.push({ key: crypto.randomUUID(), file });
+      groups.push({ key: createId(), file });
     }
   }
   if (groups.length > 100) throw new Error("每条消息最多附加 100 组检测数据。");

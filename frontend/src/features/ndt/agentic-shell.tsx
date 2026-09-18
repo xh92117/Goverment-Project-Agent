@@ -35,6 +35,7 @@ import { AUTH_STATE_QUERY_KEY } from "@/features/auth/auth-gate";
 import { probeAuthState } from "@/features/auth/route-policy";
 import type { ThreadRecord } from "@/features/chat/api";
 import { apiJson, jsonBody } from "@/shared/api/client";
+import { createId } from "@/shared/lib/ids";
 import { useThemeMode } from "@/shared/theme/use-theme";
 
 import type { NdtProject } from "./api";
@@ -145,7 +146,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
   }
   function startChat(scope: string) {
     const query = new URLSearchParams({
-      session: crypto.randomUUID(),
+      session: createId(),
       mode: "general",
     });
     if (scope) query.set("project", scope);
@@ -163,7 +164,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
     const current = signal();
     const projectName = name.trim();
     if (projectRequest.current?.name !== projectName)
-      projectRequest.current = { name: projectName, key: crypto.randomUUID() };
+      projectRequest.current = { name: projectName, key: createId() };
     setBusy(true);
     setError("");
     try {

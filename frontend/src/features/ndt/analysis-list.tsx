@@ -3,6 +3,8 @@
 import { useQuery } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 
+import { createId } from "@/shared/lib/ids";
+
 import { AnalysisResultPanel } from "./analysis-result";
 import { useNdtScope } from "./hooks";
 import {
@@ -64,7 +66,7 @@ export function AnalysisList({
     setError("");
     try {
       const identity = `${action}:${item.analysis_id}:${item.revision}`;
-      const key = requestKeys.current.get(identity) ?? crypto.randomUUID();
+      const key = requestKeys.current.get(identity) ?? createId();
       requestKeys.current.set(identity, key);
       await (action === "cancel" ? cancelAnalysis : retryAnalysis)(
         project,

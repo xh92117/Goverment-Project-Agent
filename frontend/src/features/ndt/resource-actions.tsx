@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { MoreHorizontal, X } from "lucide-react";
 import { useRef, useState } from "react";
 import { apiJson, jsonBody } from "@/shared/api/client";
+import { createId } from "@/shared/lib/ids";
 import styles from "./agentic.module.css";
 
 export function ResourceActions({
@@ -41,7 +42,7 @@ export function ResourceActions({
     if (busy) return;
     const signature = JSON.stringify([path, action, name, version]);
     if (requestKey.current?.signature !== signature)
-      requestKey.current = { signature, key: crypto.randomUUID() };
+      requestKey.current = { signature, key: createId() };
     setBusy(true);
     setError("");
     try {

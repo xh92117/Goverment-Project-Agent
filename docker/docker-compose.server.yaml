@@ -1,4 +1,4 @@
-# Agent Base production deployment for server 192.168.2.97.
+# Agent Base production deployment for server 192.168.20.250.
 # Host paths come from ../.env; runtime paths below are container paths.
 
 name: ndt-agent
@@ -8,7 +8,7 @@ services:
     image: ${NGINX_IMAGE:-m.daocloud.io/docker.io/library/nginx:alpine}
     container_name: ndt-agent-nginx
     ports:
-      - "192.168.2.97:${PORT:-2026}:2026"
+      - "192.168.20.250:${PORT:-2026}:2026"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf.template:ro
     command: >
@@ -59,6 +59,8 @@ services:
       - ${AGENT_BASE_CONFIG_PATH:-../config.yaml}:/app/backend/config.yaml
       - ${AGENT_BASE_EXTENSIONS_CONFIG_PATH:-../extensions_config.json}:/app/backend/extensions_config.json
       - ../skills:/app/skills:ro
+      # Machine-bound vendor license stays outside the image and source history.
+      - ${NDT_TELEGRAPHPOLE_LINUX_LICENSE_PATH:?Set the Linux TelegraphPole license path}:/app/instrument-sdks/telegraphpole/linux/TelegraphPole.lic:ro
       - ${AGENT_BASE_HOME:-/srv/agent-base/data}:/app/backend/.agent-base
       # Keep public knowledge outside /app, which is the protected source tree.
       - ${AGENT_BASE_KNOWLEDGE_ROOT:-/srv/agent-base/public-knowledge}:/srv/agent-base/public-knowledge
@@ -84,6 +86,7 @@ services:
       - AGENT_BASE_EXTENSIONS_CONFIG_PATH=/app/backend/extensions_config.json
       - AGENT_BASE_SKILLS_PATH=/app/skills
       - AGENT_BASE_KNOWLEDGE_ROOT=/srv/agent-base/public-knowledge
+      - NDT_SOFTWARE_RUNTIME_ROOT=/app/instrument-sdks
       - AGENT_BASE_CHANNELS_LANGGRAPH_URL=${AGENT_BASE_CHANNELS_LANGGRAPH_URL:-${DEER_FLOW_CHANNELS_LANGGRAPH_URL:-http://gateway:8001/api}}
       - AGENT_BASE_CHANNELS_GATEWAY_URL=${AGENT_BASE_CHANNELS_GATEWAY_URL:-${DEER_FLOW_CHANNELS_GATEWAY_URL:-http://gateway:8001}}
       - AGENT_BASE_INTERNAL_AUTH_TOKEN=${AGENT_BASE_INTERNAL_AUTH_TOKEN:-}
