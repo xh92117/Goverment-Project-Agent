@@ -23,6 +23,8 @@ export interface ChatMessage {
 }
 
 export interface RunRecord {
+  error?: string | null;
+  created_at?: string;
   run_id: string;
   thread_id: string;
   status: string;
@@ -68,58 +70,10 @@ export interface ThreadArtifactsResponse {
   truncated: boolean;
 }
 
-export const GOVERNMENT_PROJECT_ASSISTANT_ID = "government-project-declaration";
-
-function runtimeRecord(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-/** Keep the runtime prompt aligned with the declaration agent's bound tools. */
-export function withGovernmentProjectRuntimeContext(
-  context: Record<string, unknown> = {},
-): Record<string, unknown> {
-  return {
-    ...context,
-    government_project_tools: {
-      knowledge: true,
-      plan: true,
-      ...runtimeRecord(context.government_project_tools),
-      web: true,
-    },
-    government_project_capabilities: {
-      planMode: true,
-      thinking: true,
-      subagent: true,
-      memory: true,
-      knowledgeRag: true,
-      documentConversion: true,
-      guardrail: true,
-      ...runtimeRecord(context.government_project_capabilities),
-      webSearch: true,
-    },
-  };
-}
-
 export type ExecutionMode = "standard" | "deep";
 
 export function normalizeExecutionMode(value: unknown): ExecutionMode {
   return value === "deep" ? "deep" : "standard";
-}
-
-export function createThread(
-  threadId: string,
-  metadata: Record<string, unknown>,
-) {
-  return apiJson<ThreadRecord>("/api/threads", {
-    method: "POST",
-    body: jsonBody({
-      thread_id: threadId,
-      assistant_id: GOVERNMENT_PROJECT_ASSISTANT_ID,
-      metadata,
-    }),
-  });
 }
 
 export function searchThreads(
@@ -302,7 +256,7 @@ export function extractMessageContent(payload: unknown): string | null {
 
   const content = "content" in record ? record.content : nested?.content;
   if (typeof content === "string") {
-    if (!content.trim()) return null;
+    if (!content) return null;
     return isRawKnowledgePayload(content) ? null : content;
   }
   if (Array.isArray(content)) {
@@ -310,12 +264,13 @@ export function extractMessageContent(payload: unknown): string | null {
       .map((block): string => {
         if (typeof block === "string") return block;
         const recordBlock = asRecord(block);
-        return (
-          asString(recordBlock?.text) ?? asString(recordBlock?.content) ?? ""
-        );
+        if (typeof recordBlock?.text === "string") return recordBlock.text;
+        return typeof recordBlock?.content === "string"
+          ? recordBlock.content
+          : "";
       })
       .join("");
-    if (!text.trim()) return null;
+    if (!text) return null;
     return isRawKnowledgePayload(text) ? null : text;
   }
   return null;
@@ -362,6 +317,11 @@ function toolCallDetail(toolName: string | undefined, args: unknown) {
   const record = asRecord(args);
   if (toolName === "ndt_action") {
     const action = asRecord(record?.action);
+    if (action?.operation === "delegate_temporary")
+      return compactText(
+        `${asString(action.role) ?? "临时子智能体"}：${asString(action.task) ?? ""}`,
+        150,
+      );
     if (action?.operation === "delegate")
       return compactText(
         `${NDT_EXPERT_LABELS[String(action.expert)] ?? String(action.expert)}：${asString(action.task) ?? ""}`,
@@ -502,6 +462,9 @@ function extractToolResultFromRecord(
       title: state ? (labels[state] ?? `操作状态：${state}`) : "操作结果待确认",
       detail:
         asString(result?.error_code) ??
+        (asRecord(result?.data)?.expert === "temporary"
+          ? asString(asRecord(result?.data)?.role) ?? "临时子智能体"
+          : undefined) ??
         NDT_EXPERT_LABELS[String(asRecord(result?.data)?.expert)] ??
         undefined,
     };
@@ -637,7 +600,7 @@ export async function streamRun({
   onText,
   onRunId,
   onAction,
-  agentId = GOVERNMENT_PROJECT_ASSISTANT_ID,
+  agentId,
 }: {
   threadId: string;
   content: string;
@@ -646,7 +609,7 @@ export async function streamRun({
   onText: (chunk: string) => void;
   onRunId?: (runId: string) => void;
   onAction?: (action: StreamAction) => void;
-  agentId?: "ndt" | typeof GOVERNMENT_PROJECT_ASSISTANT_ID;
+  agentId: string;
 }) {
   const response = await apiFetch(
     `/api/threads/${encodeURIComponent(threadId)}/runs/stream`,
@@ -657,10 +620,7 @@ export async function streamRun({
       body: jsonBody({
         assistant_id: agentId,
         input: { messages: [{ type: "human", content }] },
-        context:
-          agentId === "ndt"
-            ? context
-            : withGovernmentProjectRuntimeContext(context),
+        context,
         stream_mode: ["messages", "updates", "custom"],
         if_not_exists: "create",
         on_disconnect: "continue",
@@ -682,7 +642,6 @@ export async function streamRun({
   const actionSignatures = new Map<string, string>();
   const latestActions = new Map<string, StreamAction>();
   let runError: string | null = null;
-  let streamedText = "";
 
   function emitAction(action: StreamAction) {
     const signature = `${action.status}:${action.title}:${action.detail ?? ""}:${action.toolName ?? ""}`;
@@ -690,25 +649,6 @@ export async function streamRun({
     actionSignatures.set(action.id, signature);
     latestActions.set(action.id, action);
     onAction?.(action);
-  }
-
-  function emitText(text: string) {
-    if (!text) return;
-    if (!streamedText) {
-      streamedText = text;
-      onText(text);
-      return;
-    }
-    if (text === streamedText) return;
-    if (text.startsWith(streamedText)) {
-      const delta = text.slice(streamedText.length);
-      streamedText = text;
-      if (delta) onText(delta);
-      return;
-    }
-    if (text.length > 12 && streamedText.endsWith(text)) return;
-    streamedText += text;
-    onText(text);
   }
 
   while (true) {
@@ -738,7 +678,8 @@ export async function streamRun({
         }
         if (!eventType || eventType === "messages") {
           const text = extractMessageContent(parsed);
-          if (text?.trim()) emitText(text);
+          // LangGraph messages are deltas; repeated text and whitespace are meaningful.
+          if (text !== null) onText(text);
         }
       } catch {
         // Ignore non-JSON SSE payloads.

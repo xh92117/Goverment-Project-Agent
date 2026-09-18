@@ -244,12 +244,7 @@ def _search_simple_web(query: str, *, max_results: int, official_domains: list[s
     engines = simple_web._normalize_engines(extra.get("simple_web_engines", extra.get("engines", ["bing_cn"])), str(extra.get("engine", "bing_cn")))
     diagnostics: list[dict[str, Any]] = []
     results: list[dict[str, Any]] = []
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
-        )
-    }
+    headers = {"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36")}
     with httpx.Client(
         timeout=float(extra.get("timeout", 20)),
         follow_redirects=True,
@@ -371,12 +366,7 @@ def _fetch_jina_reader(url: str, max_chars: int) -> str:
 
 
 def _fetch_direct(url: str, max_chars: int, extra: dict[str, Any]) -> str:
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
-        )
-    }
+    headers = {"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36")}
     with httpx.Client(
         timeout=float(extra.get("timeout", 20)),
         follow_redirects=True,

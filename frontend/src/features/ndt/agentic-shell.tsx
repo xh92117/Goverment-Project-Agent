@@ -7,6 +7,7 @@ import {
   ChevronLeft,
   ChevronRight,
   FileText,
+  Folder,
   Library,
   MessageSquare,
   Moon,
@@ -18,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
   createContext,
@@ -33,13 +35,21 @@ import { AUTH_STATE_QUERY_KEY } from "@/features/auth/auth-gate";
 import { probeAuthState } from "@/features/auth/route-policy";
 import type { ThreadRecord } from "@/features/chat/api";
 import { apiJson, jsonBody } from "@/shared/api/client";
-import { WorkspaceShell } from "@/shared/layout/workspace-shell";
+import { createId } from "@/shared/lib/ids";
 import { useThemeMode } from "@/shared/theme/use-theme";
 
 import type { NdtProject } from "./api";
 import { useNdtQuery, useNdtScope } from "./hooks";
 
+import { ResourceActions } from "./resource-actions";
+import { PanelResizeHandle } from "./panel-resize-handle";
 import styles from "./agentic.module.css";
+
+const WorkspaceShell = dynamic(() =>
+  import("@/legacy/declaration/workspace-shell").then(
+    (module) => module.WorkspaceShell,
+  ),
+);
 
 type Workspace = {
   user: User;
@@ -57,6 +67,13 @@ export function useNdtWorkspace() {
 
 export function AgenticWorkspaceShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
+  const router = useRouter();
+  const legacyBlocked =
+    process.env.NEXT_PUBLIC_NDT_LEGACY_ENABLED !== "true" &&
+    /^\/workspace\/(chat|drafts|projects)(\/|$)/.test(pathname);
+  useEffect(() => {
+    if (legacyBlocked) router.replace("/workspace/ndt");
+  }, [legacyBlocked, router]);
   const auth = useQuery({
     queryKey: AUTH_STATE_QUERY_KEY,
     queryFn: probeAuthState,
@@ -68,6 +85,7 @@ export function AgenticWorkspaceShell({ children }: { children: ReactNode }) {
     (enabled &&
       (pathname.startsWith("/workspace/knowledge") ||
         pathname.startsWith("/workspace/settings")));
+  if (legacyBlocked) return <p role="status">正在打开 NDT 工作台…</p>;
   if (!isNdt) return <WorkspaceShell>{children}</WorkspaceShell>;
   if (auth.data?.kind !== "authenticated")
     return <p role="status">请使用有效账号登录后打开 NDT 工作台。</p>;
@@ -85,33 +103,32 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
   const client = useQueryClient();
   const { theme, toggleTheme } = useThemeMode();
   const [collapsed, setCollapsed] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState(256);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
+  const chatDialog = useRef<HTMLDialogElement>(null);
+  const [chatProject, setChatProject] = useState("");
+  function chooseChat(scope: string) {
+    setChatProject(scope);
+    chatDialog.current?.showModal();
+  }
+  const projectRequest = useRef<{ name: string; key: string } | null>(null);
   const signal = useNdtScope(user.id, "projects");
   const projects = useNdtQuery<NdtProject[]>(
     ["ndt", user.id, "projects"],
     "/api/ndt/projects",
   );
-  const projectId =
-    params.get("project") ?? projects.data?.[0]?.project_id ?? "";
+  const projectId = params.get("project") ?? "";
   const project = projects.data?.find((item) => item.project_id === projectId);
-  const threads = useQuery({
-    queryKey: ["ndt", user.id, projectId, "recent-threads"],
-    queryFn: ({ signal }) =>
-      apiJson<ThreadRecord[]>("/api/threads/search", {
-        method: "POST",
-        signal,
-        body: jsonBody({
-          limit: 10,
-          offset: 0,
-          metadata: { project_id: projectId, source: "ndt-workbench" },
-        }),
-      }),
-    enabled: !!project,
-    retry: false,
-  });
+  const [expandedProjects, setExpandedProjects] = useState<Set<string>>(
+    new Set(),
+  );
+  useEffect(() => {
+    if (projectId)
+      setExpandedProjects((items) => new Set([...items, projectId]));
+  }, [projectId]);
   useEffect(
     () => () => {
       void client.cancelQueries({ queryKey: ["ndt", user.id] });
@@ -127,24 +144,41 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
     });
     return `${path}${query.size ? `?${query}` : ""}`;
   }
+  function startChat(scope: string) {
+    const query = new URLSearchParams({
+      session: createId(),
+      mode: "general",
+    });
+    if (scope) query.set("project", scope);
+    const destination = `/workspace/ndt?${query}`;
+    // These search parameters are client state; keep URL and scope atomic.
+    if (pathname === "/workspace/ndt")
+      window.history.pushState(null, "", destination);
+    else router.push(destination);
+  }
   function newChat() {
-    router.push(href("/workspace/ndt", { session: crypto.randomUUID() }));
+    chooseChat(projectId);
   }
   async function createProject() {
+    if (busy) return;
     const current = signal();
+    const projectName = name.trim();
+    if (projectRequest.current?.name !== projectName)
+      projectRequest.current = { name: projectName, key: createId() };
     setBusy(true);
     setError("");
     try {
       const result = await apiJson<NdtProject>("/api/ndt/projects", {
         method: "POST",
         signal: current,
-        headers: { "Idempotency-Key": crypto.randomUUID() },
+        headers: { "Idempotency-Key": projectRequest.current.key },
         body: jsonBody({
-          name: name.trim(),
+          name: projectName,
           metadata: { schema_version: "1.0.0", method: "impact_echo" },
         }),
       });
       if (current.aborted) return;
+      projectRequest.current = null;
       await projects.refetch();
       dialog.current?.close();
       setName("");
@@ -161,7 +195,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
     { path: "/workspace/ndt", label: "智能体工作台", icon: Bot },
     {
       path: "/workspace/ndt/data",
-      label: "数据报表中心",
+      label: "数据分析中心",
       icon: ChartNoAxesCombined,
     },
     { path: "/workspace/ndt/deliverables", label: "成果中心", icon: FileText },
@@ -183,42 +217,6 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
             <ShieldCheck size={25} />
             <strong>工程结构无损检测大模型</strong>
           </Link>
-          <div className={styles.projectPicker}>
-            <select
-              aria-label="当前项目"
-              value={project?.project_id ?? ""}
-              disabled={projects.isPending}
-              onChange={(e) =>
-                router.push(
-                  `${pathname}?project=${encodeURIComponent(e.target.value)}`,
-                )
-              }
-            >
-              <option value="" disabled>
-                {projects.isPending ? "正在读取项目…" : "选择检测项目"}
-              </option>
-              {projects.data?.map((p) => (
-                <option key={p.project_id} value={p.project_id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-            <button
-              aria-label="创建项目"
-              title="创建项目"
-              onClick={() => dialog.current?.showModal()}
-            >
-              <Plus size={17} />
-            </button>
-          </div>
-          <button
-            className={styles.iconButton}
-            aria-label="切换明暗主题"
-            title="切换明暗主题"
-            onClick={toggleTheme}
-          >
-            {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
-          </button>
           <Link
             className={styles.avatar}
             href={href("/workspace/ndt/profile")}
@@ -229,6 +227,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
         </header>
         <div className={styles.body}>
           <aside
+            style={collapsed ? undefined : { width: sidebarWidth, flexBasis: sidebarWidth }}
             className={`${styles.sidebar} ${collapsed ? styles.collapsed : ""}`}
           >
             <div className={styles.collapseRow}>
@@ -263,61 +262,104 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
             <div className={styles.recent}>
               <button
                 className={styles.navItem}
-                onClick={newChat}
-                title={collapsed ? "新建对话" : undefined}
                 aria-label="新建对话"
+                title="新建独立对话"
+                onClick={() => chooseChat("")}
               >
                 <Plus size={19} />
                 <span>新建对话</span>
               </button>
-              {!collapsed && (
-                <small className={styles.sectionLabel}>最近对话</small>
+              <div className={styles.sectionHeading}>
+                {!collapsed && <span>项目</span>}
+                <button
+                  className={styles.iconButton}
+                  aria-label="创建项目"
+                  title="创建项目"
+                  onClick={() => dialog.current?.showModal()}
+                >
+                  <Plus size={16} />
+                </button>
+              </div>
+              {projects.isPending && !collapsed && (
+                <p className={styles.sidebarNote}>正在读取项目…</p>
               )}
-              {threads.data?.map((item) => {
-                const title =
-                  typeof item.metadata?.title === "string"
-                    ? item.metadata.title
-                    : "未命名对话";
+              {projects.data?.map((item) => {
+                const open = expandedProjects.has(item.project_id);
                 return (
-                  <Link
-                    key={item.thread_id}
-                    className={styles.navItem}
-                    href={href("/workspace/ndt", {
-                      thread: item.thread_id,
-                      session: item.thread_id,
-                      mode:
-                        typeof item.metadata?.ndt_mode === "string"
-                          ? item.metadata.ndt_mode
-                          : "qa",
-                    })}
-                    title={title}
-                    aria-label={title}
-                    aria-current={
-                      params.get("thread") === item.thread_id
-                        ? "page"
-                        : undefined
-                    }
+                  <section
+                    key={item.project_id}
+                    aria-label={`项目：${item.name}`}
                   >
-                    <MessageSquare size={16} />
-                    <span>{title}</span>
-                  </Link>
+                    <div className={styles.projectRow}>
+                      {!collapsed && (
+                        <button
+                          className={styles.iconButton}
+                          aria-label={`${open ? "收起" : "展开"}项目：${item.name}`}
+                          aria-expanded={open}
+                          onClick={() =>
+                            setExpandedProjects((items) => {
+                              const next = new Set(items);
+                              if (open) next.delete(item.project_id);
+                              else next.add(item.project_id);
+                              return next;
+                            })
+                          }
+                        >
+                          <ChevronRight
+                            size={14}
+                            className={
+                              open ? styles.expandedChevron : undefined
+                            }
+                          />
+                        </button>
+                      )}
+                      <Link
+                        className={styles.navItem}
+                        title={item.name}
+                        aria-label={item.name}
+                        aria-current={
+                          projectId === item.project_id ? "page" : undefined
+                        }
+                        href={`${pathname}?project=${encodeURIComponent(item.project_id)}`}
+                      >
+                        <Folder size={17} />
+                        <span>{item.name}</span>
+                      </Link>
+                      {!collapsed && (
+                        <ResourceActions
+                          title={item.name}
+                          path={`/api/ndt/projects/${encodeURIComponent(item.project_id)}`}
+                          version={item.version}
+                          kind="project"
+                          owner={user.id}
+                          onDeleted={() => {
+                            if (projectId === item.project_id) {
+                              if (pathname === "/workspace/ndt")
+                                window.history.replaceState(null, "", "/workspace/ndt");
+                              else router.replace("/workspace/ndt");
+                            }
+                          }}
+                        />
+                      )}
+                    </div>
+                    {open && !collapsed && (
+                      <div className={styles.projectThreads}>
+                        <SidebarThreads
+                          owner={user.id}
+                          projectId={item.project_id}
+                        />
+                      </div>
+                    )}
+                  </section>
                 );
               })}
-              {!collapsed && threads.isPending && project && (
-                <p className={styles.sidebarNote}>正在读取…</p>
-              )}
-              {!collapsed && threads.data?.length === 0 && (
-                <p className={styles.sidebarNote}>暂无对话</p>
-              )}
-              {threads.error && (
-                <button
-                  className={styles.navItem}
-                  aria-label="重新读取最近对话"
-                  onClick={() => void threads.refetch()}
-                >
-                  <MessageSquare size={16} />
-                  <span>读取失败，重试</span>
-                </button>
+              {!collapsed && (
+                <>
+                  <div className={styles.sectionHeading}>
+                    <span>独立对话</span>
+                  </div>
+                  <SidebarThreads owner={user.id} projectId="" />
+                </>
               )}
             </div>
             <nav className={styles.sidebarFooter} aria-label="账号与设置">
@@ -343,7 +385,19 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
                 <UserRound size={19} />
                 <span>个人中心</span>
               </Link>
+              <button
+                className={styles.navItem}
+                aria-label="切换明暗主题"
+                title="切换明暗主题"
+                onClick={toggleTheme}
+              >
+                {theme === "dark" ? <Sun size={19} /> : <Moon size={19} />}
+                <span>
+                  {theme === "dark" ? "切换浅色模式" : "切换深色模式"}
+                </span>
+              </button>
             </nav>
+            {!collapsed && <PanelResizeHandle side="left" width={sidebarWidth} onResize={setSidebarWidth} />}
           </aside>
           <div className={styles.content}>
             {projects.error ? (
@@ -355,6 +409,44 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
             {children}
           </div>
         </div>
+        <dialog ref={chatDialog} className={styles.dialog}>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              chatDialog.current?.close();
+              startChat(chatProject);
+            }}
+          >
+            <header>
+              <h2>新建对话</h2>
+              <button
+                type="button"
+                aria-label="关闭新建对话"
+                onClick={() => chatDialog.current?.close()}
+              >
+                <X size={18} />
+              </button>
+            </header>
+            <label>
+              所属项目
+              <select
+                aria-label="对话所属项目"
+                value={chatProject}
+                onChange={(e) => setChatProject(e.target.value)}
+              >
+                <option value="">不选择项目（独立对话）</option>
+                {projects.data?.map((item) => (
+                  <option key={item.project_id} value={item.project_id}>
+                    {item.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button className={styles.primaryButton} type="submit">
+              开始对话
+            </button>
+          </form>
+        </dialog>
         <dialog
           ref={dialog}
           className={styles.dialog}
@@ -410,10 +502,112 @@ export function ProjectRequired() {
     <div className={styles.empty}>
       <ShieldCheck size={40} />
       <h1>选择一个检测项目</h1>
-      <p>请在顶部选择项目，或创建项目开始工作。</p>
+      <p>请在左侧选择项目，或创建项目开始工作。</p>
       <button className={styles.primaryButton} onClick={createProject}>
         创建项目
       </button>
     </div>
+  );
+}
+
+function SidebarThreads({
+  owner,
+  projectId,
+}: {
+  owner: string;
+  projectId: string;
+}) {
+  const params = useSearchParams();
+  const router = useRouter();
+  const [page, setPage] = useState(0);
+  const threads = useQuery({
+    queryKey: ["ndt", owner, projectId, "recent-threads", page],
+    queryFn: ({ signal }) =>
+      apiJson<ThreadRecord[]>("/api/threads/search", {
+        method: "POST",
+        signal,
+        body: jsonBody({
+          limit: 10,
+          offset: page * 10,
+          metadata: { project_id: projectId, source: "ndt-workbench" },
+        }),
+      }),
+    retry: false,
+  });
+  return (
+    <>
+      {threads.data?.map((item) => {
+        const title =
+          typeof item.metadata?.title === "string"
+            ? item.metadata.title
+            : "未命名对话";
+        const query = new URLSearchParams({
+          thread: item.thread_id,
+          session: item.thread_id,
+          mode:
+            typeof item.metadata?.ndt_mode === "string"
+              ? item.metadata.ndt_mode
+              : "qa",
+        });
+        if (projectId) query.set("project", projectId);
+        return (
+          <div key={item.thread_id} className={styles.threadRow}>
+            <Link
+              key={item.thread_id}
+              className={styles.navItem}
+              title={title}
+              aria-label={title}
+              aria-current={
+                params.get("thread") === item.thread_id ? "page" : undefined
+              }
+              href={`/workspace/ndt?${query}`}
+            >
+              <MessageSquare size={16} />
+              <span>{title}</span>
+            </Link>
+            <ResourceActions
+              title={title}
+              path={`/api/threads/${encodeURIComponent(item.thread_id)}`}
+              kind="thread"
+              owner={owner}
+              onDeleted={() => {
+                if (params.get("thread") === item.thread_id)
+                  router.replace(
+                    `/workspace/ndt${projectId ? `?project=${encodeURIComponent(projectId)}` : ""}`,
+                  );
+              }}
+            />
+          </div>
+        );
+      })}
+      {threads.isPending && <p className={styles.sidebarNote}>正在读取…</p>}
+      {threads.data?.length === 0 && (
+        <p className={styles.sidebarNote}>暂无对话</p>
+      )}
+      {(page > 0 || threads.data?.length === 10) && (
+        <div className={styles.historyPager}>
+          <button
+            disabled={!page || threads.isFetching}
+            onClick={() => setPage(page - 1)}
+          >
+            较新对话
+          </button>
+          <button
+            disabled={threads.data?.length !== 10 || threads.isFetching}
+            onClick={() => setPage(page + 1)}
+          >
+            更早对话
+          </button>
+        </div>
+      )}
+      {threads.error && (
+        <button
+          className={styles.navItem}
+          onClick={() => void threads.refetch()}
+        >
+          读取失败，重试
+        </button>
+      )}
+    </>
   );
 }

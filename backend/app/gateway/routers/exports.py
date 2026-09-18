@@ -154,7 +154,7 @@ def _core_xml(title: str) -> str:
         'xmlns:dcmitype="http://purl.org/dc/dcmitype/" '
         'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
         f"<dc:title>{_escape(title)}</dc:title>"
-        "<dc:creator>Government Project Declaration Agent</dc:creator>"
+        "<dc:creator>NDT Agent</dc:creator>"
         f'<dcterms:created xsi:type="dcterms:W3CDTF">{now}</dcterms:created>'
         f'<dcterms:modified xsi:type="dcterms:W3CDTF">{now}</dcterms:modified>'
         "</cp:coreProperties>"
@@ -166,7 +166,7 @@ def _app_xml() -> str:
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" '
         'xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">'
-        "<Application>Government Project Declaration Agent</Application>"
+        "<Application>NDT Agent</Application>"
         "</Properties>"
     )
 

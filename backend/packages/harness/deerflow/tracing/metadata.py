@@ -38,11 +38,7 @@ def resolve_trace_environment(explicit: str | None = None) -> str | None:
     """
     if explicit:
         return explicit
-    return (
-        os.environ.get(TRACE_ENV_ENV_VAR)
-        or os.environ.get(LEGACY_TRACE_ENV_ENV_VAR)
-        or os.environ.get(GENERIC_TRACE_ENV_ENV_VAR)
-    )
+    return os.environ.get(TRACE_ENV_ENV_VAR) or os.environ.get(LEGACY_TRACE_ENV_ENV_VAR) or os.environ.get(GENERIC_TRACE_ENV_ENV_VAR)
 
 
 def build_langfuse_trace_metadata(

@@ -4,6 +4,7 @@ from langchain.tools import BaseTool
 
 from deerflow.config import get_app_config
 from deerflow.config.app_config import AppConfig
+from deerflow.config.business_config import legacy_declaration_enabled
 from deerflow.reflection import resolve_variable
 from deerflow.sandbox.security import is_host_bash_allowed
 from deerflow.tools.builtins import (
@@ -15,7 +16,6 @@ from deerflow.tools.builtins import (
     knowledge_search_evidence_tool,
     knowledge_search_index_tool,
     present_file_tool,
-    proposal_save_markdown_tool,
     task_tool,
     view_image_tool,
 )
@@ -33,7 +33,6 @@ BUILTIN_TOOLS = [
     knowledge_read_evidence_tool,
     knowledge_incremental_update_tool,
     knowledge_list_images_tool,
-    proposal_save_markdown_tool,
 ]
 
 SUBAGENT_TOOLS = [
@@ -108,6 +107,10 @@ def get_available_tools(
 
     # Conditionally add tools based on config
     builtin_tools = BUILTIN_TOOLS.copy()
+    if legacy_declaration_enabled():
+        from deerflow.tools.builtins.proposal_workspace_tool import proposal_save_markdown_tool
+
+        builtin_tools.append(proposal_save_markdown_tool)
     skill_evolution_config = getattr(config, "skill_evolution", None)
     if getattr(skill_evolution_config, "enabled", False):
         from deerflow.tools.skill_manage_tool import skill_manage_tool

@@ -1,6 +1,6 @@
-# Government Project Declaration Agent - Unified Development Environment
+# NDT Agent - Unified Development Environment
 
-.PHONY: help config config-upgrade check ci ci-backend-light ci-backend-lint ci-frontend ci-docker-smoke live-smoke-chat live-smoke-subagent install setup doctor detect-thread-boundaries detect-blocking-io dev dev-daemon start start-daemon stop up down server-up server-down server-logs server-ps clean docker-init docker-start docker-stop docker-logs docker-logs-frontend docker-logs-gateway
+.PHONY: help config config-upgrade check ci ci-backend-light ci-backend-lint ci-frontend ci-docker-smoke ndt-smoke install setup doctor detect-thread-boundaries detect-blocking-io dev dev-daemon start start-daemon stop up down server-up server-down server-logs server-ps clean docker-init docker-start docker-stop docker-logs docker-logs-frontend docker-logs-gateway
 
 BASH ?= bash
 # Detect OS for Windows compatibility
@@ -19,7 +19,7 @@ else
 endif
 
 help:
-	@echo Government Project Declaration Agent Commands:
+	@echo NDT Agent Commands:
 	@echo "  make setup           - Interactive setup wizard (recommended for new users)"
 	@echo "  make doctor          - Check configuration and system requirements"
 	@echo "  make config          - Generate local config files (aborts if config already exists)"
@@ -29,8 +29,7 @@ help:
 	@echo "  make ci-backend-light - Run lightweight backend regression"
 	@echo "  make ci-frontend     - Run frontend lint/typecheck/tests/build"
 	@echo "  make ci-docker-smoke - Validate Docker Compose production config"
-	@echo "  make live-smoke-chat - Run UTF-8 live chat smoke test"
-	@echo "  make live-smoke-subagent - Run live parent/subagent orchestration smoke test"
+	@echo "  make ndt-smoke - Validate the isolated NDT workflow"
 	@echo "  make detect-thread-boundaries - Inventory async/thread boundary points"
 	@echo "  make detect-blocking-io        - Inventory blocking IO that may block the backend event loop"
 	@echo "  make install         - Install all dependencies (frontend + backend + pre-commit hooks)"
@@ -95,16 +94,13 @@ ci-frontend:
 ci-docker-smoke:
 	@$(PYTHON) ./scripts/docker_smoke.py
 
-live-smoke-chat:
-	@$(BACKEND_UV_RUN) python ../scripts/live_agent_smoke.py --mode chat
-
-live-smoke-subagent:
-	@$(BACKEND_UV_RUN) python ../scripts/live_agent_smoke.py --mode subagent
+ndt-smoke:
+	@$(PYTHON) scripts/ndt_baseline.py ndt-startup --label make-ndt
 
 # Install all dependencies
 install:
 	@echo ==================================================
-	@echo Government Project Declaration Agent Installation
+	@echo NDT Agent Installation
 	@echo ==================================================
 	@echo [1/3] Installing backend dependencies into .venv...
 	@$(BACKEND_UV_SYNC) --quiet --link-mode copy

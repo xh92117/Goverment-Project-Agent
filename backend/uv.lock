@@ -12,12 +12,12 @@ resolution-markers = [
 
 [manifest]
 members = [
-    "agent-base-backend",
+    "ndt-agent-backend",
     "deerflow-harness",
 ]
 
 [[package]]
-name = "agent-base-backend"
+name = "ndt-agent-backend"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

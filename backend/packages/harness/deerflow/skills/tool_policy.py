@@ -64,8 +64,7 @@ def filter_tools_by_skill_allowed_tools[ToolT: NamedTool](
     if missing and warn_on_missing:
         skill_names = sorted(skill.name for skill in skills if skill.allowed_tools is not None)
         logger.warning(
-            "Skill allowed-tools declare tool(s) not present in current binding: %s (skills: %s). "
-            "Prompts or skill instructions that mention these names can trigger invalid tool-call errors.",
+            "Skill allowed-tools declare tool(s) not present in current binding: %s (skills: %s). Prompts or skill instructions that mention these names can trigger invalid tool-call errors.",
             ", ".join(missing),
             ", ".join(skill_names),
         )

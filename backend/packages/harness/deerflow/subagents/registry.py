@@ -69,13 +69,19 @@ def get_subagent_config(name: str, *, app_config: Any | None = None) -> Subagent
     if config is None:
         return None
 
+    return apply_subagent_overrides(config, app_config=app_config, use_global_defaults=name in BUILTIN_SUBAGENTS)
+
+
+def apply_subagent_overrides(config: SubagentConfig, *, app_config: Any | None = None, use_global_defaults: bool = False) -> SubagentConfig:
+    """Resolve budgets, model and skills for built-in or application-owned agents."""
+    name = config.name
     # Step 2: Apply per-agent overrides from config.yaml agents section.
     # Only explicit per-agent overrides are applied here. Global defaults
     # (timeout_seconds, max_turns at the top level) apply to built-in agents
     # but must NOT override custom agents' own values — custom agents define
     # their own defaults in the custom_agents section.
     subagents_config = _resolve_subagents_app_config(app_config)
-    is_builtin = name in BUILTIN_SUBAGENTS
+    is_builtin = use_global_defaults
     agent_override = subagents_config.agents.get(name)
 
     overrides = {}

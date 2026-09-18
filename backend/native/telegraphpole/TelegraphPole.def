@@ -1,0 +1,8 @@
+LIBRARY TelegraphPole.dll
+EXPORTS
+    ??0TelegraphPole@@QEAA@XZ
+    ??1TelegraphPole@@QEAA@XZ
+    ?Authorize@TelegraphPole@@QEAA_NXZ
+    ?OpenFile@TelegraphPole@@QEAA_NAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z
+    ?GetJsonResult@TelegraphPole@@QEAAXAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z
+    ?SetPoleInfo@TelegraphPole@@QEAAXHMMM@Z

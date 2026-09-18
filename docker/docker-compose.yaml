@@ -23,13 +23,13 @@
 #
 # Access: http://localhost:${PORT:-2026}
 
-name: agent-base
+name: ndt-agent
 
 services:
   # ── Reverse Proxy ──────────────────────────────────────────────────────────
   nginx:
     image: ${NGINX_IMAGE:-m.daocloud.io/docker.io/library/nginx:alpine}
-    container_name: agent-base-nginx
+    container_name: ndt-agent-nginx
     ports:
       - "192.168.2.97:${PORT:-2026}:2026"
     volumes:
@@ -41,7 +41,7 @@ services:
       - frontend
       - gateway
     networks:
-      - agent-base
+      - ndt-agent
     restart: unless-stopped
 
   # ── Frontend: Next.js Production ───────────────────────────────────────────
@@ -54,7 +54,7 @@ services:
         PNPM_STORE_PATH: ${PNPM_STORE_PATH:-/root/.local/share/pnpm/store}
         NPM_REGISTRY: ${NPM_REGISTRY:-}
         NODE_IMAGE: ${NODE_IMAGE:-m.daocloud.io/docker.io/library/node:22-alpine}
-    container_name: agent-base-frontend
+    container_name: ndt-agent-frontend
     environment:
       - BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET}
       - AGENT_BASE_INTERNAL_GATEWAY_BASE_URL=http://gateway:8001
@@ -62,7 +62,7 @@ services:
     env_file:
       - ../frontend/.env
     networks:
-      - agent-base
+      - ndt-agent
     restart: unless-stopped
 
   # ── Gateway API ────────────────────────────────────────────────────────────
@@ -77,12 +77,12 @@ services:
         UV_IMAGE: ${UV_IMAGE:-m.daocloud.io/ghcr.io/astral-sh/uv:0.7.20}
         UV_INDEX_URL: ${UV_INDEX_URL:-https://pypi.org/simple}
         UV_EXTRAS: ${UV_EXTRAS:-}
-    container_name: agent-base-gateway
+    container_name: ndt-agent-gateway
     command: sh -c "cd /app/backend && PYTHONPATH=. uv run --no-sync uvicorn app.gateway.app:app --host 0.0.0.0 --port 8001 --workers ${GATEWAY_WORKERS:-4}"
     volumes:
       # Admin settings APIs persist model/parser selections to config.yaml.
       - ${AGENT_BASE_CONFIG_PATH:-${DEER_FLOW_CONFIG_PATH}}:/app/backend/config.yaml
-      - ${AGENT_BASE_EXTENSIONS_CONFIG_PATH:-${DEER_FLOW_EXTENSIONS_CONFIG_PATH}}:/app/backend/extensions_config.json:ro
+      - ${AGENT_BASE_EXTENSIONS_CONFIG_PATH:-${DEER_FLOW_EXTENSIONS_CONFIG_PATH}}:/app/backend/extensions_config.json
       - ../skills:/app/skills:ro
       - ${AGENT_BASE_HOME}:/app/backend/.agent-base
       # Shared public knowledge is persisted separately from per-user runtime data.
@@ -131,7 +131,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
-      - agent-base
+      - ndt-agent
     restart: unless-stopped
 
   # ── Sandbox Provisioner (optional, Kubernetes mode) ────────────────────────
@@ -143,7 +143,7 @@ services:
         APT_MIRROR: ${APT_MIRROR:-}
         PIP_INDEX_URL: ${PIP_INDEX_URL:-}
         PYTHON_IMAGE: ${PYTHON_IMAGE:-m.daocloud.io/docker.io/library/python:3.12-slim-bookworm}
-    container_name: agent-base-provisioner
+    container_name: ndt-agent-provisioner
     volumes:
       - ~/.kube/config:/root/.kube/config:ro
     environment:
@@ -160,7 +160,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
-      - agent-base
+      - ndt-agent
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
@@ -168,5 +168,5 @@ services:
       timeout: 5s
       retries: 6
 networks:
-  agent-base:
+  ndt-agent:
     driver: bridge

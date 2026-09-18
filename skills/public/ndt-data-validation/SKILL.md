@@ -1,0 +1,37 @@
+---
+name: ndt-data-validation
+description: 用于弹性波检测软件的数据核验、单份或批量分析与结果复核；按所选软件加载专用 SOP，其他检测方法使用各自技能。
+allowed-tools: [ndt_action]
+---
+
+# 弹性波检测软件分析
+
+本技能供不同厂商、仪器和检测对象的弹性波分析软件共用。只规定共同流程；文件组合、参数、单位、特征点、平台和输出含义由所选软件的版本化 SOP 与接口定义。不能把一个软件的限制推广到整个弹性波类别，也不能把技能适用等同于软件已接入。
+
+## 选择软件与 SOP
+
+按需读取 project、datasets 和 capabilities，再用 software_catalog 核对软件的 method_family、输入格式、操作与实际运行能力。method_family=elastic_wave 的软件共用本技能；未标明类别时先核实，不因扩展名或软件名称相似就认定适用。非弹性波方法交回主智能体选择相应技能；尚无技能时说明需另行编写与绑定，不在本技能中追加其他方法的流程。
+
+固定 software_id、software_version、package_sha256、operation_id，用 software_sop 读取本次操作的专用 SOP。只加载所选软件的相关步骤；版本冲突时刷新目录重新核对，不继续使用旧 SOP。软件登记本身不授予执行能力。
+
+## 核对输入并预检
+
+已知 dataset_id 时按指定版本查询 dataset，记录版本/hash、格式、采样与通道元信息及校验错误。按 SOP 检查必需原件、附属文件、仪器及测点对应关系、标定、单位和参数来源；不预设任何固定扩展名、文件数量、通道排列或特征点处理方式。software_metadata 是原件声明，不是本次计算结果；原始波形不注入聊天。
+
+对话上传的附件已经由应用保存至当前项目，按委派提供的 dataset_id、版本和 hash 读取，不要求用户再次去软件界面导入。仅分析本轮附件，不扩大到整个项目。根据已确认的 source_format、项目检测方法及 software_catalog 选择匹配的软件，多个适用软件且用户未指定时澄清；没有适配器、格式未确认或缺少配套文件时明确阻塞原因。不得只凭扩展名猜格式或伪造附属文件。默认优先使用各组 dataset.parameters，未保存参数时沿用原文件。附件版本已改变时要求重新附加。修改参数执行受阻时不得静默改用原参数。
+
+区分格式有效、工程适用与可执行。只核对当前操作要求的参数；波速、采样时钟、触发零点、测点间距、几何信息等未知值不猜测、不套用其他软件的默认值。缺参数时用 wait_parameters 保存期望版本和明确问题，交由主智能体澄清；恢复时用 resume 重验，stale_version 要求重新核验。
+
+对单份或一批数据调用 software_preflight，逐项传精确 dataset_version、raw_sha256、接口返回的 input_manifest_sha256 和带单位/来源的 parameters。分别报告输入就绪情况、can_submit 与阻塞项；预检不创建任务。Dataset 的通用 analysis_ready 不替代所选操作的预检。
+
+## 执行与状态管理
+
+任务要求执行、capabilities 存在适用 Recipe 且逐项 can_submit=true 后，按目录返回的 recipe_id/recipe_version、软件版本、包 hash、数据版本及输入摘要调用 submit。参数覆盖、特征拾取、重算和平台支持均以该操作的实际能力为准。幂等键在响应不确定时复用；输入或执行要求改变后重新检查。
+
+用 analyses/status/trace 查询任务。断线、running、cancel_requested 不表示完成；analysis_cancel 后等待 cancelled，needs_attention 需核查。失败、取消或中断任务核对后可用 analysis_retry 创建新任务，保留旧记录。不试探 Recipe，不通过宿主命令、模型、FFT 或自行编程代替检测软件计算。
+
+## 结果复核与交付
+
+succeeded 后用 result 读取已保存结果、警示和来源。程序成功不等于工程数值已验收；按对应软件 SOP 解释字段，未确认含义或单位时保留原字段与原值，不猜测、不换算。检查结果对应的数据、参数及软件版本，结合有依据的适用条件区分原始输出与已复核指标。
+
+交付数据版本、校验与能力状态、实际任务/结果引用、已确认的含义及待复核事项。没有已核验的工程依据，就不作工程合格结论；服务没有提供的结果不补造。

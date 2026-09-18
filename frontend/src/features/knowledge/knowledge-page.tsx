@@ -116,6 +116,7 @@ function isGeneratedChunk(entry: KnowledgeIndexEntry) {
   return [
     Boolean(entry.chunk_file_path?.trim()),
     entry.file_path.startsWith("申报书章节分块/"),
+    entry.file_path.startsWith("资料章节分块/"),
     Boolean(entry.metadata?.chunk_kind),
   ].some((flag) => flag);
 }
@@ -152,30 +153,23 @@ function formatSearchScore(score?: number) {
 }
 
 const DEFAULT_CATEGORIES = [
-  "申报书模板",
-  "历史申报书",
-  "国内外研究现状",
-  "已有研究基础",
-  "团队成果",
-  "政策指南",
-  "技术路线",
-  "创新点",
-  "预算依据",
+  "报告模板",
+  "检测方案",
+  "仪器与校准",
+  "现场记录",
+  "测点图",
+  "方法资料",
+  "历史检测案例",
+  "政策资料",
   "未分类",
 ];
 
 const DEFAULT_RECALL_EVAL_CASES = [
-  { query: "申报条件与材料要求", expected_categories: ["政策指南"] },
-  { query: "经费预算说明和预算科目", expected_categories: ["预算依据"] },
-  {
-    query: "已有研究基础和前期工作",
-    expected_categories: ["已有研究基础", "历史申报书"],
-  },
-  { query: "团队论文专利成果", expected_categories: ["团队成果"] },
-  {
-    query: "技术路线和实施方案",
-    expected_categories: ["技术路线", "历史申报书"],
-  },
+  { query: "检测报告模板与格式", expected_categories: ["报告模板"] },
+  { query: "现场测点布置", expected_categories: ["测点图", "检测方案"] },
+  { query: "设备检定与校准记录", expected_categories: ["仪器与校准"] },
+  { query: "冲击回波检测方法", expected_categories: ["方法资料"] },
+  { query: "历史检测结果与案例", expected_categories: ["历史检测案例"] },
 ];
 
 const INDEX_PAGE_SIZE = 100;
@@ -784,6 +778,10 @@ export function KnowledgePage() {
           <section className="kb-hero">
             <div>
               <h1>知识库管理</h1>
+              <p>
+                普通资料完成构建后可供当前账号的 NDT
+                助手检索；标准证据需在标准库发布。普通资料不等同于授权标准条款，政策专家可联网核查官方原文。
+              </p>
             </div>
             {canManagePublic ? (
               <button
@@ -855,7 +853,11 @@ export function KnowledgePage() {
             </div>
           )}
 
-          <StandardsPanel key={knowledgeScope} scope={knowledgeScope} canEdit={canEditKnowledge} />
+          <StandardsPanel
+            key={knowledgeScope}
+            scope={knowledgeScope}
+            canEdit={canEditKnowledge}
+          />
 
           <div className="kb-process">
             <article className="kb-card kb-ingest-card">
@@ -1233,7 +1235,7 @@ export function KnowledgePage() {
                 <SearchIcon size={16} />
                 <input
                   value={query}
-                  placeholder="搜索政策、指标、申报章节或技术关键词"
+                  placeholder="搜索检测方法、测点、设备或报告资料"
                   onChange={(event) => setQuery(event.target.value)}
                   onKeyDown={(event) => {
                     if (event.key === "Enter" && query.trim()) runSearch();

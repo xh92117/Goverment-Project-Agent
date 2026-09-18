@@ -8,6 +8,29 @@ from .types import SKILL_MD_FILE, Skill, SkillCategory
 
 logger = logging.getLogger(__name__)
 
+# Leading YAML front-matter block between ``---`` fences. Shared by the parser
+# and by callers that inject a SKILL.md body into a prompt and must not leak
+# the front-matter into it.
+_FRONT_MATTER_PATTERN = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
+
+
+def split_front_matter(content: str) -> tuple[str | None, str]:
+    """Split leading YAML front-matter from a SKILL.md body.
+
+    Returns ``(front_matter_text, body)``. When the content has no leading
+    ``---`` fence the front-matter is ``None`` and the body is returned
+    unchanged.
+    """
+    match = _FRONT_MATTER_PATTERN.match(content)
+    if not match:
+        return None, content
+    return match.group(1), content[match.end() :]
+
+
+def read_skill_body(skill_file: Path) -> str:
+    """Read a SKILL.md and return its instruction body without front-matter."""
+    return split_front_matter(skill_file.read_text(encoding="utf-8"))[1]
+
 
 def _format_yaml_error(skill_file: Path, exc: yaml.YAMLError, source: str) -> str:
     """Render a developer-friendly explanation of a YAML front-matter error."""
@@ -82,11 +105,9 @@ def parse_skill_file(skill_file: Path, category: SkillCategory, relative_path: P
         content = skill_file.read_text(encoding="utf-8")
 
         # Extract YAML front-matter block between leading ``---`` fences.
-        front_matter_match = re.match(r"^---\s*\n(.*?)\n---\s*\n", content, re.DOTALL)
-        if not front_matter_match:
+        front_matter_text, _ = split_front_matter(content)
+        if front_matter_text is None:
             return None
-
-        front_matter_text = front_matter_match.group(1)
 
         try:
             metadata = yaml.safe_load(front_matter_text)

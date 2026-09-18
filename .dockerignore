@@ -1,4 +1,5 @@
 .env
+.env.docker.local
 Dockerfile
 .dockerignore
 .git
@@ -65,7 +66,22 @@ frontend/node_modules
 backend/.venv
 backend/htmlcov
 backend/.coverage
+.tools/
+.agent-base/
+.deer-flow/
+.code-review-graph/
+backend/.agent-base/
+archive/
+.deploy-host.env
+config.yaml
+extensions_config.json
+**/tests/
 *.md
 !README.md
 !frontend/README.md
 !backend/README.md
+!configs/ndt.SOUL.example.md
+
+# Keep vendor distributions intact, including .so and supplier documentation.
+!instrument-sdks/**
+instrument-sdks/**/*.lic

@@ -1,10 +1,14 @@
 """User Pydantic models for authentication."""
 
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints
+
+# Keep the existing unique `email` storage/API key for compatibility. Login
+# accounts may also be usernames; no synthetic email or username alias lookup.
+LoginAccount = EmailStr | Annotated[str, StringConstraints(min_length=3, max_length=64, pattern=r"^[A-Za-z][A-Za-z0-9_.-]*$")]
 
 
 def _utc_now() -> datetime:
@@ -18,7 +22,7 @@ class User(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID = Field(default_factory=uuid4, description="Primary key")
-    email: EmailStr = Field(..., description="Unique email address")
+    email: LoginAccount = Field(..., description="Unique login account: email address or username")
     password_hash: str | None = Field(None, description="bcrypt hash, nullable for OAuth users")
     system_role: Literal["admin", "user"] = Field(default="user")
     created_at: datetime = Field(default_factory=_utc_now)

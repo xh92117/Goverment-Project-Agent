@@ -157,9 +157,7 @@ class KnowledgeBuildJobManager:
                     "state": "failed",
                     "error": _ORPHANED_JOB_ERROR,
                     "finished_at": now_iso(),
-                    "progress": latest.progress.model_copy(
-                        update={"stage": "failed", "message": _ORPHANED_JOB_ERROR}
-                    ),
+                    "progress": latest.progress.model_copy(update={"stage": "failed", "message": _ORPHANED_JOB_ERROR}),
                 }
             )
             self._jobs[key] = failed

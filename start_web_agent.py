@@ -24,7 +24,7 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-from deerflow.government_project_workspace import resolve_government_project_paths
+from deerflow.workspace_paths import resolve_workspace_paths
 
 ROOT = Path(__file__).resolve().parent
 BACKEND_DIR = ROOT / "backend"
@@ -34,8 +34,8 @@ FRONTEND_NODE_MODULES_DIR = FRONTEND_DIR / "node_modules"
 
 
 def default_user_root() -> Path:
-    """Return the external runtime root for the active Windows user."""
-    return resolve_government_project_paths({}, user_home=Path.home()).gp_agent_home
+    """Return the external runtime root for the current account on any host."""
+    return resolve_workspace_paths({}, user_home=Path.home()).ndt_agent_home
 
 
 DEFAULT_USER_ROOT = default_user_root()
@@ -61,7 +61,7 @@ def configure_console_encoding() -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Start backend and frontend for the Government Project Declaration Agent.")
+    parser = argparse.ArgumentParser(description="Start the NDT Agent backend and frontend.")
     parser.add_argument("--host", default="127.0.0.1", help="Host used by both services.")
     parser.add_argument("--backend-port", type=int, default=10086, help="Backend Gateway port.")
     parser.add_argument("--frontend-port", type=int, default=9527, help="Frontend Web port.")
@@ -87,7 +87,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--log-dir",
         default=None,
-        help="Directory for backend/frontend startup logs. Defaults to GP_AGENT_HOME/logs.",
+        help="Directory for backend/frontend startup logs. Defaults to NDT_AGENT_HOME/logs.",
     )
     reload_group = parser.add_mutually_exclusive_group()
     reload_group.add_argument("--reload", dest="reload", action="store_true", help="Enable backend uvicorn reload.")
@@ -214,7 +214,7 @@ def request_json(url: str, *, method: str = "GET", body: dict | None = None, tim
 
 
 def request_page(url: str, *, timeout: float) -> None:
-    request = urllib.request.Request(url, headers={"User-Agent": "gp-agent-startup-warmup/1.0"})
+    request = urllib.request.Request(url, headers={"User-Agent": "ndt-agent-startup-warmup/1.0"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         response.read(1024)
         print(f"[warmup] {url} -> HTTP {response.status}", flush=True)
@@ -307,7 +307,7 @@ def stop_existing_next_dev(frontend_dir: Path, frontend_port: int) -> None:
                     "Get-CimInstance Win32_Process | "
                     "Where-Object { $_.Name -like 'node*' -and "
                     "$_.CommandLine -like '*next*dev*' -and "
-                    "$_.CommandLine -like '*Government Project Declaration Agent*frontend*' -and "
+                    f"$_.CommandLine.Contains('{str(frontend_dir.resolve()).replace(chr(39), chr(39) * 2)}') -and "
                     f"$_.CommandLine -like '*--port*{frontend_port}*' }} | "
                     "Select-Object -ExpandProperty ProcessId"
                 ),
@@ -352,21 +352,20 @@ def build_env(args: argparse.Namespace) -> dict[str, str]:
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("AGENT_BASE_PROJECT_ROOT", str(ROOT))
     if args.log_dir:
-        env["GOVERNMENT_PROJECT_LOG_ROOT"] = str(Path(args.log_dir))
+        env["NDT_LOG_ROOT"] = str(Path(args.log_dir))
     try:
-        paths = resolve_government_project_paths(env, allow_runtime_inside_source=False)
+        paths = resolve_workspace_paths(env, allow_runtime_inside_source=False)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 
-    env["GP_AGENT_HOME"] = str(paths.gp_agent_home)
+    env["NDT_AGENT_HOME"] = str(paths.ndt_agent_home)
     env["AGENT_BASE_HOME"] = str(paths.runtime_home)
-    env["DEER_FLOW_HOME"] = env["AGENT_BASE_HOME"]
     env["AGENT_BASE_HOST_BASE_DIR"] = str(paths.host_base_dir)
-    env["GOVERNMENT_PROJECT_WORKSPACE_ROOT"] = str(paths.workspace_root)
+    env["NDT_WORKSPACE_ROOT"] = str(paths.workspace_root)
     env["AGENT_BASE_KNOWLEDGE_ROOT"] = str(paths.knowledge_root)
-    env["GOVERNMENT_PROJECT_DRAFTS_ROOT"] = str(paths.drafts_root)
-    env["GOVERNMENT_PROJECT_PROJECTS_ROOT"] = str(paths.projects_root)
-    env["GOVERNMENT_PROJECT_LOG_ROOT"] = str(paths.logs_root)
+    env["NDT_DRAFTS_ROOT"] = str(paths.drafts_root)
+    env["NDT_PROJECTS_ROOT"] = str(paths.projects_root)
+    env["NDT_LOG_ROOT"] = str(paths.logs_root)
     env["AGENT_BASE_DB_PATH"] = str(paths.db_path)
 
     paths.workspace_root.mkdir(parents=True, exist_ok=True)
@@ -450,7 +449,7 @@ def main() -> int:
     configure_console_encoding()
     args = parse_args()
 
-    backend_python = ROOT_VENV_DIR / "Scripts" / "python.exe"
+    backend_python = ROOT_VENV_DIR / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     next_bin = FRONTEND_NODE_MODULES_DIR / "next" / "dist" / "bin" / "next"
     ensure_file(backend_python, "Backend root venv python was not found")
     ensure_file(next_bin, "Frontend Next.js entry was not found. Run `make install` first")
@@ -463,7 +462,7 @@ def main() -> int:
         raise SystemExit(f"Frontend port is already in use: {args.host}:{args.frontend_port}")
 
     env = build_env(args)
-    log_dir = ensure_runtime_path(Path(env["GOVERNMENT_PROJECT_LOG_ROOT"]), "Invalid log directory")
+    log_dir = ensure_runtime_path(Path(env["NDT_LOG_ROOT"]), "Invalid log directory")
     backend_cmd = [
         str(backend_python),
         "-m",

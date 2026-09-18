@@ -94,6 +94,8 @@ def normalize_input(raw_input: dict[str, Any] | None) -> dict[str, Any]:
     """
     if raw_input is None:
         return {}
+    if "ndt_invalidated_actions" in raw_input:
+        raise HTTPException(status_code=400, detail="NDT evidence context is server-controlled")
     messages = raw_input.get("messages")
     if messages and isinstance(messages, list):
         converted: list[Any] = []
@@ -143,6 +145,8 @@ _CONTEXT_CONFIGURABLE_KEYS: frozenset[str] = frozenset(
         "continue_after_tool_stop",
         "execution_mode",
         "project_id",
+        "ndt_mode",
+        "ndt_dataset_attachments",
         "project_name",
         "applicant_id",
     }
@@ -172,6 +176,10 @@ def apply_execution_mode_budget(config: dict[str, Any], app_config: Any | None) 
     server configuration. A caller may still explicitly disable subagents for
     one run, while ``subagents.enabled=false`` remains a global kill switch.
     """
+    for key in ("subagent_enabled", "thinking_enabled", "is_plan_mode"):
+        value = _runtime_container_value(config, key)
+        if value is not None and not isinstance(value, bool):
+            raise HTTPException(status_code=400, detail=f"{key} must be a boolean")
     mode = normalize_execution_mode(_runtime_container_value(config, "execution_mode") or DEFAULT_EXECUTION_MODE)
     _write_runtime_container_value(config, "execution_mode", mode)
 
@@ -255,10 +263,19 @@ def resolve_agent_factory(assistant_id: str | None, *, config: dict | None = Non
     :func:`build_run_config`. NDT uses the application-owned restricted factory;
     other assistants retain the existing lead-agent factory.
     """
-    if assistant_id == "ndt" or (config and _runtime_container_value(config, "agent_name") == "ndt"):
+    from deerflow.config.business_config import legacy_declaration_enabled
+
+    agent_name = _runtime_container_value(config, "agent_name") if config else None
+    if assistant_id == "ndt" and agent_name not in (None, "ndt"):
+        raise HTTPException(409, "The assistant and agent_name must select the same application.")
+    selected = agent_name or assistant_id or "ndt"
+    if selected == "ndt":
         from app.ndt.agent import make_ndt_agent
 
         return make_ndt_agent
+
+    if not legacy_declaration_enabled():
+        raise HTTPException(409, "Only the NDT assistant is enabled. Legacy agents require NDT_LEGACY_ENABLED.")
 
     from deerflow.agents.lead_agent.agent import make_lead_agent
 
@@ -337,6 +354,8 @@ def build_run_config(
         if target is not None and "agent_name" not in target:
             target["agent_name"] = normalized
         config.setdefault("run_name", resolve_root_run_name(config, normalized))
+    if not assistant_id and not _runtime_container_value(config, "agent_name"):
+        config["context" if "context" in config else "configurable"]["agent_name"] = "ndt"
     if metadata:
         config.setdefault("metadata", {}).update(metadata)
     return config
@@ -345,6 +364,62 @@ def build_run_config(
 # ---------------------------------------------------------------------------
 # Run lifecycle
 # ---------------------------------------------------------------------------
+
+
+async def validate_ndt_run(thread_id, existing, assistant_id, config, metadata):
+    """Keep durable NDT conversations on their original project and factory."""
+    from app.ndt.models import NdtAgentThreadRow
+    from deerflow.persistence.engine import get_session_factory
+    from deerflow.runtime.user_context import get_effective_user_id
+
+    saved = (existing or {}).get("metadata") or {}
+    bound_project = None
+    sf = get_session_factory()
+    if sf is not None:
+        async with sf() as session:
+            binding = await session.get(NdtAgentThreadRow, (get_effective_user_id(), thread_id))
+            if binding is not None:
+                bound_project = binding.project_id
+    is_ndt = bool(bound_project or (existing or {}).get("assistant_id") == "ndt" or saved.get("source") == "ndt-workbench")
+    requested = _runtime_container_value(config, "agent_name")
+    wants_ndt = assistant_id == "ndt" or requested == "ndt"
+    if is_ndt and (assistant_id not in (None, "ndt") or requested not in (None, "ndt")):
+        raise HTTPException(409, "NDT conversations require the NDT assistant.")
+    if wants_ndt and existing and not is_ndt:
+        raise HTTPException(409, "Start a new NDT conversation for this project.")
+    if not (is_ndt or wants_ndt):
+        return
+    target = config.setdefault("context" if "context" in config else "configurable", {})
+    target["agent_name"] = "ndt"
+    for key, expected in (("project_id", bound_project or saved.get("project_id")), ("ndt_mode", saved.get("ndt_mode"))):
+        provided = _runtime_container_value(config, key)
+        if expected is not None and (provided not in (None, expected) or (metadata or {}).get(key, expected) != expected):
+            raise HTTPException(409, f"NDT conversation {key} cannot be changed.")
+        if expected is not None:
+            target[key] = expected
+    if target.get("project_id") is None:
+        raise HTTPException(400, "NDT requires a selected project or explicit standalone scope.")
+    if target.get("ndt_mode", "general") not in {"general", "qa", "plan", "analysis", "report"}:
+        raise HTTPException(400, "Unknown NDT mode.")
+    attachment_data = _runtime_container_value(config, "ndt_dataset_attachments")
+    if attachment_data is not None:
+        if not target.get("project_id"):
+            raise HTTPException(400, "检测附件必须绑定项目，请先选择项目。")
+        from app.gateway.routers.ndt_datasets import get_dataset_service
+        from app.ndt.analysis import AnalysisAdmissionError
+        from app.ndt.conversation_inputs import ConversationInputs, validate_inputs
+        from app.ndt.services import NdtNotFoundError
+
+        try:
+            attachments = ConversationInputs.model_validate(attachment_data)
+            await validate_inputs(get_dataset_service(), target["project_id"], attachments)
+        except AnalysisAdmissionError as exc:
+            raise HTTPException(409, " ".join(exc.blockers)) from exc
+        except NdtNotFoundError as exc:
+            raise HTTPException(404, "当前项目中未找到附件数据。") from exc
+        except ValueError as exc:
+            raise HTTPException(422, "检测附件引用无效，请重新上传。") from exc
+        _write_runtime_container_value(config, "ndt_dataset_attachments", attachments.model_dump(mode="json"))
 
 
 async def start_run(
@@ -368,6 +443,20 @@ async def start_run(
     run_mgr = get_run_manager(request)
     run_ctx = get_run_context(request)
 
+    existing = await run_ctx.thread_store.get(thread_id)
+    config = build_run_config(thread_id, body.config, body.metadata, assistant_id=body.assistant_id)
+    # Merge runtime options before checking durable NDT scope or choosing a factory.
+    merge_run_context_overrides(config, getattr(body, "context", None))
+    inject_authenticated_user_context(config, request)
+    await validate_ndt_run(thread_id, existing, body.assistant_id, config, body.metadata)
+    apply_execution_mode_budget(config, run_ctx.app_config)
+    agent_factory = resolve_agent_factory(body.assistant_id, config=config)
+    assistant_id = "ndt" if _runtime_container_value(config, "agent_name") == "ndt" else body.assistant_id
+    thread_metadata = dict(body.metadata or {})
+    if assistant_id == "ndt":
+        thread_metadata.update(source="ndt-workbench", project_id=_runtime_container_value(config, "project_id"), ndt_mode=_runtime_container_value(config, "ndt_mode") or "qa")
+
+    graph_input = normalize_input(body.input)
     disconnect = DisconnectMode.cancel if body.on_disconnect == "cancel" else DisconnectMode.continue_
 
     body_context = getattr(body, "context", None) or {}
@@ -393,7 +482,7 @@ async def start_run(
         run_user_id = str(request_user_id) if request_user_id is not None else None
         record = await run_mgr.create_or_reject(
             thread_id,
-            body.assistant_id,
+            assistant_id,
             on_disconnect=disconnect,
             metadata=body.metadata or {},
             kwargs={"input": body.input, "config": body.config},
@@ -410,29 +499,16 @@ async def start_run(
     # even for threads that were never explicitly created via POST /threads
     # (e.g. stateless runs).
     try:
-        existing = await run_ctx.thread_store.get(thread_id)
         if existing is None:
             await run_ctx.thread_store.create(
                 thread_id,
-                assistant_id=body.assistant_id,
-                metadata=body.metadata,
+                assistant_id=assistant_id,
+                metadata=thread_metadata,
             )
         else:
             await run_ctx.thread_store.update_status(thread_id, "running")
     except Exception:
         logger.warning("Failed to upsert thread_meta for %s (non-fatal)", sanitize_log_param(thread_id))
-
-    graph_input = normalize_input(body.input)
-    config = build_run_config(thread_id, body.config, body.metadata, assistant_id=body.assistant_id)
-
-    # Merge Agent Base-specific context overrides into both ``configurable`` and ``context``.
-    # The ``context`` field is a custom extension for the langgraph-compat layer
-    # that carries agent configuration (model_name, thinking_enabled, etc.).
-    # Only agent-relevant keys are forwarded; unknown keys (e.g. thread_id) are ignored.
-    merge_run_context_overrides(config, getattr(body, "context", None))
-    apply_execution_mode_budget(config, run_ctx.app_config)
-    inject_authenticated_user_context(config, request)
-    agent_factory = resolve_agent_factory(body.assistant_id, config=config)
 
     stream_modes = normalize_stream_modes(body.stream_mode)
 

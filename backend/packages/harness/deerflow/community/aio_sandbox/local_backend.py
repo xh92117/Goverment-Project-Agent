@@ -1,4 +1,4 @@
-﻿"""Local container backend for sandbox provisioning.
+"""Local container backend for sandbox provisioning.
 
 Manages sandbox containers using Docker or Apple Container on the local machine.
 Handles container lifecycle, port allocation, and cross-process container discovery.
@@ -162,22 +162,14 @@ def _resolve_docker_bind_host(sandbox_host: str | None = None, bind_host: str | 
     an IPv6 loopback sandbox host, bind Docker to IPv6 loopback as well so the
     advertised sandbox URL and published socket use the same address family.
     """
-    explicit_bind = (
-        bind_host
-        if bind_host is not None
-        else _get_env_with_legacy(SANDBOX_BIND_HOST_ENV, LEGACY_SANDBOX_BIND_HOST_ENV)
-    )
+    explicit_bind = bind_host if bind_host is not None else _get_env_with_legacy(SANDBOX_BIND_HOST_ENV, LEGACY_SANDBOX_BIND_HOST_ENV)
     if explicit_bind is not None:
         explicit_bind = explicit_bind.strip()
         if explicit_bind:
             logger.debug("Docker sandbox bind: %s (explicit bind host override)", explicit_bind)
             return explicit_bind
 
-    host = (
-        sandbox_host
-        if sandbox_host is not None
-        else _get_env_with_legacy(SANDBOX_HOST_ENV, LEGACY_SANDBOX_HOST_ENV, "localhost")
-    )
+    host = sandbox_host if sandbox_host is not None else _get_env_with_legacy(SANDBOX_HOST_ENV, LEGACY_SANDBOX_HOST_ENV, "localhost")
     if _is_ipv6_loopback_sandbox_host(host):
         logger.debug("Docker sandbox bind: [::1] (IPv6 loopback sandbox host)")
         return "[::1]"
@@ -637,4 +629,3 @@ class LocalContainerBackend(SandboxBackend):
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
             pass
         return None
-

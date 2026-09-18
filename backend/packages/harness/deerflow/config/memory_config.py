@@ -81,3 +81,34 @@ def load_memory_config_from_dict(config_dict: dict) -> None:
     """Load memory configuration from a dictionary."""
     global _memory_config
     _memory_config = MemoryConfig(**config_dict)
+
+
+def user_memory_config(config: MemoryConfig, user_id: str) -> MemoryConfig:
+    import json
+    from deerflow.config.paths import get_paths
+    path = get_paths().user_dir(user_id) / "memory-preferences.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return config.model_copy(deep=True)
+    enabled = data.get("enabled")
+    if not isinstance(enabled, bool):
+        raise ValueError("Invalid memory preference")
+    return config.model_copy(update={"enabled": enabled, "injection_enabled": enabled})
+
+
+def set_user_memory_enabled(user_id: str, enabled: bool) -> None:
+    import json
+    import os
+    import tempfile
+    from deerflow.config.paths import get_paths
+    path = get_paths().user_dir(user_id) / "memory-preferences.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+        json.dump({"enabled": enabled}, handle)
+        temporary = handle.name
+    try:
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)

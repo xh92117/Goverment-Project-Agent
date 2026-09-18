@@ -15,11 +15,7 @@ from langgraph.types import Command
 def _tool_attempt_number(request: ToolCallRequest, tool_name: str) -> int:
     """Return the 1-based attempt number, including parallel calls in this turn."""
     messages = list((request.state or {}).get("messages") or [])
-    completed_attempts = sum(
-        1
-        for message in messages
-        if getattr(message, "type", None) == "tool" and getattr(message, "name", None) == tool_name
-    )
+    completed_attempts = sum(1 for message in messages if getattr(message, "type", None) == "tool" and getattr(message, "name", None) == tool_name)
 
     current_id = str(request.tool_call.get("id") or "")
     for message in reversed(messages):
@@ -53,11 +49,7 @@ class ToolCallBudgetMiddleware(AgentMiddleware[AgentState]):
 
         tool_call_id = str(request.tool_call.get("id") or "missing_tool_call_id")
         return ToolMessage(
-            content=(
-                f"Error: Subagent tool-call budget exceeded for '{tool_name}'. "
-                f"Hard limit: {limit} call(s) per delegated task; blocked attempt: {attempt}. "
-                "Stop calling this tool and finish with the evidence already collected."
-            ),
+            content=(f"Error: Subagent tool-call budget exceeded for '{tool_name}'. Hard limit: {limit} call(s) per delegated task; blocked attempt: {attempt}. Stop calling this tool and finish with the evidence already collected."),
             tool_call_id=tool_call_id,
             name=tool_name or "unknown_tool",
             status="error",

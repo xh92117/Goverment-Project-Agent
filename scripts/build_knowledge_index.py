@@ -24,7 +24,9 @@ def _repo_root() -> Path:
 
 
 def _ensure_outside_code_tree(path: Path, *, purpose: str) -> Path:
-    resolved = path.resolve()
+    from deerflow.config.runtime_paths import resolve_path
+
+    resolved = resolve_path(path)
     repo = _repo_root().resolve()
     try:
         resolved.relative_to(repo)
@@ -54,7 +56,7 @@ def _validate_runtime_env_paths() -> None:
     for env_name, purpose in (
         ("AGENT_BASE_HOME", "AGENT_BASE_HOME"),
         ("DEER_FLOW_HOME", "DEER_FLOW_HOME"),
-        ("GOVERNMENT_PROJECT_WORKSPACE_ROOT", "GOVERNMENT_PROJECT_WORKSPACE_ROOT"),
+        ("NDT_WORKSPACE_ROOT", "NDT_WORKSPACE_ROOT"),
         ("AGENT_BASE_KNOWLEDGE_ROOT", "AGENT_BASE_KNOWLEDGE_ROOT"),
     ):
         value = os.environ.get(env_name)
@@ -95,19 +97,18 @@ def main() -> int:
     _configure_stdio()
     _configure_imports()
     load_dotenv(_repo_root() / ".env", override=False)
-    from deerflow.government_project_workspace import resolve_government_project_paths
+    from deerflow.workspace_paths import resolve_workspace_paths
 
-    paths = resolve_government_project_paths(allow_runtime_inside_source=False)
+    paths = resolve_workspace_paths(allow_runtime_inside_source=False)
     os.environ.setdefault("AGENT_BASE_PROJECT_ROOT", str(_repo_root()))
-    os.environ.setdefault("GP_AGENT_HOME", str(paths.gp_agent_home))
+    os.environ.setdefault("NDT_AGENT_HOME", str(paths.ndt_agent_home))
     os.environ.setdefault("AGENT_BASE_HOME", str(paths.runtime_home))
-    os.environ.setdefault("DEER_FLOW_HOME", os.environ["AGENT_BASE_HOME"])
     os.environ.setdefault("AGENT_BASE_HOST_BASE_DIR", str(paths.host_base_dir))
-    os.environ.setdefault("GOVERNMENT_PROJECT_WORKSPACE_ROOT", str(paths.workspace_root))
+    os.environ.setdefault("NDT_WORKSPACE_ROOT", str(paths.workspace_root))
     os.environ.setdefault("AGENT_BASE_KNOWLEDGE_ROOT", str(paths.knowledge_root))
-    os.environ.setdefault("GOVERNMENT_PROJECT_DRAFTS_ROOT", str(paths.drafts_root))
-    os.environ.setdefault("GOVERNMENT_PROJECT_PROJECTS_ROOT", str(paths.projects_root))
-    os.environ.setdefault("GOVERNMENT_PROJECT_LOG_ROOT", str(paths.logs_root))
+    os.environ.setdefault("NDT_DRAFTS_ROOT", str(paths.drafts_root))
+    os.environ.setdefault("NDT_PROJECTS_ROOT", str(paths.projects_root))
+    os.environ.setdefault("NDT_LOG_ROOT", str(paths.logs_root))
     os.environ.setdefault("AGENT_BASE_DB_PATH", str(paths.db_path))
 
     parser = argparse.ArgumentParser(description="Build LLM-Wiki knowledge indexes.")

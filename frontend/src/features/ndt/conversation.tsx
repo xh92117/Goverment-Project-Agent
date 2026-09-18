@@ -12,27 +12,38 @@ import {
   Plus,
   RefreshCw,
   Square,
+  Save,
+  MessageSquare,
+  X,
 } from "lucide-react";
-import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import {
   cancelRun,
   streamRun,
+  type ChatMessage,
   type RunRecord,
   type StreamAction,
   type ThreadRecord,
 } from "@/features/chat/api";
-import {
-  type normalizeMessages,
-  type LocalMessage,
-} from "@/features/chat/message-utils";
+import { type LocalMessage } from "@/features/chat/message-utils";
 import { MessageList } from "@/features/chat/message-view";
 import { loadModels } from "@/features/settings/api";
 import { apiJson, jsonBody } from "@/shared/api/client";
+import { createId } from "@/shared/lib/ids";
 
 import { useNdtWorkspace } from "./agentic-shell";
+import {
+  attachmentReferences,
+  groupConversationFiles,
+  useConversationUploads,
+} from "./conversation-attachments";
+import {
+  HISTORY_PAGE_SIZE,
+  loadNdtHistoryPage,
+  mergeNdtHistory,
+} from "./history";
 import { normalizeNdtMessages } from "./messages";
 import { modes } from "./workbench";
 import type { NdtMode } from "./workbench";
@@ -49,30 +60,78 @@ export function NdtConversation({
   initialThread?: string;
 }) {
   const { user, href, newChat } = useNdtWorkspace();
-  const router = useRouter();
   const params = useSearchParams();
   const client = useQueryClient();
   const models = useQuery({ queryKey: ["models"], queryFn: loadModels });
   const [model, setModel] = useState("");
-  const modelName = model || (models.data?.models[0]?.name ?? "");
   const [thread, setThread] = useState(initialThread);
   const [threadValid, setThreadValid] = useState(!initialThread);
   const [title, setTitle] = useState(modes[mode] as string);
   const [messages, setMessages] = useState<LocalMessage[]>([]);
   const [input, setInput] = useState("");
+  const attachments = useConversationUploads(user.id, project);
+  const clearAttachments = attachments.clear;
+  const fileInput = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [runId, setRunId] = useState("");
   const [notice, setNotice] = useState("");
   const [runChecked, setRunChecked] = useState(false);
+  const [hasEarlier, setHasEarlier] = useState(false);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const history = useRef<ChatMessage[]>([]);
   const [reload, setReload] = useState(0);
   const [remoteRun, setRemoteRun] = useState<RunRecord | null>(null);
-  const controller = useRef<AbortController | null>(null);
-  const endRef = useRef<HTMLDivElement>(null);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const saveDialog = useRef<HTMLDialogElement>(null);
+  const [saveAnswer, setSaveAnswer] = useState<LocalMessage | null>(null);
+  const [saveKind, setSaveKind] = useState<"plan" | "report">("report");
   useEffect(() => {
+    const renamed = (event: Event) => {
+      const detail = (event as CustomEvent<{ id: string; title: string }>)
+        .detail;
+      if (detail.id === thread) setTitle(detail.title);
+    };
+    window.addEventListener("ndt-thread-renamed", renamed);
+    return () => window.removeEventListener("ndt-thread-renamed", renamed);
+  }, [thread]);
+  const draftKeys = useRef(new Map<string, string>());
+  const controller = useRef<AbortController | null>(null);
+  const createdThread = useRef("");
+  const loadedThread = useRef(initialThread);
+  const endRef = useRef<HTMLDivElement>(null);
+  useEffect(() => () => controller.current?.abort(), []);
+  useEffect(() => {
+    const navigated = loadedThread.current !== initialThread;
+    loadedThread.current = initialThread;
+    // Publishing our new thread must not interrupt its in-flight stream.
+    if (initialThread && initialThread === createdThread.current) {
+      createdThread.current = "";
+      return;
+    }
+    controller.current?.abort();
     const current = new AbortController();
     controller.current = current;
+    setThread(initialThread);
+    clearAttachments();
+    setThreadValid(!initialThread);
+    setTitle(modes[mode]);
+    setMessages([]);
+    history.current = [];
+    setHasEarlier(false);
+    setLoadingEarlier(false);
+    if (navigated) {
+      setInput("");
+      draftKeys.current.clear();
+    }
+    setBusy(false);
+    setError("");
+    setNotice("");
+    setRunId("");
+    setRemoteRun(null);
+    setRunChecked(false);
+    setSavingDraft(false);
     if (initialThread) {
       setLoading(true);
       setThreadValid(false);
@@ -83,15 +142,12 @@ export function NdtConversation({
           `/api/threads/${encodeURIComponent(initialThread)}`,
           { signal: current.signal },
         ),
-        apiJson<Parameters<typeof normalizeMessages>[0]>(
-          `/api/threads/${encodeURIComponent(initialThread)}/messages`,
-          { signal: current.signal },
-        ),
+        loadNdtHistoryPage(initialThread, current.signal),
       ])
         .then(([record, data]) => {
           if (current.signal.aborted) return;
           if (
-            record.metadata?.project_id !== project ||
+            (record.metadata?.project_id ?? "") !== project ||
             record.metadata?.source !== "ndt-workbench" ||
             record.metadata?.ndt_mode !== mode
           )
@@ -104,6 +160,10 @@ export function NdtConversation({
               : modes[mode],
           );
           setThreadValid(true);
+          history.current = data;
+          setHasEarlier(
+            data.length === HISTORY_PAGE_SIZE && data[0]?.seq !== undefined,
+          );
           setMessages(normalizeNdtMessages(data));
         })
         .catch((caught: unknown) => {
@@ -113,15 +173,11 @@ export function NdtConversation({
           if (!current.signal.aborted) setLoading(false);
         });
     } else setLoading(false);
-    return () => current.abort();
-    // The parent remounts on explicit navigation; a newly created thread keeps its stream.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [project, mode, reload]);
+  }, [initialThread, project, mode, reload, clearAttachments]);
   useEffect(() => {
     if (!thread || busy || !threadValid) return;
     const current = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
-    let wasActive = false;
     setRunChecked(false);
     async function poll() {
       try {
@@ -133,16 +189,43 @@ export function NdtConversation({
         const active =
           runs.find((run) => ["pending", "running"].includes(run.status)) ??
           null;
-        setRemoteRun(active);
-        setRunChecked(true);
-        if (active || wasActive) {
-          const data = await apiJson<Parameters<typeof normalizeMessages>[0]>(
-            `/api/threads/${encodeURIComponent(thread)}/messages`,
-            { signal: current.signal },
+        const latest = [...runs].sort((a, b) =>
+          (b.created_at ?? "").localeCompare(a.created_at ?? ""),
+        )[0];
+        if (
+          !active &&
+          latest &&
+          ["error", "timeout", "interrupted"].includes(latest.status)
+        ) {
+          setError(
+            `${latest.error ?? "上次运行未完成"}（${latest.status}，运行 ID：${latest.run_id}）`,
           );
-          if (!current.signal.aborted) setMessages(normalizeNdtMessages(data));
         }
-        wasActive = !!active;
+        setRemoteRun(active);
+        let after = history.current.at(-1)?.seq;
+        while (!current.signal.aborted) {
+          const data = await loadNdtHistoryPage(thread, current.signal, {
+            after,
+          });
+          if (current.signal.aborted) return;
+          if (data.length) {
+            if (after === undefined)
+              setHasEarlier(
+                data.length === HISTORY_PAGE_SIZE && data[0]?.seq !== undefined,
+              );
+            history.current = mergeNdtHistory(history.current, data);
+            setMessages(normalizeNdtMessages(history.current));
+          }
+          const next = data.at(-1)?.seq;
+          if (
+            data.length < HISTORY_PAGE_SIZE ||
+            next === undefined ||
+            next === after
+          )
+            break;
+          after = next;
+        }
+        setRunChecked(true);
         if (!current.signal.aborted && active)
           timer = setTimeout(() => void poll(), 3000);
       } catch (caught) {
@@ -155,13 +238,49 @@ export function NdtConversation({
       clearTimeout(timer);
     };
   }, [thread, busy, reload, threadValid]);
-  async function send() {
+  async function loadEarlier() {
+    const before = history.current[0]?.seq;
+    if (before === undefined || loadingEarlier || busy || !threadValid) return;
     const signal = controller.current!.signal;
-    const content = input.trim();
+    setLoadingEarlier(true);
+    try {
+      const data = await loadNdtHistoryPage(thread, signal, { before });
+      if (signal.aborted) return;
+      history.current = mergeNdtHistory(history.current, data);
+      setMessages(normalizeNdtMessages(history.current));
+      setHasEarlier(data.length === HISTORY_PAGE_SIZE);
+    } catch (caught) {
+      if (!signal.aborted) setError(String(caught));
+    } finally {
+      if (!signal.aborted) setLoadingEarlier(false);
+    }
+  }
+  async function send(prompt?: string) {
+    const signal = controller.current!.signal;
+    const text =
+      (prompt ?? input).trim() ||
+      (attachments.uploads.length
+        ? "请分析本次上传的检测数据，选择适用的 SDK，保存分析结果并回复。"
+        : "");
+    const selected = attachments.uploads;
+    const content =
+      text +
+      (selected.length
+        ? "\n\n检测附件（已保存到当前项目，文件名仅用于标识）：\n" +
+          selected
+            .map(
+              (item) =>
+                `- ${JSON.stringify(item.file.name)}${item.companion ? ` + ${JSON.stringify(item.companion.name)}` : ""} · ${item.dataset?.dataset_id} · v${item.dataset?.version}`,
+            )
+            .join("\n")
+        : "");
     if (
       !content ||
+      attachments.uploading ||
+      attachments.uploads.some((item) => !item.dataset) ||
       busy ||
       loading ||
+      loadingEarlier ||
       !threadValid ||
       remoteRun ||
       (thread && !runChecked)
@@ -174,7 +293,7 @@ export function NdtConversation({
     let currentThread = thread;
     try {
       if (!currentThread) {
-        currentThread = crypto.randomUUID();
+        currentThread = createId();
         const created = await apiJson<ThreadRecord>("/api/threads", {
           method: "POST",
           signal,
@@ -190,22 +309,24 @@ export function NdtConversation({
           }),
         });
         if (signal.aborted) return;
+        createdThread.current = created.thread_id;
         setThread(created.thread_id);
         setTitle(content.slice(0, 60));
         const query = new URLSearchParams(params.toString());
         query.set("project", project);
         query.set("mode", mode);
         query.set("thread", created.thread_id);
-        router.replace(`/workspace/ndt?${query}`, { scroll: false });
+        // Publish client conversation state without starting a page transition.
+        window.history.replaceState(null, "", `/workspace/ndt?${query}`);
         void client.invalidateQueries({
           queryKey: ["ndt", user.id, project, "recent-threads"],
         });
         currentThread = created.thread_id;
       }
-      const answerId = crypto.randomUUID();
+      const answerId = createId();
       setMessages((items) => [
         ...items,
-        { id: crypto.randomUUID(), role: "user", content },
+        { id: createId(), role: "user", content },
         { id: answerId, role: "assistant", content: "" },
       ]);
       setInput("");
@@ -216,12 +337,18 @@ export function NdtConversation({
         context: {
           project_id: project,
           ndt_mode: mode,
+          ...(selected.length
+            ? { ndt_dataset_attachments: attachmentReferences(selected) }
+            : {}),
           output_language: "zh-CN",
-          ...(modelName ? { model_name: modelName } : {}),
+          ...(model ? { model_name: model } : {}),
         },
         signal,
         onRunId: (id) => {
-          if (!signal.aborted) setRunId(id);
+          if (!signal.aborted) {
+            setRunId(id);
+            clearAttachments();
+          }
         },
         onText: (chunk) => {
           if (!signal.aborted)
@@ -255,7 +382,7 @@ export function NdtConversation({
     } catch (caught) {
       if (!signal.aborted) {
         setError(`${String(caught)}。请重新读取对话确认运行状态，再继续提问。`);
-        setInput(content);
+        setInput(text);
       }
     } finally {
       if (!signal.aborted) {
@@ -275,6 +402,40 @@ export function NdtConversation({
       if (!controller.current?.signal.aborted) setError(String(caught));
     }
   }
+  async function saveDraft(kind: "plan" | "report") {
+    const answer = saveAnswer;
+    if (!project || !answer || busy || remoteRun || savingDraft) return;
+    const signature = `${kind}:${answer.id}:${answer.content}`;
+    const key = draftKeys.current.get(signature) ?? createId();
+    draftKeys.current.set(signature, key);
+    setSavingDraft(true);
+    setError("");
+    try {
+      await apiJson(
+        `/api/ndt/projects/${encodeURIComponent(project)}/deliverables`,
+        {
+          method: "POST",
+          signal: controller.current?.signal,
+          headers: { "Idempotency-Key": key },
+          body: jsonBody({
+            kind,
+            title: `${title.slice(0, 220)} · ${kind === "plan" ? "方案" : "报告"}草稿`,
+            content: answer.content,
+          }),
+        },
+      );
+      if (!controller.current?.signal.aborted) {
+        saveDialog.current?.close();
+        void client.invalidateQueries({
+          queryKey: ["ndt", user.id, project, "deliverables"],
+        });
+      }
+    } catch (caught) {
+      if (!controller.current?.signal.aborted) setError(String(caught));
+    } finally {
+      if (!controller.current?.signal.aborted) setSavingDraft(false);
+    }
+  }
   const composer = (
     <form
       className={styles.composer}
@@ -283,6 +444,52 @@ export function NdtConversation({
         void send();
       }}
     >
+      {attachments.uploads.length > 0 && (
+        <ul className={styles.attachments} aria-label="本次检测附件">
+          {attachments.uploads.map((item) => (
+            <li key={item.key}>
+              <div>
+                <span>
+                  {item.file.name}
+                  {item.companion ? ` + ${item.companion.name}` : ""}
+                </span>
+                <small role={item.error ? "alert" : "status"}>
+                  {item.error
+                    ? `上传未确认：${item.error}`
+                    : item.dataset
+                      ? "已存入当前项目"
+                      : "正在上传…"}
+                </small>
+              </div>
+              {item.error && (
+                <button
+                  type="button"
+                  disabled={busy || attachments.uploading}
+                  onClick={() =>
+                    void attachments.upload([item], controller.current!.signal)
+                  }
+                >
+                  重试
+                </button>
+              )}
+              <button
+                type="button"
+                className={styles.iconButton}
+                aria-label={`移除附件 ${item.file.name}`}
+                title="从本条消息移除，已保存的项目数据会保留"
+                disabled={busy || attachments.uploading}
+                onClick={() =>
+                  attachments.setUploads((rows) =>
+                    rows.filter((row) => row.key !== item.key),
+                  )
+                }
+              >
+                <X size={16} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
       <textarea
         aria-label="发送给 NDT 助手"
         placeholder={
@@ -290,7 +497,7 @@ export function NdtConversation({
         }
         value={input}
         rows={thread ? 2 : 3}
-        required
+        required={!attachments.uploads.length}
         onChange={(e) => setInput(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -300,25 +507,57 @@ export function NdtConversation({
         }}
       />
       <div className={styles.composerToolbar}>
-        <Link
+        <input
+          ref={fileInput}
+          type="file"
+          multiple
+          hidden
+          aria-label="检测附件文件"
+          onChange={(event) => {
+            const files = Array.from(event.currentTarget.files ?? []);
+            event.currentTarget.value = "";
+            if (!files.length || !project) return;
+            try {
+              const added = groupConversationFiles(files);
+              if (attachments.uploads.length + added.length > 100)
+                throw new Error("每条消息最多附加 100 组检测数据。");
+              attachments.setUploads((rows) => [...rows, ...added]);
+              setError("");
+              void attachments.upload(added, controller.current!.signal);
+            } catch (caught) {
+              setError(String(caught));
+            }
+          }}
+        />
+        <button
+          type="button"
           className={styles.iconButton}
-          href={href("/workspace/ndt/data")}
-          title="上传检测数据"
+          title={
+            project
+              ? "上传检测文件，保存到当前项目"
+              : "请先选择项目，以保存检测数据"
+          }
           aria-label="上传检测数据"
+          disabled={
+            !project ||
+            busy ||
+            attachments.uploading ||
+            !!remoteRun ||
+            loading ||
+            !threadValid ||
+            (!!thread && !runChecked)
+          }
+          onClick={() => fileInput.current?.click()}
         >
           <Paperclip size={18} />
-        </Link>
+        </button>
         <select
           aria-label="选择模型"
-          value={modelName}
+          value={model}
           onChange={(e) => setModel(e.target.value)}
           disabled={busy || !!remoteRun || models.isPending}
         >
-          {!models.data?.models.length && (
-            <option value="">
-              {models.isPending ? "读取模型…" : "后端默认模型"}
-            </option>
-          )}
+          <option value="">NDT 默认模型</option>
           {models.data?.models.map((item) => (
             <option key={item.name} value={item.name}>
               {item.display_name ?? item.name}
@@ -341,11 +580,14 @@ export function NdtConversation({
             aria-label={busy ? "处理中…" : "发送"}
             title="发送"
             disabled={
+              attachments.uploading ||
+              attachments.uploads.some((item) => !item.dataset) ||
               busy ||
               !!remoteRun ||
               loading ||
+              loadingEarlier ||
               (!!thread && !runChecked) ||
-              !input.trim()
+              (!input.trim() && !attachments.uploads.length)
             }
           >
             <ArrowUp size={18} />
@@ -355,6 +597,7 @@ export function NdtConversation({
     </form>
   );
   const icons = {
+    general: MessageSquare,
     qa: BookOpen,
     plan: FileText,
     analysis: ChartNoAxesCombined,
@@ -362,6 +605,47 @@ export function NdtConversation({
   };
   return (
     <section className={styles.conversation} aria-label={modes[mode]}>
+      <dialog
+        ref={saveDialog}
+        className={styles.dialog}
+        onCancel={(e) => {
+          if (savingDraft) e.preventDefault();
+        }}
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void saveDraft(saveKind);
+          }}
+        >
+          <header>
+            <h2>保存为成果</h2>
+            <button
+              type="button"
+              disabled={savingDraft}
+              aria-label="关闭保存成果"
+              onClick={() => saveDialog.current?.close()}
+            >
+              <X size={18} />
+            </button>
+          </header>
+          <label>
+            成果类型
+            <select
+              value={saveKind}
+              disabled={savingDraft}
+              onChange={(e) => setSaveKind(e.target.value as "plan" | "report")}
+            >
+              <option value="plan">检测方案</option>
+              <option value="report">检测报告</option>
+            </select>
+          </label>
+          {error && <p role="alert">{error}</p>}
+          <button className={styles.primaryButton} disabled={savingDraft}>
+            {savingDraft ? "保存中…" : "保存成果"}
+          </button>
+        </form>
+      </dialog>
       {thread && (
         <header className={styles.conversationHeader}>
           <span className={styles.modeTag}>{modes[mode]}</span>
@@ -397,11 +681,50 @@ export function NdtConversation({
         <>
           <div className={styles.chatBody}>
             {loading && <p role="status">正在读取对话…</p>}
+            {hasEarlier && (
+              <button
+                type="button"
+                disabled={loadingEarlier || busy}
+                onClick={() => void loadEarlier()}
+              >
+                {loadingEarlier ? "正在读取…" : "加载更早的消息"}
+              </button>
+            )}
             <MessageList
               messages={messages}
               endRef={endRef}
               isRunning={busy || !!remoteRun}
               assistantName="NDT 助手"
+              onRegenerate={
+                threadValid &&
+                !loading &&
+                !loadingEarlier &&
+                !busy &&
+                !remoteRun &&
+                (!thread || runChecked)
+                  ? (prompt) => void send(prompt)
+                  : undefined
+              }
+              renderAssistantActions={
+                project
+                  ? (answer) =>
+                      answer.content.trim() ? (
+                        <button
+                          type="button"
+                          title="保存为成果"
+                          aria-label="保存为成果"
+                          disabled={savingDraft || busy || !!remoteRun}
+                          onClick={() => {
+                            setSaveAnswer(answer);
+                            setSaveKind(mode === "plan" ? "plan" : "report");
+                            saveDialog.current?.showModal();
+                          }}
+                        >
+                          <Save size={15} />
+                        </button>
+                      ) : null
+                  : undefined
+              }
             />
           </div>
           <div className={styles.composerArea}>{composer}</div>
@@ -423,10 +746,12 @@ export function NdtConversation({
                   aria-label={modes[key]}
                   aria-pressed={mode === key}
                   onClick={() =>
-                    router.push(
+                    window.history.pushState(
+                      null,
+                      "",
                       href("/workspace/ndt", {
                         mode: key,
-                        session: crypto.randomUUID(),
+                        session: createId(),
                       }),
                     )
                   }
@@ -448,6 +773,20 @@ export function NdtConversation({
       {error && (
         <p className={styles.messageNotice} role="alert">
           {error}
+          {!busy && !remoteRun && threadValid && (
+            <button
+              type="button"
+              onClick={() => {
+                const last = [...messages]
+                  .reverse()
+                  .find((item) => item.role === "user");
+                if (last) setInput(last.content);
+                setError("");
+              }}
+            >
+              重新编辑并发送
+            </button>
+          )}
         </p>
       )}
       {notice && (

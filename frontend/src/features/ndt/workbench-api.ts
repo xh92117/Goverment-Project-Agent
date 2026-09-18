@@ -35,6 +35,8 @@ export interface Analysis {
   revision: number;
   attempt: { attempt_id: string; attempt_number: number; state: string } | null;
   progress: null;
+  filename?: string | null;
+  created_at?: string | null;
 }
 
 const id = encodeURIComponent;
@@ -98,8 +100,8 @@ export function listAnalyses(
 
 export function getCapabilities(signal?: AbortSignal) {
   return apiJson<{
-    analysis_available: false;
-    recipes: never[];
+    analysis_available: boolean;
+    recipes: Array<{ recipe_id: string; recipe_version: string; name: string }>;
     blockers: string[];
   }>("/api/ndt/capabilities", { signal });
 }
@@ -119,6 +121,53 @@ export function cancelAnalysis(
       signal,
     },
   );
+}
+
+export function retryAnalysis(
+  project: string,
+  analysis: Analysis,
+  key: string,
+  signal?: AbortSignal,
+) {
+  return apiJson<Analysis>(
+    `${projectPath(project)}/analyses/${id(analysis.analysis_id)}/retry`,
+    {
+      method: "POST",
+      headers: { "Idempotency-Key": key },
+      body: jsonBody({ expected_revision: analysis.revision }),
+      signal,
+    },
+  );
+}
+
+export interface AnalysisResult {
+  analysis_id: string;
+  state: string;
+  result_id: string | null;
+  output_sha256: string;
+  vendor_result: Record<string, string | number> | null;
+  vendor_json: string | null;
+  error_code: string | null;
+  elapsed_seconds: number | null;
+  warnings: string[];
+  adapter_version: string;
+  provenance: Record<string, unknown>;
+  binary_sha256: Record<string, string>;
+}
+
+export function getAnalysisResult(
+  project: string,
+  analysis: string,
+  signal?: AbortSignal,
+) {
+  return apiJson<AnalysisResult>(
+    `${projectPath(project)}/analyses/${id(analysis)}/result`,
+    { signal },
+  );
+}
+
+export function analysisResultUrl(project: string, analysis: string) {
+  return `${projectPath(project)}/analyses/${id(analysis)}/result/raw`;
 }
 
 export async function exportDraft(

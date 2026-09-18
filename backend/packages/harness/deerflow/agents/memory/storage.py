@@ -5,6 +5,7 @@ import json
 import logging
 import threading
 import uuid
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -133,14 +134,14 @@ class FileMemoryStorage(MemoryStorage):
         with self._cache_lock:
             cached = self._memory_cache.get(cache_key)
             if cached is not None and cached[1] == current_mtime:
-                return cached[0]
+                return deepcopy(cached[0])
 
         memory_data = self._load_memory_from_file(agent_name, user_id=user_id)
 
         with self._cache_lock:
             self._memory_cache[cache_key] = (memory_data, current_mtime)
 
-        return memory_data
+        return deepcopy(memory_data)
 
     def reload(self, agent_name: str | None = None, *, user_id: str | None = None) -> dict[str, Any]:
         """Reload memory data from file, forcing cache invalidation."""
@@ -155,7 +156,7 @@ class FileMemoryStorage(MemoryStorage):
 
         with self._cache_lock:
             self._memory_cache[cache_key] = (memory_data, mtime)
-        return memory_data
+        return deepcopy(memory_data)
 
     def save(self, memory_data: dict[str, Any], agent_name: str | None = None, *, user_id: str | None = None) -> bool:
         """Save memory data to file and update cache."""
@@ -167,7 +168,7 @@ class FileMemoryStorage(MemoryStorage):
             # Shallow-copy before adding lastUpdated so the caller's dict is not
             # mutated as a side-effect, and the cache reference is not silently
             # updated before the file write succeeds.
-            memory_data = {**memory_data, "lastUpdated": utc_now_iso_z()}
+            memory_data = {**deepcopy(memory_data), "lastUpdated": utc_now_iso_z()}
 
             temp_path = file_path.with_suffix(f".{uuid.uuid4().hex}.tmp")
             with open(temp_path, "w", encoding="utf-8") as f:

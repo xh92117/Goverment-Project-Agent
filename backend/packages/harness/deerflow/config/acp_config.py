@@ -1,4 +1,4 @@
-﻿"""ACP (Agent Client Protocol) agent configuration loaded from config.yaml."""
+"""ACP (Agent Client Protocol) agent configuration loaded from config.yaml."""
 
 import logging
 from collections.abc import Mapping

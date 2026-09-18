@@ -8,7 +8,7 @@ export function authErrorMessage(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
   const normalized = message.toLowerCase();
 
-  if (normalized.includes("incorrect email or password")) return "邮箱或密码不正确";
+  if (normalized.includes("incorrect email or password")) return "账号或密码不正确";
   if (normalized.includes("too many login attempts")) return "登录尝试过多，请稍后再试";
   if (normalized.includes("email already registered")) return "该邮箱已注册，请直接登录";
   if (normalized.includes("password is too common")) return "该密码过于常见，请换一个更安全的密码";

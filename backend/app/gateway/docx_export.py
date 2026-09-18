@@ -828,8 +828,9 @@ def _resolve_image_path(target: str, *, base_dir: Path | None) -> Path | None:
         return None
     if candidate_text.lower().startswith("evidence://"):
         return _resolve_evidence_image_path(candidate_text)
-    if _URL_RE.match(candidate_text):
+    if base_dir is None or _URL_RE.match(candidate_text):
         return None
+    root = base_dir.resolve()
     candidate_text = unquote(candidate_text)
     candidates = [candidate_text]
     if " " in candidate_text:
@@ -840,7 +841,8 @@ def _resolve_image_path(target: str, *, base_dir: Path | None) -> Path | None:
             path = base_dir / item
         try:
             resolved = path.resolve()
-        except OSError:
+            resolved.relative_to(root)
+        except (OSError, ValueError):
             continue
         if resolved.exists() and resolved.is_file():
             return resolved
@@ -1092,7 +1094,7 @@ def _core_xml(title: str) -> str:
         'xmlns:dcmitype="http://purl.org/dc/dcmitype/" '
         'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
         f"<dc:title>{_escape(title)}</dc:title>"
-        "<dc:creator>Government Project Declaration Agent</dc:creator>"
+        "<dc:creator>NDT Agent</dc:creator>"
         f'<dcterms:created xsi:type="dcterms:W3CDTF">{now}</dcterms:created>'
         f'<dcterms:modified xsi:type="dcterms:W3CDTF">{now}</dcterms:modified>'
         "</cp:coreProperties>"
@@ -1104,6 +1106,6 @@ def _app_xml() -> str:
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" '
         'xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">'
-        "<Application>Government Project Declaration Agent</Application>"
+        "<Application>NDT Agent</Application>"
         "</Properties>"
     )

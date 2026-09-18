@@ -21,14 +21,14 @@ from typing import Literal
 from urllib.parse import quote
 from uuid import uuid4
 
-from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from app.gateway.deps import get_thread_store
 from app.gateway.docx_export import DocxFormatOptions, build_markdown_docx, docx_media_type
+from app.gateway.legacy import require_legacy_application
 from app.gateway.project_store import (
-    DEFAULT_PROJECT_TYPE,
     PROJECT_META_FILE,
     ProjectResponse,
     ProjectStore,
@@ -36,7 +36,6 @@ from app.gateway.project_store import (
 )
 from app.ndt.schemas import NDT_PROJECT_TYPE
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
-from deerflow.government_project_workspace import government_project_workspace_root
 from deerflow.knowledge.export_images import (
     ExportEvidenceDocument,
     ExportImageSelectionModelError,
@@ -51,15 +50,16 @@ from deerflow.uploads.manager import (
     normalize_filename,
     open_upload_file_no_symlink,
 )
+from deerflow.workspace_paths import workspace_root
 
 logger = logging.getLogger(__name__)
 
 _REMOTE_DIRECTORY_SELECTION_ERROR = "A remote server cannot select or write to a directory on the browser user's computer. Use the managed default project directory instead."
 
-router = APIRouter(prefix="/api/projects", tags=["projects"])
+router = APIRouter(prefix="/api/projects", tags=["projects"], dependencies=[Depends(require_legacy_application)])
 
 _PROJECT_META_FILE = PROJECT_META_FILE
-_DEFAULT_PROJECT_TYPE = DEFAULT_PROJECT_TYPE
+_DEFAULT_PROJECT_TYPE = "government-project-declaration"
 _PROJECT_UPLOAD_CHUNK_SIZE = 8192
 _PROJECT_MAX_UPLOAD_FILES = 20
 _PROJECT_MAX_FILE_SIZE = 80 * 1024 * 1024
@@ -275,7 +275,7 @@ def _project_store(*, owner_id: str | None = None) -> ProjectStore:
         owner_id=effective_owner_id,
         paths=get_paths(),
         strict_user_context=strict_context,
-        workspace_root_factory=None if strict_context else government_project_workspace_root,
+        workspace_root_factory=None if strict_context else workspace_root,
     )
 
 
@@ -971,7 +971,7 @@ async def get_project_directory(project_id: str) -> ProjectDirectoryResponse:
 )
 async def update_project_directory(project_id: str, body: ProjectDirectoryUpdateRequest) -> ProjectDirectoryResponse:
     project = _read_project(project_id)
-    target = _resolve_project_root_path(body.root_path, project_id, use_workspace_default=True)
+    target = _resolve_project_root_path(body.root_path, project_id)
     if target.exists() and not target.is_dir():
         raise HTTPException(status_code=400, detail="Project directory path is not a directory.")
     if body.create:

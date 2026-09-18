@@ -119,7 +119,10 @@ def _write_thumbnail(data: bytes, destination: Path) -> None:
 def _evidence_card_markdown(evidence: KnowledgeEvidence, asset: KnowledgeAsset) -> str:
     fields = [
         ("证据类型", evidence.evidence_type),
-        ("所属申报主体", evidence.applicant_id),
+        ("资料主体", evidence.applicant_id),
+        ("现场部位", evidence.location),
+        ("测点标识", "、".join(evidence.measurement_points)),
+        ("仪器信息", evidence.instrument),
         ("持有人", evidence.holder),
         ("发证单位", evidence.issuer),
         ("证书编号", evidence.certificate_no),
@@ -167,6 +170,9 @@ def _evidence_summary(evidence: KnowledgeEvidence) -> str:
         evidence.issued_at,
         evidence.valid_to,
         evidence.visual_summary,
+        evidence.location,
+        evidence.instrument,
+        "、".join(evidence.measurement_points),
     ]
     return "；".join(str(value).strip() for value in values if value and str(value).strip())[:500]
 
@@ -193,6 +199,9 @@ def _index_evidence(evidence: KnowledgeEvidence, asset: KnowledgeAsset, *, user_
         "asset_ids": evidence.asset_ids,
         "applicant_id": evidence.applicant_id,
         "holder": evidence.holder,
+        "location": evidence.location,
+        "measurement_points": evidence.measurement_points,
+        "instrument": evidence.instrument,
         "issuer": evidence.issuer,
         "certificate_no": evidence.certificate_no,
         "issued_at": evidence.issued_at,
@@ -521,7 +530,16 @@ def validate_knowledge_evidence_for_verification(evidence: KnowledgeEvidence) ->
     missing: list[str] = []
     if not evidence.title.strip():
         missing.append("title")
-    if not (evidence.holder or "").strip():
+    if evidence.evidence_type in {"site_photo", "measurement_layout", "instrument_record", "inspection_record", "image_evidence"}:
+        if not evidence.asset_ids:
+            missing.append("asset_ids")
+        if not (evidence.ocr_text.strip() or evidence.visual_summary.strip()):
+            missing.append("ocr_text_or_visual_summary")
+        return missing
+    if evidence.evidence_type == "calibration_certificate":
+        if not (evidence.instrument or evidence.holder or "").strip():
+            missing.append("instrument_or_holder")
+    elif not (evidence.holder or "").strip():
         missing.append("holder")
     if not (evidence.certificate_no or "").strip() and not any((value or "").strip() for value in (evidence.issuer, evidence.issued_at, evidence.valid_from, evidence.valid_to)):
         missing.append("certificate_no_or_issuer_or_date")
@@ -567,7 +585,7 @@ def extract_pending_knowledge_evidence(*, user_id: str | None = None) -> tuple[i
 
         extraction_warnings = list(extraction.warnings)
         if not extraction.is_knowledge_evidence:
-            extraction_warnings.append("模型判断该图片可能不是申报证据，需要人工确认后才能标记为无关图片。")
+            extraction_warnings.append("模型判断该图片可能不是相关检测资料，需要人工确认后才能标记为无关图片。")
             warnings.append(f"{asset.original_filename}：模型判断为非证据，需要人工确认。")
         update_knowledge_evidence(
             evidence.evidence_id,
@@ -582,6 +600,9 @@ def extract_pending_knowledge_evidence(*, user_id: str | None = None) -> tuple[i
                 valid_to=extraction.valid_to,
                 ocr_text=extraction.ocr_text,
                 visual_summary=extraction.visual_summary,
+                location=extraction.location,
+                measurement_points=extraction.measurement_points,
+                instrument=extraction.instrument,
                 keywords=extraction.keywords,
                 applicable_chapters=extraction.applicable_chapters,
                 project_tags=extraction.project_tags,
@@ -631,6 +652,9 @@ def reextract_knowledge_evidence(
             valid_to=extraction.valid_to or evidence.valid_to,
             ocr_text=extraction.ocr_text or evidence.ocr_text,
             visual_summary=extraction.visual_summary or evidence.visual_summary,
+            location=extraction.location or evidence.location,
+            measurement_points=extraction.measurement_points or evidence.measurement_points,
+            instrument=extraction.instrument or evidence.instrument,
             keywords=list(dict.fromkeys([*evidence.keywords, *extraction.keywords])),
             verification_status="needs_review",
             extraction_confidence=extraction.confidence,

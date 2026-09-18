@@ -18,9 +18,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from deerflow.config import get_app_config
 from deerflow.config.knowledge_retrieval_config import KnowledgeChunkingConfig
+from deerflow.knowledge.ndt_materials import SECTION_RULES
 from deerflow.models import create_chat_model
 
 _PRIMARY_SECTIONS = {
+    *(key for key, _, _ in SECTION_RULES),
     "source_category",
     "domestic_foreign_status",
     "research_content",
@@ -59,11 +61,11 @@ _SYSTEM_PROMPT = """你是“知识库构建子智能体”，负责政府科研
 1. 每个块必须由连续单元组成，必须从 1 开始，按顺序无重叠、无跳号地覆盖该 section 的全部单元。
 2. 优先保持一个完整论点、方法步骤、研究对象或证据链；主题明显转换时切块。
 3. 避免仅按固定字数机械截断。尽量接近 target_chunk_chars，绝不能超过 maximum_chunk_chars。
-4. 短但独立的结论、指标、申报条件、创新点或证据可以单独成块；不要把不同业务语义强行合并。
+4. 短但独立的结论、指标、校准记录、测点说明或证据可以单独成块；不要把不同业务语义强行合并。
 5. section 可能含多个相邻原始标题；每个单元的 source_anchor 是原始边界。可在语义连续时跨标题合并，主题或证据对象改变时必须切分。
 
 归类原则：
-1. primary_section 只能从输入给出的枚举中选择。若不属于申报书固定章节，选 source_category。
+1. primary_section 只能从输入给出的枚举中选择。无法对应明确章节时选 source_category，不强行套用写作模板。
 2. structural_context（父标题）优先于“技术、系统、方法、检测”等弱词；例如研究现状下的技术原理
    通常仍归 domestic_foreign_status，除非正文明确转为待实施的技术方案。
 3. secondary_sections 最多 3 个；content_role 只能从输入枚举中选择。

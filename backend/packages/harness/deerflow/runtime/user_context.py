@@ -118,10 +118,7 @@ def strict_user_context_enabled() -> bool:
 
 
 def _raise_missing_user_context() -> None:
-    raise RuntimeError(
-        "no user context is set; refusing to use the shared default user bucket "
-        "while strict user isolation is enabled"
-    )
+    raise RuntimeError("no user context is set; refusing to use the shared default user bucket while strict user isolation is enabled")
 
 
 def get_effective_user_id() -> str:

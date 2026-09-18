@@ -109,18 +109,19 @@ class DynamicContextMiddleware(AgentMiddleware):
     day see the corrected date in history and skip re-injection.
     """
 
-    def __init__(self, agent_name: str | None = None, *, app_config: AppConfig | None = None):
+    def __init__(self, agent_name: str | None = None, *, app_config: AppConfig | None = None, memory_scope: dict | None = None):
         super().__init__()
         self._agent_name = agent_name
         self._app_config = app_config
+        self._memory_scope = dict(memory_scope or {})
 
     def _build_full_reminder(self, runtime_context: object = None) -> str:
-        from deerflow.agents.lead_agent.prompt import _get_memory_context
+        from deerflow.agents.memory.context import _get_memory_context
 
         # Memory injection is gated by injection_enabled; date is always included.
-        injection_enabled = self._app_config.memory.injection_enabled if self._app_config else True
+        injection_enabled = (self._app_config.memory.enabled and self._app_config.memory.injection_enabled) if self._app_config else True
         memory_context = ""
-        context = runtime_context if isinstance(runtime_context, dict) else {}
+        context = {**(runtime_context if isinstance(runtime_context, dict) else {}), **self._memory_scope}
         project_id_value = context.get("project_id")
         project_id = str(project_id_value).strip() if project_id_value is not None else ""
         if injection_enabled and project_id:
@@ -139,11 +140,11 @@ class DynamicContextMiddleware(AgentMiddleware):
             if formatted:
                 memory_context = f"<project_memory>\n{formatted}\n</project_memory>\n"
         elif injection_enabled:
-            from deerflow.agents.memory.project import GOVERNMENT_PROJECT_AGENT_NAME
+            from deerflow.agents.memory.project import PROJECT_SCOPED_AGENTS
 
             # Government-project runs are not allowed to fall back to the
             # legacy cross-project user profile when the scope is absent.
-            if self._agent_name != GOVERNMENT_PROJECT_AGENT_NAME:
+            if self._agent_name not in PROJECT_SCOPED_AGENTS:
                 memory_context = _get_memory_context(self._agent_name, app_config=self._app_config)
         current_date = datetime.now().strftime("%Y-%m-%d, %A")
 

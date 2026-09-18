@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -14,7 +15,6 @@ from typing import Any
 
 from deerflow.config import get_app_config
 from deerflow.config.paths import get_paths
-from deerflow.government_project_workspace import government_project_knowledge_root
 from deerflow.knowledge.content_store import load_index_entry_content
 from deerflow.knowledge.extractors import extract_text
 from deerflow.knowledge.schemas import (
@@ -52,6 +52,7 @@ from deerflow.knowledge.sqlite_index import (
 )
 from deerflow.knowledge.vector_search import semantic_similarity
 from deerflow.utils.time import now_iso
+from deerflow.workspace_paths import knowledge_root
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +127,7 @@ def _index_versions_dir(*, user_id: str | None = None) -> Path:
 def _knowledge_root_path(*, user_id: str | None = None) -> Path:
     if user_id:
         return (get_paths().user_dir(user_id) / "knowledge_base").resolve()
-    return government_project_knowledge_root().resolve()
+    return knowledge_root().resolve()
 
 
 def _flatten_metadata(metadata: dict[str, Any]) -> str:
@@ -1060,6 +1061,7 @@ def search_knowledge_index_entries_combined(
     request: KnowledgeIndexSearchRequest,
     *,
     user_id: str,
+    include_public: bool = True,
 ) -> KnowledgeIndexSearchResponse:
     """Search the caller's private library and the server public library.
 
@@ -1068,17 +1070,11 @@ def search_knowledge_index_entries_combined(
     relative file path against the correct physical root.
     """
     private_response = search_knowledge_index_entries(request, user_id=user_id)
-    if _knowledge_root_path(user_id=user_id) == _knowledge_root_path(user_id=None):
+    if not include_public or _knowledge_root_path(user_id=user_id) == _knowledge_root_path(user_id=None):
         return private_response
     public_response = search_knowledge_index_entries(request, user_id=None)
-    combined = [
-        result.model_copy(update={"scope": "private"})
-        for result in private_response.results
-    ]
-    combined.extend(
-        result.model_copy(update={"scope": "public"})
-        for result in public_response.results
-    )
+    combined = [result.model_copy(update={"scope": "private"}) for result in private_response.results]
+    combined.extend(result.model_copy(update={"scope": "public"}) for result in public_response.results)
     combined.sort(
         key=lambda result: (
             result.score,
@@ -1190,9 +1186,11 @@ def read_knowledge_file(request: KnowledgeFileReadRequest, *, user_id: str | Non
         if section:
             content = section
 
-    truncated = len(content) > request.max_chars
-    if truncated:
-        content = content[: request.max_chars]
+    total_chars = len(content)
+    content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    end = min(request.offset + request.max_chars, total_chars)
+    truncated = end < total_chars
+    content = content[request.offset:end]
 
     return KnowledgeFileReadResponse(
         file_path=Path(request.file_path).as_posix(),
@@ -1200,6 +1198,10 @@ def read_knowledge_file(request: KnowledgeFileReadRequest, *, user_id: str | Non
         anchor=request.anchor,
         content=content,
         truncated=truncated,
+        offset=request.offset,
+        total_chars=total_chars,
+        next_offset=end if truncated else None,
+        content_hash=content_hash,
     )
 
 

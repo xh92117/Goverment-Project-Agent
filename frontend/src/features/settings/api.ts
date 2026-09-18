@@ -1,4 +1,4 @@
-import { apiJson, jsonBody } from "@/shared/api/client";
+import { ApiError, apiJson, jsonBody } from "@/shared/api/client";
 
 export interface ModelInfo {
   name: string;
@@ -36,6 +36,7 @@ export interface ManagedModelCreateRequest {
 }
 
 export interface Skill {
+  personal?: boolean;
   name: string;
   description?: string;
   category?: string;
@@ -107,7 +108,12 @@ export interface PdfParserConfigUpdate {
 }
 
 export interface RuntimePathConfig {
-  gp_agent_home: string;
+  active?: Record<string, string>;
+  saved?: Record<string, string>;
+  effective_storage?: Record<string, string>;
+  sources?: Record<string, string>;
+  conflicts?: string[];
+  ndt_agent_home: string;
   runtime_home: string;
   workspace_root: string;
   knowledge_root: string;
@@ -120,7 +126,7 @@ export interface RuntimePathConfig {
 
 export type RuntimePathConfigUpdate = Pick<
   RuntimePathConfig,
-  | "gp_agent_home"
+  | "ndt_agent_home"
   | "runtime_home"
   | "workspace_root"
   | "knowledge_root"
@@ -142,8 +148,13 @@ export function loadModels() {
   );
 }
 
-export function loadManagedModels() {
-  return apiJson<{ models: ManagedModel[] }>("/api/models/config");
+export async function loadManagedModels() {
+  try {
+    return await apiJson<{ models: ManagedModel[] }>("/api/models/config");
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 403) return loadModels();
+    throw error;
+  }
 }
 
 export function createManagedModel(model: ManagedModelCreateRequest) {
@@ -180,7 +191,7 @@ export function uploadSkill(file: File) {
   const form = new FormData();
   form.append("file", file);
   return apiJson<{ success: boolean; skill_name: string; message: string }>(
-    "/api/skills/upload",
+    "/api/skills/personal/upload",
     {
       method: "POST",
       body: form,
@@ -246,6 +257,51 @@ export function updatePdfParserConfig(config: PdfParserConfigUpdate) {
 
 export function loadRuntimePathConfig() {
   return apiJson<RuntimePathConfig>("/api/settings/runtime-paths");
+}
+
+export function loadNdtConfiguration() {
+  return apiJson<{
+    model: string | null;
+    description: string;
+    config_source: string;
+    extensions_source: string;
+    agent_config_source: string;
+    soul_source: string;
+    capabilities: {
+      online_policy_search: boolean;
+      memory: boolean;
+      memory_injection: boolean;
+      mcp_supported: boolean;
+      mcp: boolean;
+      mcp_servers: string[];
+    };
+    summarization_enabled: boolean;
+    subagents_enabled: boolean;
+    configuration_errors: string[];
+    skill_usage: Array<{
+      name: string;
+      required: boolean;
+      used_by: string[];
+      effective: boolean;
+    }>;
+    experts: Array<{
+      name: string;
+      model: string;
+      max_turns: number;
+      timeout_seconds: number;
+      skills: string[];
+    }>;
+  }>("/api/ndt/configuration");
+}
+
+export function updateExpertSkills(name: string, skills: string[]) {
+  return apiJson<{ expert: string; skills: string[] }>(
+    `/api/ndt/experts/${encodeURIComponent(name)}/skills`,
+    {
+      method: "PUT",
+      body: jsonBody({ skills }),
+    },
+  );
 }
 
 export function updateRuntimePathConfig(config: RuntimePathConfigUpdate) {

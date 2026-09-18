@@ -67,6 +67,9 @@ class KnowledgeEvidence(BaseModel):
     valid_to: str | None = None
     ocr_text: str = ""
     visual_summary: str = ""
+    location: str | None = None
+    measurement_points: list[str] = Field(default_factory=list)
+    instrument: str | None = None
     keywords: list[str] = Field(default_factory=list)
     applicable_chapters: list[str] = Field(default_factory=list)
     project_tags: list[str] = Field(default_factory=list)
@@ -97,6 +100,9 @@ class KnowledgeEvidencePatch(BaseModel):
     valid_to: str | None = None
     ocr_text: str | None = None
     visual_summary: str | None = None
+    location: str | None = None
+    measurement_points: list[str] | None = None
+    instrument: str | None = None
     keywords: list[str] | None = None
     applicable_chapters: list[str] | None = None
     project_tags: list[str] | None = None
@@ -354,6 +360,7 @@ class KnowledgeFileReadRequest(BaseModel):
     file_path: str = Field(..., min_length=1, description="Path relative to knowledge-base root")
     anchor: str | None = Field(default=None, description="Optional markdown heading to extract")
     max_chars: int = Field(default=12000, ge=1, le=100000)
+    offset: int = Field(default=0, ge=0)
 
 
 class KnowledgeFileReadResponse(BaseModel):
@@ -365,6 +372,10 @@ class KnowledgeFileReadResponse(BaseModel):
     content: str
     truncated: bool = False
     scope: KnowledgeScope = "private"
+    offset: int = 0
+    total_chars: int = 0
+    next_offset: int | None = None
+    content_hash: str = ""
 
 
 class KnowledgeFileSaveRequest(BaseModel):

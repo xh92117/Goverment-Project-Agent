@@ -6,10 +6,12 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
+
 import { registerLocal } from "@/features/auth/api";
 import { AUTH_STATE_QUERY_KEY, AuthGate } from "@/features/auth/auth-gate";
 import { AuthPageShell } from "@/features/auth/auth-page-shell";
 import { authErrorMessage, validatePasswordConfirmation } from "@/features/auth/form-validation";
+import { WORKSPACE_HOME } from "@/features/auth/route-policy";
 import { Button } from "@/shared/ui/button";
 import { Input } from "@/shared/ui/form";
 
@@ -36,7 +38,7 @@ export default function RegisterPage() {
     try {
       await registerLocal({ email: email.trim(), password });
       await queryClient.invalidateQueries({ queryKey: AUTH_STATE_QUERY_KEY });
-      router.replace("/workspace/projects");
+      router.replace(WORKSPACE_HOME);
     } catch (caught) {
       setError(authErrorMessage(caught));
     } finally {

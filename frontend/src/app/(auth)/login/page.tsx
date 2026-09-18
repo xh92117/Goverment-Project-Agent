@@ -47,16 +47,16 @@ function LoginForm() {
       >
         <form className="auth-form" onSubmit={(event) => void submit(event)}>
           <label className="auth-field" htmlFor="login-email">
-            <span>邮箱</span>
+            <span>用户名或邮箱</span>
             <span className="auth-input-wrap">
               <MailIcon aria-hidden="true" />
               <Input
                 id="login-email"
                 name="email"
-                type="email"
+                type="text"
                 value={email}
-                autoComplete="email"
-                placeholder="name@example.com"
+                autoComplete="username"
+                placeholder="输入用户名或邮箱"
                 required
                 autoFocus
                 onChange={(event) => setEmail(event.target.value)}

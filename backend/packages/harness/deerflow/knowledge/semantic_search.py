@@ -1,10 +1,14 @@
-"""Lightweight semantic query expansion for declaration knowledge search."""
+"""Semantic query expansion for NDT materials and historical knowledge indexes."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 
+from deerflow.config.business_config import legacy_declaration_enabled
+from deerflow.knowledge.ndt_materials import SECTION_RULES
 from deerflow.knowledge.schemas import KnowledgeIndexSearchRequest
+
+_NDT_EXPANSION_RULES = tuple((keywords, (key, label, *keywords)) for key, label, keywords in SECTION_RULES)
 
 _SECTION_EXPANSION_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (
@@ -92,7 +96,7 @@ def _matches_any(query: str, triggers: Iterable[str]) -> bool:
 
 
 def expand_knowledge_query(query: str) -> str:
-    """Expand natural declaration-writing intents into indexed chapter terms."""
+    """Expand NDT and historical material queries into indexed section terms."""
 
     stripped = query.strip()
     if not stripped:
@@ -100,7 +104,8 @@ def expand_knowledge_query(query: str) -> str:
 
     folded = stripped.casefold()
     expansions: list[str] = []
-    for rules in (_SECTION_EXPANSION_RULES, _DOMAIN_EXPANSION_RULES, _PROJECT_EXPANSION_RULES):
+    legacy_rules = (_SECTION_EXPANSION_RULES, _PROJECT_EXPANSION_RULES) if legacy_declaration_enabled() else ()
+    for rules in (_NDT_EXPANSION_RULES, _DOMAIN_EXPANSION_RULES, *legacy_rules):
         for triggers, terms in rules:
             if _matches_any(folded, triggers):
                 _append_unique(expansions, terms)

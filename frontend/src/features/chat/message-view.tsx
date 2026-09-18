@@ -46,15 +46,29 @@ function UserMessage({
           <p>{message.content}</p>
         </div>
         <div className="user-message-actions" aria-label="用户消息操作">
-          <button type="button" title="复制消息" onClick={() => copyText(message.content, onCopied)}>
+          <button
+            type="button"
+            title="复制消息"
+            onClick={() => copyText(message.content, onCopied)}
+          >
             <CopyIcon />
             复制
           </button>
-          <button type="button" title="删除本轮消息" disabled={!onDelete} onClick={onDelete}>
+          <button
+            type="button"
+            title="删除本轮消息"
+            disabled={!onDelete}
+            onClick={onDelete}
+          >
             <Trash2Icon />
             删除
           </button>
-          <button type="button" title="重新生成回答" disabled={!onRegenerate} onClick={onRegenerate}>
+          <button
+            type="button"
+            title="重新生成回答"
+            disabled={!onRegenerate}
+            onClick={onRegenerate}
+          >
             <RefreshCwIcon />
             重新生成
           </button>
@@ -72,7 +86,9 @@ function StreamActionIcon({ action }: { action: StreamAction }) {
 }
 
 function streamActionSummary(actions: StreamAction[]) {
-  const running = actions.filter((action) => action.status === "running").length;
+  const running = actions.filter(
+    (action) => action.status === "running",
+  ).length;
   const errors = actions.filter((action) => action.status === "error").length;
   if (running) return `${running} 个进行中`;
   if (errors) return `${errors} 个失败`;
@@ -86,7 +102,9 @@ function StreamActionList({
   actions: StreamAction[];
   isStreaming?: boolean;
 }) {
-  const hasRunningAction = actions.some((action) => action.status === "running");
+  const hasRunningAction = actions.some(
+    (action) => action.status === "running",
+  );
   const shouldForceOpen = isStreaming === true || hasRunningAction;
   const [open, setOpen] = useState(shouldForceOpen);
 
@@ -98,7 +116,9 @@ function StreamActionList({
     <details
       className="stream-action-panel"
       open={open}
-      onToggle={(event) => setOpen(shouldForceOpen ? true : event.currentTarget.open)}
+      onToggle={(event) =>
+        setOpen(shouldForceOpen ? true : event.currentTarget.open)
+      }
     >
       <summary>
         <span className="stream-action-summary-main">
@@ -117,7 +137,9 @@ function StreamActionList({
             </span>
             <span className="stream-action-text">
               <span className="stream-action-title">{action.title}</span>
-              {action.detail ? <span className="stream-action-detail">{action.detail}</span> : null}
+              {action.detail ? (
+                <span className="stream-action-detail">{action.detail}</span>
+              ) : null}
             </span>
           </div>
         ))}
@@ -137,7 +159,9 @@ function CitationList({ citations }: { citations: AssistantCitation[] }) {
             key={`${citation.kind}-${citation.title}-${index}`}
             className={`citation-item ${citation.kind}`}
           >
-            <span className="citation-kind">{citation.kind === "knowledge" ? "知识库" : "网页"}</span>
+            <span className="citation-kind">
+              {citation.kind === "knowledge" ? "知识库" : "网页"}
+            </span>
             <span className="citation-main">
               {citation.href ? (
                 <a href={citation.href} target="_blank" rel="noreferrer">
@@ -146,7 +170,9 @@ function CitationList({ citations }: { citations: AssistantCitation[] }) {
               ) : (
                 citation.title
               )}
-              {citation.detail ? <span className="citation-detail">{citation.detail}</span> : null}
+              {citation.detail ? (
+                <span className="citation-detail">{citation.detail}</span>
+              ) : null}
             </span>
           </div>
         ))}
@@ -163,7 +189,9 @@ function AssistantMessage({
   isStreaming,
   onRegenerate,
   onCopied,
+  actions,
 }: {
+  actions?: React.ReactNode;
   assistantName: string;
   message: LocalMessage;
   userPrompt?: string;
@@ -179,14 +207,25 @@ function AssistantMessage({
   ) : null;
 
   return (
-    <div className={`msg ai${isStreaming ? " streaming" : ""}`}>
-      <div className="msg-avatar">{assistantName === "NDT 助手" ? "检" : "策"}</div>
+    <div
+      className={["msg", "ai", isStreaming && "streaming"]
+        .filter(Boolean)
+        .join(" ")}
+    >
+      <div className="msg-avatar">
+        {assistantName === "NDT 助手" ? "检" : "策"}
+      </div>
       <div className="msg-body">
         <div className="answer-box">
           <div className="answer-head">
             <div className="msg-name">{assistantName}</div>
             <div className="answer-actions">
-              <button type="button" title="复制回答" onClick={() => copyText(message.content, onCopied)}>
+              {actions}
+              <button
+                type="button"
+                title="复制回答"
+                onClick={() => copyText(message.content, onCopied)}
+              >
                 <CopyIcon />
               </button>
               <button
@@ -204,10 +243,16 @@ function AssistantMessage({
           {isStreaming ? actionPanel : null}
           <div className="msg-content">
             {assistant.content ? (
-              <MarkdownRenderer content={assistant.content} isStreaming={isStreaming} onCopied={onCopied} />
+              <MarkdownRenderer
+                content={assistant.content}
+                isStreaming={isStreaming}
+                onCopied={onCopied}
+              />
             ) : (
               <span className="stream-placeholder">
-                {isStreaming ? "正在生成回答..." : "未生成完整回答，请继续或重新生成。"}
+                {isStreaming
+                  ? "正在生成回答..."
+                  : "未生成完整回答，请继续或重新生成。"}
               </span>
             )}
           </div>
@@ -226,7 +271,9 @@ export function MessageList({
   isRunning = false,
   onRegenerate,
   onDeleteMessages,
+  renderAssistantActions,
 }: {
+  renderAssistantActions?: (message: LocalMessage) => React.ReactNode;
   assistantName?: string;
   messages: LocalMessage[];
   endRef?: RefObject<HTMLDivElement | null>;
@@ -258,7 +305,10 @@ export function MessageList({
               message={turn.user}
               onCopied={showCopiedToast}
               onDelete={
-                onDeleteMessages ? () => onDeleteMessages([turn.user!.id, ...turn.assistantIds]) : undefined
+                onDeleteMessages
+                  ? () =>
+                      onDeleteMessages([turn.user!.id, ...turn.assistantIds])
+                  : undefined
               }
               onRegenerate={
                 onRegenerate && !isRunning
@@ -274,7 +324,8 @@ export function MessageList({
               userPrompt={turn.user?.content}
               assistantIds={turn.assistantIds}
               isStreaming={isRunning && index === turns.length - 1}
-              onRegenerate={onRegenerate}
+              onRegenerate={isRunning ? undefined : onRegenerate}
+              actions={renderAssistantActions?.(turn.assistant)}
               onCopied={showCopiedToast}
             />
           ) : null}

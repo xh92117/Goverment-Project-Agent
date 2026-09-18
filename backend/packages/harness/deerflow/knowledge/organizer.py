@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from deerflow.knowledge.extractors import extract_text
+from deerflow.knowledge.ndt_materials import CATEGORY_RULES
 from deerflow.knowledge.semantic_classification import KnowledgeSemanticSourceClassifier
 from deerflow.knowledge.storage import _knowledge_root_path
 
@@ -17,37 +18,12 @@ _DEFAULT_SUPPORTED_EXTENSIONS = {".md", ".markdown", ".txt", ".docx", ".pdf", ".
 _MINERU_CACHE_SUFFIX = ".mineru.md"
 _EXTRACTOR_METADATA_SUFFIX = ".extractor.json"
 _DEFAULT_IGNORED_SUFFIXES = {_MINERU_CACHE_SUFFIX, _EXTRACTOR_METADATA_SUFFIX}
-_DEFAULT_CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("申报书模板", ("模板", "填报说明", "格式要求")),
-    (
-        "历史申报书",
-        (
-            "申报书",
-            "申请书",
-            "项目申请",
-            "立项依据",
-            "任务书",
-            "研究方案",
-            "技术方案",
-            "研究内容",
-            "项目名称",
-            "预期成果",
-        ),
-    ),
-    ("国内外研究现状", ("国内外研究现状", "研究现状", "国外研究", "国内研究")),
-    ("已有研究基础", ("已有研究基础", "研究基础", "前期基础", "技术基础", "实验基础")),
-    ("技术资料", ("基本原理", "技术手册", "用户手册", "操作手册", "培训资料", "理论基础", "试验方法", "检测方法")),
-    ("团队成果", ("团队成果", "论文", "专利", "软著", "标准", "奖励", "成果")),
-    ("政策指南", ("指南", "申报通知", "通知", "管理办法", "评审规则", "资助办法")),
-    ("技术路线", ("技术路线", "实施方案")),
-    ("创新点", ("创新点", "创新")),
-    ("预算依据", ("预算", "经费", "预算科目")),
-)
+_DEFAULT_CATEGORY_RULES = CATEGORY_RULES
 _DEFAULT_DOMAIN_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("无损检测", ("无损检测", "冲击弹性波", "弹性波CT", "超声检测")),
+    ("无损检测", ("无损检测", "冲击回波", "冲击弹性波", "弹性波CT", "超声检测")),
     (
         "隧洞检测",
-        ("隧洞", "衬砌", "爬壁机器人", "冲击回波", "地质雷达", "弹性波", "多源检测"),
+        ("隧洞", "隧道", "衬砌", "爬壁机器人"),
     ),
     ("路基工程", ("路基", "填方", "压实", "回填", "道路", "公路")),
     ("智能制造", ("智能制造", "工业视觉", "机器视觉", "缺陷检测")),

@@ -1,185 +1,52 @@
-﻿# CLAUDE.md
+# NDT Agent 前端开发约束
 
-This file provides guidance to Claude Code when working with the government
-research project declaration frontend.
+默认入口是 `/workspace/ndt`。`features/ndt/agentic-shell.tsx` 负责 NDT、知识库、设置页的账号外壳。旧申报组件和 API 位于 `src/legacy/declaration`，仅显式开启 `NEXT_PUBLIC_NDT_LEGACY_ENABLED=true` 后允许进入；旧路由默认重定向 NDT。兼容外壳延迟加载。共享聊天流、消息、上传和导出仍在 `features/chat` 等通用模块，不要再次混入申报提示词或默认 assistant。
 
-## Project Overview
+## 必须保持
 
-The frontend is a Next.js 16 workspace for a LangGraph-compatible government
-project declaration agent. It provides thread-based proposal-assistant
-conversations, LLM-Wiki knowledge-base access, Markdown draft management,
-streaming responses, artifacts, uploads, memory, model selection, skills, and
-settings.
+- 每次运行显式传 `agentId: "ndt"`，并绑定当前账号、项目或明确的独立范围、模式。后端校验是最终权限边界，不能只依赖前端隐藏按钮。
+- 登录和首次管理员初始化接受用户名或邮箱，输入框使用 text/username，不能用浏览器邮箱验证阻挡用户名；个人注册仍为邮箱。角色权限由后端校验。
+- SSE 保留空白和重复文本增量；默认模型由服务端选择。发布新线程 URL 时保持会话组件身份，不能中断活动流。
+- 项目、模板、草稿的幂等键在不确定失败重试中保留，成功或输入/范围改变后更新。
+- 草稿 PATCH 与本人复核复用同一逻辑请求的幂等键；提交期间禁用编辑以避免丢失后续输入。
+- 历史消息以 seq 合并，使用 before_seq 读旧页、after_seq 补齐新页；轮询不能覆盖已加载旧页。同一工具调用的结束状态回填原消息，不保留重复的“执行中”。读取旧页时禁止发起新流，切换范围必须丢弃迟到响应。
+- 切换账号/项目/模式时重验历史线程绑定，不展示上一范围数据。回退/首页导航、活动创建流、保存正文和显式模型覆盖保持可用。
+- 默认 NDT 模式下知识库和设置也使用 NDT 外壳。实际存储路径与下次启动配置分开显示；六类专家、技能和 MCP 状态以 API 实际结果为准。
+- 原生软件分析、批准和正式报告状态不能伪造。草稿保存调用 NDT 版本化 API。
+- 延续现有 `--c-*` 主题与 Agentic 布局；去除不必要解释字段，保留预填及说明必填原因的内容。除非用户要求，不添加或运行宽/窄屏专用测试。
 
-**Stack**: Next.js 16, React 19, TypeScript 5.8, Tailwind CSS 4, pnpm 10.26.2
+## 配置与验证
 
-## Commands
+软件操作区使用项目范围的软件目录和预检接口，与子智能体共用服务；页面不请求或展示 SOP，后端与子智能体保留 SOP。切换项目或软件版本重建操作组件、取消旧请求；批量导入逐项保留幂等键，不确定失败重试原键。清单中的参数定义只生成表单，后端仍严格校验。电杆 OAC3 的单位未确认时只显示原件声明，不生成时间轴。运行未验证时不得启用假运行或模拟结果。
 
-Stage 10 extends the NDT analysis mode through `features/ndt/datasets.tsx` and
-`datasets-api.ts`: raw byte upload, versioned format validation, history, native
-authenticated downloads and server-decimated SVG preview. The browser does no
-authoritative DSP. See `../contracts/ndt/phase10-datasets-ui.md` for deferred
-Recipe/result contracts and rollback. The existing real UI runner accepts
-`--label stage10` to keep new run logs separate from stage 9.
+通过操作预检后逐项批量提交真实任务，同一输入/版本/参数的提交重试复用幂等键。任务轮询后端状态；取消、失败重试与结果下载均调用原有账号/项目边界。Windows 电杆结果表保留 Fcu/fB/fL/finclination 原字段，单位待确认；不得展示为已批准指标。锚点滚动需避开固定顶部栏，沿用现有主题 token。
 
-| Command          | Purpose                                           |
-| ---------------- | ------------------------------------------------- |
-| `pnpm dev`       | Dev server with Turbopack (http://localhost:3000) |
-| `pnpm build`     | Production build                                  |
-| `pnpm check`     | Lint + type check                                 |
-| `pnpm lint`      | ESLint only                                       |
-| `pnpm lint:fix`  | ESLint with auto-fix                              |
-| `pnpm test`      | Run unit tests with Vitest                        |
-| `pnpm test:e2e`  | Run E2E tests with Playwright                     |
-| `pnpm typecheck` | TypeScript type check (`tsc --noEmit`)            |
-| `pnpm start`     | Start production server                           |
+测试目录、Vitest/Playwright 配置、验收脚本和结果仅本地保留，不随 Git 分发。新克隆需另行同步测试资料；删除重复产物时保留最终验收证据。
 
-Unit tests live under `tests/unit/` and mirror the `src/` layout. E2E tests live
-under `tests/e2e/`; real-backend coverage lives under `tests/e2e-real-backend/`.
+`frontend/.env.example` 是独立运行前端的参考。根启动器使用前端 9527/Gateway 10086；容器端口为 3000/8001。独立 Next 启动只继承根 `.env` 的公开 NDT 开关；显式前端/进程变量优先。不能将模型密钥放进 `NEXT_PUBLIC_*`。
 
-## Architecture
+使用 `pnpm typecheck`、`pnpm test` 与 NDT Playwright 项目验证。单元测试覆盖旧模块时显式从 `legacy/declaration` 导入；保留共享协议和 NDT 回归。代码变更同步 README 与 CLAUDE。历史说明在根 `archive/harness/development-guides/frontend/`，不再作为当前目录结构。
 
-```text
-Workspace UI
-  -> core thread/upload hooks
-  -> LangGraph-compatible Gateway API
-  -> streamed messages, tool calls, artifacts, todos, and token usage
-```
 
-The frontend is a stateful workspace application. Users create proposal
-assistant threads, consult the knowledge base, manage Markdown proposal drafts,
-inspect artifacts, manage skills and models, and adjust local settings. Optional
-local auth provides first-admin setup, login, registration, workspace access
-protection, current-account display, and logout.
+## 项目与独立对话
 
-## Source Layout
+左侧项目可展开查看对话，新建入口统一选择所属项目，独立对话单独列出，首页不自动选择项目。主题切换在个人中心下方。运行仍使用 NDT 助手；明确传 `project_id: ""` 表示独立对话（通用/问答/方案/分析/报告模式），提供文本交流及澄清工具，不加载项目工具、专家、外部集成或共享记忆。省略项目范围仍拒绝；已有对话不可改变所属范围。项目数据、方案、分析、报告和证据工作流仍要求真实项目及持久化绑定。
 
-- `app/`: Next.js App Router pages. Main routes are `/workspace`,
-  `/workspace/agents/government-project-declaration/chats/[thread_id]`,
-  `/workspace/knowledge`, `/workspace/proposal-drafts`, and
-  `/workspace/settings`.
-- `app/(auth)/`: Optional `/setup`, `/login`, and `/register` routes. The shared
-  auth gate probes backend setup and session state before rendering them.
-- `features/auth/`: Auth API contracts, safe return-path policy, workspace gate,
-  authentication page shell, validation, current-account display, and logout.
-- `components/ui/`: Reusable UI primitives.
-- `components/ai-elements/`: AI message and composer elements.
-- `components/workspace/`: Workspace-specific components.
-- `core/`: Domain logic for threads, agents, API clients, artifacts, i18n,
-  settings, memory, skills, uploads, MCP, models, messages, and todos.
-- `hooks/`: Shared React hooks.
-- `lib/`: Shared utilities such as `cn()`.
-- `styles/`: Global CSS with Tailwind v4 imports and theme variables.
 
-## Data Flow
+## 工作台操作与个人设置
 
-1. User input reaches thread hooks in `core/threads/hooks.ts`.
-2. Upload state and run context are normalized before submission.
-3. LangGraph stream events update messages, artifacts, todos, and usage.
-4. TanStack Query manages server state; localStorage stores user settings.
-5. Workspace components subscribe to the normalized state and render updates.
+新建对话先选择可选项目，再进入空白通用对话；所有模式可在独立对话中进行文本交流，真实项目数据和成果操作仍需项目范围。侧栏项目与对话支持重命名、删除，项目/成果删除采用账号隔离的 `ndt_deleted_resources` 墓碑，保留原始版本与审计。删除项目后领域接口不可继续访问，删除会话先停止运行。回复头部提供重新生成与单一保存入口；成果全文弹窗使用共享 Markdown 渲染和版本校验保存。数据分析中心及成果中心随侧栏项目联动。个人存储接口只显示当前账号工作区与私有知识库。长期记忆开关存储在账号 `memory-preferences.json`，不修改共享配置，队列与项目更新器重查个人开关。公共普通资料及公共标准的读取、检索、下载和写入均限管理员；普通账号默认私有知识库。
 
-The knowledge upload flow also accepts image evidence. Image responses carry
-optional `asset_id` and `evidence_id` fields, immediately appear as
-`entry_type=evidence` cards in the existing knowledge tree, and use the
-evidence-specific delete endpoint so originals, thumbnails, registry records,
-and index pointers are removed together. Non-image upload behavior is
-unchanged.
+新建对话弹窗的项目选择器使用完整输入框样式，字段与提交按钮间距为 20px。
 
-The knowledge page intentionally has no applicant-identifier field and no
-dedicated image preview/review section. Images share the normal upload control
-and display “已加入图片识别队列”. Recognition runs only when the user builds
-the index. Capability/provider failures arrive in `index_build.warnings` and
-must remain visible in the existing upload card; do not add a separate image
-workspace for these warnings.
+项目列表仅展示已有对话，新建统一使用全局入口选择项目。导航栏右边缘和产物面板左边缘支持拖动或方向键调整宽度，并保留折叠功能。
 
-The knowledge-page header owns the persistent knowledge-build model status
-entry. It opens a top-layer accessible dialog backed by
-`GET/PUT /api/settings/knowledge-model`; render every configured chat model and
-show whether each choice is text-only or supports images. The selected model is
-used by semantic chunking and metadata classification; do not special-case or
-hardcode Qwen in the UI. A valid selection shows its concrete model name with a
-green status dot; otherwise show `知识库模型未配置`. Keep the header entry as a
-compact, single-line pill and ensure status modifier classes remain separate
-CSS tokens so its grid layout is actually applied. The same dialog may reuse
-the settings provider options and model form to POST a new model with
-`supports_vision=true`, then select it through the general setting API. A
-text-only choice remains valid for document chunking but cannot process image
-evidence; a missing-vision warning opens the same dialog without blocking text
-indexing. Keep this entry in the header instead of restoring applicant or
-image-preview panels.
 
-The index-only rebuild action starts `POST /api/knowledge/index/build-jobs`; the
-organize-and-build action starts
-`POST /api/knowledge/index/process-incoming-jobs`. Neither action may hold one
-HTTP request open for the build. Load recent persisted jobs on page entry and
-poll every 750 ms while the latest job is queued or running, so a browser refresh
-recovers the same progress snapshot without interrupting server execution.
-Render `progress.message`, counts, percentage, and the organization summary,
-then show the compact result's `quality_report` with its score, body coverage,
-error/warning totals, and representative issues. Treat
-`completed_with_warnings` as a successful response with visible diagnostics;
-only `failed` is a build error.
+技能设置页移除专家绑定编辑和说明区。新增技能通过 POST /api/skills/personal/upload 上传 ZIP、.skill 或 SKILL.md，解压至当前账号 users/<id>/skills/custom；列表合并个人技能并标识 personal。个人上传不修改系统工作流或专家绑定，共享上传接口仍限管理员。
 
-The standalone chat header's export action must open the Word-format dialog
-before calling `/api/exports/conversation.docx`. Keep body font/size, line
-spacing, heading font, and heading start level visible by default, pass the
-selected values as `word_format`, and disable closing controls while the DOCX
-request is pending. Reuse the shared defaults in
-`features/exports/word-format.ts` so project-file and conversation exports do
-not drift.
+数据分析中心和成果中心提供所属项目选择器，直接更新当前页面 project 参数；无项目时保留选择入口，切换后以项目 ID 重建数据组件并同步侧栏上下文。
 
-Standalone chat also owns a collapsible right-side artifact panel backed by
-`GET /api/threads/{thread_id}/artifacts`. Query by the active thread ID, poll
-every two seconds only while that thread has a running agent task, invalidate
-the list when the run completes, and download through the server-provided URL
-with the authenticated API client. Keep the panel useful after a browser
-refresh by treating the filesystem-backed list as server state. Project file
-downloads must retain both `source=project` and `source=thread` paths; thread
-files include their `thread_id` query parameter.
+数据分析中心使用功能切换，软件表单状态在切换结果页时保留，项目/账号改变时清空。raw-waveform 位于选择数据/参数网格下方并占整行宽度，使用真实 raw-preview 同时呈现全部已确认通道，共用记录选择、幅值刻度与采样点游标。横轴采样点、纵轴原始幅值，不猜测单位。软件操作页不展示或请求 SOP，服务端和智能体仍保留固定版本的 SOP 与预检。统一参数随每项请求固定，预检失败不静默回退原值。“保存参数”先核验输入，再复用 validate 接口生成数据版本，保留原件与历史。参数来源默认使用各组已保存参数，未保存的沿用原文件；显式原文件模式发送空参数。部分保存失败保留输入和每项幂等键，重试跳过已确认项；保存不依赖 SDK 可执行。参数程序未通过可信签名及调用验收前，按服务端 parameter_blockers 显示阻塞。
 
-Standalone and project conversation headers must not render thread-ID or
-selected-model tags. Keep model selection in the composer because it is an
-execution control, while the header remains focused on user-facing context and
-actions.
 
-The existing knowledge-tree toolbar conditionally exposes batch evidence review
-actions, without restoring the removed image preview section. Only visible
-`needs_review` evidence whose index metadata has `extraction_status=completed`
-is eligible. Normal evidence can be batch-confirmed; `non_evidence_image`
-entries require a separate explicit “标记无关图片” action. Always show updated
-and skipped counts returned by the batch API.
-
-The settings page owns external runtime storage configuration. Its “存储目录”
-tab reads and writes `/api/settings/runtime-paths`; the backend persists
-`GP_AGENT_HOME` and related derived directory variables in the root `.env`.
-Keep the restart-required notice because live database and workspace handles
-must not be moved while the services are running.
-
-The workspace layout must render `AuthGate` outside `WorkspaceShell` so
-user-scoped project/thread queries cannot start before authentication resolves.
-Treat a 404 from `/api/v1/auth/setup-status` as local auth being disabled and
-allow direct workspace access. On logout, clear the TanStack Query cache before
-navigating to `/login` so cached data cannot cross accounts.
-
-## Code Style
-
-- Use the existing `src/core/*` domain boundaries.
-- Use `@/*` for imports from `src/*`.
-- Prefix intentionally unused variables with `_`.
-- Use `cn()` from `@/lib/utils` for conditional Tailwind classes.
-- Treat `components/ui/` and `components/ai-elements/` as registry-generated
-  surfaces unless a local customization is already established.
-
-## Environment
-
-Backend API URLs are optional in the standard `make dev` and Docker flows,
-where nginx serves `/api/langgraph/*` and rewrites it to Gateway APIs.
-
-```bash
-NEXT_PUBLIC_BACKEND_BASE_URL=http://localhost:8001
-NEXT_PUBLIC_LANGGRAPH_BASE_URL=http://localhost:8001/api
-NEXT_PUBLIC_ENABLE_LOCAL_AUTH=false
-```
-
-Requires Node.js 22+ and pnpm 10.26.2+.
+项目对话的回形针直接上传检测文件并保存到当前项目，不再跳转到数据中心。同批同名 BIN/OAC3 自动成组，其余文件保留为待确认原件；发送时仅带数据 ID、版本和摘要到主智能体，由数据专家选取匹配的已登记 SDK。上传成功后可发送分析请求；失败项可用原幂等键重试或从本条消息移除，移除不删除项目数据。独立对话需先选择项目。软件操作界面仍可独立使用，报告可引用对话分析保存的同一批结果。

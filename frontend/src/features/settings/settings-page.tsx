@@ -12,7 +12,6 @@ import {
   RefreshCwIcon,
   SaveIcon,
   Settings2Icon,
-  UploadIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
@@ -21,7 +20,7 @@ import {
   createMemoryFact,
   listAgents,
   loadPdfParserConfig,
-  loadRuntimePathConfig,
+  loadNdtConfiguration,
   loadManagedModels,
   loadMcpConfig,
   loadMemory,
@@ -32,7 +31,6 @@ import {
   setSkillEnabled,
   testModel,
   updatePdfParserConfig,
-  updateRuntimePathConfig,
   updateMemoryConfig,
   uploadSkill,
   listChannels,
@@ -42,9 +40,8 @@ import type {
   MCPConfig,
   PdfParserConfig,
   PdfParserConfigUpdate,
-  RuntimePathConfig,
-  RuntimePathConfigUpdate,
 } from "@/features/settings/api";
+import { apiJson } from "@/shared/api/client";
 import { modelProviderOptions } from "@/features/settings/model-providers";
 
 type SettingsTab =
@@ -87,16 +84,6 @@ const defaultPdfParserForm: PdfParserConfigUpdate = {
   pdf_converter: "auto",
 };
 
-const defaultRuntimePathForm: RuntimePathConfigUpdate = {
-  gp_agent_home: "",
-  runtime_home: "",
-  workspace_root: "",
-  knowledge_root: "",
-  drafts_root: "",
-  projects_root: "",
-  logs_root: "",
-};
-
 function optionalTrim(value: string | undefined) {
   const trimmed = value?.trim();
   if (!trimmed) return undefined;
@@ -119,40 +106,14 @@ function pdfParserFormFromConfig(
   };
 }
 
-function runtimePathFormFromConfig(
-  config: RuntimePathConfig,
-): RuntimePathConfigUpdate {
-  return {
-    gp_agent_home: config.gp_agent_home,
-    runtime_home: config.runtime_home,
-    workspace_root: config.workspace_root,
-    knowledge_root: config.knowledge_root,
-    drafts_root: config.drafts_root,
-    projects_root: config.projects_root,
-    logs_root: config.logs_root,
-  };
-}
-
-function joinRuntimePath(root: string, ...parts: string[]) {
-  const trimmed = root.trim().replace(/[\\/]+$/, "");
-  const separator = trimmed.includes("\\") ? "\\" : "/";
-  return [trimmed, ...parts].filter(Boolean).join(separator);
-}
-
-function derivedRuntimePathForm(root: string): RuntimePathConfigUpdate {
-  const workspace = joinRuntimePath(root, "workspace");
-  return {
-    gp_agent_home: root.trim(),
-    runtime_home: joinRuntimePath(root, ".agent-base"),
-    workspace_root: workspace,
-    knowledge_root: joinRuntimePath(workspace, "knowledge_base"),
-    drafts_root: joinRuntimePath(workspace, "proposal_drafts"),
-    projects_root: joinRuntimePath(workspace, "projects"),
-    logs_root: joinRuntimePath(root, "logs"),
-  };
-}
-
 export function SettingsPage() {
+  const personalStorage = useQuery({
+    queryKey: ["personal-storage"],
+    queryFn: () =>
+      apiJson<{ workspace: string; knowledge: string }>(
+        "/api/settings/personal-storage",
+      ),
+  });
   const queryClient = useQueryClient();
   const skillUploadRef = useRef<HTMLInputElement | null>(null);
   const [tab, setTab] = useState<SettingsTab>("providers");
@@ -163,10 +124,8 @@ export function SettingsPage() {
   const [pdfParserForm, setPdfParserForm] =
     useState<PdfParserConfigUpdate>(defaultPdfParserForm);
   const [pdfParserMessage, setPdfParserMessage] = useState("");
-  const [runtimePathForm, setRuntimePathForm] =
-    useState<RuntimePathConfigUpdate>(defaultRuntimePathForm);
-  const [runtimePathMessage, setRuntimePathMessage] = useState("");
   const [memoryFact, setMemoryFact] = useState("");
+  const [skillMessage, setSkillMessage] = useState("");
   const [testResult, setTestResult] = useState<Record<string, string>>({});
 
   const managedModels = useQuery({
@@ -179,16 +138,17 @@ export function SettingsPage() {
     queryKey: ["pdf-parser-config"],
     queryFn: loadPdfParserConfig,
   });
-  const runtimePaths = useQuery({
-    queryKey: ["runtime-path-config"],
-    queryFn: loadRuntimePathConfig,
-  });
   const memory = useQuery({ queryKey: ["memory"], queryFn: loadMemory });
   const memoryConfig = useQuery({
     queryKey: ["memory-config"],
     queryFn: loadMemoryConfig,
   });
   const agents = useQuery({ queryKey: ["agents"], queryFn: listAgents });
+  const ndtConfiguration = useQuery({
+    queryKey: ["ndt-configuration"],
+    queryFn: loadNdtConfiguration,
+    enabled: tab === "providers" || tab === "skills",
+  });
   const channels = useQuery({ queryKey: ["channels"], queryFn: listChannels });
 
   useEffect(() => {
@@ -199,11 +159,6 @@ export function SettingsPage() {
     if (pdfParser.data)
       setPdfParserForm(pdfParserFormFromConfig(pdfParser.data));
   }, [pdfParser.data]);
-
-  useEffect(() => {
-    if (runtimePaths.data)
-      setRuntimePathForm(runtimePathFormFromConfig(runtimePaths.data));
-  }, [runtimePaths.data]);
 
   const createModel = useMutation({
     mutationFn: () =>
@@ -241,14 +196,20 @@ export function SettingsPage() {
   const toggleSkill = useMutation({
     mutationFn: ({ name, enabled }: { name: string; enabled: boolean }) =>
       setSkillEnabled(name, enabled),
-    onSuccess: async () =>
-      queryClient.invalidateQueries({ queryKey: ["skills"] }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["skills"] });
+      await queryClient.invalidateQueries({ queryKey: ["ndt-configuration"] });
+    },
   });
 
   const upload = useMutation({
     mutationFn: (file: File) => uploadSkill(file),
-    onSuccess: async () =>
-      queryClient.invalidateQueries({ queryKey: ["skills"] }),
+    onMutate: () => setSkillMessage(""),
+    onSuccess: async (result) => {
+      setSkillMessage(`已添加 ${result.skill_name}`);
+      await queryClient.invalidateQueries({ queryKey: ["skills"] });
+      await queryClient.invalidateQueries({ queryKey: ["ndt-configuration"] });
+    },
   });
 
   const saveMcp = useMutation({
@@ -269,32 +230,16 @@ export function SettingsPage() {
     },
   });
 
-  const saveRuntimePaths = useMutation({
-    mutationFn: () => updateRuntimePathConfig(runtimePathForm),
-    onSuccess: async (config) => {
-      setRuntimePathForm(runtimePathFormFromConfig(config));
-      setRuntimePathMessage("已写入 .env，请重启前后端后生效");
-      await queryClient.invalidateQueries({
-        queryKey: ["runtime-path-config"],
-      });
-    },
-    onError: (error) => {
-      setRuntimePathMessage(
-        error instanceof Error ? error.message : "保存失败",
-      );
-    },
-  });
-
   const saveMemory = useMutation({
-    mutationFn: () =>
+    mutationFn: (enabled: boolean) =>
       updateMemoryConfig({
-        enabled: memoryConfig.data?.enabled,
-        injection_enabled: memoryConfig.data?.injection_enabled,
-        max_facts: memoryConfig.data?.max_facts,
-        max_injection_tokens: memoryConfig.data?.max_injection_tokens,
+        enabled,
+        injection_enabled: enabled,
       }),
-    onSuccess: async () =>
-      queryClient.invalidateQueries({ queryKey: ["memory-config"] }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["memory-config"] });
+      await queryClient.invalidateQueries({ queryKey: ["ndt-configuration"] });
+    },
   });
 
   const restart = useMutation({
@@ -322,15 +267,16 @@ export function SettingsPage() {
       <div className="settings-view">
         <aside className="settings-nav">
           {tabs.map((item) => {
-            const Icon = item.icon;
             return (
               <button
                 key={item.id}
                 type="button"
-                className={`sn-item${tab === item.id ? "active" : ""}`}
+                className={["sn-item", tab === item.id && "active"]
+                  .filter(Boolean)
+                  .join(" ")}
+                aria-current={tab === item.id ? "page" : undefined}
                 onClick={() => setTab(item.id)}
               >
-                <Icon size={16} />
                 {item.label}
               </button>
             );
@@ -478,137 +424,113 @@ export function SettingsPage() {
             </div>
           ) : null}
 
-          {tab === "storage" ? (
+          {tab === "storage" && (
             <div className="settings-panel">
               <div className="sc-title">存储目录</div>
-              <div className="settings-status-row">
-                <div className="provider-info">
-                  <strong>GP Agent 运行数据</strong>
-                  <span>
-                    保存会更新{" "}
-                    {runtimePaths.data?.env_path ?? "项目根目录 .env"}
-                    ，重启前后端后生效；不会自动搬移旧目录中的数据
-                  </span>
-                </div>
-                {runtimePaths.isFetching ? (
-                  <Loader2Icon size={15} className="spin" />
-                ) : null}
-              </div>
-
-              <div className="form-grid">
-                {(
-                  [
-                    ["gp_agent_home", "GP Agent 根目录（GP_AGENT_HOME）"],
-                    ["runtime_home", "运行状态目录（AGENT_BASE_HOME）"],
-                    ["workspace_root", "工作区目录"],
-                    ["knowledge_root", "知识库目录"],
-                    ["drafts_root", "申报草稿目录"],
-                    ["projects_root", "项目目录"],
-                    ["logs_root", "启动日志目录"],
-                  ] as const
-                ).map(([field, label]) => (
-                  <label key={field} className="settings-field full">
-                    <span>{label}</span>
-                    <input
-                      value={runtimePathForm[field]}
-                      onChange={(event) => {
-                        setRuntimePathMessage("");
-                        setRuntimePathForm((form) => ({
-                          ...form,
-                          [field]: event.target.value,
-                        }));
-                      }}
-                    />
-                  </label>
-                ))}
-              </div>
-
-              <div className="settings-actions-row">
-                <button
-                  type="button"
-                  className="primary-btn"
-                  onClick={() => saveRuntimePaths.mutate()}
-                  disabled={
-                    saveRuntimePaths.isPending ||
-                    Object.values(runtimePathForm).some(
-                      (value) => !value.trim(),
-                    )
-                  }
-                >
-                  {saveRuntimePaths.isPending ? (
-                    <Loader2Icon size={15} className="spin" />
-                  ) : (
-                    <SaveIcon size={15} />
-                  )}
-                  保存到 .env
-                </button>
-                <button
-                  type="button"
-                  className="ghost-btn"
-                  onClick={() => {
-                    setRuntimePathMessage("");
-                    setRuntimePathForm(
-                      derivedRuntimePathForm(runtimePathForm.gp_agent_home),
-                    );
-                  }}
-                  disabled={!runtimePathForm.gp_agent_home.trim()}
-                >
-                  按根目录生成默认子目录
-                </button>
-                {runtimePathMessage ? (
-                  <span className="settings-inline-message">
-                    {runtimePathMessage}
-                  </span>
-                ) : null}
-              </div>
+              {personalStorage.isPending && <p role="status">正在读取…</p>}
+              {personalStorage.error && (
+                <p role="alert">{personalStorage.error.message}</p>
+              )}
+              <label className="settings-field full">
+                <span>默认工作区目录</span>
+                <input readOnly value={personalStorage.data?.workspace ?? ""} />
+              </label>
+              <label className="settings-field full">
+                <span>个人知识库目录</span>
+                <input readOnly value={personalStorage.data?.knowledge ?? ""} />
+              </label>
             </div>
-          ) : null}
-
+          )}
           {tab === "skills" ? (
             <div className="settings-panel">
-              <div className="sc-title">智能体技能</div>
+              <button type="button" className="primary-btn" style={{ marginBottom: 16 }} disabled={upload.isPending} onClick={() => skillUploadRef.current?.click()}>{upload.isPending ? "上传中…" : "新增技能"}</button>
+              {skills.isLoading || ndtConfiguration.isLoading ? (
+                <p role="status">正在读取技能配置…</p>
+              ) : null}
+              {[
+                skills.error,
+                ndtConfiguration.error,
+                toggleSkill.error,
+                upload.error,
+              ]
+                .filter(Boolean)
+                .map((error, index) => (
+                  <p key={index} role="alert">
+                    {error?.message}
+                  </p>
+                ))}
+              {ndtConfiguration.data?.configuration_errors?.map((error) => (
+                <p key={error} role="alert">
+                  {error}
+                </p>
+              ))}
+              {skillMessage ? <p role="status">{skillMessage}</p> : null}
               <div className="skill-grid">
-                {skills.data?.skills?.map((skill) => (
-                  <div key={skill.name} className="skill-card">
-                    <div className="skill-head">
-                      <div className="skill-icon">
-                        <Settings2Icon size={16} />
-                      </div>
-                      <div>
-                        <div className="skill-name">{skill.name}</div>
-                        <div className="skill-desc">
-                          {skill.description?.trim()
-                            ? skill.description
-                            : skill.category?.trim()
-                              ? skill.category
-                              : "暂无说明"}
+                {skills.data?.skills?.map((skill) => {
+                  const usage = skill.personal ? undefined : ndtConfiguration.data?.skill_usage?.find(
+                    (item) => item.name === skill.name,
+                  );
+                  const bound = Boolean(usage?.used_by.length);
+                  return (
+                    <div key={`${skill.personal ? "personal:" : ""}${skill.name}`} className="skill-card">
+                      <div className="skill-head">
+                        <div className="skill-icon">
+                          <Settings2Icon size={16} />
+                        </div>
+                        <div>
+                          <div className="skill-name">{skill.name}</div>
+                          <div className="skill-desc">
+                            {skill.personal ? "个人技能" : usage?.required
+                              ? "主工作流 · 始终生效"
+                              : bound
+                                ? `${usage?.effective ? "已生效" : "暂未生效"} · ${usage?.used_by.join("、")}`
+                                : skill.enabled !== false
+                                  ? "已启用 · 未绑定 NDT 专家"
+                                  : "已停用"}
+                          </div>
+                          <div className="skill-desc">
+                            {skill.description?.trim()
+                              ? skill.description
+                              : skill.category?.trim()
+                                ? skill.category
+                                : "暂无说明"}
+                          </div>
                         </div>
                       </div>
+                      {!skill.personal && <button
+                        type="button"
+                        className={`switch ${skill.enabled !== false ? "on" : ""}`}
+                        role="switch"
+                        aria-checked={skill.enabled !== false}
+                        aria-label={`启停 ${skill.name}`}
+                        disabled={
+                          toggleSkill.isPending ||
+                          !ndtConfiguration.data ||
+                          Boolean(usage?.required) ||
+                          (bound && skill.enabled !== false)
+                        }
+                        title={
+                          usage?.required
+                            ? "主工作流始终生效"
+                            : bound && skill.enabled !== false
+                              ? "系统内置技能"
+                              : undefined
+                        }
+                        onClick={() =>
+                          toggleSkill.mutate({
+                            name: skill.name,
+                            enabled: skill.enabled === false,
+                          })
+                        }
+                      />}
                     </div>
-                    <button
-                      type="button"
-                      className={`switch ${skill.enabled !== false ? "on" : ""}`}
-                      aria-label="启停技能"
-                      onClick={() =>
-                        toggleSkill.mutate({
-                          name: skill.name,
-                          enabled: skill.enabled === false,
-                        })
-                      }
-                    />
-                  </div>
-                ))}
-                <button
-                  type="button"
-                  className="add-skill"
-                  onClick={() => skillUploadRef.current?.click()}
-                >
-                  <UploadIcon size={18} />
-                  上传技能包
-                </button>
+                  );
+                })}
               </div>
               <input
                 ref={skillUploadRef}
+                accept=".zip,.skill,.md"
+                aria-label="上传个人技能压缩包"
                 type="file"
                 hidden
                 onChange={(event) => {
@@ -847,21 +769,27 @@ export function SettingsPage() {
               <div className="sc-title">记忆与通道</div>
               <div className="provider-row">
                 <div className="provider-info">
-                  <strong>记忆注入</strong>
+                  <strong>长期记忆</strong>
                   <span>
-                    {memoryConfig.data?.enabled ? "已启用" : "未启用"} ·{" "}
-                    {memory.data?.facts?.length ?? 0} 条事实
+                    {memoryConfig.data?.enabled ? "已启用" : "未启用"} · NDT
+                    按项目记忆
                   </span>
                 </div>
                 <button
                   type="button"
                   className="ghost-btn"
-                  onClick={() => saveMemory.mutate()}
+                  onClick={() => saveMemory.mutate(!memoryConfig.data?.enabled)}
+                  disabled={!memoryConfig.data || saveMemory.isPending}
                 >
                   <SaveIcon size={14} />
-                  保存
+                  {memoryConfig.data?.enabled ? "关闭" : "启用"}
                 </button>
               </div>
+              {saveMemory.error && (
+                <p role="alert">{saveMemory.error.message}</p>
+              )}
+              <div className="sc-title small">通用智能体记忆（NDT 不读取）</div>
+              <p>{memory.data?.facts?.length ?? 0} 条事实</p>
               <input
                 value={memoryFact}
                 placeholder="新增一条用户记忆事实"

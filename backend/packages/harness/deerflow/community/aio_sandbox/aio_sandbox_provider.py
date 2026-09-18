@@ -1,4 +1,4 @@
-﻿"""AIO Sandbox Provider 鈥?orchestrates sandbox lifecycle with pluggable backends.
+"""AIO Sandbox Provider 鈥?orchestrates sandbox lifecycle with pluggable backends.
 
 This provider composes:
 - SandboxBackend: how sandboxes are provisioned (local container vs remote/K8s)
@@ -913,4 +913,3 @@ class AioSandboxProvider(SandboxProvider):
                 logger.info(f"Destroyed warm-pool sandbox {sandbox_id} during shutdown")
             except Exception as e:
                 logger.error(f"Failed to destroy warm-pool sandbox {sandbox_id} during shutdown: {e}")
-

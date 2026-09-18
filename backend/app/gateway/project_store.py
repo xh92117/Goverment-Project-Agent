@@ -19,11 +19,11 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
 from deerflow.config.paths import Paths, get_paths
-from deerflow.government_project_workspace import government_project_workspace_root
 from deerflow.runtime.user_context import strict_user_context_enabled
+from deerflow.workspace_paths import workspace_root
 
 PROJECT_META_FILE = ".project.json"
-DEFAULT_PROJECT_TYPE = "government-project-declaration"
+DEFAULT_PROJECT_TYPE = "project"
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
@@ -117,6 +117,8 @@ class ProjectStore:
                 raise HTTPException(status_code=400, detail="Project directory must not overlap protected NDT storage.")
         if self._strict_user_context:
             user_root = self._paths.user_dir(self._owner_id).resolve()
+            if resolved == self._paths.user_projects_dir(self._owner_id).resolve():
+                raise HTTPException(status_code=400, detail="Select a project directory, not the shared projects root.")
             try:
                 resolved.relative_to(user_root)
             except ValueError as exc:
@@ -176,7 +178,15 @@ class ProjectStore:
         if owner_id is not None and str(owner_id) != self._owner_id:
             raise HTTPException(status_code=404, detail="Project not found.")
 
-        project_root = self.resolve_project_root_path(raw.get("root_path"), project_id)
+        # Default roots are relative identities, so copying the complete state root is safe.
+        value = raw.get("root_path")
+        if raw.get("root_kind") == "default":
+            value = None
+        elif self._strict_user_context and isinstance(value, str) and Path(value).resolve() == self._paths.user_projects_dir(self._owner_id).resolve():
+            # Recover metadata written by the old null-directory update without
+            # exposing sibling projects or moving any existing files.
+            value = None
+        project_root = self.resolve_project_root_path(value, project_id)
         project_root.mkdir(parents=True, exist_ok=True)
         self.ensure_project_dirs(project_root)
 
@@ -199,6 +209,8 @@ class ProjectStore:
         self.ensure_project_dirs(project_root)
         data = project.model_dump()
         data["root_path"] = str(project_root)
+        if project_root == self.default_project_root(project.project_id):
+            data["root_kind"] = "default"
         if owner_id:
             data["owner_id"] = owner_id
 
@@ -304,5 +316,5 @@ def make_project_store(owner_id: str) -> ProjectStore:
         owner_id=str(owner_id),
         paths=get_paths(),
         strict_user_context=strict_context,
-        workspace_root_factory=None if strict_context else government_project_workspace_root,
+        workspace_root_factory=None if strict_context else workspace_root,
     )

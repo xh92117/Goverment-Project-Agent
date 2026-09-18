@@ -15,9 +15,10 @@ from typing import Any
 import yaml
 from pydantic import BaseModel
 
+from deerflow.config.business_config import legacy_declaration_enabled
 from deerflow.config.paths import get_paths
 from deerflow.config.runtime_paths import project_root
-from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.runtime.user_context import get_effective_user_id, strict_user_context_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,9 @@ class AgentConfig(BaseModel):
 def _agent_template_files(name: str) -> tuple[Path, Path] | None:
     """Return the project-shipped template files for ``name``, if present."""
     templates_dir = project_root() / "configs"
+    if name == "government-project-declaration":
+        # Retired templates are archival material, never first-boot defaults.
+        return None
     config_template = templates_dir / f"{name}{AGENT_TEMPLATE_CONFIG_SUFFIX}"
     if not config_template.is_file():
         return None
@@ -103,7 +107,7 @@ def initialize_agent_from_template(name: str, *, user_id: str | None = None) -> 
     user_path = paths.user_agent_dir(effective_user, name)
     legacy_path = paths.agent_dir(name)
 
-    if (legacy_path / "config.yaml").is_file() and not (user_path / "config.yaml").is_file():
+    if not strict_user_context_enabled() and (legacy_path / "config.yaml").is_file() and not (user_path / "config.yaml").is_file():
         return legacy_path
 
     config_template, soul_template = template_files
@@ -121,7 +125,8 @@ def initialize_agent_templates(*, user_id: str | None = None) -> list[str]:
         return []
 
     initialized: list[str] = []
-    for config_template in sorted(templates_dir.glob(f"*{AGENT_TEMPLATE_CONFIG_SUFFIX}")):
+    templates = list(templates_dir.glob(f"*{AGENT_TEMPLATE_CONFIG_SUFFIX}"))
+    for config_template in sorted(templates):
         name = config_template.name[: -len(AGENT_TEMPLATE_CONFIG_SUFFIX)]
         try:
             if initialize_agent_from_template(name, user_id=user_id) is not None:
@@ -153,7 +158,7 @@ def resolve_agent_dir(name: str, *, user_id: str | None = None) -> Path:
         return user_path
 
     legacy_path = paths.agent_dir(name)
-    if (legacy_path / "config.yaml").exists():
+    if not strict_user_context_enabled() and (legacy_path / "config.yaml").exists():
         return legacy_path
 
     initialized_path = initialize_agent_from_template(name, user_id=effective_user)
@@ -163,7 +168,7 @@ def resolve_agent_dir(name: str, *, user_id: str | None = None) -> Path:
     if user_path.exists():
         return user_path
 
-    if legacy_path.exists():
+    if not strict_user_context_enabled() and legacy_path.exists():
         return legacy_path
 
     return user_path
@@ -266,11 +271,13 @@ def list_custom_agents(*, user_id: str | None = None) -> list[AgentConfig]:
     user_root = paths.user_agents_dir(effective_user)
     legacy_root = paths.agents_dir
 
-    for root in (user_root, legacy_root):
+    for root in (user_root,) if strict_user_context_enabled() else (user_root, legacy_root):
         if not root.exists():
             continue
         for entry in sorted(root.iterdir()):
             if not entry.is_dir():
+                continue
+            if entry.name == "government-project-declaration" and not legacy_declaration_enabled():
                 continue
             if entry.name in seen:
                 continue

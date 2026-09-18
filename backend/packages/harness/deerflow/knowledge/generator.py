@@ -12,9 +12,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from deerflow.config import get_app_config
+from deerflow.config.business_config import legacy_declaration_enabled
 from deerflow.config.knowledge_retrieval_config import KnowledgeChunkingConfig
 from deerflow.knowledge.content_store import rewrite_markdown_asset_links
 from deerflow.knowledge.extractors import extract_text_with_metadata
+from deerflow.knowledge.ndt_materials import DOCUMENT_TYPES, SECTION_RULES
 from deerflow.knowledge.quality import evaluate_knowledge_build_quality
 from deerflow.knowledge.schemas import (
     KnowledgeIndexBuildRequest,
@@ -59,10 +61,17 @@ _SOURCE_FORMAT_PRIORITY = {
     ".tsv": 25,
     ".txt": 20,
 }
-_INDEXER_VERSION = "6"
+_INDEXER_VERSION = "7"
 _CATEGORY_ALIASES = {
     "policy_guides": "政策指南",
-    "templates": "申报书模板",
+    "templates": "报告模板",
+    "inspection_plans": "检测方案",
+    "report_templates": "报告模板",
+    "instruments": "仪器与校准",
+    "field_records": "现场记录",
+    "measurement_layouts": "测点图",
+    "method_materials": "方法资料",
+    "inspection_cases": "历史检测案例",
     "historical": "历史申报书",
     "achievements": "团队成果",
     "foundations": "已有研究基础",
@@ -102,8 +111,8 @@ _LOW_VALUE_HEADING_MARKERS = (
     "图目录",
     "表目录",
 )
-_GENERATED_CHUNKS_DIR = "申报书章节分块"
-_LEGACY_GENERATED_CHUNKS_DIRS = {"按申报章节"}
+_GENERATED_CHUNKS_DIR = "资料章节分块"
+_LEGACY_GENERATED_CHUNKS_DIRS = {"按申报章节", "申报书章节分块"}
 _IGNORED_SCAN_PARTS = {"_incoming", ".assets", _GENERATED_CHUNKS_DIR, ".index_versions", *_LEGACY_GENERATED_CHUNKS_DIRS}
 _TOC_DOT_LEADER_RE = re.compile(r".{2,}(?:\.{2,}|…{2,}|·{2,}|-{2,})\s*\d+\s*$")
 _TOC_NUMBERED_PAGE_RE = re.compile(r"^\d+(?:\.\d+)*\s+\S.{2,}\s+\d+\s*$")
@@ -113,7 +122,7 @@ _AUTHORITY_RE = re.compile(
     r"发展和改革委员会|财政厅|工业和信息化厅|教育厅))"
 )
 
-_PROPOSAL_SECTION_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+_LEGACY_SECTION_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("domestic_foreign_status", "国内外研究现状", ("国内外研究现状", "国内研究现状", "国外研究现状", "研究现状", "发展动态", "发展趋势")),
     ("research_content", "主要研究内容", ("研究内容", "研究目标", "拟解决的关键科学问题", "关键科学问题", "研究任务")),
     ("technical_solution", "技术方案", ("技术方案", "实施方案", "研究方案", "试验方案", "验证方案")),
@@ -129,12 +138,20 @@ _PROPOSAL_SECTION_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 )
 
 
+def _proposal_section_rules():
+    return SECTION_RULES + (_LEGACY_SECTION_RULES if legacy_declaration_enabled() else ())
+
+
 def _infer_document_type(category: str, title: str, relative_path: str) -> str | None:
+    if category in DOCUMENT_TYPES:
+        return DOCUMENT_TYPES[category]
+    if not legacy_declaration_enabled():
+        return None
     text = f"{category} {title} {relative_path}".casefold()
     rules = (
         ("application_notice", ("申报通知", "组织申报", "征集通知", "通知")),
         ("application_guide", ("申报指南", "项目指南", "指南")),
-        ("application_template", ("申报书模板", "申请书模板", "填报模板", "模板")),
+        ("application_template", ("申报书模板", "申请书模板", "填报模板")),
         ("budget_rule", ("预算依据", "预算规则", "经费管理", "资金管理", "预算")),
         ("management_rule", ("管理办法", "实施细则", "管理规定")),
         ("historical_proposal", ("历史申报书", "申报案例", "申请书")),
@@ -517,14 +534,14 @@ def _structured_heading_blocks(content: str) -> list[_StructuredHeadingBlock]:
 
 
 def _proposal_label_for_key(key: str) -> str | None:
-    for rule_key, label, _ in _PROPOSAL_SECTION_RULES:
+    for rule_key, label, _ in _proposal_section_rules():
         if rule_key == key:
             return label
     return None
 
 
 def _proposal_key_for_value(value: str) -> str | None:
-    for key, label, _ in _PROPOSAL_SECTION_RULES:
+    for key, label, _ in _proposal_section_rules():
         if value in {key, label}:
             return key
     return None
@@ -599,6 +616,9 @@ def _primary_section_key_for(
 ) -> str | None:
     text = f"{heading}\n{content[:1200]}"
     heading_text = heading.lower()
+    for key, _, keywords in SECTION_RULES:
+        if _contains_any(heading_text, keywords):
+            return key
     if _contains_any(heading_text, ("参考", "文献", "标准", "规范", "指南", "管理办法", "reference", "standard")):
         return "references"
     if _contains_any(text, ("预算", "经费", "budget", "funding")):
@@ -1492,7 +1512,7 @@ def _proposal_sections_for(heading: str, content: str) -> list[str]:
     text = f"{heading}\n{content}"
     sections: list[str] = []
     seen: set[str] = set()
-    for key, label, keywords in _PROPOSAL_SECTION_RULES:
+    for key, label, keywords in _proposal_section_rules():
         if key == "references":
             heading_match = any(keyword in heading for keyword in keywords)
             strong_body_match = bool(
@@ -1535,7 +1555,7 @@ def _canonical_proposal_label(proposal_sections: list[str], fallback: str) -> st
 def _compact_proposal_sections(proposal_sections: list[str], fallback: str) -> list[str]:
     label = _canonical_proposal_label(proposal_sections, fallback)
     compact: list[str] = []
-    for key, rule_label, _ in _PROPOSAL_SECTION_RULES:
+    for key, rule_label, _ in _proposal_section_rules():
         if rule_label == label:
             compact.extend([key, rule_label])
             break

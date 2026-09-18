@@ -1,13 +1,10 @@
-"""Memory API router for retrieving and managing global memory data."""
+"""Memory API router for retrieving and managing personal memory data."""
 
-from pathlib import Path
 from typing import Any
 
-import yaml
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from app.gateway.config import get_gateway_config
 from deerflow.agents.memory.updater import (
     clear_memory_data,
     create_memory_fact,
@@ -17,7 +14,6 @@ from deerflow.agents.memory.updater import (
     reload_memory_data,
     update_memory_fact,
 )
-from deerflow.config.app_config import AppConfig, reload_app_config
 from deerflow.config.memory_config import get_memory_config
 from deerflow.runtime.user_context import get_effective_user_id
 
@@ -124,44 +120,6 @@ class MemoryStatusResponse(BaseModel):
     data: MemoryResponse
 
 
-async def _require_admin_user(request: Request) -> None:
-    user = getattr(request.state, "user", None)
-    if user is not None:
-        if getattr(user, "system_role", None) != "admin":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admin privileges required to manage memory configuration.",
-            )
-        return
-
-    if not get_gateway_config().enable_local_auth:
-        return
-
-    if user is None:
-        from app.gateway.deps import get_current_user_from_request
-
-        user = await get_current_user_from_request(request)
-
-    if getattr(user, "system_role", None) != "admin":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Admin privileges required to manage memory configuration.",
-        )
-
-
-def _load_raw_config(config_path: Path) -> dict[str, Any]:
-    with open(config_path, encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
-    if not isinstance(data, dict):
-        raise HTTPException(status_code=500, detail="config.yaml must contain a mapping at the top level")
-    return data
-
-
-def _write_raw_config(config_path: Path, data: dict[str, Any]) -> None:
-    with open(config_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(data, f, sort_keys=False, allow_unicode=True)
-
-
 def _memory_config_response(config: Any) -> MemoryConfigResponse:
     return MemoryConfigResponse(
         enabled=config.enabled,
@@ -179,10 +137,10 @@ def _memory_config_response(config: Any) -> MemoryConfigResponse:
     response_model=MemoryResponse,
     response_model_exclude_none=True,
     summary="Get Memory Data",
-    description="Retrieve the current global memory data including user context, history, and facts.",
+    description="Retrieve the current personal memory data including user context, history, and facts.",
 )
 async def get_memory() -> MemoryResponse:
-    """Get the current global memory data.
+    """Get the current personal memory data.
 
     Returns:
         The current memory data with user context, history, and facts.
@@ -331,7 +289,7 @@ async def update_memory_fact_endpoint(fact_id: str, request: FactPatchRequest) -
     response_model=MemoryResponse,
     response_model_exclude_none=True,
     summary="Export Memory Data",
-    description="Export the current global memory data as JSON for backup or transfer.",
+    description="Export the current personal memory data as JSON for backup or transfer.",
 )
 async def export_memory() -> MemoryResponse:
     """Export the current memory data."""
@@ -344,7 +302,7 @@ async def export_memory() -> MemoryResponse:
     response_model=MemoryResponse,
     response_model_exclude_none=True,
     summary="Import Memory Data",
-    description="Import and overwrite the current global memory data from a JSON payload.",
+    description="Import and overwrite the current personal memory data from a JSON payload.",
 )
 async def import_memory(request: MemoryResponse) -> MemoryResponse:
     """Import and persist memory data."""
@@ -381,7 +339,8 @@ async def get_memory_config_endpoint() -> MemoryConfigResponse:
         }
         ```
     """
-    config = get_memory_config()
+    from deerflow.config.memory_config import user_memory_config
+    config = user_memory_config(get_memory_config(), get_effective_user_id())
     return _memory_config_response(config)
 
 
@@ -389,29 +348,18 @@ async def get_memory_config_endpoint() -> MemoryConfigResponse:
     "/memory/config",
     response_model=MemoryConfigResponse,
     summary="Update Memory Configuration",
-    description="Partially update editable memory system configuration fields in config.yaml.",
+    description="Partially update editable memory system personal memory switch.",
 )
 async def update_memory_config_endpoint(request: Request, body: MemoryConfigUpdateRequest) -> MemoryConfigResponse:
     """Update editable memory configuration fields and reload runtime config."""
-    await _require_admin_user(request)
-    config_path = AppConfig.resolve_config_path()
-    data = _load_raw_config(config_path)
-    memory_config = data.setdefault("memory", {})
-    if not isinstance(memory_config, dict):
-        raise HTTPException(status_code=500, detail="config.yaml memory field must be a mapping")
-
-    updates = body.model_dump(exclude_unset=True)
-    for key, value in updates.items():
-        if value is not None:
-            memory_config[key] = value
-
-    try:
-        _write_raw_config(config_path, data)
-        reloaded = reload_app_config(str(config_path))
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail="Failed to update memory configuration.") from exc
-
-    return _memory_config_response(reloaded.memory)
+    from deerflow.config.memory_config import set_user_memory_enabled, user_memory_config
+    updates = body.model_dump(exclude_unset=True, exclude_none=True)
+    if set(updates) - {"enabled", "injection_enabled"}:
+        raise HTTPException(422, "Only your personal memory switch can be changed here.")
+    enabled = updates.get("enabled", updates.get("injection_enabled"))
+    if enabled is not None:
+        set_user_memory_enabled(get_effective_user_id(), enabled)
+    return _memory_config_response(user_memory_config(get_memory_config(), get_effective_user_id()))
 
 
 @router.get(
@@ -427,7 +375,8 @@ async def get_memory_status() -> MemoryStatusResponse:
     Returns:
         Combined memory configuration and current data.
     """
-    config = get_memory_config()
+    from deerflow.config.memory_config import user_memory_config
+    config = user_memory_config(get_memory_config(), get_effective_user_id())
     memory_data = get_memory_data(user_id=get_effective_user_id())
 
     return MemoryStatusResponse(

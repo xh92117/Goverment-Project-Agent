@@ -7,11 +7,11 @@ from functools import lru_cache
 from typing import TYPE_CHECKING
 
 from deerflow.config.agents_config import load_agent_soul
-from deerflow.government_project_workspace import government_project_workspace_root
 from deerflow.skills.storage import get_or_new_skill_storage
 from deerflow.skills.types import Skill, SkillCategory
 from deerflow.subagents import get_available_subagent_names
 from deerflow.tools.builtins.tool_search import get_deferred_tools_prompt_section
+from deerflow.workspace_paths import workspace_root
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
@@ -382,11 +382,7 @@ task(description="Oracle Cloud analysis", prompt="...", subagent_type="general-p
 def _build_government_subagent_section(max_concurrent: int, *, app_config: AppConfig | None = None) -> str:
     """Build the single-batch orchestration contract for declaration research."""
     n = max_concurrent
-    configured_limits = (
-        getattr(getattr(app_config, "subagents", None), "tool_call_limits", None)
-        if app_config is not None
-        else None
-    ) or {"web_search": 2, "web_fetch": 3, "web_extract": 1}
+    configured_limits = (getattr(getattr(app_config, "subagents", None), "tool_call_limits", None) if app_config is not None else None) or {"web_search": 2, "web_fetch": 3, "web_extract": 1}
     search_limit = configured_limits.get("web_search")
     fetch_limit = configured_limits.get("web_fetch")
     extract_limit = configured_limits.get("web_extract")
@@ -399,11 +395,7 @@ def _build_government_subagent_section(max_concurrent: int, *, app_config: AppCo
         )
         if part
     )
-    retrieval_rule = (
-        f"Runtime enforces at most {retrieval_limits} calls per delegated task."
-        if retrieval_limits
-        else "Runtime loop detection still applies to every delegated task."
-    )
+    retrieval_rule = f"Runtime enforces at most {retrieval_limits} calls per delegated task." if retrieval_limits else "Runtime loop detection still applies to every delegated task."
     available_names = get_available_subagent_names(app_config=app_config) if app_config is not None else get_available_subagent_names()
     bash_available = "bash" in available_names
     available_subagents = _build_available_subagents_description(available_names, bash_available, app_config=app_config)
@@ -639,44 +631,6 @@ combined with a FastAPI gateway for REST API access [citation:FastAPI](https://f
 """
 
 
-def _get_memory_context(agent_name: str | None = None, *, app_config: AppConfig | None = None) -> str:
-    """Get memory context for injection into system prompt.
-
-    Args:
-        agent_name: If provided, loads per-agent memory. If None, loads global memory.
-        app_config: Explicit application config. When provided, memory options
-            are read from this value instead of the global config singleton.
-
-    Returns:
-        Formatted memory context string wrapped in XML tags, or empty string if disabled.
-    """
-    try:
-        from deerflow.agents.memory import format_memory_for_injection, get_memory_data
-        from deerflow.runtime.user_context import get_effective_user_id
-
-        if app_config is None:
-            from deerflow.config.memory_config import get_memory_config
-
-            config = get_memory_config()
-        else:
-            config = app_config.memory
-
-        if not config.enabled or not config.injection_enabled:
-            return ""
-
-        memory_data = get_memory_data(agent_name, user_id=get_effective_user_id())
-        memory_content = format_memory_for_injection(memory_data, max_tokens=config.max_injection_tokens)
-
-        if not memory_content.strip():
-            return ""
-
-        return f"""<memory>
-{memory_content}
-</memory>
-"""
-    except Exception:
-        logger.exception("Failed to load memory context")
-        return ""
 
 
 @lru_cache(maxsize=32)
@@ -855,7 +809,7 @@ def _build_government_project_section(
         "indexes, tool payloads, or full knowledge records."
     )
     language = output_language if isinstance(output_language, str) and output_language.strip() else "zh-CN"
-    workspace_root = government_project_workspace_root()
+    workspace_path = workspace_root()
 
     return f"""<government_project_declaration_runtime>
 The frontend has selected the Government Research Project Declaration workflow.
@@ -893,7 +847,7 @@ Runtime answer preferences:
 
 Runtime path isolation:
 - The source-code directory is for application code only. Never store government-project runtime data, knowledge-base files, proposal drafts, uploads, generated artifacts, or startup logs under the source-code directory.
-- Use the configured external workspace for runtime data: `{workspace_root}`.
+- Use the configured external workspace for runtime data: `{workspace_path}`.
 - Keep knowledge-base files under the configured knowledge root, proposal drafts under the configured drafts root, and startup/runtime logs under the configured logs root.
 - If a requested runtime path points inside the source-code directory, stop and report the path isolation violation instead of writing there.
 
@@ -996,20 +950,11 @@ def apply_prompt_template(
 ) -> str:
     # Include subagent section only if enabled (from runtime parameter)
     n = max_concurrent_subagents
-    subagent_section = (
-        _build_government_subagent_section(n, app_config=app_config)
-        if subagent_enabled and agent_name == "government-project-declaration"
-        else _build_subagent_section(n, app_config=app_config)
-        if subagent_enabled
-        else ""
-    )
+    subagent_section = _build_government_subagent_section(n, app_config=app_config) if subagent_enabled and agent_name == "government-project-declaration" else _build_subagent_section(n, app_config=app_config) if subagent_enabled else ""
 
     # Add subagent reminder to critical_reminders if enabled
     if subagent_enabled and agent_name == "government-project-declaration":
-        subagent_reminder = (
-            "- **Orchestrator Mode**: For complex declaration research, launch one initial expert batch, "
-            f"with a hard maximum of {n} `task` calls, then synthesize. Do not start ordinary later batches.\n"
-        )
+        subagent_reminder = f"- **Orchestrator Mode**: For complex declaration research, launch one initial expert batch, with a hard maximum of {n} `task` calls, then synthesize. Do not start ordinary later batches.\n"
     else:
         subagent_reminder = (
             "- **Orchestrator Mode**: You are a task orchestrator - decompose complex tasks into parallel sub-tasks. "
@@ -1021,10 +966,7 @@ def apply_prompt_template(
 
     # Add subagent thinking guidance if enabled
     if subagent_enabled and agent_name == "government-project-declaration":
-        subagent_thinking = (
-            "- **DECOMPOSITION CHECK: Choose only non-overlapping experts needed in the initial batch. "
-            f"Launch 1-{n}, prefer 2-3 when justified, and synthesize after that batch.**\n"
-        )
+        subagent_thinking = f"- **DECOMPOSITION CHECK: Choose only non-overlapping experts needed in the initial batch. Launch 1-{n}, prefer 2-3 when justified, and synthesize after that batch.**\n"
     else:
         subagent_thinking = (
             "- **DECOMPOSITION CHECK: Can this task be broken into 2+ parallel sub-tasks? If YES, COUNT them. "

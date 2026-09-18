@@ -10,18 +10,25 @@ from pydantic import BaseModel, Field
 from app.gateway.admin import require_admin_user
 from app.gateway.deps import get_config
 from app.gateway.path_utils import resolve_thread_virtual_path
-from deerflow.agents.lead_agent.prompt import refresh_skills_system_prompt_cache_async
 from deerflow.config.app_config import AppConfig
 from deerflow.config.extensions_config import ExtensionsConfig, SkillStateConfig, get_extensions_config, reload_extensions_config
 from deerflow.skills import Skill
 from deerflow.skills.installer import SkillAlreadyExistsError
+from deerflow.skills.prompt_cache import refresh_skills_system_prompt_cache_async
 from deerflow.skills.security_scanner import scan_skill_content
 from deerflow.skills.storage import get_or_new_skill_storage
 from deerflow.skills.types import SKILL_MD_FILE, SkillCategory
+from deerflow.config.paths import get_paths
+from deerflow.runtime.user_context import get_effective_user_id
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["skills"])
+
+
+def _personal_skill_storage(config: AppConfig):
+    root = get_paths().user_dir(get_effective_user_id()) / "skills"
+    return get_or_new_skill_storage(app_config=config, skills_path=root)
 
 
 class SkillResponse(BaseModel):
@@ -32,6 +39,7 @@ class SkillResponse(BaseModel):
     license: str | None = Field(None, description="License information")
     category: SkillCategory = Field(..., description="Category of the skill (public or custom)")
     enabled: bool = Field(default=True, description="Whether this skill is enabled")
+    personal: bool = False
 
 
 class SkillsListResponse(BaseModel):
@@ -109,7 +117,10 @@ def _skill_name_from_markdown(content: str) -> str:
 async def list_skills(config: AppConfig = Depends(get_config)) -> SkillsListResponse:
     try:
         skills = get_or_new_skill_storage(app_config=config).load_skills(enabled_only=False)
-        return SkillsListResponse(skills=[_skill_to_response(skill) for skill in skills])
+        personal = _personal_skill_storage(config).load_skills(enabled_only=False)
+        return SkillsListResponse(skills=[_skill_to_response(skill) for skill in skills] + [
+            _skill_to_response(skill).model_copy(update={"personal": True}) for skill in personal
+        ])
     except Exception as e:
         logger.error(f"Failed to load skills: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to load skills: {str(e)}")
@@ -151,21 +162,26 @@ async def install_skill(
     summary="Upload and Install Skill",
     description="Upload a SKILL.md, .skill archive, or .zip archive and install it into the skills directory.",
 )
+@router.post("/skills/personal/upload", response_model=SkillInstallResponse)
 async def upload_skill(
     request: Request,
     file: UploadFile = File(...),
     config: AppConfig = Depends(get_config),
 ) -> SkillInstallResponse:
-    await require_admin_user(request, resource="shared skills")
+    personal = request.url.path.endswith("/skills/personal/upload")
+    if not personal:
+        await require_admin_user(request, resource="shared skills")
     if not file.filename:
         raise HTTPException(status_code=400, detail="No file uploaded")
 
     filename = Path(file.filename).name
     suffix = Path(filename).suffix.lower()
-    storage = get_or_new_skill_storage(app_config=config)
+    storage = _personal_skill_storage(config) if personal else get_or_new_skill_storage(app_config=config)
 
     try:
-        content = await file.read()
+        content = await file.read(32 * 1024 * 1024 + 1)
+        if len(content) > 32 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Skill archive must not exceed 32 MB.")
         if suffix == ".md" or filename == SKILL_MD_FILE:
             text = content.decode("utf-8")
             skill_name = storage.validate_skill_name(_skill_name_from_markdown(text))
@@ -188,7 +204,8 @@ async def upload_skill(
                     "scanner": {"decision": scan.decision, "reason": scan.reason},
                 },
             )
-            await refresh_skills_system_prompt_cache_async()
+            if not personal:
+                await refresh_skills_system_prompt_cache_async()
             return SkillInstallResponse(
                 success=True,
                 skill_name=skill_name,
@@ -205,7 +222,8 @@ async def upload_skill(
             result = await storage.ainstall_skill_from_archive(tmp_path)
         finally:
             tmp_path.unlink(missing_ok=True)
-        await refresh_skills_system_prompt_cache_async()
+        if not personal:
+            await refresh_skills_system_prompt_cache_async()
         return SkillInstallResponse(**result)
     except UnicodeDecodeError:
         raise HTTPException(status_code=400, detail="SKILL.md must be UTF-8 encoded")
@@ -435,6 +453,14 @@ async def update_skill(
             raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' not found")
 
         config_path = ExtensionsConfig.resolve_config_path()
+        if not body.enabled:
+            from app.ndt.roles import bound_expert_names
+
+            if skill_name == "ndt-workflow":
+                raise HTTPException(status_code=409, detail="NDT 必需工作流不能关闭。")
+            bound = bound_expert_names(config, skill_name)
+            if bound:
+                raise HTTPException(status_code=409, detail=f"请先更换专家的技能绑定，再关闭此技能：{', '.join(bound)}")
         if config_path is None:
             config_path = Path.cwd().parent / "extensions_config.json"
             logger.info(f"No existing extensions config found. Creating new config at: {config_path}")

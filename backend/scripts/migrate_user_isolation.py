@@ -275,21 +275,21 @@ def main() -> None:
     migrate_memory(paths, user_id=args.user_id, dry_run=args.dry_run)
     agent_report = migrate_agents(paths, user_id=args.user_id, dry_run=args.dry_run)
 
-    from deerflow.government_project_workspace import (
-        government_project_drafts_root,
-        government_project_projects_root,
+    from deerflow.workspace_paths import (
+        drafts_root,
+        projects_root,
     )
 
     project_report = migrate_legacy_collection(
         paths,
-        source_root=government_project_projects_root(),
+        source_root=projects_root(),
         destination_root=paths.user_projects_dir(args.user_id),
         category="projects",
         dry_run=args.dry_run,
     )
     draft_report = migrate_legacy_collection(
         paths,
-        source_root=government_project_drafts_root(),
+        source_root=drafts_root(),
         destination_root=paths.user_drafts_dir(args.user_id),
         category="proposal-drafts",
         dry_run=args.dry_run,

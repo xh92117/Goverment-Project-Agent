@@ -272,10 +272,7 @@ def _write_raw_config(config_path: Path, data: dict[str, Any]) -> None:
         if isinstance(exc, PermissionError) or exc.errno in {errno.EROFS, errno.EACCES, errno.EPERM}:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=(
-                    "config.yaml is not writable. Mount the Gateway config file read-write "
-                    "and grant the deployment user write permission."
-                ),
+                detail=("config.yaml is not writable. Mount the Gateway config file read-write and grant the deployment user write permission."),
             ) from exc
         raise
 

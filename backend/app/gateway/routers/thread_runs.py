@@ -69,6 +69,7 @@ class RunResponse(BaseModel):
     thread_id: str
     assistant_id: str | None = None
     status: str
+    error: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     kwargs: dict[str, Any] = Field(default_factory=dict)
     multitask_strategy: str = "reject"
@@ -122,6 +123,7 @@ def _record_to_response(record: RunRecord) -> RunResponse:
         thread_id=record.thread_id,
         assistant_id=record.assistant_id,
         status=record.status.value,
+        error="运行失败，请检查模型配置后重试；联系管理员时提供运行 ID。" if record.status == RunStatus.error else None,
         metadata=record.metadata,
         kwargs=record.kwargs,
         multitask_strategy=record.multitask_strategy,
@@ -207,7 +209,7 @@ async def wait_run(thread_id: str, body: RunCreateRequest, request: Request) -> 
 
 
 @router.get("/{thread_id}/runs", response_model=list[RunResponse])
-@require_permission("runs", "read", owner_check=True)
+@require_permission("runs", "read", owner_check=True, require_existing=True)
 async def list_runs(thread_id: str, request: Request) -> list[RunResponse]:
     """List all runs for a thread."""
     run_mgr = get_run_manager(request)
@@ -217,7 +219,7 @@ async def list_runs(thread_id: str, request: Request) -> list[RunResponse]:
 
 
 @router.get("/{thread_id}/runs/{run_id}", response_model=RunResponse)
-@require_permission("runs", "read", owner_check=True)
+@require_permission("runs", "read", owner_check=True, require_existing=True)
 async def get_run(thread_id: str, run_id: str, request: Request) -> RunResponse:
     """Get details of a specific run."""
     run_mgr = get_run_manager(request)
@@ -265,7 +267,7 @@ async def cancel_run(
 
 
 @router.get("/{thread_id}/runs/{run_id}/join")
-@require_permission("runs", "read", owner_check=True)
+@require_permission("runs", "read", owner_check=True, require_existing=True)
 async def join_run(thread_id: str, run_id: str, request: Request) -> StreamingResponse:
     """Join an existing run's SSE stream."""
     run_mgr = get_run_manager(request)
@@ -294,7 +296,7 @@ async def join_run(thread_id: str, run_id: str, request: Request) -> StreamingRe
 # warn about a duplicate operation id during OpenAPI generation.
 @router.get("/{thread_id}/runs/{run_id}/stream", response_model=None)
 @router.post("/{thread_id}/runs/{run_id}/stream", response_model=None)
-@require_permission("runs", "read", owner_check=True)
+@require_permission("runs", "read", owner_check=True, require_existing=True)
 async def stream_existing_run(
     thread_id: str,
     run_id: str,
@@ -347,7 +349,7 @@ async def stream_existing_run(
 
 
 @router.get("/{thread_id}/messages")
-@require_permission("runs", "read", owner_check=True)
+@require_permission("runs", "read", owner_check=True, require_existing=True)
 async def list_thread_messages(
     thread_id: str,
     request: Request,
@@ -361,7 +363,7 @@ async def list_thread_messages(
 
 
 @router.get("/{thread_id}/runs/{run_id}/messages")
-@require_permission("runs", "read", owner_check=True)
+@require_permission("runs", "read", owner_check=True, require_existing=True)
 async def list_run_messages(
     thread_id: str,
     run_id: str,
@@ -387,7 +389,7 @@ async def list_run_messages(
 
 
 @router.get("/{thread_id}/runs/{run_id}/events")
-@require_permission("runs", "read", owner_check=True)
+@require_permission("runs", "read", owner_check=True, require_existing=True)
 async def list_run_events(
     thread_id: str,
     run_id: str,
@@ -402,7 +404,7 @@ async def list_run_events(
 
 
 @router.get("/{thread_id}/token-usage", response_model=ThreadTokenUsageResponse)
-@require_permission("threads", "read", owner_check=True)
+@require_permission("threads", "read", owner_check=True, require_existing=True)
 async def thread_token_usage(
     thread_id: str,
     request: Request,

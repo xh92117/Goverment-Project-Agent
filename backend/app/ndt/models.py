@@ -605,3 +605,12 @@ __all__ = [
     "NdtProjectProfileRow",
     "NdtSchemaRevisionRow",
 ]
+
+
+class NdtDeletedResourceRow(NdtBase):
+    """Owner-scoped tombstones retain immutable versions and audit evidence."""
+    __tablename__ = "ndt_deleted_resources"
+    owner_user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), primary_key=True)
+    resource_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    deleted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

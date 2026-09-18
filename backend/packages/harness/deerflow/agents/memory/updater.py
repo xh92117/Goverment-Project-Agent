@@ -13,7 +13,7 @@ import uuid
 from typing import Any
 
 from deerflow.agents.memory.project import (
-    GOVERNMENT_PROJECT_AGENT_NAME,
+    PROJECT_SCOPED_AGENTS,
     get_project_memory_storage,
     normalize_applicant_id,
     validate_project_id,
@@ -29,7 +29,7 @@ from deerflow.agents.memory.storage import (
     get_memory_storage,
     utc_now_iso_z,
 )
-from deerflow.config.memory_config import get_memory_config
+from deerflow.config.memory_config import get_memory_config, user_memory_config
 from deerflow.models import create_chat_model
 
 logger = logging.getLogger(__name__)
@@ -544,8 +544,8 @@ class MemoryUpdater:
                     applicant_id=applicant_id,
                     user_id=user_id,
                 )
-            if agent_name == GOVERNMENT_PROJECT_AGENT_NAME:
-                logger.info("Skipping government-project memory update without project_id")
+            if agent_name in PROJECT_SCOPED_AGENTS:
+                logger.info("Skipping project-scoped memory update without project_id")
                 return False
             prepared = self._prepare_update_prompt(
                 messages=messages,
@@ -584,6 +584,8 @@ class MemoryUpdater:
         user_id: str | None,
     ) -> bool:
         """Update one project's assumptions using user-authored text only."""
+        if user_id and not user_memory_config(get_memory_config(), user_id).enabled:
+            return False
         safe_project_id = validate_project_id(project_id)
         safe_applicant_id = normalize_applicant_id(applicant_id)
         conversation = format_user_conversation_for_project_memory(messages)
@@ -608,6 +610,8 @@ class MemoryUpdater:
             update_data,
             thread_id=thread_id,
         )
+        if user_id and not user_memory_config(get_memory_config(), user_id).enabled:
+            return False
         return storage.save(
             updated_memory,
             safe_project_id,

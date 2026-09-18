@@ -23,8 +23,6 @@ from app.gateway.routers import (
     ndt_datasets,
     ndt_projects,
     ndt_standards,
-    projects,
-    proposal_drafts,
     runs,
     settings,
     skills,
@@ -33,7 +31,7 @@ from app.gateway.routers import (
     uploads,
 )
 from deerflow.config import app_config as deerflow_app_config
-from deerflow.config.agents_config import initialize_agent_templates
+from deerflow.config.agents_config import initialize_agent_from_template, initialize_agent_templates
 from deerflow.config.app_config import apply_logging_level
 from deerflow.runtime.tenant_logging import configure_tenant_logging
 from deerflow.runtime.user_context import DEFAULT_USER_ID
@@ -173,7 +171,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Materialize project-shipped agents before accepting requests. Resolution
     # also initializes templates lazily for authenticated users, while this
     # startup pass guarantees a complete no-auth/default installation.
-    initialized_agents = initialize_agent_templates(user_id=DEFAULT_USER_ID)
+    from deerflow.config.business_config import legacy_declaration_enabled
+
+    if not legacy_declaration_enabled():
+        initialized_agents = ["ndt"] if initialize_agent_from_template("ndt", user_id=DEFAULT_USER_ID) else []
+    else:
+        initialized_agents = initialize_agent_templates(user_id=DEFAULT_USER_ID)
     if initialized_agents:
         logger.info("Project agent templates ready: %s", ", ".join(initialized_agents))
 
@@ -186,6 +189,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # snapshot on `app.state` to keep that contract enforceable.
     try:
         startup_config = get_app_config()
+        from app.ndt.configuration import validate_ndt_assets
+
+        await asyncio.to_thread(validate_ndt_assets, startup_config)
         apply_logging_level(startup_config.log_level)
         logger.info("Configuration loaded successfully")
     except Exception as e:
@@ -234,7 +240,19 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         except Exception:
             logger.exception("No IM channels configured or channel service failed to start")
 
-        yield
+        from app.ndt.analysis.worker import NativeAnalysisWorker
+        from deerflow.config.paths import get_paths
+        from deerflow.persistence.engine import get_session_factory
+
+        native_factory = get_session_factory()
+        native_worker = NativeAnalysisWorker(native_factory, get_paths()) if native_factory is not None else None
+        if native_worker:
+            await native_worker.start()
+        try:
+            yield
+        finally:
+            if native_worker:
+                await native_worker.close()
 
         # Stop channel service on shutdown (bounded to prevent worker hang)
         try:
@@ -392,11 +410,13 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     # Knowledge API is mounted at /api/knowledge
     app.include_router(knowledge.router)
 
-    # Proposal Drafts API is mounted at /api/proposal-drafts
-    app.include_router(proposal_drafts.router)
+    from deerflow.config.business_config import legacy_declaration_enabled
 
-    # Projects API is mounted at /api/projects
-    app.include_router(projects.router)
+    if legacy_declaration_enabled():
+        from app.gateway.routers import projects, proposal_drafts
+
+        app.include_router(proposal_drafts.router)
+        app.include_router(projects.router)
 
     # NDT API is mounted at /api/ndt; its authoritative metadata is separate
     # from the legacy project's generic filesystem metadata.

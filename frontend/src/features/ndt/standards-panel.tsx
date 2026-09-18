@@ -3,6 +3,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 
+import { createId } from "@/shared/lib/ids";
+
 import {
   activateStandards,
   buildStandards,
@@ -110,7 +112,7 @@ export function StandardsPanel({
     };
     const payload = JSON.stringify(body);
     if (intent.current?.payload !== payload)
-      intent.current = { payload, key: crypto.randomUUID() };
+      intent.current = { payload, key: createId() };
     setBusy(true);
     setError("");
     setMessage("");
@@ -135,7 +137,7 @@ export function StandardsPanel({
     if (!catalog.data || !selected || busy) return;
     const payload = JSON.stringify([selected, catalog.data.revision]);
     if (activationIntent.current?.payload !== payload)
-      activationIntent.current = { payload, key: crypto.randomUUID() };
+      activationIntent.current = { payload, key: createId() };
     setBusy(true);
     setError("");
     setMessage("");

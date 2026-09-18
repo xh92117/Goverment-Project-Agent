@@ -91,6 +91,10 @@ class StandardsService:
     def __init__(self, *, owner: str, scope: Literal["private", "public"]):
         if not owner:
             raise PermissionError("Authenticated identity required")
+        from deerflow.runtime.user_context import get_current_user
+        user = get_current_user()
+        if scope == "public" and (user is None or getattr(user, "system_role", None) != "admin"):
+            raise PermissionError("Public knowledge is available to administrators only")
         self.owner = owner
         self.scope = scope
         self.store = KnowledgeGenerations(standard_storage_root(owner, scope))

@@ -82,10 +82,10 @@ class DatabaseConfig(BaseModel):
 
     @property
     def _resolved_sqlite_dir(self) -> str:
-        """Resolve sqlite_dir to an absolute path (relative to CWD)."""
-        from pathlib import Path
+        """Resolve sqlite_dir relative to the configured project root."""
+        from deerflow.config.runtime_paths import resolve_path
 
-        return str(Path(self.sqlite_dir).resolve())
+        return str(resolve_path(self.sqlite_dir))
 
     @property
     def sqlite_path(self) -> str:
@@ -93,7 +93,9 @@ class DatabaseConfig(BaseModel):
         from pathlib import Path
 
         if env_path := os.getenv(AGENT_BASE_DB_PATH_ENV) or os.getenv(LEGACY_DB_PATH_ENV):
-            return str(Path(env_path).resolve())
+            from deerflow.config.runtime_paths import resolve_path
+
+            return str(resolve_path(env_path))
 
         sqlite_dir = Path(self._resolved_sqlite_dir)
         agent_base_path = sqlite_dir / SQLITE_FILENAME

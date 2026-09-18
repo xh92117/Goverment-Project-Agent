@@ -1,4 +1,4 @@
-from . import artifacts, assistants_compat, exports, knowledge, mcp, models, ndt_projects, projects, proposal_drafts, settings, skills, thread_runs, threads, uploads
+from . import artifacts, assistants_compat, exports, knowledge, mcp, models, ndt_projects, settings, skills, thread_runs, threads, uploads
 
 __all__ = [
     "artifacts",
@@ -8,8 +8,6 @@ __all__ = [
     "mcp",
     "models",
     "ndt_projects",
-    "proposal_drafts",
-    "projects",
     "settings",
     "skills",
     "threads",

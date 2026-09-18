@@ -156,6 +156,12 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
         elif has_thinking_settings and effective_wte.get("thinking", {}).get("type"):
             # Native langchain_anthropic: thinking is a direct constructor parameter
             model_settings_from_config["thinking"] = {"type": "disabled"}
+        elif model_config.use in {"langchain_deepseek:ChatDeepSeek", "deerflow.models.patched_deepseek:PatchedChatDeepSeek"}:
+            # DeepSeek defaults to thinking even when no enable settings exist.
+            # Honor the caller's disabled mode explicitly for parent and workers.
+            model_settings_from_config["extra_body"] = _deep_merge_dicts(
+                model_settings_from_config.get("extra_body"), {"thinking": {"type": "disabled"}}
+            )
     if not model_config.supports_reasoning_effort:
         kwargs.pop("reasoning_effort", None)
         model_settings_from_config.pop("reasoning_effort", None)
@@ -193,6 +199,19 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     if "stream_usage" not in model_settings_from_config and "stream_usage" not in kwargs:
         if "stream_usage" in getattr(model_class, "model_fields", {}):
             model_settings_from_config["stream_usage"] = True
+
+    from langchain_openai.chat_models.base import BaseChatOpenAI
+
+    if issubclass(model_class, BaseChatOpenAI):
+        from httpx import Timeout
+        from openai import DEFAULT_TIMEOUT
+
+        # An unhashable Timeout bypasses LangChain's process-wide HTTP client
+        # cache. Parent and worker models run on different asyncio loops and
+        # must not reuse one another's connections, transports or locks.
+        settings = kwargs if "timeout" in kwargs or "request_timeout" in kwargs else model_settings_from_config
+        timeout_key = "timeout" if "timeout" in settings else "request_timeout"
+        settings[timeout_key] = Timeout(settings.get(timeout_key, DEFAULT_TIMEOUT))
 
     model_instance = model_class(**kwargs, **model_settings_from_config)
 

@@ -5,15 +5,16 @@ from pathlib import Path
 from urllib.parse import quote
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from app.gateway.docx_export import build_markdown_docx, docx_media_type
+from app.gateway.legacy import require_legacy_application
 from deerflow.config.paths import get_paths
 from deerflow.runtime.user_context import get_effective_user_id
 
-router = APIRouter(prefix="/api/proposal-drafts", tags=["proposal-drafts"])
+router = APIRouter(prefix="/api/proposal-drafts", tags=["proposal-drafts"], dependencies=[Depends(require_legacy_application)])
 
 
 class ProposalDraftFile(BaseModel):
@@ -243,11 +244,7 @@ async def list_proposal_draft_versions(
 ) -> ProposalDraftVersionListResponse:
     """List saved Markdown snapshots for a draft section."""
     root, version_dir, task, section = _resolve_version_dir(task_name, section_name)
-    versions = [
-        _to_version_item(root, path, task, section)
-        for path in version_dir.glob("*.md")
-        if path.is_file()
-    ]
+    versions = [_to_version_item(root, path, task, section) for path in version_dir.glob("*.md") if path.is_file()]
     versions.sort(key=lambda item: item.created_at, reverse=True)
     return ProposalDraftVersionListResponse(
         task_name=task,
@@ -278,9 +275,7 @@ async def create_proposal_draft_version(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid version path.") from exc
     version_path.write_text(draft_path.read_text(encoding="utf-8"), encoding="utf-8")
-    return ProposalDraftVersionCreateResponse(
-        version=_to_version_item(root, version_path, task, section)
-    )
+    return ProposalDraftVersionCreateResponse(version=_to_version_item(root, version_path, task, section))
 
 
 @router.get(

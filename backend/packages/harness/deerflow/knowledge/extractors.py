@@ -113,11 +113,7 @@ def _markdown_cell(value: object) -> str:
 
 
 def _markdown_table(rows: list[list[object]], *, title: str) -> str:
-    normalized = [
-        [_markdown_cell(cell) for cell in row[:_MAX_TABLE_COLUMNS]]
-        for row in rows[:_MAX_TABLE_ROWS]
-        if any(str(cell or "").strip() for cell in row)
-    ]
+    normalized = [[_markdown_cell(cell) for cell in row[:_MAX_TABLE_COLUMNS]] for row in rows[:_MAX_TABLE_ROWS] if any(str(cell or "").strip() for cell in row)]
     if not normalized:
         return f"## {title}\n\n空表。"
     width = max(len(row) for row in normalized)

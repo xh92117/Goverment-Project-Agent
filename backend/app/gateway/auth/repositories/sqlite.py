@@ -111,12 +111,7 @@ class SQLiteUserRepository(UserRepository):
         return user
 
     async def rotate_token_version(self, user_id: str) -> int:
-        stmt = (
-            update(UserRow)
-            .where(UserRow.id == user_id)
-            .values(token_version=UserRow.token_version + 1)
-            .returning(UserRow.token_version)
-        )
+        stmt = update(UserRow).where(UserRow.id == user_id).values(token_version=UserRow.token_version + 1).returning(UserRow.token_version)
         async with self._sf() as session:
             result = await session.execute(stmt)
             token_version = result.scalar_one_or_none()

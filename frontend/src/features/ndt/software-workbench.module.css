@@ -1,0 +1,234 @@
+.toolbar {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.layout {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: 28px;
+  align-items: start;
+}
+.layout > div {
+  min-width: 0;
+}
+.muted {
+  color: var(--c-muted);
+  font-size: 13px;
+}
+.importArea {
+  margin: 20px 0;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--c-border);
+}
+.selection {
+  max-height: 360px;
+  overflow: auto;
+  scrollbar-color: var(--c-border-2) var(--c-surface);
+}
+.selection label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0;
+  margin: 0;
+  border-bottom: 1px solid var(--c-border);
+}
+.selection input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  accent-color: var(--c-accent);
+}
+.selection span {
+  overflow-wrap: anywhere;
+}
+.selection small {
+  display: block;
+  color: var(--c-muted);
+}
+.result {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--c-border);
+}
+.result dl {
+  display: grid;
+  grid-template-columns: minmax(110px, 1fr) 1fr;
+  gap: 8px 16px;
+}
+.result dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.submit .runButton {
+  background: var(--c-primary);
+  color: var(--c-primary-contrast);
+  border-color: var(--c-primary);
+}
+.submit .runButton:hover:not(:disabled) {
+  background: var(--c-primary-2);
+}
+.jobs {
+  list-style: none;
+  padding: 0;
+}
+.jobs > li {
+  padding: 20px 0;
+  border-bottom: 1px solid var(--c-border);
+  overflow-wrap: anywhere;
+}
+.execution {
+  scroll-margin-top: 80px;
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--c-border);
+}
+.anchor {
+  scroll-margin-top: 80px;
+}
+.actionLink:link,
+.actionLink:visited {
+  color: var(--c-primary);
+}
+.tableScroll {
+  overflow: auto;
+  scrollbar-color: var(--c-border-2) var(--c-surface);
+}
+.metrics {
+  width: 100%;
+  border-collapse: collapse;
+  margin-bottom: 16px;
+  font-variant-numeric: tabular-nums;
+}
+.metrics caption {
+  text-align: left;
+  padding-bottom: 10px;
+}
+.metrics th,
+.metrics td {
+  text-align: left;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--c-border);
+}
+.metrics tbody th {
+  font-weight: 500;
+}
+.json {
+  padding: 16px;
+  background: var(--c-surface-2);
+  color: var(--c-text);
+  overflow: auto;
+  max-height: 420px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  scrollbar-color: var(--c-border-2) var(--c-surface);
+}
+.dataRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--c-border);
+}
+.dataRow label {
+  flex: 1;
+  border: 0;
+}
+.dataRow[data-preview="true"] {
+  background: var(--c-surface-2);
+}
+.waveform {
+  margin-top: 28px;
+  margin-bottom: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--c-border);
+  scroll-margin-top: 80px;
+}
+.waveformControls {
+  display: flex;
+  gap: 16px;
+}
+.waveformControls label {
+  flex: 1;
+}
+.waveformControls label:first-child {
+  flex: 0 1 240px;
+}
+.waveformControls .sampleInspector {
+  margin-top: 0;
+}
+.channelWaveform + .channelWaveform {
+  margin-top: 20px;
+}
+.channelWaveform h4 {
+  margin: 12px 0 8px;
+  font-weight: 600;
+}
+.waveformPlot {
+  display: block;
+  width: 100%;
+  background: var(--c-surface-2);
+}
+.waveformPlot text {
+  fill: var(--c-muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.plotGrid {
+  stroke: var(--c-border);
+  stroke-width: 1;
+}
+.plotLine {
+  fill: none;
+  stroke: var(--c-primary);
+  stroke-width: 1.4;
+  vector-effect: non-scaling-stroke;
+}
+.plotPoint {
+  fill: var(--c-primary);
+}
+.plotCursor {
+  stroke: var(--c-primary);
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+}
+.sampleInspector {
+  margin-top: 12px;
+}
+.sampleInspector input[type="range"] {
+  padding: 0;
+  accent-color: var(--c-primary);
+}
+.sampleValue {
+  display: block;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.parameterMode {
+  margin-bottom: 20px;
+}
+.parameterActions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 20px;
+}
+.originalParameters {
+  margin: 16px 0 24px;
+}
+.originalParameters > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--c-border);
+}
+.originalParameters dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}

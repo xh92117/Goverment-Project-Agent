@@ -24,6 +24,8 @@ venv/
 
 # Environment variables
 .env
+.env.docker.local
+.deploy-host.env
 
 # Configuration files
 config.yaml
@@ -76,3 +78,71 @@ config.yaml.bak
 
 # Local code graph cache
 .code-review-graph/
+
+# Machine-bound SDK licenses stay local; SDK distributions live with source.
+/instrument-sdks/**/*.lic
+
+# Local-only tests, fixtures, acceptance scripts and evidence (not distributed)
+/backend/tests/
+/frontend/tests/
+**/__tests__/
+**/tests/
+**/test/
+**/test_*.py
+**/*_test.py
+**/*.test.ts
+**/*.test.tsx
+**/*.spec.ts
+**/*.spec.tsx
+/frontend/playwright*.config.ts
+/frontend/vitest.config.ts
+/configs/ndt-baseline.example.yaml
+/scripts/ndt_baseline.py
+/scripts/ndt_*smoke.py
+/scripts/ndt_bin_acceptance.py
+/scripts/evaluate_search_quality.py
+/scripts/docker_smoke.py
+/scripts/ci_*.py
+/scripts/sandbox_memory_profile.py
+/scripts/tool-error-degradation-detection.sh
+/backend/scripts/e2e_safety_termination_demo.py
+/backend/scripts/build_fixture_from_jsonl.py
+/backend/scripts/record_gateway.py
+/backend/scripts/run_replay_gateway.py
+/archive/government-project/scripts/run_government_search_subagent_smoke.py
+/archive/harness/scripts/live_agent_smoke.py
+/docs/ndt/baseline-*.json
+/docs/ndt/stages/
+test-results/
+playwright-report/
+blob-report/
+htmlcov/
+.coverage
+.coverage.*
+*.tsbuildinfo
+
+# Historical material and non-runtime project documentation are kept locally.
+# Runtime Markdown such as skills and agent prompts must remain distributable.
+/archive/
+/docs/
+/backend/docs/
+/contracts/
+/Install.md
+/README_zh.md
+/backend/AGENTS.md
+/backend/CLAUDE.md
+/backend/CONTRIBUTING.md
+/backend/README.md
+/frontend/AGENTS.md
+/frontend/CLAUDE.md
+/frontend/PRODUCT.md
+/frontend/README.md
+/configs/README.md
+/skills/README.md
+/instrument-sdks/README.md
+/instrument-sdks/**/README.md
+/docker/provisioner/README.md
+
+# Local editor and code-graph metadata are not part of the server snapshot.
+/.code-review-graphignore
+/*.code-workspace

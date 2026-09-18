@@ -1,4 +1,4 @@
-﻿"""ChannelStore persists IM chat-to-Agent Base thread mappings."""
+"""ChannelStore persists IM chat-to-Agent Base thread mappings."""
 
 from __future__ import annotations
 

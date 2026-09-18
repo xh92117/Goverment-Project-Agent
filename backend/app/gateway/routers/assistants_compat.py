@@ -16,6 +16,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from deerflow.config.business_config import legacy_declaration_enabled
+
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/assistants", tags=["assistants-compat"])
 
@@ -41,15 +43,15 @@ class AssistantSearchRequest(BaseModel):
 
 
 def _get_default_assistant() -> AssistantResponse:
-    """Return the default lead_agent assistant."""
+    """Return the application-owned NDT assistant."""
     now = datetime.now(UTC).isoformat()
     return AssistantResponse(
-        assistant_id="lead_agent",
-        graph_id="lead_agent",
-        name="lead_agent",
+        assistant_id="ndt",
+        graph_id="ndt",
+        name="ndt",
         config={},
         metadata={"created_by": "system"},
-        description="Agent Base lead agent",
+        description="NDT 无损检测助手",
         created_at=now,
         updated_at=now,
         version=1,
@@ -59,12 +61,17 @@ def _get_default_assistant() -> AssistantResponse:
 def _list_assistants() -> list[AssistantResponse]:
     """List all available assistants from config."""
     assistants = [_get_default_assistant()]
+    if not legacy_declaration_enabled():
+        return assistants
+    assistants.append(assistants[0].model_copy(update={"assistant_id": "lead_agent", "graph_id": "lead_agent", "name": "lead_agent", "description": "Optional generic runtime"}))
 
     # Also include custom agents from config.yaml agents directory
     try:
         from deerflow.config.agents_config import list_custom_agents
 
         for agent_cfg in list_custom_agents():
+            if agent_cfg.name == "ndt":
+                continue
             now = datetime.now(UTC).isoformat()
             assistants.append(
                 AssistantResponse(
@@ -124,7 +131,7 @@ async def get_assistant_graph(assistant_id: str) -> dict:
         raise HTTPException(status_code=404, detail=f"Assistant {assistant_id} not found")
 
     return {
-        "graph_id": "lead_agent",
+        "graph_id": "ndt" if assistant_id == "ndt" else "lead_agent",
         "nodes": [],
         "edges": [],
     }
@@ -141,7 +148,7 @@ async def get_assistant_schemas(assistant_id: str) -> dict:
         raise HTTPException(status_code=404, detail=f"Assistant {assistant_id} not found")
 
     return {
-        "graph_id": "lead_agent",
+        "graph_id": "ndt" if assistant_id == "ndt" else "lead_agent",
         "input_schema": {},
         "output_schema": {},
         "state_schema": {},

@@ -111,11 +111,7 @@ def _ensure_project_metadata(
 
 
 def _safe_relative_dir(value: str) -> Path:
-    parts = [
-        _safe_name(part, "section")
-        for part in re.split(r"[\\/]+", value.strip())
-        if part.strip()
-    ]
+    parts = [_safe_name(part, "section") for part in re.split(r"[\\/]+", value.strip()) if part.strip()]
     safe_parts = [part for part in parts if part not in {".", ".."}]
     return Path(*safe_parts) if safe_parts else Path()
 
@@ -229,9 +225,7 @@ def _save_project_scoped_markdown(
     try:
         workspace_file.relative_to(project_root)
     except ValueError:
-        return Command(
-            update={"messages": [ToolMessage("Error: invalid project workspace path", tool_call_id=tool_call_id)]}
-        )
+        return Command(update={"messages": [ToolMessage("Error: invalid project workspace path", tool_call_id=tool_call_id)]})
 
     for folder in ("inputs", "drafts", "outputs", "versions"):
         (project_root / folder).mkdir(parents=True, exist_ok=True)
@@ -256,9 +250,7 @@ def _save_project_scoped_markdown(
     try:
         output_file.relative_to(outputs_root)
     except ValueError:
-        return Command(
-            update={"messages": [ToolMessage("Error: invalid artifact output path", tool_call_id=tool_call_id)]}
-        )
+        return Command(update={"messages": [ToolMessage("Error: invalid artifact output path", tool_call_id=tool_call_id)]})
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(workspace_file, output_file)
@@ -324,9 +316,7 @@ def proposal_save_markdown_tool(
     try:
         workspace_file.relative_to(workspace_root)
     except ValueError:
-        return Command(
-            update={"messages": [ToolMessage("Error: invalid proposal workspace path", tool_call_id=tool_call_id)]}
-        )
+        return Command(update={"messages": [ToolMessage("Error: invalid proposal workspace path", tool_call_id=tool_call_id)]})
 
     workspace_file.parent.mkdir(parents=True, exist_ok=True)
     workspace_file.write_text(content, encoding="utf-8")
@@ -348,9 +338,7 @@ def proposal_save_markdown_tool(
     try:
         output_file.relative_to(outputs_root)
     except ValueError:
-        return Command(
-            update={"messages": [ToolMessage("Error: invalid artifact output path", tool_call_id=tool_call_id)]}
-        )
+        return Command(update={"messages": [ToolMessage("Error: invalid artifact output path", tool_call_id=tool_call_id)]})
     output_file.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(workspace_file, output_file)
 

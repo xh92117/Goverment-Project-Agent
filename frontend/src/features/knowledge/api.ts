@@ -191,6 +191,9 @@ export interface KnowledgeEvidence {
   suggested_evidence_type?: string | null;
   title: string;
   holder?: string | null;
+  location?: string | null;
+  measurement_points?: string[];
+  instrument?: string | null;
   issuer?: string | null;
   certificate_no?: string | null;
   issued_at?: string | null;
@@ -220,6 +223,9 @@ export type KnowledgeEvidencePatch = Partial<
     | "evidence_type"
     | "title"
     | "holder"
+    | "location"
+    | "measurement_points"
+    | "instrument"
     | "issuer"
     | "certificate_no"
     | "issued_at"
@@ -539,7 +545,7 @@ export function startKnowledgeIndexBuild(
         recursive: true,
         replace_existing: true,
         incremental: true,
-        project_types: ["科研项目申报"],
+        project_types: ["无损检测"],
       }),
     },
   );
@@ -606,7 +612,7 @@ export function incrementalUpdateKnowledge(scope: KnowledgeScope = "private") {
       default_category: "未分类",
       default_domain: "通用",
       incremental: true,
-      project_types: ["科研项目申报"],
+      project_types: ["无损检测"],
     }),
   });
 }
@@ -627,7 +633,7 @@ export function processIncomingAndBuildKnowledgeIndex(
         default_category: "未分类",
         default_domain: "通用",
         incremental: true,
-        project_types: ["科研项目申报"],
+        project_types: ["无损检测"],
       }),
     },
   );

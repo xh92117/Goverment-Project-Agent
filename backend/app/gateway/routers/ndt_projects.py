@@ -6,8 +6,9 @@ import asyncio
 import hashlib
 from typing import Annotated, Literal, NoReturn
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import Response
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.gateway.docx_export import build_markdown_docx, docx_media_type
 from app.gateway.project_store import make_project_store
@@ -55,6 +56,55 @@ def _raise_domain_error(exc: Exception) -> NoReturn:
 
 # Static collection and nested paths are registered before the dynamic
 # /{id} routes so future additions cannot be shadowed by an identifier.
+@router.get("/configuration")
+async def get_ndt_configuration():
+    from app.ndt.configuration import effective_ndt_config
+    from deerflow.config.app_config import get_app_config
+
+    return await asyncio.to_thread(effective_ndt_config, get_effective_user_id(), get_app_config())
+
+
+class ExpertSkillsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    skills: list[str] = Field(min_length=1, max_length=20)
+
+
+@router.put("/experts/{expert_name}/skills")
+async def update_ndt_expert_skills(expert_name: str, body: ExpertSkillsUpdate, request: Request):
+    from app.gateway.admin import require_admin_user
+    from app.gateway.routers.models import _load_raw_config, _write_raw_config
+    from app.ndt.configuration import validate_ndt_assets
+    from app.ndt.experts import validate_expert_skills
+    from app.ndt.roles import EXPERT_SKILLS
+    from deerflow.config.app_config import AppConfig, get_app_config
+    from deerflow.config.subagents_config import SubagentOverrideConfig
+    from deerflow.skills.storage import get_or_new_skill_storage
+
+    await require_admin_user(request, resource="NDT expert skills")
+    if expert_name not in EXPERT_SKILLS:
+        raise HTTPException(status_code=404, detail="Unknown NDT expert")
+
+    def save():
+        current = get_app_config()
+        candidate = current.model_copy(deep=True)
+        override = candidate.subagents.agents.get(expert_name, SubagentOverrideConfig()).model_copy(deep=True)
+        override.skills = list(dict.fromkeys(body.skills))
+        candidate.subagents.agents[expert_name] = override
+        experts = validate_ndt_assets(candidate, validate_skills=False)
+        available = {skill.name: skill for skill in get_or_new_skill_storage(app_config=candidate).load_skills()}
+        validate_expert_skills(experts[expert_name], available)
+        path = AppConfig.resolve_config_path()
+        raw = _load_raw_config(path)
+        raw.setdefault("subagents", {}).setdefault("agents", {}).setdefault(expert_name, {})["skills"] = override.skills
+        _write_raw_config(path, raw)
+        return {"expert": expert_name, "skills": override.skills}
+
+    try:
+        return await asyncio.to_thread(save)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @router.post("/projects/{project_id}/deliverables/candidate")
 async def create_ndt_candidate(project_id: str, body: CandidateRequest, idempotency_key: IdempotencyKey):
     try:
@@ -224,4 +274,20 @@ async def update_ndt_deliverable(
     try:
         return await get_ndt_service().update_deliverable(deliverable_id, body, idempotency_key=idempotency_key)
     except (NdtNotFoundError, NdtConflictError, NdtIdempotencyConflict, NdtRepositoryError) as exc:
+        _raise_domain_error(exc)
+
+
+@router.delete("/projects/{resource_id}", status_code=204)
+async def delete_ndt_project(resource_id: str, expected_version: int):
+    try:
+        await get_ndt_service().delete_resource("project", resource_id, expected_version)
+    except (NdtNotFoundError, NdtConflictError, NdtRepositoryError) as exc:
+        _raise_domain_error(exc)
+
+
+@router.delete("/deliverables/{resource_id}", status_code=204)
+async def delete_ndt_deliverable(resource_id: str, expected_version: int):
+    try:
+        await get_ndt_service().delete_resource("deliverable", resource_id, expected_version)
+    except (NdtNotFoundError, NdtConflictError, NdtRepositoryError) as exc:
         _raise_domain_error(exc)

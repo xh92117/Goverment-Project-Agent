@@ -5,10 +5,12 @@ import { ArrowRightIcon, CheckIcon, EyeIcon, EyeOffIcon, LockKeyholeIcon, MailIc
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
+
 import { initializeAdmin } from "@/features/auth/api";
 import { AUTH_STATE_QUERY_KEY, AuthGate } from "@/features/auth/auth-gate";
 import { AuthPageShell } from "@/features/auth/auth-page-shell";
 import { authErrorMessage, validatePasswordConfirmation } from "@/features/auth/form-validation";
+import { WORKSPACE_HOME } from "@/features/auth/route-policy";
 import { Button } from "@/shared/ui/button";
 import { Input } from "@/shared/ui/form";
 
@@ -35,7 +37,7 @@ export default function SetupPage() {
     try {
       await initializeAdmin({ email: email.trim(), password });
       await queryClient.invalidateQueries({ queryKey: AUTH_STATE_QUERY_KEY });
-      router.replace("/workspace/projects");
+      router.replace(WORKSPACE_HOME);
     } catch (caught) {
       setError(authErrorMessage(caught));
     } finally {
@@ -61,16 +63,16 @@ export default function SetupPage() {
 
         <form className="auth-form" onSubmit={(event) => void submit(event)}>
           <label className="auth-field" htmlFor="setup-email">
-            <span>管理员邮箱</span>
+            <span>管理员用户名或邮箱</span>
             <span className="auth-input-wrap">
               <MailIcon aria-hidden="true" />
               <Input
                 id="setup-email"
                 name="email"
-                type="email"
+                type="text"
                 value={email}
-                autoComplete="email"
-                placeholder="admin@example.com"
+                autoComplete="username"
+                placeholder="例如 adminscit 或 admin@example.com"
                 required
                 autoFocus
                 onChange={(event) => setEmail(event.target.value)}

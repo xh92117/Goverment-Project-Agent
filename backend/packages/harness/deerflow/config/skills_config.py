@@ -1,7 +1,7 @@
 import os
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from deerflow.config.runtime_paths import project_root, resolve_path
 
@@ -15,6 +15,8 @@ def _legacy_skills_candidates() -> tuple[Path, ...]:
 
 class SkillsConfig(BaseModel):
     """Configuration for skills system"""
+
+    model_config = ConfigDict(extra="forbid")
 
     use: str = Field(
         default="deerflow.skills.storage.local_skill_storage:LocalSkillStorage",

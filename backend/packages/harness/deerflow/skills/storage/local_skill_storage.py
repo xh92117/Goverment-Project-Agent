@@ -12,6 +12,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
+from deerflow.config.business_config import development_skills_enabled, legacy_declaration_enabled
 from deerflow.config.runtime_paths import resolve_path
 from deerflow.skills.permissions import make_skill_written_path_sandbox_readable
 from deerflow.skills.storage.skill_storage import SKILL_MD_FILE, SkillStorage
@@ -64,7 +65,11 @@ class LocalSkillStorage(SkillStorage):
     def _iter_skill_files(self) -> Iterable[tuple[SkillCategory, Path, Path]]:
         if not self._host_root.exists():
             return
-        for category in SkillCategory:
+        for category in (SkillCategory.LEGACY, SkillCategory.DEVELOPMENT, SkillCategory.PUBLIC, SkillCategory.CUSTOM):
+            if category == SkillCategory.LEGACY and not legacy_declaration_enabled():
+                continue
+            if category == SkillCategory.DEVELOPMENT and not development_skills_enabled():
+                continue
             category_path = self._host_root / category.value
             if not category_path.exists() or not category_path.is_dir():
                 continue

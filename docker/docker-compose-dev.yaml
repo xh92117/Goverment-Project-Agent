@@ -23,7 +23,7 @@ services:
       dockerfile: Dockerfile
       args:
         APT_MIRROR: ${APT_MIRROR:-}
-    container_name: agent-base-provisioner
+    container_name: ndt-agent-provisioner
     volumes:
       - ~/.kube/config:/root/.kube/config:ro
     environment:
@@ -50,7 +50,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
-      - agent-base-dev
+      - ndt-agent-dev
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
@@ -63,7 +63,7 @@ services:
   # Routes API traffic to gateway and (optionally) provisioner.
   nginx:
     image: nginx:alpine
-    container_name: agent-base-nginx
+    container_name: ndt-agent-nginx
     ports:
       - "2026:2026"
     volumes:
@@ -80,7 +80,7 @@ services:
       - frontend
       - gateway
     networks:
-      - agent-base-dev
+      - ndt-agent-dev
     restart: unless-stopped
 
   # Frontend - Next.js Development Server
@@ -92,7 +92,7 @@ services:
       args:
         PNPM_STORE_PATH: ${PNPM_STORE_PATH:-/root/.local/share/pnpm/store}
         NPM_REGISTRY: ${NPM_REGISTRY:-}
-    container_name: agent-base-frontend
+    container_name: ndt-agent-frontend
     command: sh -c "cd frontend && pnpm run dev > /app/logs/frontend.log 2>&1"
     volumes:
       - ../frontend/src:/app/frontend/src
@@ -111,7 +111,7 @@ services:
     env_file:
       - ../frontend/.env
     networks:
-      - agent-base-dev
+      - ndt-agent-dev
     restart: unless-stopped
 
   # Backend - Gateway API
@@ -125,7 +125,7 @@ services:
         APT_MIRROR: ${APT_MIRROR:-}
         UV_IMAGE: ${UV_IMAGE:-ghcr.io/astral-sh/uv:0.7.20}
         UV_INDEX_URL: ${UV_INDEX_URL:-https://pypi.org/simple}
-    container_name: agent-base-gateway
+    container_name: ndt-agent-gateway
     # Startup logic lives in docker/dev-entrypoint.sh — UV_EXTRAS validation,
     # `uv sync --all-packages`, .venv self-heal, and uvicorn handoff. Keeps
     # this file readable and lets the script be linted (shellcheck-clean).
@@ -186,7 +186,7 @@ services:
       # For Linux: map host.docker.internal to host gateway
       - "host.docker.internal:host-gateway"
     networks:
-      - agent-base-dev
+      - ndt-agent-dev
     restart: unless-stopped
 
 volumes:
@@ -196,7 +196,7 @@ volumes:
   gateway-uv-cache:
 
 networks:
-  agent-base-dev:
+  ndt-agent-dev:
     driver: bridge
     ipam:
       config:

@@ -41,3 +41,6 @@ Makefile text eol=lf
 *.mov binary
 *.woff binary
 *.woff2 binary
+
+# Preserve vendor SDK distributions byte-for-byte (including sample metadata).
+/instrument-sdks/telegraphpole/** -text -eol

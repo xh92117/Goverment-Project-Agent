@@ -3,7 +3,8 @@ import type { User } from "@/features/auth/api";
 import { ApiError } from "@/shared/api/client";
 
 export const WORKSPACE_HOME =
-  process.env.NEXT_PUBLIC_NDT_ENABLED === "false"
+  process.env.NEXT_PUBLIC_NDT_ENABLED === "false" &&
+  process.env.NEXT_PUBLIC_NDT_LEGACY_ENABLED === "true"
     ? "/workspace/projects"
     : "/workspace/ndt";
 

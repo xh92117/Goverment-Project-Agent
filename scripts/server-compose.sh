@@ -27,6 +27,7 @@ export AGENT_BASE_CONFIG_PATH="${AGENT_BASE_CONFIG_PATH:-$REPO_ROOT/config.yaml}
 export AGENT_BASE_EXTENSIONS_CONFIG_PATH="${AGENT_BASE_EXTENSIONS_CONFIG_PATH:-$REPO_ROOT/extensions_config.json}"
 export AGENT_BASE_DOCKER_SOCKET="${AGENT_BASE_DOCKER_SOCKET:-/var/run/docker.sock}"
 export AGENT_BASE_REPO_ROOT="$REPO_ROOT"
+export NDT_TELEGRAPHPOLE_LINUX_LICENSE_PATH="${NDT_TELEGRAPHPOLE_LINUX_LICENSE_PATH:-$REPO_ROOT/instrument-sdks/telegraphpole/linux/TelegraphPole.lic}"
 
 for required_file in "$AGENT_BASE_CONFIG_PATH" "$AGENT_BASE_EXTENSIONS_CONFIG_PATH"; do
     if [ ! -f "$required_file" ]; then
@@ -34,6 +35,10 @@ for required_file in "$AGENT_BASE_CONFIG_PATH" "$AGENT_BASE_EXTENSIONS_CONFIG_PA
         exit 1
     fi
 done
+if [ ! -f "$NDT_TELEGRAPHPOLE_LINUX_LICENSE_PATH" ]; then
+    echo "Missing Linux TelegraphPole license: $NDT_TELEGRAPHPOLE_LINUX_LICENSE_PATH" >&2
+    exit 1
+fi
 
 install -d -m 0750 "$AGENT_BASE_HOME" "$AGENT_BASE_KNOWLEDGE_ROOT"
 
@@ -79,8 +84,8 @@ load_or_create_secret() {
     export "$env_name"
 }
 
-load_or_create_secret "BETTER_AUTH_SECRET" "$AGENT_BASE_HOME/.better-auth-secret" "agent-base-frontend"
-load_or_create_secret "AGENT_BASE_INTERNAL_AUTH_TOKEN" "$AGENT_BASE_HOME/.internal-auth-token" "agent-base-gateway"
+load_or_create_secret "BETTER_AUTH_SECRET" "$AGENT_BASE_HOME/.better-auth-secret" "ndt-agent-frontend"
+load_or_create_secret "AGENT_BASE_INTERNAL_AUTH_TOKEN" "$AGENT_BASE_HOME/.internal-auth-token" "ndt-agent-gateway"
 
 detect_sandbox_mode() {
     local sandbox_use=""
@@ -114,7 +119,7 @@ detect_sandbox_mode() {
 cd "$REPO_ROOT"
 compose_command=(docker compose \
     --env-file "$REPO_ROOT/.env" \
-    -p agent-base \
+    -p ndt-agent \
     -f "$COMPOSE_FILE")
 compose_args=("$@")
 

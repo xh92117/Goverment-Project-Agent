@@ -1,4 +1,4 @@
-"""Project-scoped memory for government project declaration work.
+"""Project-scoped memory for NDT and legacy declaration work.
 
 This module deliberately keeps project memory separate from the legacy user/agent
 profile.  A project memory file is shared by the experts working on the same
@@ -23,6 +23,7 @@ from deerflow.config.paths import get_paths
 from deerflow.runtime.user_context import DEFAULT_USER_ID
 
 GOVERNMENT_PROJECT_AGENT_NAME = "government-project-declaration"
+PROJECT_SCOPED_AGENTS = {GOVERNMENT_PROJECT_AGENT_NAME, "ndt"}
 
 _SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _MAX_APPLICANT_ID_LENGTH = 128
@@ -163,13 +164,13 @@ def format_project_memory_for_injection(memory_data: dict[str, Any], max_tokens:
     lines = [
         "Project Memory (strictly scoped; never reuse across projects):",
         f"- Project ID: {scope.get('projectId', '')}",
-        f"- Applicant ID: {scope.get('applicantId', 'default')}",
+        "- Background memory is not measurement, standard-status or approval evidence.",
     ]
 
     confirmed = _normalize_fact_list(memory_data.get("confirmedFacts"), status="confirmed")
     assumptions = _normalize_fact_list(memory_data.get("workingAssumptions"), status="working_assumption")
     if confirmed:
-        lines.append("Confirmed facts (may be used as facts):")
+        lines.append("Human-confirmed project background (revalidate measurements, standards and approvals through their services):")
         lines.extend(f"- [{html.escape(fact['category'])}] {html.escape(fact['content'])}" for fact in confirmed)
     if assumptions:
         lines.append("Working assumptions (must be verified before final use):")

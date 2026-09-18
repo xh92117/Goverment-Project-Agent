@@ -1,5 +1,7 @@
 # NDT 阶段 0：模块图与 ADR-0001
 
+当前智能体编排以 [orchestration 契约](../../contracts/ndt/orchestration.md) 和 [HTML 架构说明](agent-architecture.html) 为准。以下为阶段 0 的历史 ADR，不代表当前提示词或工具装配。
+
 依据：执行计划 v2.1.0；源码基线 `c2887342d352474a5a8c2009e04501692bb20d0b`。
 状态：接受架构边界；真实 native 接口可行性未验证。此文不是后续阶段已实施的声明。
 

@@ -1,4 +1,5 @@
 name: ndt
-description: 冲击回波项目助手：标准证据、方案准备、数据状态、报告准备与质量复核
-tool_groups: []
-skills: [ndt-workflow]
+description: 无损检测项目助手：标准证据、政策检索、检测方案、数据状态、报告草稿与质量复核
+# Optional: use the name of a model declared in the root config.yaml.
+# Omit to inherit the global default; the UI only overrides on explicit selection.
+# model: ndt-default

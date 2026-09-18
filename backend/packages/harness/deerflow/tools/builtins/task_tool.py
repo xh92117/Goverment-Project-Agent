@@ -22,7 +22,6 @@ from deerflow.subagents.executor import (
     get_background_task_result,
     request_cancel_background_task,
 )
-from deerflow.subagents.expert_contract import build_scoped_expert_task
 from deerflow.tools.types import Runtime
 
 if TYPE_CHECKING:
@@ -350,12 +349,7 @@ async def task_tool(
 
     # Start background execution (always async to prevent blocking)
     # Use tool_call_id as task_id for better traceability
-    scoped_prompt = build_scoped_expert_task(
-        subagent_type,
-        prompt,
-        getattr(runtime, "context", None),
-    )
-    task_id = executor.execute_async(scoped_prompt, task_id=tool_call_id)
+    task_id = executor.execute_async(prompt, task_id=tool_call_id)
 
     # Poll for task completion in backend (removes need for LLM to poll)
     poll_count = 0

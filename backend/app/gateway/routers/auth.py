@@ -16,6 +16,7 @@ from app.gateway.auth import (
 )
 from app.gateway.auth.config import get_auth_config
 from app.gateway.auth.errors import AuthErrorCode, AuthErrorResponse
+from app.gateway.auth.models import LoginAccount
 from app.gateway.csrf_middleware import is_secure_request
 from app.gateway.deps import get_current_user_from_request, get_local_provider
 
@@ -455,7 +456,7 @@ async def setup_status(request: Request):
 class InitializeAdminRequest(BaseModel):
     """Request model for first-boot admin account creation."""
 
-    email: EmailStr
+    email: LoginAccount
     password: str = Field(..., min_length=8)
 
     _strong_password = field_validator("password")(classmethod(lambda cls, v: _validate_strong_password(v)))

@@ -18,10 +18,10 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from langgraph.checkpoint.base import empty_checkpoint, uuid6
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 from app.gateway.authz import require_permission
-from app.gateway.deps import get_checkpointer
+from app.gateway.deps import get_checkpointer, get_run_event_store
 from app.gateway.utils import sanitize_log_param
 from deerflow.config.paths import Paths, get_paths
 from deerflow.runtime import serialize_channel_values
@@ -38,7 +38,7 @@ router = APIRouter(prefix="/api/threads", tags=["threads"])
 # owner identity through the API surface. Defense-in-depth — the
 # row-level invariant is still ``threads_meta.user_id`` populated from
 # the auth contextvar; this list closes the metadata-blob echo gap.
-_SERVER_RESERVED_METADATA_KEYS: frozenset[str] = frozenset({"owner_id", "user_id"})
+_SERVER_RESERVED_METADATA_KEYS: frozenset[str] = frozenset({"owner_id", "user_id", "step", "writes", "parents"})
 
 
 def _strip_reserved_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
@@ -76,7 +76,7 @@ class ThreadCreateRequest(BaseModel):
     """Request body for creating a thread."""
 
     thread_id: str | None = Field(default=None, description="Optional thread ID (auto-generated if omitted)")
-    assistant_id: str | None = Field(default=None, description="Associate thread with an assistant")
+    assistant_id: str | None = Field(default=None, validation_alias=AliasChoices("assistant_id", "graph_id"), description="Associate thread with an assistant")
     metadata: dict[str, Any] = Field(default_factory=dict, description="Initial metadata")
 
     _strip_reserved = field_validator("metadata")(classmethod(lambda cls, v: _strip_reserved_metadata(v)))
@@ -141,6 +141,13 @@ class ThreadStateUpdateRequest(BaseModel):
     checkpoint_id: str | None = Field(default=None, description="Checkpoint to branch from")
     checkpoint: dict[str, Any] | None = Field(default=None, description="Full checkpoint object")
     as_node: str | None = Field(default=None, description="Node identity for the update")
+
+    @field_validator("values")
+    @classmethod
+    def protect_evidence_context(cls, value):
+        if value and "ndt_invalidated_actions" in value:
+            raise ValueError("NDT evidence context is server-controlled")
+        return value
 
 
 class HistoryEntry(BaseModel):
@@ -220,6 +227,16 @@ async def delete_thread_data(thread_id: str, request: Request) -> ThreadDeleteRe
     """
     from app.gateway.deps import get_thread_store
 
+    manager = getattr(request.app.state, "run_manager", None)
+    if manager is not None:
+        runs = await manager.list_by_thread(thread_id, user_id=get_effective_user_id())
+        for run in runs:
+            if run.status in {"pending", "running"} or (run.task is not None and not run.task.done()):
+                await manager.cancel(run.run_id)
+
+    # Keep ownership metadata intact if event cleanup fails, so retry remains safe.
+    await get_run_event_store(request).delete_by_thread(thread_id)
+
     # Clean local filesystem
     response = _delete_thread_data(thread_id, user_id=get_effective_user_id())
 
@@ -238,8 +255,9 @@ async def delete_thread_data(thread_id: str, request: Request) -> ThreadDeleteRe
         thread_store = get_thread_store(request)
         user_id = get_effective_user_id()
         await thread_store.delete(thread_id, user_id=user_id)
-    except Exception:
-        logger.debug("Could not delete thread_meta for %s (not critical)", sanitize_log_param(thread_id))
+    except Exception as exc:
+        logger.exception("Could not delete thread metadata")
+        raise HTTPException(500, "Failed to delete conversation; retry deletion.") from exc
 
     return response
 
@@ -289,11 +307,11 @@ async def create_thread(body: ThreadCreateRequest, request: Request) -> ThreadRe
     config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
     try:
         ckpt_metadata = {
+            **body.metadata,
             "step": -1,
             "source": "input",
             "writes": None,
             "parents": {},
-            **body.metadata,
             "created_at": now,
         }
         await checkpointer.aput(config, empty_checkpoint(), ckpt_metadata, {})
@@ -362,6 +380,12 @@ async def patch_thread(thread_id: str, body: ThreadPatchRequest, request: Reques
     if record is None:
         raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
 
+    saved = record.get("metadata") or {}
+    if record.get("assistant_id") == "ndt" or saved.get("source") == "ndt-workbench":
+        for key in ("project_id", "source", "ndt_mode"):
+            if key in body.metadata and body.metadata[key] != saved.get(key):
+                raise HTTPException(409, f"NDT conversation {key} cannot be changed.")
+
     # ``body.metadata`` already stripped by ``ThreadPatchRequest._strip_reserved``.
     try:
         await thread_store.update_metadata(thread_id, body.metadata, user_id=user_id)
@@ -381,7 +405,7 @@ async def patch_thread(thread_id: str, body: ThreadPatchRequest, request: Reques
 
 
 @router.get("/{thread_id}", response_model=ThreadResponse)
-@require_permission("threads", "read", owner_check=True)
+@require_permission("threads", "read", owner_check=True, require_existing=True)
 async def get_thread(thread_id: str, request: Request) -> ThreadResponse:
     """Get thread info.
 
@@ -439,7 +463,7 @@ async def get_thread(thread_id: str, request: Request) -> ThreadResponse:
 
 # ---------------------------------------------------------------------------
 @router.get("/{thread_id}/state", response_model=ThreadStateResponse)
-@require_permission("threads", "read", owner_check=True)
+@require_permission("threads", "read", owner_check=True, require_existing=True)
 async def get_thread_state(thread_id: str, request: Request) -> ThreadStateResponse:
     """Get the latest state snapshot for a thread.
 
@@ -593,7 +617,7 @@ async def update_thread_state(thread_id: str, body: ThreadStateUpdateRequest, re
 
 
 @router.post("/{thread_id}/history", response_model=list[HistoryEntry])
-@require_permission("threads", "read", owner_check=True)
+@require_permission("threads", "read", owner_check=True, require_existing=True)
 async def get_thread_history(thread_id: str, body: ThreadHistoryRequest, request: Request) -> list[HistoryEntry]:
     """Get checkpoint history for a thread.
 

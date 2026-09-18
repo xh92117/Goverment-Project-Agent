@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from deerflow.config.business_config import development_skills_enabled, legacy_declaration_enabled
 from deerflow.config.runtime_paths import existing_project_file
 
 
@@ -221,10 +222,18 @@ class ExtensionsConfig(BaseModel):
         Returns:
             True if enabled, False otherwise
         """
+        if skill_name == "ndt-workflow":
+            return True  # Mandatory NDT policy is never a user-controlled toggle.
+        if skill_category == "legacy" and not legacy_declaration_enabled():
+            return False
+        if skill_category == "development" and not development_skills_enabled():
+            return False
+        if skill_name.startswith("gov-proposal-") and not legacy_declaration_enabled():
+            return False  # Also covers installations retaining the former public layout.
         skill_config = self.skills.get(skill_name)
         if skill_config is None:
             # Default to enable for public & custom skill
-            return skill_category in ("public", "custom")
+            return skill_category in ("public", "custom", "legacy", "development")
         return skill_config.enabled
 
 

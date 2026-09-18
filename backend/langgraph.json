@@ -6,7 +6,7 @@
   ],
   "env": ".env",
   "graphs": {
-    "lead_agent": "deerflow.agents:make_lead_agent"
+    "ndt": "app.ndt.agent:make_ndt_agent"
   },
   "auth": {
     "path": "./app/gateway/langgraph_auth.py:auth"

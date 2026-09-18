@@ -363,13 +363,20 @@ class NdtRepository:
             )
             session.add(artifact)
             await session.flush()
+            if companion := snapshot.get("companion"):
+                session.add(NdtArtifactRow(
+                    artifact_id=companion["artifact_id"], owner_user_id=owner_user_id, project_id=project_id,
+                    purpose="dataset_companion", artifact_schema_version="ndt-raw-v1",
+                    storage_key=f"{snapshot['raw_artifact_id']}/metadata", sha256=companion["sha256"],
+                    size_bytes=companion["size_bytes"], mime_type="application/json", state="ready",
+                ))
             row = NdtDatasetRow(
                 dataset_id=snapshot["dataset_id"],
                 owner_user_id=owner_user_id,
                 project_id=project_id,
                 raw_artifact_id=artifact.artifact_id,
                 raw_sha256=artifact.sha256,
-                source_format="unconfirmed",
+                source_format=snapshot["source_format"],
                 source_method="impact_echo",
                 dataset_schema_version="ndt-dataset-v1",
                 metadata_json={"filename": snapshot["filename"], "parameters": snapshot["parameters"]},
@@ -486,6 +493,8 @@ class NdtRepository:
             "revision": row.revision,
             "attempt": None if attempt is None else {"attempt_id": attempt.attempt_id, "attempt_number": attempt.attempt_number, "state": attempt.state},
             "progress": None,
+            "filename": row.validation_snapshot_json.get("dataset", {}).get("filename"),
+            "created_at": row.created_at.isoformat() if row.created_at else None,
         }
 
     async def get_analysis_status(self, owner_user_id: str, project_id: str, analysis_id: str) -> dict | None:
@@ -495,7 +504,7 @@ class NdtRepository:
 
     async def list_analysis_statuses(self, owner_user_id: str, project_id: str, *, limit: int, offset: int) -> list[dict]:
         async with self._sf() as session:
-            query = self._analysis_status_query(owner_user_id, project_id).order_by(NdtAnalysisRequestRow.created_at, NdtAnalysisRequestRow.analysis_id).limit(limit).offset(offset)
+            query = self._analysis_status_query(owner_user_id, project_id).order_by(NdtAnalysisRequestRow.created_at.desc(), NdtAnalysisRequestRow.analysis_id.desc()).limit(limit).offset(offset)
             return [self._analysis_snapshot(*rows) for rows in (await session.execute(query)).all()]
 
     async def cancel_analysis_idempotently(self, owner_user_id: str, project_id: str, analysis_id: str, *, expected_revision: int, idempotency_key: str, request_hash: str) -> dict:

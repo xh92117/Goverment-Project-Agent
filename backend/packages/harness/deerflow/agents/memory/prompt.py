@@ -165,7 +165,7 @@ Rules:
 Return ONLY valid JSON."""
 
 
-PROJECT_MEMORY_UPDATE_PROMPT = """You maintain memory for exactly one government project declaration.
+PROJECT_MEMORY_UPDATE_PROMPT = """You maintain memory for exactly one project (such as a nondestructive testing project).
 
 Project scope:
 <project_scope>
@@ -189,18 +189,19 @@ Extract only durable information that is useful when continuing this same projec
 
 Safety rules:
 1. Never create or modify confirmedFacts. Automatic extraction is not confirmation.
-2. Put extracted constraints, goals, applicant details, deadlines, and declared metrics only in newWorkingAssumptions.
+2. Put extracted constraints, goals, site or organization details, deadlines, and declared metrics only in newWorkingAssumptions.
 3. Do not infer missing values and do not copy claims made only by an assistant.
-4. Do not store uploaded-file events, transient chat instructions, or facts belonging to another project/applicant.
+4. Do not store uploaded-file events, transient chat instructions, temporary worker roles or capabilities, or facts belonging to another project.
 5. workflowState is operational progress, not evidence. Keep it small and use only scalar values.
 6. If a newer user statement contradicts an assumption, list the old assumption id in assumptionsToRemove.
+7. Memory is not standard evidence, a verified measurement, or approval. Do not promote remembered values into engineering conclusions.
 
 Return ONLY this JSON shape:
 {{
   "newWorkingAssumptions": [
     {{
       "content": "...",
-      "category": "project_constraint|applicant|deadline|metric|goal|preference|correction",
+      "category": "project_constraint|organization|deadline|metric|goal|preference|correction",
       "confidence": 0.0
     }}
   ],
@@ -468,8 +469,10 @@ def format_user_conversation_for_project_memory(messages: list[Any]) -> str:
     for msg in messages:
         if getattr(msg, "type", None) != "human":
             continue
+        if getattr(msg, "name", None) == "summary":
+            continue
         additional_kwargs = getattr(msg, "additional_kwargs", {})
-        if isinstance(additional_kwargs, dict) and additional_kwargs.get("dynamic_context_reminder"):
+        if isinstance(additional_kwargs, dict) and (additional_kwargs.get("dynamic_context_reminder") or additional_kwargs.get("hide_from_ui")):
             continue
         content = getattr(msg, "content", "")
         if isinstance(content, list):

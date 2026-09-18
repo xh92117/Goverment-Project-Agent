@@ -3,22 +3,26 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from app.gateway.env_file import env_path_for_config, read_env_file, write_env_values
 from app.gateway.routers.models import _load_raw_config, _require_admin_user, _write_raw_config
 from deerflow.config.app_config import AppConfig, reload_app_config
-from deerflow.government_project_workspace import (
+from deerflow.config.paths import get_paths
+from deerflow.persistence.engine import get_engine
+from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.workspace_paths import (
     DB_PATH_ENV,
     DRAFTS_ROOT_ENV,
-    GP_AGENT_HOME_ENV,
     HOST_BASE_DIR_ENV,
     KNOWLEDGE_ROOT_ENV,
+    LEGACY_ENV_ALIASES,
     LOG_ROOT_ENV,
+    NDT_AGENT_HOME_ENV,
     PROJECTS_ROOT_ENV,
     RUNTIME_HOME_ENV,
     WORKSPACE_ROOT_ENV,
-    resolve_government_project_paths,
+    resolve_workspace_paths,
 )
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
@@ -150,7 +154,7 @@ class KnowledgeModelSettingsUpdate(BaseModel):
 class RuntimePathSettingsResponse(BaseModel):
     """Configured external storage paths persisted in the project .env file."""
 
-    gp_agent_home: str
+    ndt_agent_home: str
     runtime_home: str
     workspace_root: str
     knowledge_root: str
@@ -159,6 +163,11 @@ class RuntimePathSettingsResponse(BaseModel):
     logs_root: str
     env_path: str
     restart_required: bool = False
+    active: dict[str, str] = Field(default_factory=dict)
+    saved: dict[str, str] = Field(default_factory=dict)
+    effective_storage: dict[str, str] = Field(default_factory=dict)
+    sources: dict[str, str] = Field(default_factory=dict)
+    conflicts: list[str] = Field(default_factory=list)
 
 
 class RuntimePathSettingsUpdate(BaseModel):
@@ -166,7 +175,7 @@ class RuntimePathSettingsUpdate(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    gp_agent_home: str = Field(max_length=4096)
+    ndt_agent_home: str = Field(max_length=4096, validation_alias=AliasChoices("ndt_agent_home", "gp_agent_home"))
     runtime_home: str = Field(max_length=4096)
     workspace_root: str = Field(max_length=4096)
     knowledge_root: str = Field(max_length=4096)
@@ -175,7 +184,7 @@ class RuntimePathSettingsUpdate(BaseModel):
     logs_root: str = Field(max_length=4096)
 
     @field_validator(
-        "gp_agent_home",
+        "ndt_agent_home",
         "runtime_home",
         "workspace_root",
         "knowledge_root",
@@ -280,14 +289,39 @@ def _runtime_path_settings_response(
     restart_required: bool = False,
 ) -> RuntimePathSettingsResponse:
     env_path = env_path_for_config(config_path)
-    values = dict(os.environ)
+    # Saved file policy is separate from the environment of the running process.
+    managed_keys = set(LEGACY_ENV_ALIASES) | set(LEGACY_ENV_ALIASES.values())
+    values = {key: value for key, value in os.environ.items() if key not in managed_keys}
     values.update(read_env_file(env_path))
     try:
-        paths = resolve_government_project_paths(values)
+        paths = resolve_workspace_paths(values)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    active_paths = resolve_workspace_paths(dict(os.environ))
+    fields = ("ndt_agent_home", "runtime_home", "workspace_root", "knowledge_root", "drafts_root", "projects_root", "logs_root", "db_path")
+    active = {field: str(getattr(active_paths, field)) for field in fields}
+    saved = {field: str(getattr(paths, field)) for field in fields}
+    runtime = get_paths()
+    active["runtime_home"] = str(runtime.base_dir)
+    engine = get_engine()
+    if engine is not None:
+        active["db_path"] = str(engine.url.database or "")
+    owner = get_effective_user_id()
+    storage = {
+        "账号项目": str(runtime.user_projects_dir(owner)),
+        "账号普通资料": str(runtime.user_dir(owner) / "knowledge_base"),
+        "账号检测数据": str(runtime.user_dir(owner) / "ndt/datasets"),
+        "账号标准": str(runtime.user_dir(owner) / "ndt/standards"),
+        "公共标准": str(runtime.base_dir / "ndt_public/standards"),
+        "NDT 成果数据库": active["db_path"],
+    }
+    sources = {
+        "runtime_home": next((key for key in ("AGENT_BASE_HOME", "DEER_FLOW_HOME", "NDT_AGENT_HOME", "GP_AGENT_HOME") if os.getenv(key)), "current user home / existing runtime"),
+        "db_path": "AGENT_BASE_DB_PATH" if os.getenv("AGENT_BASE_DB_PATH") else "DEER_FLOW_DB_PATH" if os.getenv("DEER_FLOW_DB_PATH") else "database.sqlite_dir / default",
+    }
+    conflicts = [f"{current} overrides {legacy}" for current, legacy in LEGACY_ENV_ALIASES.items() if values.get(current) and values.get(legacy) and values[current] != values[legacy]]
     return RuntimePathSettingsResponse(
-        gp_agent_home=str(paths.gp_agent_home),
+        ndt_agent_home=str(paths.ndt_agent_home),
         runtime_home=str(paths.runtime_home),
         workspace_root=str(paths.workspace_root),
         knowledge_root=str(paths.knowledge_root),
@@ -295,7 +329,12 @@ def _runtime_path_settings_response(
         projects_root=str(paths.projects_root),
         logs_root=str(paths.logs_root),
         env_path=str(env_path),
-        restart_required=restart_required,
+        restart_required=restart_required or active != saved,
+        active=active,
+        saved=saved,
+        effective_storage=storage,
+        sources=sources,
+        conflicts=conflicts,
     )
 
 
@@ -303,7 +342,7 @@ def _runtime_path_settings_response(
     "/runtime-paths",
     response_model=RuntimePathSettingsResponse,
     summary="Get Runtime Path Settings",
-    description="Read GP Agent storage paths from .env and active defaults.",
+    description="Read NDT storage paths from .env and active defaults.",
 )
 async def get_runtime_path_settings(request: Request) -> RuntimePathSettingsResponse:
     await _require_admin_user(request)
@@ -315,7 +354,7 @@ async def get_runtime_path_settings(request: Request) -> RuntimePathSettingsResp
     "/runtime-paths",
     response_model=RuntimePathSettingsResponse,
     summary="Update Runtime Path Settings",
-    description="Persist GP Agent storage paths to .env. Restart is required.",
+    description="Persist portable NDT path overrides to .env. Restart is required.",
 )
 async def update_runtime_path_settings(
     request: Request,
@@ -324,7 +363,7 @@ async def update_runtime_path_settings(
     await _require_admin_user(request)
     config_path = AppConfig.resolve_config_path()
     values = {
-        GP_AGENT_HOME_ENV: body.gp_agent_home,
+        NDT_AGENT_HOME_ENV: body.ndt_agent_home,
         RUNTIME_HOME_ENV: body.runtime_home,
         HOST_BASE_DIR_ENV: body.runtime_home,
         WORKSPACE_ROOT_ENV: body.workspace_root,
@@ -335,24 +374,36 @@ async def update_runtime_path_settings(
         DB_PATH_ENV: str(Path(body.runtime_home) / "data" / "agent_base.db"),
     }
     try:
-        paths = resolve_government_project_paths(values, allow_runtime_inside_source=False)
+        paths = resolve_workspace_paths(values, allow_runtime_inside_source=False)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    write_env_values(
-        env_path_for_config(config_path),
-        {
-            GP_AGENT_HOME_ENV: str(paths.gp_agent_home),
-            RUNTIME_HOME_ENV: str(paths.runtime_home),
-            HOST_BASE_DIR_ENV: str(paths.host_base_dir),
-            WORKSPACE_ROOT_ENV: str(paths.workspace_root),
-            KNOWLEDGE_ROOT_ENV: str(paths.knowledge_root),
-            DRAFTS_ROOT_ENV: str(paths.drafts_root),
-            PROJECTS_ROOT_ENV: str(paths.projects_root),
-            LOG_ROOT_ENV: str(paths.logs_root),
-            DB_PATH_ENV: str(paths.db_path),
-        },
-    )
+    def portable(path: Path) -> str:
+        try:
+            return (Path("~") / path.relative_to(Path.home().resolve())).as_posix()
+        except ValueError:
+            return str(path)
+
+    # Store only actual overrides. Derived paths follow the root on another host.
+    saved = {NDT_AGENT_HOME_ENV: portable(paths.ndt_agent_home)}
+    updates: dict[str, str | None] = {legacy: None for legacy in LEGACY_ENV_ALIASES.values()}
+    updates.update(saved)
+    for key, field in (
+        (RUNTIME_HOME_ENV, "runtime_home"),
+        (HOST_BASE_DIR_ENV, "host_base_dir"),
+        (WORKSPACE_ROOT_ENV, "workspace_root"),
+        (KNOWLEDGE_ROOT_ENV, "knowledge_root"),
+        (DRAFTS_ROOT_ENV, "drafts_root"),
+        (PROJECTS_ROOT_ENV, "projects_root"),
+        (LOG_ROOT_ENV, "logs_root"),
+        (DB_PATH_ENV, "db_path"),
+    ):
+        default = resolve_workspace_paths(saved)
+        path = getattr(paths, field)
+        updates[key] = None if path == getattr(default, field) else portable(path)
+        if updates[key] is not None:
+            saved[key] = updates[key]
+    write_env_values(env_path_for_config(config_path), updates)
     return _runtime_path_settings_response(config_path, restart_required=True)
 
 
@@ -514,3 +565,11 @@ async def update_knowledge_image_model_settings(
     _write_raw_config(config_path, data)
     reload_app_config(str(config_path))
     return _knowledge_image_model_settings_response(data)
+
+
+@router.get("/personal-storage")
+async def personal_storage():
+    from deerflow.config.paths import get_paths
+    from deerflow.runtime.user_context import get_effective_user_id
+    paths, owner = get_paths(), get_effective_user_id()
+    return {"workspace": str(paths.user_projects_dir(owner)), "knowledge": str(paths.user_dir(owner) / "knowledge_base")}

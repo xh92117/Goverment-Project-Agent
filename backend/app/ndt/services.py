@@ -13,10 +13,11 @@ from datetime import UTC, datetime
 from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
 
 from app.gateway.project_store import ProjectResponse, ProjectStore
 from app.ndt.deliverables import GATES, ReviewRequest, candidate_markdown
-from app.ndt.models import NdtDeliverableRow, NdtDeliverableVersionRow, NdtProjectProfileRow
+from app.ndt.models import NdtDeletedResourceRow, NdtDeliverableRow, NdtDeliverableVersionRow, NdtProjectProfileRow
 from app.ndt.repositories import NdtIdempotencyConflict, NdtRepository, NdtRepositoryError
 from app.ndt.schemas import (
     NDT_PROJECT_TYPE,
@@ -59,9 +60,30 @@ class NdtProjectService:
         self._repository = repository
         self._project_store = project_store
 
+    async def _deleted(self, kind: str, resource_id: str) -> bool:
+        async with self._repository._sf() as session:
+            return await session.get(NdtDeletedResourceRow, (self._owner_user_id, kind, resource_id)) is not None
+
+    async def delete_resource(self, kind: str, resource_id: str, expected_version: int) -> None:
+        if await self._deleted(kind, resource_id):
+            return
+        resource = await (self.get_project(resource_id) if kind == "project" else self.get_deliverable(resource_id))
+        if resource.version != expected_version:
+            raise NdtConflictError("资源已更新，请重新读取后删除。")
+        async with self._repository._sf() as session:
+            session.add(NdtDeletedResourceRow(owner_user_id=self._owner_user_id, kind=kind, resource_id=resource_id))
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                if await session.get(NdtDeletedResourceRow, (self._owner_user_id, kind, resource_id)) is None:
+                    raise
+
     async def list_projects(self) -> list[NdtProjectResponse]:
         responses: list[NdtProjectResponse] = []
         for profile in await self._repository.list_project_profiles(self._owner_user_id):
+            if await self._deleted("project", profile.project_id):
+                continue
             try:
                 project = self._project_store.get_owned(profile.project_id)
                 responses.append(self._project_response(profile, project))
@@ -112,6 +134,8 @@ class NdtProjectService:
         return NdtProjectResponse.model_validate(self._success_json(result.response_json))
 
     async def get_project(self, project_id: str) -> NdtProjectResponse:
+        if await self._deleted("project", project_id):
+            raise NdtNotFoundError("NDT project deleted.")
         profile = await self._repository.get_project_profile(self._owner_user_id, project_id)
         if profile is None:
             raise NdtNotFoundError("NDT project not found.")
@@ -125,6 +149,7 @@ class NdtProjectService:
         *,
         idempotency_key: str,
     ) -> NdtProjectResponse:
+        await self.get_project(project_id)
         metadata_json = body.metadata.model_dump(mode="json") if body.metadata is not None else None
         request_hash = _request_hash({"project_id": project_id, **body.model_dump(mode="json")})
         operation = "ndt.project.update"
@@ -156,10 +181,10 @@ class NdtProjectService:
     async def list_deliverables(self, project_id: str) -> list[NdtDeliverableResponse]:
         await self.get_project(project_id)
         rows = await self._repository.list_deliverables(self._owner_user_id, project_id)
-        return [await self._deliverable_response(row) for row in rows]
+        return [await self._deliverable_response(row) for row in rows if not await self._deleted("deliverable", row.deliverable_id)]
 
     async def create_candidate(self, project_id: str, kind: str, *, idempotency_key: str) -> NdtDeliverableResponse:
-        body = NdtDeliverableCreateRequest(kind=kind, title="冲击回波检测方案候选稿" if kind == "plan" else "冲击回波检测报告候选稿", content=candidate_markdown(kind))
+        body = NdtDeliverableCreateRequest(kind=kind, title="无损检测方案候选稿" if kind == "plan" else "无损检测报告候选稿", content=candidate_markdown(kind))
         return await self.create_deliverable(project_id, body, idempotency_key=idempotency_key)
 
     async def review_deliverable(self, deliverable_id: str, body: ReviewRequest, *, idempotency_key: str) -> dict:
@@ -221,6 +246,8 @@ class NdtProjectService:
         return NdtDeliverableResponse.model_validate(self._success_json(result.response_json))
 
     async def get_deliverable(self, deliverable_id: str) -> NdtDeliverableResponse:
+        if await self._deleted("deliverable", deliverable_id):
+            raise NdtNotFoundError("NDT deliverable deleted.")
         row = await self._repository.get_deliverable_by_id(self._owner_user_id, deliverable_id)
         if row is None:
             raise NdtNotFoundError("NDT deliverable not found.")
@@ -234,6 +261,8 @@ class NdtProjectService:
         *,
         idempotency_key: str,
     ) -> NdtDeliverableResponse:
+        if await self._deleted("deliverable", deliverable_id):
+            raise NdtNotFoundError("NDT deliverable deleted.")
         row = await self._repository.get_deliverable_by_id(self._owner_user_id, deliverable_id)
         if row is None:
             raise NdtNotFoundError("NDT deliverable not found.")
@@ -366,6 +395,8 @@ class NdtProjectService:
         )
 
     async def _deliverable_head_or_raise(self, deliverable_id: str) -> NdtDeliverableRow:
+        if await self._deleted("deliverable", deliverable_id):
+            raise NdtNotFoundError("NDT deliverable deleted.")
         row = await self._repository.get_deliverable_by_id(self._owner_user_id, deliverable_id)
         if row is None:
             raise NdtNotFoundError("NDT deliverable not found.")

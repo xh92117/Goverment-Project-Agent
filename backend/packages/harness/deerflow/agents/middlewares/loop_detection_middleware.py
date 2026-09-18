@@ -170,14 +170,9 @@ _HARD_STOP_MSG = "[FORCED STOP] Repeated tool calls exceeded the safety limit. P
 
 _TOOL_FREQ_HARD_STOP_MSG = "[FORCED STOP] Tool {tool_name} called {count} times — exceeded the per-tool safety limit. Producing final answer with results collected so far."
 
-_FAILED_TOOL_WARNING_MSG = (
-    "[LOOP DETECTED] The last {count} tool rounds all failed. Stop retrying file or search tools, explain the "
-    "failure with the available context, and produce your final answer now."
-)
+_FAILED_TOOL_WARNING_MSG = "[LOOP DETECTED] The last {count} tool rounds all failed. Stop retrying file or search tools, explain the failure with the available context, and produce your final answer now."
 
-_FAILED_TOOL_HARD_STOP_MSG = (
-    "[FORCED STOP] {count} consecutive tool rounds failed. Producing a final answer instead of retrying tools."
-)
+_FAILED_TOOL_HARD_STOP_MSG = "[FORCED STOP] {count} consecutive tool rounds failed. Producing a final answer instead of retrying tools."
 
 _VISIBLE_HARD_STOP_PREFIX = "本次运行已停止：工具调用次数超过安全上限，未能生成完整最终回答。可以直接发送“继续”，我会基于已检索资料继续生成；也可以点击重新生成，或缩小检索范围后重试。"
 

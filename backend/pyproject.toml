@@ -1,7 +1,7 @@
 [project]
-name = "agent-base-backend"
+name = "ndt-agent-backend"
 version = "0.1.0"
-description = "Agent Base gateway and runtime application"
+description = "NDT Agent gateway and runtime application"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

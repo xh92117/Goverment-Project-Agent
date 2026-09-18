@@ -6,10 +6,12 @@ from typing import Annotated, NoReturn
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.exc import OperationalError
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from app.gateway.routers.ndt_projects import IdempotencyKey, _raise_domain_error, get_ndt_service
 from app.gateway.routers.uploads import _get_upload_limits
-from app.ndt.dataset_schemas import DatasetPreview, DatasetResponse, DatasetValidationRequest
+from app.ndt.dataset_schemas import DatasetPreview, DatasetResponse, DatasetValidationRequest, RawDatasetPreview
 from app.ndt.datasets import DatasetIntegrityError, DatasetService, DatasetTooLargeError
 from app.ndt.repositories import NdtRepository
 from app.ndt.waveforms import export_csv
@@ -64,6 +66,51 @@ async def list_datasets(project_id: str, limit: Annotated[int, Query(ge=1, le=10
         _error(exc)
 
 
+@router.post("/pair", response_model=DatasetResponse)
+async def import_dataset_pair(project_id: str, request: Request, idempotency_key: IdempotencyKey) -> DatasetResponse:
+    """Bounded, authenticated two-file intake; both originals publish together."""
+    if request.headers.get("content-type", "").split(";", 1)[0].lower() != "multipart/form-data" or request.headers.get("content-encoding", "identity").lower() != "identity":
+        raise HTTPException(status_code=415, detail="请选择 BIN 与 OAC3 成对上传。")
+    form = None
+    try:
+        service = get_dataset_service()
+        await service.projects.get_project(project_id)
+        if service.max_file_bytes is None:
+            raise PermissionError("Dataset intake is disabled.")
+
+        async def bounded():
+            size = 0
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > service.max_file_bytes + 81920:
+                    # MultiPartParser closes temporary files on this exception.
+                    raise MultiPartException("pair_too_large")
+                yield chunk
+
+        form = await MultiPartParser(request.headers, bounded(), max_files=2, max_fields=0, max_part_size=65536).parse()
+        fields = list(form.multi_items())
+        if len(fields) != 2 or {key for key, _ in fields} != {"bin", "metadata"} or not all(isinstance(value, UploadFile) for _, value in fields):
+            raise ValueError("成对上传必须包含 bin 和 metadata 两个文件。")
+        binary, metadata = form["bin"], form["metadata"]
+        if (binary.size or 0) + (metadata.size or 0) > service.max_file_bytes:
+            raise DatasetTooLargeError("成对文件总大小超过上传限制。")
+        if not metadata.size or metadata.size > 65536:
+            raise ValueError("OAC3 文件应为 1–65536 字节。")
+
+        async def chunks():
+            while chunk := await binary.read(65536):
+                yield chunk
+
+        return await service.import_pair(project_id, filename=binary.filename or "", chunks=chunks(), metadata_filename=metadata.filename or "", metadata=await metadata.read(65537), key=idempotency_key)
+    except MultiPartException as exc:
+        raise HTTPException(status_code=413 if exc.message == "pair_too_large" else 422, detail="成对上传过大或格式不正确。") from exc
+    except Exception as exc:
+        _error(exc)
+    finally:
+        if form is not None:
+            await form.close()
+
+
 @router.get("/{dataset_id}", response_model=DatasetResponse)
 async def get_dataset(project_id: str, dataset_id: str, version: Annotated[int | None, Query(ge=1)] = None) -> DatasetResponse:
     try:
@@ -107,6 +154,18 @@ async def download_exchange(project_id: str, dataset_id: str, version: Annotated
         _error(exc)
 
 
+@router.get("/{dataset_id}/raw-preview", response_model=RawDatasetPreview)
+async def raw_preview_dataset(
+    project_id: str, dataset_id: str, version: Annotated[int | None, Query(ge=1)] = None,
+    record: Annotated[int, Query(ge=0)] = 0, channel: Annotated[int, Query(ge=0, le=1)] = 0,
+    limit: Annotated[int, Query(ge=4, le=2048)] = 1024,
+) -> RawDatasetPreview:
+    try:
+        return await get_dataset_service().raw_preview(project_id, dataset_id, version=version, record=record, channel=channel, limit=limit)
+    except Exception as exc:
+        _error(exc)
+
+
 @router.get("/{dataset_id}/raw")
 async def download_dataset(project_id: str, dataset_id: str) -> FileResponse:
     try:
@@ -114,5 +173,19 @@ async def download_dataset(project_id: str, dataset_id: str) -> FileResponse:
         snapshot = await service.get(project_id, dataset_id)
         path = await service.raw_path(snapshot)
         return FileResponse(path, media_type="application/octet-stream", filename=snapshot.filename, headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store", "X-Content-SHA256": snapshot.raw_sha256})
+    except Exception as exc:
+        _error(exc)
+
+
+@router.get("/{dataset_id}/companion")
+async def download_companion(project_id: str, dataset_id: str, version: Annotated[int | None, Query(ge=1)] = None) -> FileResponse:
+    try:
+        service = get_dataset_service()
+        snapshot = await service.get(project_id, dataset_id, version=version)
+        path = await service.companion_path(snapshot)
+        return FileResponse(
+            path, media_type="application/octet-stream", filename=snapshot.companion.filename,
+            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store", "X-Content-SHA256": snapshot.companion.sha256},
+        )
     except Exception as exc:
         _error(exc)

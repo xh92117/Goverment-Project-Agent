@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from deerflow.config.memory_config import get_memory_config
+from deerflow.config.memory_config import get_memory_config, user_memory_config
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +75,7 @@ class MemoryUpdateQueue:
             correction_detected: Whether recent turns include an explicit correction signal.
             reinforcement_detected: Whether recent turns include a positive reinforcement signal.
         """
-        config = get_memory_config()
+        config = user_memory_config(get_memory_config(), user_id) if user_id else get_memory_config()
         if not config.enabled:
             return
 
@@ -106,7 +106,7 @@ class MemoryUpdateQueue:
         applicant_id: str | None = None,
     ) -> None:
         """Add a conversation and start processing immediately in the background."""
-        config = get_memory_config()
+        config = user_memory_config(get_memory_config(), user_id) if user_id else get_memory_config()
         if not config.enabled:
             return
 
@@ -204,6 +204,8 @@ class MemoryUpdateQueue:
 
             for context in contexts_to_process:
                 try:
+                    if context.user_id and not user_memory_config(get_memory_config(), context.user_id).enabled:
+                        continue
                     logger.info("Updating memory for thread %s", context.thread_id)
                     update_kwargs = dict(
                         messages=context.messages,

@@ -419,11 +419,7 @@ class RunManager:
         """
         async with self._lock:
             # Dict insertion order gives deterministic results when timestamps tie.
-            memory_records = [
-                r
-                for r in self._runs.values()
-                if r.thread_id == thread_id and (user_id is None or r.user_id == user_id)
-            ]
+            memory_records = [r for r in self._runs.values() if r.thread_id == thread_id and (user_id is None or r.user_id == user_id)]
         if self._store is None:
             return sorted(memory_records, key=lambda r: r.created_at, reverse=True)[:limit]
         records_by_id = {record.run_id: record for record in memory_records}
@@ -488,7 +484,8 @@ class RunManager:
             run_id: The run ID to cancel.
             action: "interrupt" keeps checkpoint, "rollback" reverts to pre-run state.
 
-        Sets the abort event with the action reason and cancels the asyncio task.
+        Sets the abort event, cancels the asyncio task, and waits for its cleanup
+        before publishing interrupted. Repeated requests do not cancel cleanup.
         Returns ``True`` if cancellation was initiated **or** the run was already
         interrupted (idempotent — a second cancel is a no-op success).
         Returns ``False`` only when the run is unknown to this worker or has
@@ -503,12 +500,13 @@ class RunManager:
             if record.status not in (RunStatus.pending, RunStatus.running):
                 return False
             record.abort_action = action
+            already_requested = record.abort_event.is_set()
             record.abort_event.set()
-            if record.task is not None and not record.task.done():
+            if not already_requested and record.task is not None and not record.task.done():
                 record.task.cancel()
-            record.status = RunStatus.interrupted
-            record.updated_at = _now_iso()
-        await self._persist_status(record, RunStatus.interrupted)
+        if record.task is not None and record.task is not asyncio.current_task():
+            await asyncio.shield(asyncio.gather(record.task, return_exceptions=True))
+        await self.set_status(run_id, RunStatus.interrupted)
         logger.info("Run %s cancelled (action=%s)", run_id, action)
         return True
 
@@ -543,13 +541,7 @@ class RunManager:
             if multitask_strategy not in _supported_strategies:
                 raise UnsupportedStrategyError(f"Multitask strategy '{multitask_strategy}' is not yet supported. Supported strategies: {', '.join(_supported_strategies)}")
 
-            inflight = [
-                r
-                for r in self._runs.values()
-                if r.thread_id == thread_id
-                and (user_id is None or r.user_id == user_id)
-                and r.status in (RunStatus.pending, RunStatus.running)
-            ]
+            inflight = [r for r in self._runs.values() if r.thread_id == thread_id and (user_id is None or r.user_id == user_id) and (r.status in (RunStatus.pending, RunStatus.running) or (r.task is not None and not r.task.done()))]
 
             if multitask_strategy == "reject" and inflight:
                 raise ConflictError(f"Thread {thread_id} already has an active run")
@@ -592,15 +584,23 @@ class RunManager:
             if multitask_strategy in ("interrupt", "rollback") and inflight:
                 for r in inflight:
                     r.abort_action = multitask_strategy
+                    already_requested = r.abort_event.is_set()
                     r.abort_event.set()
-                    if r.task is not None and not r.task.done():
+                    if not already_requested and r.task is not None and not r.task.done():
                         r.task.cancel()
-                    r.status = RunStatus.interrupted
-                    r.updated_at = now
                     interrupted_records.append(r)
 
-        for interrupted_record in interrupted_records:
-            await self._persist_status(interrupted_record, RunStatus.interrupted)
+        try:
+            for interrupted_record in interrupted_records:
+                if interrupted_record.task is not None:
+                    await asyncio.shield(asyncio.gather(interrupted_record.task, return_exceptions=True))
+                await self.set_status(interrupted_record.run_id, RunStatus.interrupted)
+        except BaseException:
+            # A cancelled request must not leave its reserved replacement run
+            # pending forever while the old run finishes unwinding.
+            record.abort_event.set()
+            await self.set_status(record.run_id, RunStatus.interrupted)
+            raise
         logger.info("Run created: run_id=%s thread_id=%s", run_id, thread_id)
         return record
 
@@ -661,12 +661,7 @@ class RunManager:
     async def has_inflight(self, thread_id: str, *, user_id: str | None = None) -> bool:
         """Return ``True`` if *thread_id* has a pending or running run."""
         async with self._lock:
-            return any(
-                r.thread_id == thread_id
-                and (user_id is None or r.user_id == user_id)
-                and r.status in (RunStatus.pending, RunStatus.running)
-                for r in self._runs.values()
-            )
+            return any(r.thread_id == thread_id and (user_id is None or r.user_id == user_id) and r.status in (RunStatus.pending, RunStatus.running) for r in self._runs.values())
 
     async def cleanup(self, run_id: str, *, delay: float = 300) -> None:
         """Remove a run record after an optional delay."""

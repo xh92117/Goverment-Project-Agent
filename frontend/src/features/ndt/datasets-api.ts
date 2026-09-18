@@ -11,7 +11,24 @@ export interface Dataset {
   size_bytes: number;
   filename: string;
   version: number;
-  source_format: "unconfirmed" | WaveformKind;
+  source_format: "unconfirmed" | WaveformKind | "telegraphpole-oac3-bin-v1";
+  companion?: {
+    artifact_id: string;
+    filename: string;
+    sha256: string;
+    size_bytes: number;
+  } | null;
+  input_manifest_sha256?: string | null;
+  software_metadata?: {
+    records: number;
+    points_per_record: number;
+    channels: number;
+    declared_sample_clock: number;
+    sample_clock_unit: null;
+    pole_values: Record<string, number>;
+    has_points: boolean;
+    validation_scope: string;
+  };
   parameters: Record<
     string,
     { value: number | string; unit: string; source: string }
@@ -43,6 +60,36 @@ export interface DatasetPreview {
   record: number;
   channel: number;
   points: Array<{ sample: number; time_us: number; voltage: number }>;
+}
+
+export interface RawDatasetPreview {
+  dataset_id: string;
+  version: number;
+  record: number;
+  channel: number;
+  records: number;
+  channels: number;
+  points_per_record: number;
+  points: Array<{ sample: number; value: number }>;
+}
+
+export function getRawPreview(
+  project: string,
+  dataset: Dataset,
+  record: number,
+  channel: number,
+  signal?: AbortSignal,
+) {
+  const query = new URLSearchParams({
+    version: String(dataset.version),
+    record: String(record),
+    channel: String(channel),
+    limit: "1024",
+  });
+  return apiJson<RawDatasetPreview>(
+    `${datasetPath(project, dataset.dataset_id)}/raw-preview?${query}`,
+    { signal },
+  );
 }
 
 export const datasetPath = (project: string, dataset: string) =>
@@ -82,7 +129,7 @@ export function importDataset(
 export function validateDataset(
   project: string,
   dataset: Dataset,
-  format: NonNullable<Dataset["waveform_format"]>,
+  format: Dataset["waveform_format"],
   key: string,
   signal?: AbortSignal,
 ) {

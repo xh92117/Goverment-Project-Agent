@@ -2,7 +2,29 @@
  * Run `build` or `dev` with `SKIP_ENV_VALIDATION` to skip env validation. This is especially useful
  * for Docker builds.
  */
-import "./src/env.js";
+import { readFileSync } from "node:fs";
+import { parseEnv } from "node:util";
+
+// Standalone `pnpm dev` sees the same public NDT defaults as the backend.
+// Explicit process/frontend env values still take precedence.
+try {
+  const rootEnv = parseEnv(
+    readFileSync(new URL("../.env", import.meta.url), "utf8"),
+  );
+  for (const key of [
+    "NEXT_PUBLIC_NDT_ENABLED",
+    "NEXT_PUBLIC_NDT_LEGACY_ENABLED",
+    "NEXT_PUBLIC_NDT_DATASET_IMPORT_ENABLED",
+  ]) {
+    if (process.env[key] === undefined && rootEnv[key] !== undefined) {
+      process.env[key] = rootEnv[key];
+    }
+  }
+} catch (error) {
+  if (error.code !== "ENOENT") throw error;
+}
+
+await import("./src/env.js");
 
 function getInternalServiceURL(envKey, legacyEnvKey, fallbackURL) {
   const configured =

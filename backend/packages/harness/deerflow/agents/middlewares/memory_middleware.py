@@ -9,7 +9,7 @@ from langgraph.config import get_config
 from langgraph.runtime import Runtime
 
 from deerflow.agents.memory.message_processing import detect_correction, detect_reinforcement, filter_messages_for_memory
-from deerflow.agents.memory.project import GOVERNMENT_PROJECT_AGENT_NAME
+from deerflow.agents.memory.project import PROJECT_SCOPED_AGENTS
 from deerflow.agents.memory.queue import get_memory_queue
 from deerflow.config.memory_config import get_memory_config
 from deerflow.runtime.user_context import resolve_runtime_user_id
@@ -38,7 +38,7 @@ class MemoryMiddleware(AgentMiddleware[MemoryMiddlewareState]):
 
     state_schema = MemoryMiddlewareState
 
-    def __init__(self, agent_name: str | None = None, *, memory_config: "MemoryConfig | None" = None):
+    def __init__(self, agent_name: str | None = None, *, memory_config: "MemoryConfig | None" = None, memory_scope: dict | None = None):
         """Initialize the MemoryMiddleware.
 
         Args:
@@ -49,6 +49,7 @@ class MemoryMiddleware(AgentMiddleware[MemoryMiddlewareState]):
         super().__init__()
         self._agent_name = agent_name
         self._memory_config = memory_config
+        self._memory_scope = dict(memory_scope or {})
 
     @override
     def after_agent(self, state: MemoryMiddlewareState, runtime: Runtime) -> dict | None:
@@ -65,7 +66,7 @@ class MemoryMiddleware(AgentMiddleware[MemoryMiddlewareState]):
         if not config.enabled:
             return None
 
-        runtime_context = runtime.context if isinstance(runtime.context, dict) else {}
+        runtime_context = {**(runtime.context if isinstance(runtime.context, dict) else {}), **self._memory_scope}
         project_id_value = runtime_context.get("project_id")
         project_id = str(project_id_value).strip() if project_id_value is not None else None
         project_id = project_id or None
@@ -74,12 +75,12 @@ class MemoryMiddleware(AgentMiddleware[MemoryMiddlewareState]):
 
         # The declaration agent has no cross-project fallback.  This prevents a
         # run launched outside the project workspace from polluting user memory.
-        if self._agent_name == GOVERNMENT_PROJECT_AGENT_NAME and project_id is None:
-            logger.info("Skipping government-project memory update without project_id")
+        if self._agent_name in PROJECT_SCOPED_AGENTS and project_id is None:
+            logger.info("Skipping project-scoped memory update without project_id")
             return None
 
         # Get thread ID from runtime context first, then fall back to LangGraph's configurable metadata
-        thread_id = runtime.context.get("thread_id") if runtime.context else None
+        thread_id = runtime_context.get("thread_id")
         if thread_id is None:
             config_data = get_config()
             thread_id = config_data.get("configurable", {}).get("thread_id")
@@ -110,7 +111,7 @@ class MemoryMiddleware(AgentMiddleware[MemoryMiddlewareState]):
         # Capture user_id at enqueue time while the request context is still alive.
         # threading.Timer fires on a different thread where ContextVar values are not
         # propagated, so we must store user_id explicitly in ConversationContext.
-        user_id = resolve_runtime_user_id(runtime)
+        user_id = self._memory_scope.get("user_id") or resolve_runtime_user_id(runtime)
         queue = get_memory_queue()
         queue.add(
             thread_id=thread_id,

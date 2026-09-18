@@ -1,9 +1,10 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { apiJson, jsonBody } from "@/shared/api/client";
+import { createId } from "@/shared/lib/ids";
 
 import type {
   NdtDeliverable,
@@ -21,6 +22,9 @@ import {
   type Readiness,
 } from "./workbench-api";
 
+import { MarkdownRenderer } from "@/features/chat/markdown-renderer";
+import { ResourceActions } from "./resource-actions";
+import shell from "./agentic.module.css";
 import styles from "./workbench.module.css";
 
 export function Deliverables({
@@ -40,9 +44,12 @@ export function Deliverables({
     `${projectPath(project)}/deliverables`,
   );
   const [selected, setSelected] = useState("");
+  const [editing, setEditing] = useState("");
+  const editor = useRef<HTMLDialogElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [keyword, setKeyword] = useState("");
+  const createRequest = useRef<{ scope: string; key: string } | null>(null);
   const filtered = items.data?.filter(
     (item) =>
       (!filterKind || item.kind === kind) &&
@@ -50,17 +57,22 @@ export function Deliverables({
   );
   const signal = useNdtScope(owner, `${project}:deliverables`);
   async function create() {
+    if (busy) return;
     const current = signal();
+    const scope = `${owner}:${project}:${kind}`;
+    if (createRequest.current?.scope !== scope)
+      createRequest.current = { scope, key: createId() };
     setBusy(true);
     setError("");
     try {
       const item = await createCandidate(
         project,
         kind,
-        crypto.randomUUID(),
+        createRequest.current.key,
         current,
       );
       if (!current.aborted) {
+        createRequest.current = null;
         await items.refetch();
         setSelected(item.deliverable_id);
       }
@@ -73,7 +85,7 @@ export function Deliverables({
   return (
     <div>
       <button onClick={() => void create()} disabled={busy}>
-        {busy ? "生成中…" : `生成候选${kind === "plan" ? "方案" : "报告"}`}
+        {busy ? "创建中…" : `新建${kind === "plan" ? "方案" : "报告"}模板草稿`}
       </button>
       {items.isPending && <p role="status">正在读取成果…</p>}
       {(error || items.error) && (
@@ -103,6 +115,7 @@ export function Deliverables({
             <tr>
               <th>成果名称</th>
               <th>类型 / 版本</th>
+              <th>操作</th>
             </tr>
           </thead>
           <tbody>
@@ -121,11 +134,66 @@ export function Deliverables({
                   {item.kind === "plan" ? "方案" : "报告"} · 草稿 · 修订{" "}
                   {item.version}
                 </td>
+                <td>
+                  <div className={shell.threadRow}>
+                    <button
+                      aria-label={`编辑${item.title}`}
+                      onClick={() => {
+                        setEditing(item.deliverable_id);
+                        editor.current?.showModal();
+                      }}
+                    >
+                      编辑
+                    </button>
+                    <ResourceActions
+                      title={item.title}
+                      owner={owner}
+                      version={item.version}
+                      kind="deliverable"
+                      path={deliverablePath(item.deliverable_id)}
+                      onEdited={() => {
+                        setEditing(item.deliverable_id);
+                        editor.current?.showModal();
+                      }}
+                      onDeleted={() => {
+                        if (selected === item.deliverable_id) setSelected("");
+                        if (editing === item.deliverable_id) {
+                          setEditing("");
+                          editor.current?.close();
+                        }
+                      }}
+                    />
+                  </div>
+                </td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+      <dialog
+        ref={editor}
+        className={shell.fullEditor}
+        onClose={() => setEditing("")}
+      >
+        <div className={shell.editorHeader}>
+          <h2>编辑成果</h2>
+          <button
+            aria-label="关闭成果全文"
+            onClick={() => editor.current?.close()}
+          >
+            关闭
+          </button>
+        </div>
+        {editing && (
+          <Draft
+            key={`editor:${editing}`}
+            owner={owner}
+            project={project}
+            value={editing}
+            fullPage
+          />
+        )}
+      </dialog>
       {selected &&
         items.data?.some((item) => item.deliverable_id === selected) && (
           <Draft
@@ -143,7 +211,9 @@ function Draft({
   owner,
   project,
   value,
+  fullPage = false,
 }: {
+  fullPage?: boolean;
   owner: string;
   project: string;
   value: string;
@@ -172,47 +242,66 @@ function Draft({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const pendingRequest = useRef<{ signature: string; key: string } | null>(
+    null,
+  );
+  function mutationKey(operation: string, payload: unknown) {
+    const signature = JSON.stringify([
+      owner,
+      project,
+      value,
+      operation,
+      payload,
+    ]);
+    if (pendingRequest.current?.signature !== signature)
+      pendingRequest.current = { signature, key: createId() };
+    return pendingRequest.current.key;
+  }
   const signal = useNdtScope(owner, `${project}:draft:${value}`);
   const version = versions.data?.find(
     (item) => item.version_id === (versionId || readiness.data?.version_id),
   );
   const current = version?.version_id === readiness.data?.version_id;
   async function act(operation: "save" | "review" | "md" | "docx") {
-    if (!head.data || !version || !readiness.data) return;
+    if (busy || !head.data || !version || !readiness.data) return;
     const active = signal();
     setBusy(true);
     setError("");
     setNotice("");
     try {
       if (operation === "save" && edit) {
+        const payload = {
+          title: edit.title,
+          content: edit.content,
+          expected_version: edit.revision,
+        };
         await apiJson<NdtDeliverable>(deliverablePath(value), {
           method: "PATCH",
           signal: active,
-          headers: { "Idempotency-Key": crypto.randomUUID() },
-          body: jsonBody({
-            title: edit.title,
-            content: edit.content,
-            expected_version: edit.revision,
-          }),
+          headers: { "Idempotency-Key": mutationKey(operation, payload) },
+          body: jsonBody(payload),
         });
         if (!active.aborted) {
+          pendingRequest.current = null;
           setEdit(null);
           setVersionId("");
           setNotice("已保存新正文版本，需重新复核。");
         }
       } else if (operation === "review") {
+        const payload = {
+          expected_version: readiness.data.version,
+          version_id: version.version_id,
+          content_hash: version.content_hash,
+          findings: findings.trim(),
+        };
         await reviewDraft(
           value,
-          {
-            expected_version: readiness.data.version,
-            version_id: version.version_id,
-            content_hash: version.content_hash,
-            findings: findings.trim(),
-          },
-          crypto.randomUUID(),
+          payload,
+          mutationKey(operation, payload),
           active,
         );
         if (!active.aborted) {
+          pendingRequest.current = null;
           setFindings("");
           setNotice("本人复核意见已记录，成果仍为草稿。");
         }
@@ -287,6 +376,7 @@ function Draft({
                     标题
                     <input
                       value={edit.title}
+                      disabled={busy}
                       maxLength={200}
                       onChange={(e) =>
                         setEdit({ ...edit, title: e.target.value })
@@ -298,11 +388,20 @@ function Draft({
                     <textarea
                       rows={15}
                       value={edit.content}
+                      disabled={busy}
                       onChange={(e) =>
                         setEdit({ ...edit, content: e.target.value })
                       }
                     />
                   </label>
+                  {fullPage && (
+                    <div
+                      className={shell.markdownPreview}
+                      aria-label="Markdown 预览"
+                    >
+                      <MarkdownRenderer content={edit.content} />
+                    </div>
+                  )}
                   <button
                     disabled={busy || !edit.title.trim()}
                     onClick={() => void act("save")}
@@ -315,7 +414,9 @@ function Draft({
                 </>
               ) : (
                 <>
-                  <pre>{version.content}</pre>
+                  <div className={shell.markdownPreview}>
+                    <MarkdownRenderer content={version.content} />
+                  </div>
                   {current && (
                     <button
                       disabled={busy}
@@ -358,6 +459,7 @@ function Draft({
                     <textarea
                       rows={3}
                       value={findings}
+                      disabled={busy}
                       required
                       onChange={(e) => setFindings(e.target.value)}
                     />

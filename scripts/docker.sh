@@ -13,7 +13,7 @@ PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 DOCKER_DIR="$PROJECT_ROOT/docker"
 
 # Docker Compose command with project name
-COMPOSE_CMD="docker compose -p agent-base-dev -f docker-compose-dev.yaml"
+COMPOSE_CMD="docker compose -p ndt-agent-dev -f docker-compose-dev.yaml"
 
 load_proxy_env_from_dotenv() {
     local env_file="$PROJECT_ROOT/.env"

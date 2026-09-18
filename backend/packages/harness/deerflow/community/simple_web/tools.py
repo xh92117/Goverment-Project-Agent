@@ -9,6 +9,7 @@ from __future__ import annotations
 import html
 import json
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
@@ -19,7 +20,7 @@ from langchain.tools import tool
 
 from deerflow.config import get_app_config
 
-_JINA_READER_PREFIX = "https://r.jina.ai/http://"
+_JINA_READER_PREFIX = "https://r.jina.ai/"
 _DEFAULT_TIMEOUT = 20.0
 _DEFAULT_MAX_RESULTS = 5
 _DEFAULT_EXTRACT_SNIPPETS = 5
@@ -28,6 +29,7 @@ _DEFAULT_CACHE_TTL_SECONDS = 900
 _MAX_SEARCH_CACHE_ENTRIES = 256
 _DEFAULT_MULTI_ENGINES = [_DEFAULT_SEARCH_ENGINE]
 _SEARCH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_SEARCH_CACHE_LOCK = threading.Lock()
 _DEFAULT_OFFICIAL_DOMAINS = [
     "gov.cn",
     "most.gov.cn",
@@ -179,23 +181,26 @@ def _cache_key(payload: dict[str, Any]) -> str:
 def _get_cached_search(key: str, ttl_seconds: int) -> dict[str, Any] | None:
     if ttl_seconds <= 0:
         return None
-    cached = _SEARCH_CACHE.get(key)
-    if cached is None:
-        return None
-    created_at, payload = cached
-    if time.time() - created_at > ttl_seconds:
-        _SEARCH_CACHE.pop(key, None)
-        return None
+    with _SEARCH_CACHE_LOCK:
+        cached = _SEARCH_CACHE.get(key)
+        if cached is None:
+            return None
+        created_at, payload = cached
+        if time.time() - created_at > ttl_seconds:
+            _SEARCH_CACHE.pop(key, None)
+            return None
     return json.loads(json.dumps(payload, ensure_ascii=False))
 
 
 def _put_cached_search(key: str, payload: dict[str, Any], ttl_seconds: int) -> None:
     if ttl_seconds <= 0:
         return
-    if len(_SEARCH_CACHE) >= _MAX_SEARCH_CACHE_ENTRIES:
-        oldest_key = min(_SEARCH_CACHE, key=lambda item: _SEARCH_CACHE[item][0])
-        _SEARCH_CACHE.pop(oldest_key, None)
-    _SEARCH_CACHE[key] = (time.time(), json.loads(json.dumps(payload, ensure_ascii=False)))
+    cached_payload = json.loads(json.dumps(payload, ensure_ascii=False))
+    with _SEARCH_CACHE_LOCK:
+        if len(_SEARCH_CACHE) >= _MAX_SEARCH_CACHE_ENTRIES:
+            oldest_key = min(_SEARCH_CACHE, key=lambda item: _SEARCH_CACHE[item][0])
+            _SEARCH_CACHE.pop(oldest_key, None)
+        _SEARCH_CACHE[key] = (time.time(), cached_payload)
 
 
 def _coerce_bool(value: object, default: bool = False) -> bool:
@@ -334,7 +339,7 @@ def _dedupe_and_rank_results(results: list[dict[str, Any]], max_results: int, of
         existing = deduped.get(url)
         if existing is None or int(result.get("score", 0)) > int(existing.get("score", 0)):
             deduped[url] = result
-    ranked = list(deduped.values())
+    ranked = [result for result in deduped.values() if _has_query_match(result, query)]
     if official_first:
         ranked.sort(
             key=lambda item: (
@@ -665,12 +670,7 @@ def web_search_tool(
         cached_payload["cache_hit"] = True
         return json.dumps(cached_payload, ensure_ascii=False, indent=2)
 
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
-        )
-    }
+    headers = {"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36")}
     all_results: list[dict[str, Any]] = []
     diagnostics: list[dict[str, Any]] = []
     with httpx.Client(
@@ -708,7 +708,10 @@ def web_search_tool(
                     all_results.extend(results)
                     diagnostics.append(diagnostic)
 
-    ranked_results = _dedupe_and_rank_results(all_results, max_results, official_first, query=effective_query)
+    site_filters = re.findall(r"(?:^|\s)site:([^\s]+)", effective_query, re.IGNORECASE)
+    if site_filters:
+        all_results = [result for result in all_results if _is_official_domain(_domain(str(result.get("url", ""))), site_filters)]
+    ranked_results = _dedupe_and_rank_results(all_results, max_results, official_first, query=query)
 
     payload = (
         {

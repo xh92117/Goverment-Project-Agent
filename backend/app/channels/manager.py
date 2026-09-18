@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_LANGGRAPH_URL = "http://localhost:8001/api"
 DEFAULT_GATEWAY_URL = "http://localhost:8001"
-DEFAULT_ASSISTANT_ID = "lead_agent"
+DEFAULT_ASSISTANT_ID = "ndt"
 CUSTOM_AGENT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9-]+$")
 
 DEFAULT_RUN_CONFIG: dict[str, Any] = {"recursion_limit": 100}
@@ -684,12 +684,10 @@ class ChannelManager:
             run_context_identity,
         )
 
-        # Custom agents are implemented as lead_agent + agent_name context.
-        # Keep backward compatibility for channel configs that set
-        # assistant_id: <custom-agent-name> by routing through lead_agent.
-        if assistant_id != DEFAULT_ASSISTANT_ID:
-            run_context.setdefault("agent_name", _normalize_custom_agent_name(assistant_id))
-            assistant_id = DEFAULT_ASSISTANT_ID
+        # Gateway owns factory selection. Preserve the configured identity.
+        if assistant_id != "lead_agent":
+            assistant_id = _normalize_custom_agent_name(assistant_id)
+            run_context.setdefault("agent_name", assistant_id)
 
         return assistant_id, run_config, run_context
 
@@ -791,7 +789,13 @@ class ChannelManager:
 
     async def _create_thread(self, client, msg: InboundMessage) -> str:
         """Create a new thread through Gateway and store the mapping."""
-        thread = await client.threads.create()
+        assistant_id, _, context = self._resolve_run_params(msg, "")
+        metadata = {}
+        if assistant_id == "ndt":
+            if not context.get("project_id"):
+                raise InvalidChannelSessionConfigError("NDT channels require an account-owned project_id in session.context.")
+            metadata = {"source": "ndt-workbench", "project_id": context["project_id"], "ndt_mode": context.get("ndt_mode", "qa")}
+        thread = await client.threads.create(graph_id=assistant_id, metadata=metadata)
         thread_id = thread["thread_id"]
         self.store.set_thread_id(
             msg.channel_name,
@@ -1023,15 +1027,7 @@ class ChannelManager:
         if command == "new":
             # Create a new thread through Gateway
             client = self._get_client()
-            thread = await client.threads.create()
-            new_thread_id = thread["thread_id"]
-            self.store.set_thread_id(
-                msg.channel_name,
-                msg.chat_id,
-                new_thread_id,
-                topic_id=msg.topic_id,
-                user_id=msg.user_id,
-            )
+            await self._create_thread(client, msg)
             reply = "New conversation started."
         elif command == "status":
             thread_id = self.store.get_thread_id(msg.channel_name, msg.chat_id, topic_id=msg.topic_id)

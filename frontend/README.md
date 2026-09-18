@@ -1,218 +1,99 @@
 # NDT Agent Frontend
 
-The default home and post-login destination are `/workspace/ndt` (`NEXT_PUBLIC_NDT_ENABLED=false` restores the legacy home). Four modes stream to the real NDT agent; specialist labels survive history reload. The NDT sidebar avoids opening declaration conversations. Shared login/settings/knowledge pages remain available. NDT messages show the correct assistant name and streaming state. See `docs/ndt/stages/runtime-report.md` for Windows verification.
+Next.js 16、React 19、TypeScript 前端。项目根目录为 `NDT AGENT`；统一安装与启动步骤见 [项目 README](../README.md)。
 
-## Agentic UI layout
+登录页支持管理员用户名或已有邮箱账号；首次管理员初始化也接受用户名。个人注册仍使用邮箱。
 
-The NDT workspace uses the reference Agentic UI structure with the existing green
-light/dark theme: a global header, collapsible navigation, centered composer,
-project-scoped recent conversations and a collapsible artifact panel. The header
-selects the real project; its plus button creates a project. Composer model choices
-come from `/api/models`. The attachment button opens real dataset intake.
+测试套件、Vitest/Playwright 配置、验收脚本和原始结果仅保留本地，不随 Git 分发；新克隆需先同步这些资料才能运行测试。当前保留证据见根 `.tools/test-evidence/README.md`。
 
-- `/workspace/ndt`: four-mode conversation and real specialist execution history.
-- `/workspace/ndt/data`: upload, explicit format validation, waveform preview and downloads.
-- `/workspace/ndt/deliverables`: searchable plans/reports, versions, review and export.
-- `/workspace/ndt/profile`: authenticated account and logout.
-- Knowledge and settings keep their real services within the new shell.
+## 页面与实现位置
 
-`project`, `mode`, `thread` and `session` URL parameters preserve navigation and
-history. Creating a thread updates its URL without interrupting the active stream.
-The reference demo login, mock data and browser-side algorithms are not imported.
+数据分析中心“软件操作”支持软件/操作选择、同名 BIN/OAC3 批量导入、版本选择、预检及批量提交。“运行结果”显示持久化状态，支持取消、失败重试、厂商原始字段查看与 JSON 下载。参数与 Recipe 来自软件契约，运行资格由后端核验，提交保留幂等键。实现位于 `features/ndt/software-*` 和 `analysis-*`。
 
-Checks: `pnpm check`, `pnpm test`, `pnpm build`; real Gateway browser regression:
-`.venv/Scripts/python.exe scripts/ndt_stage9_smoke.py --label stage11` from the repo
-root after building. Set `PLAYWRIGHT_CHANNEL=msedge` on Windows when needed.
-`NDT_UI_BASE_URL` can point the mocked UI regression at an already running frontend.
+| 路由 | 功能 |
+| --- | --- |
+| `/setup`、`/login`、`/register` | 管理员初始化、登录和注册 |
+| `/workspace/ndt` | 按项目绑定的四模式对话、专家状态和草稿保存 |
+| `/workspace/ndt/data` | 数据版本、原件与多通道波形预览；软件目录、批量导入/预检/运行、任务控制与原始结果下载 |
+| `/workspace/ndt/deliverables` | 方案/报告草稿、版本、本人复核、MD/DOCX 导出 |
+| `/workspace/ndt/profile` | 当前账号与退出 |
+| `/workspace/knowledge` | 普通资料与 NDT 标准管理 |
+| `/workspace/settings` | 模型、NDT 生效配置、路径、记忆、共享技能和 MCP |
 
-The following sections describe retained legacy functionality.
+`src/features/ndt` 管理 NDT 页面；`src/features/chat/api.ts` 提供共享流式传输；`src/features/auth` 管理认证；`src/shared` 是 API、主题和兼容布局。旧申报页面仍保留，NDT 历史对话不会进入旧申报会话页。
 
-The frontend is a Next.js workspace for the government research project
-declaration agent. It focuses on proposal preparation workflows: topic planning,
-knowledge-base assisted writing, proposal draft management, model configuration,
-artifacts, memory, uploads, and settings.
+Windows 电杆 SDK 已通过真实样例运行和生产前端联调；页面只展示实际保存的厂商原始字段，未知单位保留“待确认”。工程准确性与正式报告批准/定稿仍未验收，前端不自行计算或伪造结果。
 
-The Knowledge page includes a collapsible impact-echo standards section for
-metadata, source permissions, text ingestion and staged publication/rollback.
-Pasted text has unknown page numbers. This is the phase 2 management entry point;
-NDT evidence Q&A and the four-mode workspace are later stages.
+聊天流支持固定专家委派和按需求创建的临时子智能体，后者展示任务提供的角色与描述。分析页按服务返回的 analysis_available 和 blockers 显示能力状态，不固定写入开发联调文案。
 
-## Tech Stack
+历史消息按持久化序号分页，可加载更早记录；活动运行只增量合并新消息，保留已加载内容。同一专家工具调用显示一次最终状态。草稿保存及本人复核在响应不确定时复用原请求幂等键，成功或输入/范围改变后更新。
 
-- **Framework**: Next.js 16 with App Router
-- **UI**: React 19, Tailwind CSS 4, Shadcn UI, MagicUI, and React Bits
-- **AI Integration**: LangGraph SDK and Vercel AI Elements
-- **State**: TanStack Query and React hooks
+## 运行
 
-## Quick Start
+Windows 首选根目录 `start.bat`，前端端口 9527、Gateway 10086。单独开发时，在本目录执行：
 
-### Prerequisites
-
-- Node.js 22+
-- pnpm 10.26.2+
-
-### Installation
-
-```bash
-pnpm install
+```powershell
+pnpm install --frozen-lockfile
+pnpm dev --port 9527
 ```
 
-### Development
+需要单独覆盖服务地址时参考 [.env.example](.env.example)。浏览器默认走同源 `/api` 代理；SSR/代理地址使用 `AGENT_BASE_INTERNAL_GATEWAY_BASE_URL`。模型密钥不放进 `NEXT_PUBLIC_*`。
 
-```bash
-pnpm dev
-```
+Next 会从根 `.env` 补齐未显式设置的两个 `NEXT_PUBLIC_NDT_*` 开关；修改后重启/重新构建。设置 `NEXT_PUBLIC_NDT_ENABLED=false` 恢复旧默认首页。
 
-The project-level startup script serves the frontend at
-`http://127.0.0.1:9527`.
+## 会话与重试约束
 
-### Build And Test
+- Gateway `messages` 是文本增量，重复字符、空格、换行和文本块必须原样保留；`updates` 用于状态，不重复追加正文。
+- 选择框默认“NDT 默认模型”，未手动选择时不发送 `context.model_name`。
+- 项目/模式/session 切换会重建会话；thread URL 的切换/清空也重置状态。发布刚创建的 thread ID 必须保留正在进行的流。
+- 项目和模板创建在当前页面的不确定失败后保留幂等键；成功或操作内容改变后换键。离开/刷新页面后应先查记录再创建。
+- 历史恢复先核对项目、来源、模式；卸载与真正切换时终止旧请求。
 
-```bash
-pnpm typecheck
+## 检查
+
+在本目录执行：
+
+```powershell
 pnpm lint
+pnpm typecheck
 pnpm test
 pnpm build
+pnpm exec playwright test --config=playwright.ndt.config.ts
 ```
 
-For E2E tests, install the browser once, then run Playwright:
+若已有运行中的前端，设置 `NDT_UI_BASE_URL=http://127.0.0.1:9527` 可让 Mock 浏览器测试复用它。真实 Gateway 测试在根目录执行：
 
-```bash
-pnpm exec playwright install chromium
-pnpm test:e2e
+```powershell
+.\.venv\Scripts\python.exe scripts/ndt_stage9_smoke.py --label stage11
 ```
 
-## Routes
+真实烟测使用临时状态和独立端口，要求先生产构建。测试目录分为 `tests/unit`、`tests/e2e`、`tests/e2e-real-backend`。不把合成/离线通过等同真实检测软件或正式业务验收。最新结果见 [修复记录](../docs/ndt/stages/maintenance-2026-09-16.md)。
 
-```text
-/workspace                                                   # Redirects to the declaration assistant
-/workspace/agents/government-project-declaration/chats/new   # New proposal-assistant chat
-/workspace/agents/government-project-declaration/chats/[id]  # Proposal-assistant chat thread
-/workspace/knowledge                                         # LLM-Wiki knowledge base management
-/workspace/proposal-drafts                                   # Markdown proposal draft management
-/workspace/settings                                          # Models, tools, skills, memory, and preferences
-/login, /setup                                               # Optional local-auth flow
-```
+2026-09-16 配置/技能迁移约束：公共技能只保留 NDT 主工作流和六项专业技能；旧申报与开发技能分别在 legacy/development，显式开关才能加载。专家技能绑定要求存在、启用并保留必要工具。设置页显示实际绑定与生效状态，必需工作流和绑定中的技能不能关闭。共享 streamRun 必须显式指定 agentId；旧业务页面与后端执行默认关闭。普通知识库使用 NDT 分类，图片可保存 location/measurement_points/instrument，仍待人工核验。回归入口：backend/tests/test_ndt_config_skills_migration.py、frontend/tests/e2e/ndt-skills.spec.ts。
 
-## Configuration
 
-For local split-origin development, the root `start_web_agent.py` script sets
-the usual frontend and backend URLs. Manual overrides can still be supplied:
+遗留优化：默认助手统一为 NDT；旧申报接口与 UI 需要显式兼容开关。旧配置/技能/样例迁出运行目录，共用运行框架保留；详细约束见 CLAUDE.md。调试工作区为 `ndt-agent.code-workspace`。测试运行根在模块导入前隔离。
 
-```bash
-NEXT_PUBLIC_BACKEND_BASE_URL="http://127.0.0.1:10086"
-NEXT_PUBLIC_LANGGRAPH_BASE_URL="http://127.0.0.1:9527/api/langgraph"
-NEXT_PUBLIC_ENABLE_LOCAL_AUTH="false"
-```
 
-Set `NEXT_PUBLIC_ENABLE_LOCAL_AUTH=true` only when the backend also enables
-`GATEWAY_ENABLE_LOCAL_AUTH=true`.
+## 项目与独立对话
 
-## Project Structure
+左侧项目可展开查看对话，新建入口统一选择所属项目，独立对话单独列出，首页不自动选择项目。主题切换在个人中心下方。运行仍使用 NDT 助手；明确传 `project_id: ""` 表示独立对话（通用/问答/方案/分析/报告模式），提供文本交流及澄清工具，不加载项目工具、专家、外部集成或共享记忆。省略项目范围仍拒绝；已有对话不可改变所属范围。项目数据、方案、分析、报告和证据工作流仍要求真实项目及持久化绑定。
 
-```text
-tests/
-  e2e/                    # Playwright tests with mocked backend
-  e2e-real-backend/       # Playwright tests against a real backend
-  unit/                   # Vitest unit tests
-src/
-  app/                    # Next.js App Router pages
-    api/                  # Frontend API proxy routes
-    workspace/            # Government declaration workspace pages
-    (auth)/               # Optional login/setup routes
-  components/
-    government/           # Government proposal shell and domain UI
-    ui/                   # Reusable UI primitives
-    workspace/            # Shared chat, message, artifact, and sidebar components
-    ai-elements/          # AI message and composer elements
-  core/                   # API clients, domain types, hooks, settings
-  hooks/                  # Shared React hooks
-  lib/                    # Shared utilities
-  styles/                 # Global styles
-```
 
-## Scripts
+## 工作台操作与个人设置
 
-| Command             | Description                    |
-| ------------------- | ------------------------------ |
-| `pnpm dev`          | Start development server       |
-| `pnpm build`        | Build for production           |
-| `pnpm start`        | Start production server        |
-| `pnpm test`         | Run unit tests with Vitest     |
-| `pnpm test:e2e`     | Run E2E tests with Playwright  |
-| `pnpm format`       | Check formatting with Prettier |
-| `pnpm format:write` | Apply formatting with Prettier |
-| `pnpm lint`         | Run ESLint                     |
-| `pnpm lint:fix`     | Fix ESLint issues              |
-| `pnpm typecheck`    | Run TypeScript type checking   |
-| `pnpm check`        | Run lint and typecheck         |
+新建对话先选择可选项目，再进入空白通用对话；所有模式可在独立对话中进行文本交流，真实项目数据和成果操作仍需项目范围。侧栏项目与对话支持重命名、删除，项目/成果删除采用账号隔离的 `ndt_deleted_resources` 墓碑，保留原始版本与审计。删除项目后领域接口不可继续访问，删除会话先停止运行。回复头部提供重新生成与单一保存入口；成果全文弹窗使用共享 Markdown 渲染和版本校验保存。数据分析中心及成果中心随侧栏项目联动。个人存储接口只显示当前账号工作区与私有知识库。长期记忆开关存储在账号 `memory-preferences.json`，不修改共享配置，队列与项目更新器重查个人开关。公共普通资料及公共标准的读取、检索、下载和写入均限管理员；普通账号默认私有知识库。
 
-## Development Notes
+新建对话弹窗的项目选择器使用完整输入框样式，字段与提交按钮间距为 20px。
 
-- The default entry is the government declaration assistant, not the generic
-  base chat route.
-- Conversation export opens a Word-format dialog before downloading. Users can
-  set body font and size, line spacing, heading font, and heading start level;
-  the selected values are sent to the server-side DOCX renderer.
-- Standalone conversations include a right-side artifact panel. It reloads the
-  current thread's generated files from the server, polls while the agent is
-  running, survives a page refresh, and downloads each artifact with the
-  authenticated file endpoint. The project workspace file tree also downloads
-  both project-directory files and output files generated by project threads.
-- Standalone and project conversation headers intentionally omit internal
-  thread identifiers and model-name badges. Model selection remains available
-  in the composer where it affects the next agent run.
-- Knowledge-base content is managed through the workspace knowledge area and
-  LLM-Wiki index files. Both index-only rebuilds and incoming-file organization
-  plus rebuilds use background-job APIs. The page reloads persisted server
-  progress every 750 ms while a job is active, so navigation or refresh does not
-  interrupt the server task, and it surfaces body coverage, quality score, and
-  representative quality issues when the build completes.
-- The knowledge-page header selects the chat model used for semantic chunking
-  and metadata classification. All configured models are eligible, so the UI
-  does not hardcode Qwen; text-only models remain valid for document builds,
-  while image evidence requires the selected model to support vision.
-- Proposal drafts are stored as Markdown artifacts and surfaced in the draft
-  management page.
-- Both project-creation entry points require an explicit workspace-directory
-  choice. The default option lets the backend allocate the per-user project
-  directory; the custom option uses the pre-create native folder selector and
-  sends its `root_path` with the create request. Native selection starts with a
-  short POST and polls the returned selection ID, avoiding a long-lived
-  Next.js proxy request while the user interacts with the Windows dialog.
+项目列表仅展示已有对话，新建统一使用全局入口选择项目。导航栏右边缘和产物面板左边缘支持拖动或方向键调整宽度，并保留折叠功能。
 
-## License
 
-MIT License. See [LICENSE](../LICENSE) for details.
-# NDT 四模式工作台
+技能设置页移除专家绑定编辑和说明区。新增技能通过 POST /api/skills/personal/upload 上传 ZIP、.skill 或 SKILL.md，解压至当前账号 users/<id>/skills/custom；列表合并个人技能并标识 personal。个人上传不修改系统工作流或专家绑定，共享上传接口仍限管理员。
 
-`/workspace/ndt` 使用真实账号、项目绑定、NDT Agent 流式对话、候选方案/报告、
-正文版本编辑、本人复核、Markdown/Word 草稿下载和分析任务查询/取消请求。
-知识库、设置和账号菜单沿用原工作台；科研申报路由继续保留。
+数据分析中心和成果中心提供所属项目选择器，直接更新当前页面 project 参数；无项目时保留选择入口，切换后以项目 ID 重建数据组件并同步侧栏上下文。
 
-当前软件未联调，不能提交/重试分析、展示权威结果图表或批准/定稿。
-导出选择的是不可变正文版本，复核后 head 修订号可与正文版本号不同。
-切换项目或模式会断开当前前端订阅；已接受的后台运行继续，可从项目对话重新读取。
-这不等于取消后台计算。分析取消以服务端状态为准。
+数据分析中心现以检测数据、软件操作、运行结果切换；电杆原始波形占操作区整行宽度，同时显示所有已确认通道，共用记录选择、幅值刻度与采样点游标；参数可预填并统一应用于本次全部所选数据，点击“保存参数”后逐组写入服务端数据版本，刷新后可恢复；默认使用各组已保存参数，未保存的沿用原文件，也可显式切回原文件参数。操作页不显示 SOP，后台和智能体仍使用版本化流程定义。参数原生调用因 Windows 可信签名和验收尚未完成而保持阻塞，原文件分析仍可运行。详见 [参数与波形](../docs/ndt/telegraphpole-parameters-and-waveform.md)。
 
-`NEXT_PUBLIC_NDT_ENABLED=false` 在重新构建后关闭入口。没有新增依赖或数据库变更。
-运行 `pnpm lint`、`pnpm typecheck`、`pnpm test`、`pnpm build`；
-`pnpm exec playwright test tests/e2e/ndt-workbench.spec.ts` 使用 HTTP 替身验证 UI 状态。
-真实 Gateway 页面检查从仓库根运行 `.venv/Scripts/python.exe scripts/ndt_stage9_smoke.py`，
-使用临时账号/数据库，需先构建前端并安装 Playwright Chromium；也可设置
-`$env:PLAYWRIGHT_CHANNEL="msedge"` 使用已有 Edge，并用
-`pnpm exec playwright test --config=playwright.ndt.config.ts` 运行替身 UI。
-详见 [阶段 9 报告](../docs/ndt/stages/09-report.md)。
 
-## 阶段 10 检测数据
-
-数据分析模式现支持原件上传、显式 BIN/OAC 或逐点 CSV 校验、数据历史版本、
-记录/传感器选择、原始波形预览及原件/CSV 下载。原始预览最多请求 1024 个抽样点，
-不代表正式软件结果。格式校验通过后仍需等待真实 Recipe 与软件联调，不能据此生成
-工程指标或已分析报告。上传不确定时可原样重试；版本冲突时读取最新版本核对。
-
-`NEXT_PUBLIC_NDT_DATASET_IMPORT_ENABLED=false` 重新构建后隐藏上传入口，已有数据可读；
-关闭服务端新导入请使用既有 `NDT_DATASET_IMPORT_ENABLED=false` 并重启后端。
-构建后运行 `.venv/Scripts/python.exe scripts/ndt_stage9_smoke.py --label stage10`（仓库根）。
-详见 [阶段 10 契约](../contracts/ndt/phase10-datasets-ui.md) 与
-[阶段 10 报告](../docs/ndt/stages/10-report.md)。
+项目对话的回形针直接上传检测文件并保存到当前项目，不再跳转到数据中心。同批同名 BIN/OAC3 自动成组，其余文件保留为待确认原件；发送时仅带数据 ID、版本和摘要到主智能体，由数据专家选取匹配的已登记 SDK。上传成功后可发送分析请求；失败项可用原幂等键重试或从本条消息移除，移除不删除项目数据。独立对话需先选择项目。软件操作界面仍可独立使用，报告可引用对话分析保存的同一批结果。

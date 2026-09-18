@@ -93,13 +93,8 @@ async def _authorize_public_write(scope: KnowledgeScope, request: Request) -> No
 
 
 async def _authorize_public_read(scope: KnowledgeScope, request: Request) -> None:
-    """Permit public-library reads for every authenticated application user.
-
-    Authentication is enforced by the Gateway auth middleware.  Public writes
-    continue to pass through ``_authorize_public_write`` and remain restricted
-    to administrators.
-    """
-    return None
+    if scope == "public":
+        await require_admin_user(request, resource="the public knowledge base")
 
 
 async def _effective_read_scope(scope: KnowledgeReadScope, request: Request) -> KnowledgeReadScope:
@@ -108,7 +103,8 @@ async def _effective_read_scope(scope: KnowledgeReadScope, request: Request) -> 
         return scope
     if scope == "private":
         return scope
-    return "auto"
+    user = getattr(request.state, "user", None)
+    return "auto" if getattr(user, "system_role", None) == "admin" else "private"
 
 
 UPLOAD_CHUNK_SIZE = 8192

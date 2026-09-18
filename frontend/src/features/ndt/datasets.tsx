@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 
 import { apiUrl } from "@/shared/api/client";
+import { createId } from "@/shared/lib/ids";
 
 import {
   datasetPath,
@@ -95,7 +96,7 @@ export function Datasets({
               disabled={busy}
               onChange={(event) => {
                 const file = event.target.files?.[0];
-                setUpload(file ? { file, key: crypto.randomUUID() } : null);
+                setUpload(file ? { file, key: createId() } : null);
                 setError("");
               }}
             />
@@ -270,7 +271,7 @@ function DatasetSnapshot({
     };
     const payload = JSON.stringify(format);
     if (retry.current?.payload !== payload)
-      retry.current = { payload, key: crypto.randomUUID() };
+      retry.current = { payload, key: createId() };
     setBusy(true);
     setError("");
     try {
@@ -304,6 +305,10 @@ function DatasetSnapshot({
           数据集：{item.dataset_id} · 原件：{item.raw_artifact_id}
         </p>
         <p>SHA256：{item.raw_sha256}</p>
+        {item.companion && <>
+          <p>配对原件：{item.companion.filename} · SHA256：{item.companion.sha256}</p>
+          <p>成对输入摘要：{item.input_manifest_sha256}</p>
+        </>}
         <p>
           {item.size_bytes} 字节 · 校验器 {item.validator_version}
         </p>
@@ -326,6 +331,7 @@ function DatasetSnapshot({
         <a href={apiUrl(`${datasetPath(project, item.dataset_id)}/raw`)}>
           下载原件
         </a>
+        {item.companion && <a href={apiUrl(`${datasetPath(project, item.dataset_id)}/companion?version=${item.version}`)}>下载 OAC3 原件</a>}
         {item.validation_status === "valid" &&
           item.source_format === "bin-oac-f32le-v1" && (
             <a
@@ -337,7 +343,7 @@ function DatasetSnapshot({
             </a>
           )}
       </div>
-      {!historical && (
+      {!historical && !item.companion && (
         <form
           onSubmit={(event) => {
             event.preventDefault();

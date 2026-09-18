@@ -14,6 +14,8 @@ class SkillCategory(StrEnum):
 
     PUBLIC = "public"
     CUSTOM = "custom"
+    LEGACY = "legacy"
+    DEVELOPMENT = "development"
 
 
 @dataclass

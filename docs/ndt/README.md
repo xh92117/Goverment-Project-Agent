@@ -1,5 +1,9 @@
 # NDT 阶段文档
 
+当前主智能体采用严格编排：六类固定专家处理专业任务，职责之外的任务由主智能体按用户需求定义临时子智能体。项目及独立对话均不回退为主智能体亲自执行。提示词、工具权限和调用过程见 [智能体架构说明](agent-architecture.html) 与 [当前编排契约](../../contracts/ndt/orchestration.md)。下列阶段文档保留历史记录。
+
+当前配置与技能迁移状态见 [迁移修复记录](stages/config-skills-migration-fixes-2026-09-16.md) 和 [配置说明](configuration.md)。以下各阶段段落保留各自验收时的历史边界；四模式工作台目前已经接通，原生分析软件和正式审签仍未验收。
+
 - [Windows 基础运行版：真实模型、六类专家、默认 NDT 入口](stages/runtime-report.md)。用户确认业务材料可后补，先运行智能体；阶段 11 的生产/完整业务验收限制仍保留。
 
 - [执行计划 v2.1.1（v2.1.0 基线的后置软件修订）](../NDT_AGENT_REFACTOR_EXECUTION_PLAN.md)
@@ -21,6 +25,8 @@
 - [阶段 6 任务查询与取消请求](../../contracts/ndt/phase6-task-control.md)
 
 ## 复跑阶段 0 基线
+
+以下测试脚本、基线 JSON 和 `stages/` 验收记录为本地资料，已纳入 Git 忽略；新克隆不附带测试资料。最终证据保留清单见根 `.tools/test-evidence/README.md`；旧报告中的中间产物路径可能已在清理中移除。
 
 从真实仓库根执行（Windows PowerShell）：
 
@@ -63,13 +69,13 @@ python scripts/ndt_baseline.py backend --label auth-rerun --auth true --tests te
 有效文件提交返回 analysis_unavailable，未创建可执行任务。真实 worker、Recipe、
 数值与成果链仍待 U01/U02/U03b/U04，不将本轮入口验证视为阶段 5 整体验收通过。
 
-阶段 3 按用户本次明确指令启动，实现精确/筛选检索、Evidence Pack、当前状态复核与固定口径评测。真实标准资料 U05 仍缺失，因此软件及合成验证不等于真实标准问答达标；不自动进入阶段 4。详细验证与回滚见阶段 3 报告。阶段 2 的资料摄取、许可与 generation 发布继续沿用。
+阶段 3 实现精确/筛选检索、Evidence Pack、当前状态复核与固定口径评测。该阶段验收时真实标准资料 U05 缺失，因此软件及合成验证不等于真实标准问答达标。后续阶段 4 的启动与验收另有记录。详细验证与回滚见阶段 3 报告。阶段 2 的资料摄取、许可与 generation 发布继续沿用。
 
 阶段 4 已完成通用原件、版本校验、样本限定 BIN/OAC 解码、双传感器原始预览与逐点 CSV 交换。用户确认 4 微秒、V，121 份同格式真实样本通过；检测软件按计划 v2.1.1 后置，analysis_ready 保持 false。详见 [最终格式验收](stages/04-format-report.md)。
 
 `python scripts/ndt_baseline.py ndt-startup --label stage4-real-http` 在临时状态中运行真实 Gateway + 三账号 Cookie/CSRF，核查标准检索、条款、Evidence、状态变更及许可撤销，并验证 Dataset 原件、版本、权限和聊天删除。标准搜索评测复用 `scripts/evaluate_search_quality.py --ndt-synthetic`；真实人工标注结果用 `--ndt`，缺失 claim 复核的指标为 N/A，详见阶段 3 契约。
 
-阶段 1 已冻结并注册 owner-scoped NDT Project 与 Deliverable 草稿/版本 API。领域 metadata、状态、版本、幂等记录和引用表存于应用层的 expand-only schema；旧 Project 的 generic metadata、普通文件和旧草稿 API 不能修改 NDT 权威对象。初始 header schema/示例及阶段 1 HTTP 契约均位于 `contracts/ndt/`。native analysis、审签和四模式页面尚未实施，具体检查结果、既有基线失败及下一阶段条件以阶段报告为准。
+阶段 1 已冻结并注册 owner-scoped NDT Project 与 Deliverable 草稿/版本 API。领域 metadata、状态、版本、幂等记录和引用表存于应用层的 expand-only schema；旧 Project 的 generic metadata、普通文件和旧草稿 API 不能修改 NDT 权威对象。初始 header schema/示例及阶段 1 HTTP 契约均位于 `contracts/ndt/`。阶段 1 验收时未实施的四模式页面已在阶段 9 接通；native analysis 和正式审签仍属待验收内容。
 
 ## 阶段 8 当前进度
 

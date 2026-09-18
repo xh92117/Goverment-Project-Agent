@@ -23,10 +23,10 @@ from deerflow.agents.thread_state import SandboxState, ThreadDataState, ThreadSt
 from deerflow.config import get_app_config
 from deerflow.config.app_config import AppConfig
 from deerflow.models import create_chat_model
+from deerflow.skills.parser import read_skill_body
 from deerflow.skills.tool_policy import filter_tools_by_skill_allowed_tools
 from deerflow.skills.types import Skill
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
-from deerflow.subagents.expert_contract import build_expert_system_contract
 from deerflow.subagents.token_collector import SubagentTokenCollector
 
 if TYPE_CHECKING:
@@ -91,12 +91,23 @@ class SubagentResult:
     token_usage_records: list[dict[str, int | str]] = field(default_factory=list)
     usage_reported: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    execution_finished: threading.Event = field(default_factory=threading.Event, repr=False)
+    _execution_task: asyncio.Task | None = field(default=None, init=False, repr=False)
     _state_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def __post_init__(self):
         """Initialize mutable defaults."""
         if self.ai_messages is None:
             self.ai_messages = []
+
+    def request_cancel(self) -> None:
+        with self._state_lock:
+            if self.cancel_event.is_set():
+                return
+            self.cancel_event.set()
+            task = self._execution_task
+        if task is not None:
+            task.get_loop().call_soon_threadsafe(task.cancel)
 
     def try_set_terminal(
         self,
@@ -422,12 +433,17 @@ class SubagentExecutor:
             raise
 
         if not all_skills:
+            if self.config.skills:
+                raise ValueError(f"Subagent {self.config.name}: configured skills are missing or disabled: {self.config.skills}")
             logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} no enabled skills found")
             return []
 
         # Filter by config.skills whitelist
         if self.config.skills is not None:
             allowed = set(self.config.skills)
+            missing = allowed - {s.name for s in all_skills}
+            if missing:
+                raise ValueError(f"Subagent {self.config.name}: configured skills are missing or disabled: {sorted(missing)}")
             return [s for s in all_skills if s.name in allowed]
         return all_skills
 
@@ -459,7 +475,7 @@ class SubagentExecutor:
         messages = []
         for skill in skills:
             try:
-                content = await asyncio.to_thread(skill.skill_file.read_text, encoding="utf-8")
+                content = await asyncio.to_thread(read_skill_body, skill.skill_file)
                 content = content.strip()
                 if content:
                     messages.append(SystemMessage(content=f'<skill name="{skill.name}">\n{content}\n</skill>'))
@@ -506,9 +522,6 @@ class SubagentExecutor:
         system_parts: list[str] = []
         if self.config.system_prompt:
             system_parts.append(self.config.system_prompt)
-        expert_contract = build_expert_system_contract(self.config.name)
-        if expert_contract:
-            system_parts.append(expert_contract)
         for skill_msg in skill_messages:
             system_parts.append(skill_msg.content)
         # Name the deferred MCP tools in the prompt; their schemas stay withheld
@@ -602,10 +615,8 @@ class SubagentExecutor:
                 return result
 
             async for chunk in agent.astream(state, config=run_config, context=context, stream_mode="values"):  # type: ignore[arg-type]
-                # Cooperative cancellation: check if parent requested stop.
-                # Note: cancellation is only detected at astream iteration boundaries,
-                # so long-running tool calls within a single iteration will not be
-                # interrupted until the next chunk is yielded.
+                # Also cover event-only callers; background tasks are cancelled
+                # directly so async tools need not wait for the next chunk.
                 if result.cancel_event.is_set():
                     logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} cancelled by parent")
                     result.try_set_terminal(
@@ -658,6 +669,8 @@ class SubagentExecutor:
                         break
 
                 if last_ai_message is not None:
+                    if last_ai_message.additional_kwargs.get("deerflow_error_fallback") or last_ai_message.additional_kwargs.get("safety_termination"):
+                        raise RuntimeError("Subagent model failed or execution was terminated by a safety guard")
                     content = last_ai_message.content
                     # Handle both str and list content types for the final result
                     if isinstance(content, str):
@@ -721,6 +734,9 @@ class SubagentExecutor:
                 token_usage_records=token_usage_records,
             )
 
+        except asyncio.CancelledError:
+            result.try_set_terminal(SubagentStatus.CANCELLED, error="Cancelled by user")
+            raise
         except Exception as e:
             logger.exception(f"[trace={self.trace_id}] Subagent {self.config.name} async execution failed")
             result.try_set_terminal(
@@ -728,6 +744,10 @@ class SubagentExecutor:
                 error=str(e),
                 token_usage_records=collector.snapshot_records() if collector is not None else None,
             )
+        finally:
+            # Timeout/cancellation can set the status before the final usage arrives.
+            if collector is not None:
+                result.token_usage_records = collector.snapshot_records()
 
         return result
 
@@ -842,6 +862,23 @@ class SubagentExecutor:
         # Submit to scheduler pool
         def run_task():
             process_slot_acquired = False
+            execution_future = None
+
+            async def run_execution():
+                with result._state_lock:
+                    result._execution_task = asyncio.current_task()
+                try:
+                    if result.cancel_event.is_set():
+                        raise asyncio.CancelledError
+                    return await self._aexecute(task, result)
+                except asyncio.CancelledError:
+                    result.try_set_terminal(SubagentStatus.CANCELLED, error="Cancelled by user")
+                    return result
+                finally:
+                    with result._state_lock:
+                        result._execution_task = None
+                    result.execution_finished.set()
+
             try:
                 with _background_tasks_lock:
                     result_holder = _background_tasks[task_id]
@@ -859,7 +896,7 @@ class SubagentExecutor:
                 # background path does not create a temporary loop via execute().
                 execution_future = _submit_to_isolated_loop_in_context(
                     parent_context,
-                    lambda: self._aexecute(task, result_holder),
+                    run_execution,
                 )
                 try:
                     # Wait for execution with timeout
@@ -867,18 +904,21 @@ class SubagentExecutor:
                 except FuturesTimeoutError:
                     logger.error(f"[trace={self.trace_id}] Subagent {self.config.name} execution timed out after {self.config.timeout_seconds}s")
                     # Signal cooperative cancellation and cancel the future
-                    result_holder.cancel_event.set()
                     result_holder.try_set_terminal(
                         SubagentStatus.TIMED_OUT,
                         error=f"Execution timed out after {self.config.timeout_seconds} seconds",
                     )
-                    execution_future.cancel()
+                    result_holder.request_cancel()
+                    # Keep the process slot until async tools have unwound.
+                    execution_future.result()
             except Exception as e:
                 logger.exception(f"[trace={self.trace_id}] Subagent {self.config.name} async execution failed")
                 with _background_tasks_lock:
                     task_result = _background_tasks[task_id]
                 task_result.try_set_terminal(SubagentStatus.FAILED, error=str(e))
             finally:
+                if execution_future is None:
+                    result.execution_finished.set()
                 if process_slot_acquired:
                     _process_capacity_gate.release()
 
@@ -890,21 +930,13 @@ MAX_CONCURRENT_SUBAGENTS = 3
 
 
 def request_cancel_background_task(task_id: str) -> None:
-    """Signal a running background task to stop.
-
-    Sets the cancel_event on the task, which is checked cooperatively
-    by ``_aexecute`` during ``agent.astream()`` iteration.  This allows
-    subagent threads — which cannot be force-killed via ``Future.cancel()``
-    — to stop at the next iteration boundary.
-
-    Args:
-        task_id: The task ID to cancel.
-    """
+    """Cancel the isolated asyncio task, including its in-flight async tools."""
     with _background_tasks_lock:
         result = _background_tasks.get(task_id)
-        if result is not None:
-            result.cancel_event.set()
-            logger.info("Requested cancellation for background task %s", task_id)
+    if result is None:
+        return
+    result.request_cancel()
+    logger.info("Requested cancellation for background task %s", task_id)
 
 
 def get_background_task_result(task_id: str) -> SubagentResult | None:

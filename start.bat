@@ -7,7 +7,7 @@ set "PNPM_VERSION=10.26.2"
 set "DEPENDENCY_STATE_DIR=.tools\dependency-state"
 
 echo ================================================
-echo Government Project Declaration Agent - Start
+echo NDT Agent - Start
 echo ================================================
 
 call :check_node

@@ -18,7 +18,7 @@ Key = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=20
 
 
 async def _service(request: Request, scope: Scope, *, write: bool = False) -> StandardsService:
-    if write and scope == "public":
+    if scope == "public":
         await require_admin_user(request, resource="the public standards library")
     return StandardsService(owner=get_effective_user_id(), scope=scope)
 

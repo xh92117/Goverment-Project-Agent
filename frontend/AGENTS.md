@@ -1,131 +1,22 @@
-﻿# Frontend Architecture
+# NDT Agent 前端开发约束
 
-## Overview
+默认入口是 `/workspace/ndt`。`features/ndt/agentic-shell.tsx` 负责 NDT、知识库、设置页的账号外壳。旧申报组件和 API 位于 `src/legacy/declaration`，仅显式开启 `NEXT_PUBLIC_NDT_LEGACY_ENABLED=true` 后允许进入；旧路由默认重定向 NDT。兼容外壳延迟加载。共享聊天流、消息、上传和导出仍在 `features/chat` 等通用模块，不要再次混入申报提示词或默认 assistant。
 
-NDT is the default home/auth destination unless NEXT_PUBLIC_NDT_ENABLED=false.
-`features/ndt/agentic-shell.tsx` owns the global header, real project selector,
-recent conversations and navigation for NDT/knowledge/settings. Legacy routes
-retain `workspace-shell.tsx`. `agentic.module.css` uses the existing `--c-*` theme
-tokens and takes geometry from the local NDT Agentic UI reference.
-`center-pages.tsx` owns the separate data, deliverables and profile pages.
-MessageList accepts assistantName and NDT supplies its streaming state.
-`chat/api.ts` maps delegate results to specialist labels. Four mode contexts are
-consumed by the backend NDT factory. Keep conversation component identity stable
-when publishing a newly created thread ID into the URL; explicit project/mode/session
-navigation remounts it. Revalidate thread project/source/mode before displaying history.
+## 必须保持
 
-The frontend is now the government research project declaration workspace. It
-keeps the shared LangGraph-compatible chat runtime, artifacts, uploads, memory,
-skills, model configuration, and settings, while the visible product surface is
-centered on proposal preparation.
+- 每次运行显式传 `agentId: "ndt"`，并绑定当前账号、项目或明确的独立范围、模式。后端校验是最终权限边界，不能只依赖前端隐藏按钮。
+- SSE 保留空白和重复文本增量；默认模型由服务端选择。发布新线程 URL 时保持会话组件身份，不能中断活动流。
+- 项目、模板、草稿的幂等键在不确定失败重试中保留，成功或输入/范围改变后更新。
+- 切换账号/项目/模式时重验历史线程绑定，不展示上一范围数据。回退/首页导航、活动创建流、保存正文和显式模型覆盖保持可用。
+- 默认 NDT 模式下知识库和设置也使用 NDT 外壳。实际存储路径与下次启动配置分开显示；六类专家、技能和 MCP 状态以 API 实际结果为准。
+- 临时子智能体通过 ndt_action 的 delegate_temporary 显示实际 role 和任务，不能固定显示为编程专家；其状态仍以服务返回为准。能力提示使用实际阻塞原因，不展示开发阶段编号或联调说明。
+- 原生软件分析、批准和正式报告状态不能伪造。草稿保存调用 NDT 版本化 API。
+- 延续现有 `--c-*` 主题与 Agentic 布局；去除不必要解释字段，保留预填及说明必填原因的内容。除非用户要求，不添加或运行宽/窄屏专用测试。
 
-## Core Flow
+## 配置与验证
 
-```text
-User input
-  -> workspace composer
-  -> thread hooks and upload handling
-  -> LangGraph-compatible Gateway API
-  -> streamed messages, tool calls, artifacts, todos, and token usage
-  -> workspace message and artifact views
-```
+测试目录、Vitest/Playwright 配置、验收脚本和结果仅本地保留，不随 Git 分发。新克隆需另行同步测试资料；删除重复产物时保留最终验收证据。
 
-## Project Structure
+`frontend/.env.example` 是独立运行前端的参考。根启动器使用前端 9527/Gateway 10086；容器端口为 3000/8001。独立 Next 启动只继承根 `.env` 的公开 NDT 开关；显式前端/进程变量优先。不能将模型密钥放进 `NEXT_PUBLIC_*`。
 
-```text
-tests/
-  e2e/                    # Playwright tests with mocked backend
-  e2e-real-backend/       # Playwright tests against a real backend
-  e2e-record/             # Record/replay coverage
-  unit/                   # Vitest tests mirroring src/ layout
-src/
-  app/                    # Next.js App Router pages
-    api/                  # API proxy routes
-    workspace/            # Government declaration workspace routes
-    (auth)/               # Optional local-auth setup/login/register routes
-  components/
-    ui/                   # Reusable UI primitives
-    workspace/            # Workspace-specific components
-    ai-elements/          # AI message/composer elements
-  core/
-    agents/               # Agent API and hooks used by the declaration route
-    api/                  # API client and stream mode helpers
-    artifacts/            # Artifact loading and previews
-    auth/                 # Optional local-auth helpers
-    i18n/                 # Locale detection and translations
-    mcp/                  # MCP client state
-    memory/               # Memory API and hooks
-    messages/             # Message normalization and usage helpers
-    models/               # Model API and types
-    settings/             # Local settings store
-    skills/               # Skills API and hooks
-    threads/              # Thread API, hooks, export, token usage
-    todos/                # Todo state helpers
-    uploads/              # Upload validation and prompt-file mapping
-    utils/                # Shared utilities
-  hooks/                  # Shared React hooks
-  lib/                    # Utility modules
-  styles/                 # Global styles
-```
-
-## Technology Stack
-
-- LangGraph SDK for thread creation, run streaming, and state history.
-- TanStack Query for server-state caching.
-- React hooks for workspace state and user interactions.
-- Shadcn UI, MagicUI, React Bits, and Tailwind CSS for the UI layer.
-
-## Ownership Notes
-
-- `src/features/ndt/datasets.tsx` and `datasets-api.ts` own stage 10 raw intake,
-  explicit format validation, immutable dataset history and bounded original
-  waveform preview. Keep retry keys after uncertain uploads, preserve declared
-  parameters on validation, and bind preview queries to version/record/channel.
-  Recipe and formal result schemas remain blocked; never infer them from preview.
-  `NEXT_PUBLIC_NDT_DATASET_IMPORT_ENABLED=false` hides upload after rebuild.
-  Run the real browser smoke with `scripts/ndt_stage9_smoke.py --label stage10`.
-
-- `/workspace/ndt` and `src/features/ndt/{workbench,conversation,deliverables,analysis-list}`
-  own the project-bound four-mode NDT surface. Keep owner/project-scoped queries,
-  abort requests on unmount, and retain server material gates. The shared chat
-  transport defaults to the legacy agent; NDT explicitly passes `agentId: "ndt"`.
-  Never route NDT threads into the declaration chat. `NEXT_PUBLIC_NDT_ENABLED=false`
-  disables the entry on the next build without deleting data. Real browser smoke:
-  root `.venv/Scripts/python.exe scripts/ndt_stage9_smoke.py` after frontend build.
-
-- `src/app/workspace/agents/government-project-declaration/chats/[thread_id]/page.tsx` owns the proposal-assistant chat flow.
-- `src/app/workspace/knowledge/page.tsx` owns LLM-Wiki knowledge-base management.
-- `src/features/ndt/standards-panel.tsx` extends the existing Knowledge page with
-  standards metadata/license input, staged-build review and generation activation.
-  Its CSS module uses the existing `--c-*` workbench tokens; global unlayered
-  resets override many Tailwind spacing utilities on this surface. Scope changes
-  remount the panel; API calls retain cookie/CSRF and owner-scoped server checks.
-- `src/app/workspace/proposal-drafts/page.tsx` owns Markdown proposal draft management.
-- `src/features/projects/project-workspace-page.tsx` owns the project Word export
-  modal, including the default direct-export path and the opt-in intelligent
-  image-selection control. `src/features/projects/api.ts` maps that choice to
-  the backend `include_images`, `applicant_id`, and `model_name` fields.
-- `src/core/threads/hooks.ts` owns pre-submit upload state and thread submission.
-- `src/core/api/stream-mode.ts` owns stream mode selection and fallbacks.
-- `src/features/auth/*` owns local-auth API contracts, route policy, page shell,
-  workspace gate, account display, and logout cache clearing. A 404 from
-  `/api/v1/auth/setup-status` means local auth is disabled and must preserve
-  direct workspace access.
-- `src/features/settings/settings-page.tsx` owns runtime storage-path editing.
-  It persists only through the admin-only `/api/settings/runtime-paths` API,
-  which updates the project `.env`; path changes require a backend/frontend
-  restart and the UI must keep that restart notice visible after saving.
-
-## Contributing
-
-When adding frontend agent features:
-
-1. Follow the existing `src/core/*` domain boundaries.
-2. Add TypeScript types before wiring UI state.
-3. Keep optional product-layer flows behind feature flags.
-4. Add unit tests under `tests/unit/` and E2E coverage for user workflows.
-5. Update this file and `README.md` when routes, ownership, or commands change.
-
-## License
-
-This frontend is part of the Government Project Declaration Agent project.
+使用 `pnpm typecheck`、`pnpm test` 与 NDT Playwright 项目验证。单元测试覆盖旧模块时显式从 `legacy/declaration` 导入；保留共享协议和 NDT 回归。代码变更同步 README 与 CLAUDE。历史说明在根 `archive/harness/development-guides/frontend/`，不再作为当前目录结构。

@@ -285,9 +285,7 @@ else
     FRONTEND_CMD="env BETTER_AUTH_SECRET=$($PYTHON_BIN -c 'import secrets; print(secrets.token_hex(16))') pnpm run preview"
 fi
 
-# Runtime path defaults. Local `make dev` launches Gateway from `backend/`,
-# so pin Agent Base-owned state to the expected backend runtime directory and
-# create it before uvicorn builds its reload exclude filter.
+# Use the same NDT path policy as the Python launcher and Gateway.
 if [ -z "$AGENT_BASE_PROJECT_ROOT" ] && [ -z "$DEER_FLOW_PROJECT_ROOT" ]; then
     export AGENT_BASE_PROJECT_ROOT="$REPO_ROOT"
 fi
@@ -296,26 +294,7 @@ if [ -z "$AGENT_BASE_PROJECT_ROOT" ]; then
     export AGENT_BASE_PROJECT_ROOT="$DEER_FLOW_PROJECT_ROOT"
 fi
 
-BACKEND_RUNTIME_HOME="$REPO_ROOT/backend/.agent-base"
-if [ -z "$AGENT_BASE_HOME" ] && [ -z "$DEER_FLOW_HOME" ]; then
-    export AGENT_BASE_HOME="$BACKEND_RUNTIME_HOME"
-fi
-if [ -z "$AGENT_BASE_HOME" ]; then
-    export AGENT_BASE_HOME="$DEER_FLOW_HOME"
-fi
-
-mkdir -p "$AGENT_BASE_HOME" "$BACKEND_RUNTIME_HOME"
-AGENT_BASE_HOME="$(cd "$AGENT_BASE_HOME" && pwd -P)"
-BACKEND_RUNTIME_HOME="$(cd "$BACKEND_RUNTIME_HOME" && pwd -P)"
-export AGENT_BASE_HOME
 export UV_PROJECT_ENVIRONMENT="$REPO_ROOT/.venv"
-
-# Extra flags for uvicorn
-if $DEV_MODE && ! $DAEMON_MODE; then
-    GATEWAY_EXTRA_FLAGS="--reload --reload-include='*.yaml' --reload-include='.env' --reload-exclude='*.pyc' --reload-exclude='__pycache__' --reload-exclude='$REPO_ROOT/backend/sandbox' --reload-exclude='$AGENT_BASE_HOME' --reload-exclude='$BACKEND_RUNTIME_HOME'"
-else
-    GATEWAY_EXTRA_FLAGS=""
-fi
 
 # ── Stop existing services (skip if restart already did it) ──────────────────
 
@@ -380,6 +359,32 @@ if ! $SKIP_INSTALL; then
     echo "✓ Dependencies synced"
 else
     echo "⏩ Skipping dependency install (--skip-install)"
+fi
+
+# Resolve application paths after dependencies are available on a fresh host.
+BACKEND_RUNTIME_HOME="$REPO_ROOT/backend/.agent-base"
+if [ -x "$REPO_ROOT/.venv/bin/python" ]; then
+    RUNTIME_PYTHON="$REPO_ROOT/.venv/bin/python"
+elif [ -x "$REPO_ROOT/.venv/Scripts/python.exe" ]; then
+    RUNTIME_PYTHON="$REPO_ROOT/.venv/Scripts/python.exe"
+elif command -v python3 >/dev/null 2>&1; then
+    RUNTIME_PYTHON="python3"
+else
+    RUNTIME_PYTHON="python"
+fi
+AGENT_BASE_HOME="$("$RUNTIME_PYTHON" -c 'import sys; sys.path.insert(0, "backend/packages/harness"); from deerflow.workspace_paths import resolve_workspace_paths; print(resolve_workspace_paths().runtime_home)')"
+export AGENT_BASE_HOME
+
+mkdir -p "$AGENT_BASE_HOME"
+AGENT_BASE_HOME="$(cd "$AGENT_BASE_HOME" && pwd -P)"
+BACKEND_RUNTIME_HOME="$(cd "$REPO_ROOT/backend" && pwd -P)/.agent-base"
+export AGENT_BASE_HOME
+
+# Extra flags for uvicorn
+if $DEV_MODE && ! $DAEMON_MODE; then
+    GATEWAY_EXTRA_FLAGS="--reload --reload-include='*.yaml' --reload-include='.env' --reload-exclude='*.pyc' --reload-exclude='__pycache__' --reload-exclude='$REPO_ROOT/backend/sandbox' --reload-exclude='$AGENT_BASE_HOME' --reload-exclude='$BACKEND_RUNTIME_HOME'"
+else
+    GATEWAY_EXTRA_FLAGS=""
 fi
 
 # ── Banner ───────────────────────────────────────────────────────────────────
@@ -483,4 +488,3 @@ else
     echo "  Press Ctrl+C to stop all services"
     wait
 fi
-
