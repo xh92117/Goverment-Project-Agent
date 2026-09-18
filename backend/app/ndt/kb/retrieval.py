@@ -1,0 +1,172 @@
+"""Authorized retrieval over retained Knowledge generations; no model calls."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import unicodedata
+
+from pydantic import Field
+
+from app.ndt.kb.schemas import EvidenceRead, EvidenceRef, StandardsSearch, StrictModel
+from app.ndt.kb.service import StandardsService
+from deerflow.config import get_app_config
+from deerflow.knowledge.schemas import KnowledgeIndexSearchRequest
+from deerflow.knowledge.sqlite_index import KnowledgeIndexCandidate, search_sqlite_knowledge_index_candidates
+from deerflow.knowledge.storage import _score_index_entry, _score_index_entry_semantic
+
+
+class RetrievalConfig(StrictModel):
+    enabled: bool = True
+    ranking: bool = True
+    semantic_weight: float = Field(default=12.0, ge=0, le=50)
+
+    @classmethod
+    def from_environment(cls):
+        return cls.model_validate({name: os.environ[env] for name, env in (("enabled", "NDT_SEARCH_ENABLED"), ("ranking", "NDT_SEARCH_RANKING"), ("semantic_weight", "NDT_SEARCH_SEMANTIC_WEIGHT")) if env in os.environ})
+
+
+def normalize_number(value: str) -> str:
+    """Normalize typography only: 1.1, 1.10 and distinct editions stay distinct."""
+    return "".join(unicodedata.normalize("NFKC", value).upper().split())
+
+
+def evidence_reference(service: StandardsService, generation: str, entry) -> EvidenceRef:
+    metadata = entry.metadata["ndt"]
+    return EvidenceRef(scope=service.scope, generation=generation, clause_id=entry.index_id, **{key: metadata[key] for key in ("standard_id", "source_sha256", "content_sha256")})
+
+
+def read_evidence(owner: str, request: EvidenceRead) -> dict:
+    reference = request.reference
+    service = StandardsService(owner=owner, scope=reference.scope)
+    result = service.read_clause(reference.clause_id, reference.generation, purpose=request.purpose)
+    if any(result["metadata"][key] != getattr(reference, key) for key in ("standard_id", "source_sha256", "content_sha256")):
+        raise KeyError("Evidence reference mismatch")
+    current = service.current_status(result["metadata"])
+    warnings = []
+    if current["status"] != result["metadata"]["status"]:
+        warnings.append("standard_status_changed")
+    if current["status"] != "current":
+        warnings.append("standard_not_verified_current")
+    return {**result, "reference": reference.model_dump(), "current_status": current, "warnings": warnings}
+
+
+def _matches(metadata: dict, status: dict, request: StandardsSearch, exact_number: str | None) -> bool:
+    for actual, expected in ((metadata["standard_number"], exact_number), (metadata["edition"], request.edition), (metadata.get("number") or "", request.clause_number)):
+        if expected is not None and normalize_number(actual) != normalize_number(expected):
+            return False
+    if metadata["method"] != request.method or status["status"] not in request.statuses:
+        return False
+    for field in ("structures", "regions"):
+        expected = getattr(request, field)
+        if expected and not set(expected).intersection(metadata.get(field, [])):
+            return False
+    if request.valid_on:
+        target = request.valid_on.isoformat()
+        if not metadata.get("effective_on") or metadata["effective_on"] > target:
+            return False
+        if metadata.get("valid_until") and metadata["valid_until"] < target:
+            return False
+    return True
+
+
+def search_standards(owner: str, request: StandardsSearch, *, config: RetrievalConfig | None = None) -> dict:
+    config = config or RetrievalConfig.from_environment()
+    if not config.enabled:
+        raise PermissionError("NDT retrieval is disabled")
+    from deerflow.runtime.user_context import get_current_user
+    user = get_current_user()
+    public_allowed = user is not None and getattr(user, "system_role", None) == "admin"
+    scopes = (("private", "public") if public_allowed else ("private",)) if request.scope == "auto" else (request.scope,)
+    ranked = []
+    generations = {}
+    warnings = []
+    snapshots = []
+    for scope in scopes:
+        service = StandardsService(owner=owner, scope=scope)
+        generation, entries = service.store.entries(request.generation)
+        generations[scope] = generation
+        if generation is not None:
+            snapshots.append((service, generation, entries))
+    # Resolve a number-only query once across both authorized roots, so an
+    # exact private match cannot trigger fuzzy public matches (or vice versa).
+    exact_number = request.standard_number or next(
+        (
+            entry.metadata["ndt"]["standard_number"]
+            for _, _, entries in snapshots
+            for entry in entries
+            if entry.document_type == "ndt_standard" and normalize_number(entry.metadata["ndt"]["standard_number"]) == normalize_number(request.query)
+        ),
+        None,
+    )
+    for service, generation, entries in snapshots:
+        # ACL roots are selected before metadata or body candidates are read.
+        # ponytail: scan metadata once per generation; add a policy-aware SQL
+        # catalog only if U07 proves this linear scan is a capacity bottleneck.
+        policies = {entry.index_id: (service._license(entry.metadata["ndt"]), service.current_status(entry.metadata["ndt"])) for entry in entries if entry.document_type == "ndt_standard"}
+        eligible = {}
+        for entry in entries:
+            if entry.entry_type != "section":
+                continue
+            metadata = entry.metadata["ndt"]
+            license, status = policies[metadata["standard_id"]]
+            if license.store_full_text and getattr(license, request.purpose) and _matches(metadata, status, request, exact_number):
+                eligible[entry.index_id] = entry
+        if not eligible:
+            continue
+        query = "" if exact_number and normalize_number(request.query) == normalize_number(exact_number) else request.query
+        search = KnowledgeIndexSearchRequest(query=query, limit=request.limit, search_mode="hybrid", entry_types=["section"], semantic_weight=config.semantic_weight)
+        try:
+            candidates = search_sqlite_knowledge_index_candidates(search, root=service.store.directory(generation), readonly=True, allowed_index_ids=set(eligible))
+        except sqlite3.Error:
+            candidates = None
+        if candidates is None:
+            warnings.append("sqlite_unavailable_using_pinned_json")
+            candidates = [KnowledgeIndexCandidate(entry=entry, content_text=(service.store.directory(generation) / entry.file_path).read_text(encoding="utf-8")) for entry in eligible.values()]
+        for candidate in candidates:
+            if candidate.entry.index_id not in eligible:
+                continue
+            lexical, _ = _score_index_entry(candidate.entry, query, content=candidate.content_text)
+            semantic = candidate.semantic_score or (_score_index_entry_semantic(candidate.entry, query, content=candidate.content_text) if query else 0)
+            if semantic <= get_app_config().knowledge_retrieval.semantic_min_similarity:
+                semantic = 0
+            if query and lexical <= 0 and semantic <= 0:
+                continue
+            score = lexical + semantic * config.semantic_weight
+            ref = evidence_reference(service, generation, candidate.entry)
+            ranked.append((score, ref, candidate.entry.metadata["ndt"]))
+    if config.ranking:
+        ranked.sort(key=lambda item: (-item[0], item[1].scope, item[2]["standard_id"], item[2]["ordinal"], item[2]["part"]))
+    results = []
+    for score, ref, _ in ranked:
+        # Recheck current authorization after ranking too (including revocation).
+        try:
+            evidence = read_evidence(owner, EvidenceRead(reference=ref, purpose=request.purpose))
+        except PermissionError:
+            continue
+        if evidence["current_status"]["status"] not in request.statuses:
+            continue
+        results.append({"score": score, **evidence})
+        if len(results) == request.limit:
+            break
+    versions = {}
+    for result in results:
+        meta = result["metadata"]
+        versions.setdefault(normalize_number(meta["standard_number"]), set()).add(meta["edition"])
+    if any(len(editions) > 1 for editions in versions.values()):
+        warnings.append("multiple_editions_require_review")
+    return {
+        "schema_version": "ndt-evidence-pack-v1",
+        "generations": generations,
+        "config": config.model_dump(),
+        "results": results,
+        "count": len(results),
+        "warnings": sorted(set(warnings + [warning for result in results for warning in result["warnings"]])),
+        "answer": {
+            "status": "evidence_available" if results else "insufficient_evidence",
+            "standard_facts": [{"reference": result["reference"], "quote": result["content"]} for result in results],
+            "engineering_interpretation": [],
+            "applicability": {"method": request.method, "structures": request.structures, "regions": request.regions, "valid_on": request.valid_on.isoformat() if request.valid_on else None},
+            "uncertainty": ["检索片段不等于工程结论；需核对适用条件与完整条款。"] if results else ["没有符合权限和筛选条件的证据，无法回答；请补充标准号、版本或授权资料。"],
+        },
+    }

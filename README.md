@@ -1,3 +1,153 @@
-# NDT-Agent
+# NDT Agent
 
-工程结构无损检测大模型
+## 项目简介
+
+面向无损检测的智能体工作台，支持项目管理、标准证据检索、检测数据管理、方案与报告草稿，以及质量复核。主智能体仅编排和交付，具体工作交给标准、政策、方案、数据、报告、质检六类专家，或根据用户需求临时创建的子智能体。各子智能体使用独立消息上下文，按账号和项目限制工具权限。Windows 电杆 SDK 已支持受控批量运行与原始 JSON 结果，工程指标准确性与正式审签仍未验收。
+
+临时子智能体的角色和工具由任务需要决定，不固定为某种用途；工具须来自服务端本轮能力清单。编程任务可生成代码，代码执行仅在已配置的 Aio 隔离沙箱中开放，不启用宿主执行。详见[智能体架构说明](docs/ndt/agent-architecture.html)。
+
+## 项目框架及代码结构
+
+前端采用 Next.js 16、React 19、TypeScript；后端采用 FastAPI、LangGraph/LangChain，复用 DeerFlow 运行框架，默认使用 SQLite。服务器通过 Nginx 和 Docker Compose 部署。
+
+```text
+frontend/src/             前端页面、NDT 工作台与共享组件
+backend/app/ndt/          主智能体、六类专家与 NDT 业务
+backend/app/gateway/      认证、HTTP API、会话与流式运行
+backend/packages/harness/deerflow/  模型、工具、记忆和执行框架
+configs/                 NDT 主智能体、提示词及专家配置
+instrument-sdks/          各仪器/软件的厂商 SDK，按软件和平台组织
+skills/public/           NDT 工作流及六项专家技能
+contracts/ndt/           业务与接口契约
+docs/ndt/                架构、配置及能力说明
+docker/                  Compose、Nginx 与容器构建配置
+scripts/                 安装、运维及数据迁移脚本
+archive/                 历史资源，不参与默认运行
+start.bat / start_web_agent.py     Windows 启动入口
+```
+
+测试套件、验收脚本和测试结果仅在本地保留，由 Git 忽略；新克隆不包含这些资料，复跑测试需另行同步本地测试资料。
+
+SDK 安装文件随源码放在 [instrument-sdks](instrument-sdks/README.md)，电杆当前使用 `instrument-sdks/telegraphpole/windows`；任务副本及分析结果留在账号数据目录。机器授权 `.lic` 本地配置，不进入 Git 或镜像。`ndt-data-validation` 为通用弹性波检测软件技能，按软件清单读取专用 SOP；其他检测方法另写对应技能。
+
+## 启动与配置
+
+| 文件 | 配置内容 |
+| --- | --- |
+| `.env` | 模型密钥、数据根、认证、代理及部署环境变量；参考 `.env.example` |
+| `config.yaml` | 模型、工具、专家、数据库、记忆；参考 `config.example.yaml`，版本 17 |
+| `extensions_config.json` | MCP 与技能启用状态；参考同名 `.example.json` |
+| `frontend/.env` | 独立前端/容器的配置；参考 `frontend/.env.example`，Windows 根启动器不要求此文件 |
+| `docker/docker-compose.server.yaml` | Linux 服务器的端口、镜像、环境变量与持久化挂载 |
+| `.env.docker.local` / `docker/docker-compose.local.yaml` | 本地 Docker 的密钥、独立数据目录和 2333 / 2334 端口 |
+
+`config.yaml` 初始 `models: []`，需在管理员设置中添加模型，或替换为以下配置；模型必须支持工具调用：
+
+```yaml
+models:
+  - name: ndt-default
+    use: langchain_openai:ChatOpenAI
+    model: your-model-id
+    base_url: https://your-provider.example/v1
+    api_key: $OPENAI_API_KEY
+```
+
+在 `.env` 填写 `OPENAI_API_KEY`。保留认证及 NDT 开关为 `true`、旧业务开关为 `false`；首次访问初始化管理员。密钥不放入 `NEXT_PUBLIC_*`，实际配置文件不提交 Git。详细参数见 [配置说明](docs/ndt/configuration.md)。
+
+### 本地 Docker（前端 2333、后端 2334）
+
+Windows 启用 Docker Desktop 的 Linux 容器，直接在 PowerShell 使用；Linux 安装 Docker Engine 和 Compose。无需安装宿主机 Python、Node.js。
+
+首次配置：复制 `.env.docker.local.example` 为 `.env.docker.local`，填写模型密钥、两个独立随机密钥和 `NDT_DOCKER_DATA_DIR` 绝对路径。创建该数据目录，将 `config.example.yaml` 和 `extensions_config.example.json` 分别复制为目录内的 `config.yaml` 和 `extensions_config.json`，再配置模型。容器会自动初始化其余数据目录，技能通过仓库 `skills` 只读挂载。
+
+在仓库根目录执行（当前本机已完成配置）：
+
+```powershell
+docker compose --env-file .env.docker.local -f docker/docker-compose.local.yaml up -d --build
+# 状态 / 日志 / 停止
+docker compose --env-file .env.docker.local -f docker/docker-compose.local.yaml ps
+docker compose --env-file .env.docker.local -f docker/docker-compose.local.yaml logs -f --tail=100
+docker compose --env-file .env.docker.local -f docker/docker-compose.local.yaml down
+```
+
+访问前端 `http://127.0.0.1:2333`，后端健康检查 `http://127.0.0.1:2334/health`。端口仅对本机开放；页面通过 Nginx 同源访问后端。当前本机数据位于 `%USERPROFILE%\NDT Agent Docker`，由原 Windows 数据的数据库一致性副本初始化，沿用已有账号；此后两套数据独立。新安装需初始化管理员。`down` 保留数据，更新代码后重新执行 `up -d --build`。
+
+镜像包含 `/app/instrument-sdks` 中的 SDK 发行文件，机器授权不打入镜像。当前 Docker 为 Linux 容器，电杆的 Windows 适配器不可在其中执行；已验证的电杆本机计算使用下方 Windows 原生启动入口。
+
+### Windows（原生启动）
+
+安装 Python 3.12 和 Node.js 22，并加入 PATH。在项目根目录执行：
+
+```powershell
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+if (!(Test-Path config.yaml)) { Copy-Item config.example.yaml config.yaml }
+if (!(Test-Path extensions_config.json)) { Copy-Item extensions_config.example.json extensions_config.json }
+.\start.bat
+```
+
+启动器检查并安装缺少的 uv、pnpm 和项目依赖，随后启动前后端。访问 `http://127.0.0.1:9527`，后端为 `http://127.0.0.1:10086`。默认数据与日志在 `%USERPROFILE%\NDT Agent`；用 `.env` 中的 `NDT_AGENT_HOME` 修改。关闭启动窗口或按 Ctrl+C 停止服务。
+
+### Linux 服务器（脚本启动 Docker）
+
+安装 Docker Engine、Compose 插件及 Bash，在仓库根目录初始化配置（不覆盖已有文件）：
+
+```bash
+cp -n .env.example .env
+cp -n config.example.yaml config.yaml
+cp -n extensions_config.example.json extensions_config.json
+cp -n frontend/.env.example frontend/.env
+```
+
+完成模型配置，并在根 `.env` 中设置以下服务器参数；数据目录须对部署账号可写：
+
+```dotenv
+AGENT_BASE_HOME=/srv/ndt-agent/data
+AGENT_BASE_KNOWLEDGE_ROOT=/srv/ndt-agent/public-knowledge
+PORT=2026
+AGENT_BASE_TRUSTED_ORIGINS=http://你的服务器IP:2026
+GATEWAY_CORS_ORIGINS=http://你的服务器IP:2026
+```
+
+把 `docker/docker-compose.server.yaml` 的 `ports` 中预设地址 `192.168.2.97` 改为本机 IP，或使用 `"0.0.0.0:${PORT:-2026}:2026"`。容器内网地址由 Compose 设置为 `http://gateway:8001`，无需把 Windows 的 localhost 地址带入；浏览器 API 地址保持未设置。
+
+```bash
+set -a
+. ./.env
+set +a
+bash scripts/server-compose.sh up -d --build
+# 日志 / 停止（在同一配置环境下）
+bash scripts/server-compose.sh logs -f --tail=100
+bash scripts/server-compose.sh down
+```
+
+访问 `http://服务器IP:2026`。启动脚本提供仓库绝对路径、生成并持久化内部认证密钥；配置文件可写、技能只读挂载，业务数据保留在宿主机目录。普通 NDT 配置启动 Nginx、前端和 Gateway，Kubernetes 沙箱才需要 provisioner。`docker-compose-dev.yaml` 用于容器开发，`docker-compose.yaml` 为通用部署入口；服务器优先使用上述专用脚本。当前仅完成 Compose 结构校验，Linux 容器实际启动仍需在目标服务器验收。
+
+### 服务器 Docker Compose（直接启动）
+
+也可直接使用 Docker 命令。Linux 安装 Docker Engine + Compose；Windows 使用 Docker Desktop 的 Linux 容器，并在已启用 Docker 集成的 WSL2 终端执行。容器方式无需在宿主机安装项目的 Python、Node.js 依赖。
+
+先完成上一节的四份配置文件、模型、数据目录和端口设置；WSL2 使用 Linux 路径。首次分别运行两次 `openssl rand -hex 32`，将结果填入根 `.env` 的 `BETTER_AUTH_SECRET` 和 `AGENT_BASE_INTERNAL_AUTH_TOKEN`，后续沿用原值。
+
+在仓库根目录执行：
+
+```bash
+set -a
+. ./.env
+set +a
+export AGENT_BASE_REPO_ROOT="$(pwd)"
+
+# 检查配置、构建镜像并后台启动
+docker compose --env-file .env -f docker/docker-compose.server.yaml config --quiet
+docker compose --env-file .env -f docker/docker-compose.server.yaml up -d --build frontend gateway nginx
+
+# 查看状态、日志、停止（按需执行）
+docker compose --env-file .env -f docker/docker-compose.server.yaml ps
+docker compose --env-file .env -f docker/docker-compose.server.yaml logs -f --tail=100
+docker compose --env-file .env -f docker/docker-compose.server.yaml down
+```
+
+访问 `http://localhost:2026` 或 `http://服务器IP:2026`。更新代码后重新执行 `up -d --build frontend gateway nginx`；`down` 移除容器，宿主机挂载的数据目录保留。脚本启动和直接启动管理的是同一套 `ndt-agent` 服务，选择一种方式即可。
+
+## 开源协议声明
+
+本项目采用 [MIT License](LICENSE)，基于 DeerFlow 开源框架改造，保留上游版权与许可声明。复制、修改或分发时应保留相应声明；第三方依赖及归档资源遵循各自协议。

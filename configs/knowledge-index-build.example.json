@@ -1,0 +1,159 @@
+{
+  "root": "",
+  "organize_incoming": true,
+  "incoming_path": "_incoming",
+  "dry_run": false,
+  "folder_path": "",
+  "recursive": true,
+  "replace_existing": true,
+  "default_category": "未分类",
+  "default_domain": "通用",
+  "project_types": [
+    "无损检测"
+  ],
+  "include_extensions": [
+    ".md",
+    ".markdown",
+    ".txt",
+    ".docx",
+    ".pdf",
+    ".xlsx",
+    ".xls",
+    ".csv",
+    ".tsv"
+  ],
+  "organize_extensions": [
+    ".md",
+    ".markdown",
+    ".txt",
+    ".docx",
+    ".pdf",
+    ".xlsx",
+    ".xls",
+    ".csv",
+    ".tsv"
+  ],
+  "incremental": true,
+  "user_id": "default",
+  "max_files": 200,
+  "classification_rules": [
+    {
+      "name": "报告模板",
+      "keywords": [
+        "报告模板",
+        "报告格式",
+        "报告范本",
+        "检测报告表"
+      ]
+    },
+    {
+      "name": "检测方案",
+      "keywords": [
+        "检测方案",
+        "技术方案",
+        "测点方案",
+        "测区方案",
+        "检测实施方案"
+      ]
+    },
+    {
+      "name": "仪器与校准",
+      "keywords": [
+        "仪器",
+        "校准",
+        "检定证书",
+        "传感器",
+        "设备手册"
+      ]
+    },
+    {
+      "name": "现场记录",
+      "keywords": [
+        "现场记录",
+        "现场照片",
+        "检测记录",
+        "采集记录",
+        "工况记录"
+      ]
+    },
+    {
+      "name": "测点图",
+      "keywords": [
+        "测点",
+        "测区布置",
+        "布置图",
+        "点位图"
+      ]
+    },
+    {
+      "name": "方法资料",
+      "keywords": [
+        "检测方法",
+        "冲击回波",
+        "无损检测",
+        "技术手册",
+        "基本原理",
+        "操作手册",
+        "试验方法"
+      ]
+    },
+    {
+      "name": "历史检测案例",
+      "keywords": [
+        "检测报告",
+        "检测案例",
+        "检测实例"
+      ]
+    },
+    {
+      "name": "政策资料",
+      "keywords": [
+        "监管",
+        "政策",
+        "管理办法",
+        "通知",
+        "实施细则"
+      ]
+    }
+  ],
+  "domain_rules": [
+    {
+      "name": "无损检测",
+      "keywords": [
+        "无损检测",
+        "冲击弹性波",
+        "弹性波CT",
+        "超声检测"
+      ]
+    },
+    {
+      "name": "路基工程",
+      "keywords": [
+        "路基",
+        "填方",
+        "压实",
+        "回填",
+        "道路",
+        "公路"
+      ]
+    },
+    {
+      "name": "智能制造",
+      "keywords": [
+        "智能制造",
+        "工业视觉",
+        "机器视觉",
+        "缺陷检测"
+      ]
+    },
+    {
+      "name": "人工智能",
+      "keywords": [
+        "人工智能",
+        "大模型",
+        "深度学习",
+        "机器学习"
+      ]
+    }
+  ]
+}

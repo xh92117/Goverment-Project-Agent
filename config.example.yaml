@@ -1,0 +1,88 @@
+# NDT Agent: canonical local application template.
+# Copy to config.yaml; do not overwrite an existing configured installation.
+# No credentials or paid provider are enabled by this template.
+config_version: 17
+log_level: info
+
+# Configure a tool-calling model in Settings, or replace models: [] with:
+# models:
+#   - name: ndt-default
+#     display_name: NDT Default
+#     use: langchain_openai:ChatOpenAI
+#     model: your-provider-model-id
+#     base_url: https://your-provider.example/v1
+#     api_key: $OPENAI_API_KEY
+#     supports_vision: false
+#     supports_thinking: false
+models: []
+
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.simple_web.tools:web_search_tool
+    engines: [duckduckgo, bing_cn]
+    official_first: true
+    timeout: 20
+    trust_env: true
+  - name: web_fetch
+    group: web
+    use: deerflow.community.simple_web.tools:web_fetch_tool
+    timeout: 30
+    trust_env: true
+tool_groups:
+  - name: web
+
+sandbox:
+  use: deerflow.sandbox.local:LocalSandboxProvider
+  allow_host_bash: false
+
+# State paths derive from NDT_AGENT_HOME; do not hardcode a workstation path.
+database:
+  backend: sqlite
+checkpointer:
+  type: sqlite
+run_events:
+  backend: db
+
+skills:
+  path: skills
+subagents:
+  enabled: true
+  max_concurrent_subagents: 3
+  max_process_concurrent_subagents: 4
+  max_turns: 64
+  timeout_seconds: 300
+  # Experts inherit the main model. Each entry may override model/budgets.
+  agents:
+    ndt-standards-expert:
+      skills: [ndt-standards-review]
+    ndt-policy-expert:
+      skills: [ndt-policy-research]
+    ndt-plan-engineer:
+      skills: [ndt-inspection-planning]
+    ndt-data-analyst:
+      skills: [ndt-data-validation]
+    ndt-report-writer:
+      skills: [ndt-report-writing]
+    ndt-quality-reviewer:
+      skills: [ndt-quality-review]
+
+memory:
+  enabled: true
+  injection_enabled: true
+summarization:
+  enabled: false
+title:
+  enabled: false
+
+knowledge_model: null
+knowledge_retrieval:
+  embedding:
+    enabled: false
+  chunking:
+    enabled: false
+
+tool_output:
+  enabled: true
+  externalize_min_chars: 12000
+  exempt_tools: [read_file]
