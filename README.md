@@ -104,12 +104,13 @@ cp -n frontend/.env.example frontend/.env
 AGENT_BASE_HOME=/srv/ndt-agent/data
 AGENT_BASE_KNOWLEDGE_ROOT=/srv/ndt-agent/public-knowledge
 NDT_TELEGRAPHPOLE_LINUX_LICENSE_PATH=/你的仓库绝对路径/instrument-sdks/telegraphpole/linux/TelegraphPole.lic
+NDT_TELEGRAPHPOLE_RUNTIME_HOSTNAME=ndt-sdk-0001
 PORT=2026
 AGENT_BASE_TRUSTED_ORIGINS=http://你的服务器IP:2026
 GATEWAY_CORS_ORIGINS=http://你的服务器IP:2026
 ```
 
-电杆 Linux SDK 必须位于 `instrument-sdks/telegraphpole/linux`。授权文件不写入镜像，启动脚本会检查上面的宿主机路径，并将它只读挂载到 Gateway 中。该授权须由实际运行容器所在的 Linux 服务器机器码签发。
+电杆 Linux SDK 必须位于 `instrument-sdks/telegraphpole/linux`。授权文件不写入镜像，启动脚本会检查上面的宿主机路径，并将它只读挂载到 Gateway 中。Gateway 使用 Ubuntu 26.04 运行层以满足厂商库所需的 glibc 2.43 与 GLIBCXX_3.4.32；`NDT_TELEGRAPHPOLE_RUNTIME_HOSTNAME` 固定授权环境，厂商应按该容器输出的机器码签发授权，签发后不要修改此值。
 
 把 `docker/docker-compose.server.yaml` 的 `ports` 中预设地址 `192.168.2.97` 改为本机 IP，或使用 `"0.0.0.0:${PORT:-2026}:2026"`。容器内网地址由 Compose 设置为 `http://gateway:8001`，无需把 Windows 的 localhost 地址带入；浏览器 API 地址保持未设置。
 

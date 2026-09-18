@@ -22,7 +22,7 @@ FastAPI Gateway 与 DeerFlow / Agent Base 智能体运行框架。Windows 运行
 
 多软件接入支持版本化目录、按需 SOP、同名 BIN/OAC3 入库、批量预检及 Windows 电杆 SDK 原始结果执行。页面与专家共用软件和分析领域服务；Gateway 后台 worker 持久排队、逐项计算、处理取消并保存不可变 JSON。接入包位于 `configs/ndt-software`；接口、安装位置与限制见 [软件接入契约](../contracts/ndt/software-integration.md)。
 
-仪器 SDK 随源码存于 `instrument-sdks/<software_id>/<platform>`，电杆默认从 `instrument-sdks/telegraphpole/windows` 加载，不读取旧用户工作区副本；`NDT_SOFTWARE_RUNTIME_ROOT` 可显式覆盖根目录。只有任务副本、日志及结果写入账号数据目录。软件清单的 method_family 标注检测方法，elastic_wave 软件共用 ndt-data-validation 和各自 SOP，其他方法另编写并绑定技能。
+仪器 SDK 随源码存于 `instrument-sdks/<software_id>/<platform>`，电杆按当前操作系统加载对应平台目录，不读取旧用户工作区副本；`NDT_SOFTWARE_RUNTIME_ROOT` 可显式覆盖根目录。只有任务副本、日志及结果写入账号数据目录。软件清单的 method_family 标注检测方法，elastic_wave 软件共用 ndt-data-validation 和各自 SOP，其他方法另编写并绑定技能。当前电杆 Linux 发行包要求 glibc 2.43 与 GLIBCXX_3.4.32，生产 Gateway 使用 Ubuntu 26.04 运行层；服务器 Compose 通过 `NDT_TELEGRAPHPOLE_RUNTIME_HOSTNAME` 固定 SDK 环境主机名（默认 `ndt-sdk-0001`），机器授权必须按该固定环境输出的机器码签发。
 
 Docker 镜像把 SDK 发行文件打包至 `/app/instrument-sdks`，排除机器授权文件。当前镜像为 Linux，Windows 电杆适配器在容器内保持不可执行；打包 Linux 厂商文件不代表已经具备其依赖、授权及执行适配。
 

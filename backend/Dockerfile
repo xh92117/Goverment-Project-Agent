@@ -7,6 +7,10 @@
 ARG UV_IMAGE=m.daocloud.io/ghcr.io/astral-sh/uv:0.7.20
 ARG PYTHON_IMAGE=m.daocloud.io/docker.io/library/python:3.12-slim-bookworm
 ARG DOCKER_CLI_IMAGE=m.daocloud.io/docker.io/library/docker:cli
+# The TelegraphPole Linux SDK is built against glibc 2.43 and
+# GLIBCXX_3.4.32. Keep the Python build stage stable, but run the production
+# gateway on an ABI-compatible distribution.
+ARG RUNTIME_IMAGE=m.daocloud.io/docker.io/library/ubuntu:26.04
 
 FROM ${UV_IMAGE} AS uv-source
 FROM ${DOCKER_CLI_IMAGE} AS docker-cli
@@ -83,17 +87,30 @@ CMD ["sh", "-c", "cd backend && PYTHONPATH=. uv run uvicorn app.gateway.app:app 
 
 # ── Stage 3: Runtime ──────────────────────────────────────────────────────────
 # Clean image without build-essential — reduces size (~200 MB) and attack surface.
-FROM ${PYTHON_IMAGE}
+FROM ${RUNTIME_IMAGE}
 
 ENV LANG=C.UTF-8
 ENV LC_ALL=C.UTF-8
 ENV PYTHONIOENCODING=utf-8
 
-# The Linux TelegraphPole SDK links against libstdc++ and OpenSSL libcrypto.
+# Install the Ubuntu runtime dependencies needed by the copied CPython 3.12
+# distribution and the Linux TelegraphPole SDK.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get -o Acquire::Retries=3 update \
-    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends libssl3 libstdc++6 \
+    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+      ca-certificates \
+      libstdc++6 \
+      openssl \
+      python3 \
     && rm -rf /var/lib/apt/lists/*
+
+# The locked backend environment was built with the official CPython 3.12
+# image. CPython built against an older glibc remains compatible with this
+# newer runtime; copy it with /usr/local so the venv interpreter and native
+# extensions keep the exact Python ABI used during uv sync.
+COPY --from=builder /usr/local /usr/local
+RUN printf '%s\n' /usr/local/lib > /etc/ld.so.conf.d/python-local.conf \
+    && ldconfig
 
 # Copy Node.js runtime from builder (provides npx for MCP servers)
 COPY --from=builder /usr/bin/node /usr/bin/node
@@ -116,7 +133,11 @@ COPY --from=builder /app/backend /app/backend
 COPY --from=builder /app/configs ./configs
 COPY --from=builder /app/instrument-sdks ./instrument-sdks
 RUN chmod 0555 /app/instrument-sdks/telegraphpole/linux/demo \
-    && chmod 0444 /app/instrument-sdks/telegraphpole/linux/libTelegraphPole.so
+    && chmod 0444 /app/instrument-sdks/telegraphpole/linux/libTelegraphPole.so \
+    && sdk_dir=/app/instrument-sdks/telegraphpole/linux \
+    && dependency_report="$(LD_LIBRARY_PATH="$sdk_dir" ldd "$sdk_dir/demo" 2>&1; LD_LIBRARY_PATH="$sdk_dir" ldd "$sdk_dir/libTelegraphPole.so" 2>&1)" \
+    && printf '%s\n' "$dependency_report" \
+    && ! printf '%s\n' "$dependency_report" | grep -F 'not found'
 # Expose Gateway API port.
 EXPOSE 8001
 
