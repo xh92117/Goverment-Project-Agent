@@ -1,6 +1,7 @@
 import {
   extractStreamActions,
   type ChatMessage,
+  type RunRecord,
   type StreamAction,
 } from "@/features/chat/api";
 import {
@@ -11,13 +12,31 @@ import {
 /** Restore tool events from real persisted messages, including waits and failures. */
 export function normalizeNdtMessages(
   data: { messages?: ChatMessage[] } | ChatMessage[] | undefined,
+  runs: RunRecord[] = [],
 ) {
   const raw = Array.isArray(data) ? data : (data?.messages ?? []);
   const result: LocalMessage[] = [];
   const latest = new Map<string, StreamAction>();
+  const terminalRuns = new Set(
+    runs
+      .filter((run) => ["success", "error", "timeout", "interrupted"].includes(run.status))
+      .map((run) => run.run_id),
+  );
   for (const item of raw)
-    for (const action of extractStreamActions(item))
-      if (action.kind === "tool") latest.set(action.id, action);
+    for (const action of extractStreamActions(item)) {
+      if (action.kind !== "tool") continue;
+      latest.set(
+        action.id,
+        action.status === "running" && item.run_id && terminalRuns.has(item.run_id)
+          ? {
+              ...action,
+              status: "unconfirmed",
+              title: "工具结果未确认",
+              detail: "本次运行已结束，但未找到对应的工具返回记录。",
+            }
+          : action,
+      );
+    }
   const attached = new Set<string>();
   let pending: StreamAction[] = [];
   for (const [index, item] of raw.entries()) {

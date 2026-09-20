@@ -81,6 +81,7 @@ export function NdtConversation({
   const [hasEarlier, setHasEarlier] = useState(false);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const history = useRef<ChatMessage[]>([]);
+  const historyRuns = useRef<RunRecord[]>([]);
   const [reload, setReload] = useState(0);
   const [remoteRun, setRemoteRun] = useState<RunRecord | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
@@ -119,6 +120,7 @@ export function NdtConversation({
     setTitle(modes[mode]);
     setMessages([]);
     history.current = [];
+    historyRuns.current = [];
     setHasEarlier(false);
     setLoadingEarlier(false);
     if (navigated) {
@@ -164,7 +166,7 @@ export function NdtConversation({
           setHasEarlier(
             data.length === HISTORY_PAGE_SIZE && data[0]?.seq !== undefined,
           );
-          setMessages(normalizeNdtMessages(data));
+          setMessages(normalizeNdtMessages(data, historyRuns.current));
         })
         .catch((caught: unknown) => {
           if (!current.signal.aborted) setError(String(caught));
@@ -186,6 +188,15 @@ export function NdtConversation({
           { signal: current.signal },
         );
         if (current.signal.aborted) return;
+        const previousRuns = new Map(historyRuns.current.map((run) => [run.run_id, run.status]));
+        historyRuns.current = runs;
+        const visibleRunIds = new Set(history.current.map((item) => item.run_id));
+        const newlyEndedVisibleRun = runs.some(
+          (run) =>
+            visibleRunIds.has(run.run_id) &&
+            previousRuns.get(run.run_id) !== run.status &&
+            ["success", "error", "timeout", "interrupted"].includes(run.status),
+        );
         const active =
           runs.find((run) => ["pending", "running"].includes(run.status)) ??
           null;
@@ -203,18 +214,19 @@ export function NdtConversation({
         }
         setRemoteRun(active);
         let after = history.current.at(-1)?.seq;
+        let historyUpdated = false;
         while (!current.signal.aborted) {
           const data = await loadNdtHistoryPage(thread, current.signal, {
             after,
           });
           if (current.signal.aborted) return;
           if (data.length) {
+            historyUpdated = true;
             if (after === undefined)
               setHasEarlier(
                 data.length === HISTORY_PAGE_SIZE && data[0]?.seq !== undefined,
               );
             history.current = mergeNdtHistory(history.current, data);
-            setMessages(normalizeNdtMessages(history.current));
           }
           const next = data.at(-1)?.seq;
           if (
@@ -225,6 +237,10 @@ export function NdtConversation({
             break;
           after = next;
         }
+        // A terminal status can close old steps without new messages. Preserve
+        // the live response until this run's messages have reached history.
+        if (!current.signal.aborted && (historyUpdated || newlyEndedVisibleRun))
+          setMessages(normalizeNdtMessages(history.current, historyRuns.current));
         setRunChecked(true);
         if (!current.signal.aborted && active)
           timer = setTimeout(() => void poll(), 3000);
@@ -247,7 +263,7 @@ export function NdtConversation({
       const data = await loadNdtHistoryPage(thread, signal, { before });
       if (signal.aborted) return;
       history.current = mergeNdtHistory(history.current, data);
-      setMessages(normalizeNdtMessages(history.current));
+      setMessages(normalizeNdtMessages(history.current, historyRuns.current));
       setHasEarlier(data.length === HISTORY_PAGE_SIZE);
     } catch (caught) {
       if (!signal.aborted) setError(String(caught));

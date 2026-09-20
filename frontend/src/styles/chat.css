@@ -1030,6 +1030,11 @@
   background: #fff0ed;
 }
 
+.stream-action.unconfirmed .stream-action-icon {
+  color: #986100;
+  background: #fff4d6;
+}
+
 .stream-action-text {
   min-width: 0;
   display: grid;

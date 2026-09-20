@@ -161,6 +161,8 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                             if result.status != SubagentStatus.COMPLETED:
                                 logger.error("NDT expert failed expert=%s task_id=%s status=%s", expert, task_id, result.status)
                                 raise RuntimeError("Expert task failed")
+                            if not result.result or result.result.strip() in {"No response generated", "No text content in response"}:
+                                raise RuntimeError("Expert finished without a usable response")
                             if operations is not None:
                                 await operations.revalidate_evidence()
                             return {"expert": expert, "worker_id": config.name, "answer": result.result, **({"role": role} if expert == "temporary" else {})}

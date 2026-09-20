@@ -1484,6 +1484,10 @@ svg {
   color: var(--c-danger);
 }
 
+.stream-action.unconfirmed {
+  color: #986100;
+}
+
 /* ============ Chat Markdown Rendering ============ */
 .msg.ai.streaming .answer-box {
   border-color: color-mix(in srgb, var(--c-accent) 44%, var(--c-border));
@@ -1737,6 +1741,10 @@ svg {
 
 .stream-action.error .stream-action-icon {
   color: var(--c-danger);
+}
+
+.stream-action.unconfirmed .stream-action-icon {
+  color: #986100;
 }
 
 .stream-action-text {

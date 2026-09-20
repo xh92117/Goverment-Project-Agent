@@ -575,13 +575,17 @@ def _error_fallback_message_from_metadata(metadata: dict[str, Any], content: Any
 
 
 def _try_extract_from_message(obj: Any) -> str | None:
-    """Try to extract fallback marker from a single message object or dict."""
+    """Try to extract an execution-failure marker from a message."""
     additional_kwargs = getattr(obj, "additional_kwargs", None)
+    if isinstance(additional_kwargs, dict) and additional_kwargs.get("loop_termination"):
+        return "Agent stopped after repeated tool calls"
     if isinstance(additional_kwargs, dict) and additional_kwargs.get("deerflow_error_fallback"):
         return _error_fallback_message_from_metadata(additional_kwargs, getattr(obj, "content", None))
 
     if isinstance(obj, dict):
         nested_kwargs = obj.get("additional_kwargs")
+        if isinstance(nested_kwargs, dict) and nested_kwargs.get("loop_termination"):
+            return "Agent stopped after repeated tool calls"
         if isinstance(nested_kwargs, dict) and nested_kwargs.get("deerflow_error_fallback"):
             return _error_fallback_message_from_metadata(nested_kwargs, obj.get("content"))
     return None

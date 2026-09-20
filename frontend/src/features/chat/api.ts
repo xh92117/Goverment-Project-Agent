@@ -12,6 +12,7 @@ export interface ThreadRecord {
 
 export interface ChatMessage {
   id?: string;
+  run_id?: string;
   type?: string;
   role?: string;
   content?: unknown;
@@ -32,7 +33,7 @@ export interface RunRecord {
   message_count?: number;
 }
 
-export type StreamActionStatus = "running" | "waiting" | "completed" | "error";
+export type StreamActionStatus = "running" | "waiting" | "completed" | "unconfirmed" | "error";
 
 export interface StreamAction {
   id: string;
@@ -445,10 +446,13 @@ function extractToolResultFromRecord(
       failed: "操作失败",
       interrupted: "操作已中断",
     };
-    let status: StreamActionStatus = "completed";
+    let status: StreamActionStatus = "unconfirmed";
     if (state === "running") status = "running";
+    else if (state === "succeeded") status = "completed";
     else if (state === "waiting_parameters") status = "waiting";
     else if (["blocked", "failed", "interrupted"].includes(state ?? ""))
+      status = "error";
+    else if (record.status === "error" || nested?.status === "error")
       status = "error";
     return {
       id: `tool:${toolCallId}`,

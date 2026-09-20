@@ -139,6 +139,22 @@ def _stable_tool_key(name: str, args: dict, fallback_key: str | None) -> str:
     return json.dumps(args, sort_keys=True, default=str)
 
 
+def _frequency_key(tool_call: dict) -> str:
+    """Count NDT operations independently while retaining generic tool limits."""
+    name = str(tool_call.get("name") or "")
+    if name != "ndt_action":
+        return name
+    args, _ = _normalize_tool_call_args(tool_call.get("args", {}))
+    action = args.get("action")
+    if isinstance(action, str):
+        try:
+            action = json.loads(action)
+        except json.JSONDecodeError:
+            return name
+    operation = action.get("operation") if isinstance(action, dict) else None
+    return f"{name}:{operation}" if isinstance(operation, str) and operation else name
+
+
 def _hash_tool_calls(tool_calls: list[dict]) -> str:
     """Deterministic hash of a set of tool calls (name + stable key).
 
@@ -197,7 +213,15 @@ def _is_failed_tool_message(message: ToolMessage) -> bool:
     if getattr(message, "status", None) == "error":
         return True
     content = _message_text(message.content).lstrip().casefold()
-    return content.startswith("error:") or content.startswith("error\n")
+    if content.startswith("error:") or content.startswith("error\n"):
+        return True
+    if content.startswith("{"):
+        try:
+            result = json.loads(content)
+        except json.JSONDecodeError:
+            return False
+        return isinstance(result, dict) and result.get("state") in {"failed", "blocked", "interrupted"}
+    return False
 
 
 def _count_consecutive_failed_tool_rounds(messages: list) -> int:
@@ -475,14 +499,15 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             # --- Layer 2: per-tool-type frequency ---
             freq = self._tool_freq[thread_id]
             for tc in tool_calls:
-                name = tc.get("name", "")
+                name = _frequency_key(tc)
                 if not name:
                     continue
                 freq[name] += 1
                 tc_count = freq[name]
 
-                if name in self._tool_freq_overrides:
-                    eff_warn, eff_hard = self._tool_freq_overrides[name]
+                override = self._tool_freq_overrides.get(name) or self._tool_freq_overrides.get(str(tc.get("name") or ""))
+                if override is not None:
+                    eff_warn, eff_hard = override
                 else:
                     eff_warn, eff_hard = self.tool_freq_warn, self.tool_freq_hard_limit
 
@@ -568,6 +593,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         additional_kwargs = dict(getattr(last_msg, "additional_kwargs", {}) or {})
         for key in ("tool_calls", "function_call"):
             additional_kwargs.pop(key, None)
+        additional_kwargs["loop_termination"] = True
         update["additional_kwargs"] = additional_kwargs
 
         response_metadata = deepcopy(getattr(last_msg, "response_metadata", {}) or {})

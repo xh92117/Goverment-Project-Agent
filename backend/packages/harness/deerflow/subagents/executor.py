@@ -669,8 +669,8 @@ class SubagentExecutor:
                         break
 
                 if last_ai_message is not None:
-                    if last_ai_message.additional_kwargs.get("deerflow_error_fallback") or last_ai_message.additional_kwargs.get("safety_termination"):
-                        raise RuntimeError("Subagent model failed or execution was terminated by a safety guard")
+                    if last_ai_message.additional_kwargs.get("deerflow_error_fallback") or last_ai_message.additional_kwargs.get("safety_termination") or last_ai_message.additional_kwargs.get("loop_termination"):
+                        raise RuntimeError("Subagent stopped by a model error or execution guard")
                     content = last_ai_message.content
                     # Handle both str and list content types for the final result
                     if isinstance(content, str):

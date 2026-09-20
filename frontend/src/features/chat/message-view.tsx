@@ -81,6 +81,7 @@ function UserMessage({
 function StreamActionIcon({ action }: { action: StreamAction }) {
   if (action.status === "completed") return <CheckCircle2Icon size={14} />;
   if (action.status === "error") return <TriangleAlertIcon size={14} />;
+  if (action.status === "unconfirmed") return <TriangleAlertIcon size={14} />;
   if (action.status === "running") return <Loader2Icon size={14} />;
   return <WrenchIcon size={14} />;
 }
@@ -90,9 +91,11 @@ function streamActionSummary(actions: StreamAction[]) {
     (action) => action.status === "running",
   ).length;
   const errors = actions.filter((action) => action.status === "error").length;
+  const unconfirmed = actions.filter((action) => action.status === "unconfirmed").length;
   const waiting = actions.filter((action) => action.status === "waiting").length;
   if (running) return `${running} 个进行中`;
   if (errors) return `${errors} 个失败`;
+  if (unconfirmed) return `${unconfirmed} 项结果未确认`;
   if (waiting) return `${waiting} 项待补充参数`;
   return "已完成";
 }

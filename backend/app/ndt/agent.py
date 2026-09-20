@@ -131,6 +131,10 @@ def make_ndt_agent(config, *, app_config=None):
             delegate = make_delegate(None, prompts={}, app_config=app_config, model_name=model_name, middleware=NdtScopeMiddleware, integrations=integrations, owner=owner, thread_id=thread_id)
             standalone_tools.insert(0, standalone_delegate_tool(delegate))
         prompt += "\n当前为独立对话，没有项目绑定、固定项目专家或项目记忆。具体问答、文本编写及其他任务交给临时子智能体。不得访问项目数据或声称已保存项目成果；任务必须使用项目资料或业务服务时，说明需要项目范围。"
+        standalone_middlewares = [DanglingToolCallMiddleware(), TokenUsageMiddleware()]
+        if app_config.loop_detection.enabled:
+            standalone_middlewares.append(LoopDetectionMiddleware.from_config(app_config.loop_detection))
+        standalone_middlewares.append(ClarificationMiddleware())
         return create_agent(
             model=create_chat_model(
                 name=model_name,
@@ -140,7 +144,7 @@ def make_ndt_agent(config, *, app_config=None):
                 attach_tracing=False,
             ),
             tools=standalone_tools,
-            middleware=[DanglingToolCallMiddleware(), TokenUsageMiddleware(), ClarificationMiddleware()],
+            middleware=standalone_middlewares,
             system_prompt=prompt,
             state_schema=NdtState,
         )
