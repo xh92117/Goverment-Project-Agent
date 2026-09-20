@@ -108,6 +108,7 @@ class NativeAnalysisWorker:
             "outcome": "failed",
             "error_code": "input_unavailable",
             "vendor_result": None,
+            "record_results": [],
             "vendor_json": None,
             "elapsed_seconds": None,
             "adapter_version": runtime_adapter_version(),

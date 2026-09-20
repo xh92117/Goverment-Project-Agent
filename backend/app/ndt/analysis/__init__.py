@@ -210,6 +210,7 @@ class AnalysisService:
             "result_id": accepted.result_id if successful else None,
             "output_sha256": artifact.sha256,
             "vendor_result": value["vendor_result"] if successful else None,
+            "record_results": value.get("record_results", []) if successful else [],
             "vendor_json": value["vendor_json"] if successful else None,
             "error_code": "cancelled" if status.state == "cancelled" else value["error_code"],
             "elapsed_seconds": value["elapsed_seconds"],

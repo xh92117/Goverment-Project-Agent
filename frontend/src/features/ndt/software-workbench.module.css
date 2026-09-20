@@ -1,3 +1,370 @@
+.studio {
+  min-width: 0;
+  color: var(--c-text);
+}
+.studioHeader,
+.datasetBar,
+.resultHeader,
+.dialogHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+.studioHeader {
+  align-items: end;
+  padding-bottom: 24px;
+  border-bottom: 1px solid var(--c-border);
+}
+.studioHeader h2 {
+  margin: 0 0 6px;
+  font-size: 22px;
+}
+.studioHeader p {
+  margin: 0;
+  color: var(--c-muted);
+}
+.softwarePicker {
+  display: flex;
+  gap: 12px;
+}
+.softwarePicker label,
+.datasetBar label,
+.parameterFields label {
+  display: grid;
+  gap: 7px;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.softwarePicker select,
+.datasetBar select,
+.parameterFields input,
+.parameterFields select {
+  min-width: 180px;
+  padding: 10px 12px;
+  border: 1px solid var(--c-border-2);
+  border-radius: var(--r-sm);
+  background: var(--c-surface);
+  color: var(--c-text);
+  font: inherit;
+}
+.importArea {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 20px 0;
+}
+.studio .importArea > button:first-of-type,
+.studio .runButton,
+.parameterDialog .dialogActions button[type="submit"],
+.studio .exportButton {
+  border: 1px solid var(--c-primary);
+  border-radius: var(--r-sm);
+  background: var(--c-primary);
+  color: var(--c-primary-contrast);
+  font-weight: 600;
+}
+.studio .importArea > button:first-of-type:hover:not(:disabled),
+.studio .runButton:hover:not(:disabled),
+.parameterDialog .dialogActions button[type="submit"]:hover:not(:disabled),
+.studio .exportButton:hover {
+  background: var(--c-primary-2);
+}
+.importArea p[role="alert"] {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--c-danger);
+}
+.visuallyHidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+.datasetBar {
+  margin: 20px 0 16px;
+  color: var(--c-muted);
+  font-size: 13px;
+}
+.datasetBar label {
+  color: var(--c-text);
+}
+.datasetBar select {
+  min-width: 240px;
+}
+.analysisWorkspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1.65fr) minmax(320px, 1fr);
+  gap: 0;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  background: var(--c-surface);
+}
+.wavePane,
+.resultPane {
+  min-width: 0;
+  padding: 24px;
+}
+.wavePane {
+  border-right: 1px solid var(--c-border);
+}
+.resultPane {
+  background: var(--c-bg-2);
+}
+.resultHeader {
+  align-items: start;
+  margin-bottom: 16px;
+}
+.resultHeader h3 {
+  margin: 0 0 5px;
+  font-size: 18px;
+}
+.resultHeader span {
+  color: var(--c-muted);
+  font-size: 12px;
+}
+.resultHeader button {
+  flex: 0 0 auto;
+}
+.runButton {
+  width: 100%;
+  margin-bottom: 18px;
+  padding: 12px 18px;
+}
+.runButton:disabled,
+.dialogActions button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.inlineError {
+  color: var(--c-danger);
+  overflow-wrap: anywhere;
+}
+.resultPlaceholder {
+  margin: 0;
+  padding: 48px 16px;
+  border: 1px dashed var(--c-border-2);
+  border-radius: var(--r-sm);
+  color: var(--c-muted);
+  text-align: center;
+}
+.studio .resultPlaceholder {
+  margin: 0;
+}
+.resultIdentity {
+  display: grid;
+  gap: 3px;
+  margin-bottom: 18px;
+  padding: 14px 16px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-sm);
+  background: var(--c-surface);
+}
+.resultIdentity strong {
+  font-size: 16px;
+}
+.resultIdentity span {
+  color: var(--c-muted);
+  font-size: 12px;
+}
+.resultMetrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.resultMetrics > div {
+  display: grid;
+  gap: 6px;
+  padding: 14px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-sm);
+  background: var(--c-surface);
+}
+.resultMetrics span,
+.resultScope {
+  color: var(--c-muted);
+  font-size: 12px;
+}
+.resultMetrics strong {
+  color: var(--c-primary);
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+}
+.resultScope {
+  margin: 18px 0;
+  line-height: 1.6;
+}
+.recordResults {
+  margin: 20px 0;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-sm);
+  background: var(--c-surface);
+}
+.recordResults h4 {
+  margin: 0;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--c-border);
+  font-size: 14px;
+}
+.recordResults table {
+  margin: 0;
+}
+.recordResults .tableScroll {
+  max-height: 420px;
+}
+.recordResults th,
+.recordResults td {
+  padding: 9px 14px;
+  white-space: nowrap;
+}
+.rawFields summary,
+.history summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.rawFields dl {
+  display: grid;
+  gap: 0;
+  max-height: 280px;
+  overflow: auto;
+}
+.rawFields dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--c-border);
+  overflow-wrap: anywhere;
+}
+.rawFields dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.exportButton {
+  display: inline-block;
+  margin-top: 20px;
+  padding: 10px 16px;
+  text-decoration: none;
+}
+.studio .exportButton {
+  color: var(--c-primary-contrast);
+  text-decoration: none;
+}
+.history {
+  margin-top: 20px;
+  padding: 16px 20px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-sm);
+}
+.historyItem {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-sm);
+}
+.historyItem > summary {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.historyItem > summary span:last-child {
+  color: var(--c-muted);
+  font-weight: 400;
+}
+.historyPaging {
+  display: flex;
+  gap: 8px;
+  margin-top: 16px;
+}
+.emptyState {
+  padding: 70px 24px;
+  border: 1px dashed var(--c-border-2);
+  border-radius: var(--r-md);
+  text-align: center;
+}
+.emptyState h3 {
+  margin: 0 0 8px;
+}
+.emptyState p {
+  margin: 0;
+  color: var(--c-muted);
+}
+.parameterDialog {
+  width: min(680px, calc(100% - 32px));
+  max-height: calc(100% - 48px);
+  padding: 0;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-lg);
+  background: var(--c-surface);
+  color: var(--c-text);
+  box-shadow: var(--sh-3);
+}
+.parameterDialog::backdrop {
+  background: rgba(0, 0, 0, 0.42);
+}
+.parameterDialog form {
+  padding: 24px;
+}
+.dialogHeader h3 {
+  margin: 0;
+}
+.parameterChoices {
+  display: flex;
+  gap: 20px;
+  padding: 20px 0;
+}
+.parameterChoices label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  cursor: pointer;
+}
+.parameterFields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.parameterFields input,
+.parameterFields select {
+  width: 100%;
+  min-width: 0;
+}
+.parameterFields p[role="alert"] {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--c-danger);
+}
+.dialogActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 24px;
+  padding-top: 18px;
+  border-top: 1px solid var(--c-border);
+}
+.dialogActions button {
+  padding: 10px 16px;
+}
+@media (max-width: 900px) {
+  .studioHeader,
+  .datasetBar {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .analysisWorkspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .wavePane {
+    border-right: 0;
+    border-bottom: 1px solid var(--c-border);
+  }
+}
 .toolbar {
   display: flex;
   align-items: baseline;
@@ -17,11 +384,6 @@
 .muted {
   color: var(--c-muted);
   font-size: 13px;
-}
-.importArea {
-  margin: 20px 0;
-  padding-bottom: 16px;
-  border-bottom: 1px solid var(--c-border);
 }
 .selection {
   max-height: 360px;
@@ -142,10 +504,7 @@
   background: var(--c-surface-2);
 }
 .waveform {
-  margin-top: 28px;
-  margin-bottom: 24px;
-  padding-top: 20px;
-  border-top: 1px solid var(--c-border);
+  margin: 0;
   scroll-margin-top: 80px;
 }
 .waveformControls {
@@ -187,6 +546,12 @@
   stroke: var(--c-primary);
   stroke-width: 1.4;
   vector-effect: non-scaling-stroke;
+}
+.channelWaveform[data-channel="0"] .plotLine {
+  stroke: var(--c-info);
+}
+.channelWaveform[data-channel="1"] .plotLine {
+  stroke: var(--c-warning);
 }
 .plotPoint {
   fill: var(--c-primary);

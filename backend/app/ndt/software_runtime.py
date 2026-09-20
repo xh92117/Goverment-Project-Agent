@@ -378,6 +378,9 @@ def execute_vendor(work: Path, raw: Path, metadata: Path, snapshot: dict, stop: 
         "outcome": "succeeded" if code is None else "cancelled" if code == "cancelled" else "needs_attention" if code == "stop_unconfirmed" else "failed",
         "error_code": code,
         "vendor_result": result if code is None else None,
+        # Stable result channel for a future SDK adapter that exposes per-record metrics.
+        # The current vendor GetJsonResult only returns aggregate scalar fields.
+        "record_results": [],
         "vendor_json": vendor_json if code is None else None,
         "exit_code": exit_code,
         "elapsed_seconds": round(time.monotonic() - started, 3),

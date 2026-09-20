@@ -126,6 +126,7 @@ export function RawWaveform({
           <div
             className={styles.channelWaveform}
             key={channel}
+            data-channel={channel}
             role="group"
             aria-label={`通道 ${channel + 1}`}
           >

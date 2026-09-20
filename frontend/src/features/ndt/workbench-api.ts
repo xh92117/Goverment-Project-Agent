@@ -146,6 +146,10 @@ export interface AnalysisResult {
   result_id: string | null;
   output_sha256: string;
   vendor_result: Record<string, string | number> | null;
+  record_results?: Array<{
+    record_index: number;
+    measurements: Record<string, string | number>;
+  }>;
   vendor_json: string | null;
   error_code: string | null;
   elapsed_seconds: number | null;

@@ -1,10 +1,11 @@
 "use client";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { createId } from "@/shared/lib/ids";
 
+import { AnalysisResultPanel, RecordResultsTable, analysisErrorMessage } from "./analysis-result";
 import { listDatasets, validateDataset, type Dataset } from "./datasets-api";
 import { useNdtScope } from "./hooks";
 import { RawWaveform } from "./raw-waveform";
@@ -13,24 +14,22 @@ import {
   preflightSoftware,
   softwareAnalysisRequest,
   submitSoftwareAnalysis,
-  type PreflightResult,
   type SoftwareOperation,
   type SoftwarePackage,
 } from "./software-api";
 import { SoftwarePairImport } from "./software-pair-import";
-import { ndtKey } from "./workbench-api";
+import {
+  getAnalysisResult,
+  listAnalyses,
+  ndtKey,
+  type Analysis,
+} from "./workbench-api";
 
 import styles from "./software-workbench.module.css";
 
-export function SoftwareWorkbench({
-  owner,
-  project,
-  onViewResults,
-}: {
-  owner: string;
-  project: string;
-  onViewResults?: () => void;
-}) {
+type ParameterMode = "original" | "custom";
+
+export function SoftwareWorkbench({ owner, project }: { owner: string; project: string }) {
   const [softwareId, setSoftwareId] = useState("");
   const [operationId, setOperationId] = useState("");
   const catalog = useQuery({
@@ -39,31 +38,18 @@ export function SoftwareWorkbench({
     gcTime: 0,
     retry: false,
   });
-  const software =
-    catalog.data?.find((item) => item.software_id === softwareId) ??
-    catalog.data?.[0];
-  const operation =
-    software?.operations.find((item) => item.id === operationId) ??
-    software?.operations[0];
+  const software = catalog.data?.find((item) => item.software_id === softwareId) ?? catalog.data?.[0];
+  const operation = software?.operations.find((item) => item.id === operationId) ?? software?.operations[0];
+
   return (
-    <section aria-label="软件操作">
-      <div className={styles.toolbar}>
-        <h2>软件操作</h2>
-        <button
-          disabled={catalog.isFetching}
-          onClick={() => void catalog.refetch()}
-        >
-          刷新软件状态
-        </button>
-      </div>
-      {catalog.isPending && <p role="status">正在读取已接入软件…</p>}
-      {catalog.error && (
-        <p role="alert">软件目录读取失败：{String(catalog.error)}</p>
-      )}
-      {catalog.data?.length === 0 && <p>尚未登记分析软件。</p>}
-      {software && operation && (
-        <>
-          <div className={styles.layout}>
+    <section className={styles.studio} aria-label="数据分析软件">
+      <header className={styles.studioHeader}>
+        <div>
+          <h2>数据分析</h2>
+          <p>上传原始数据，查看波形并运行分析。</p>
+        </div>
+        {software && (
+          <div className={styles.softwarePicker}>
             <label>
               分析软件
               <select
@@ -74,693 +60,467 @@ export function SoftwareWorkbench({
                 }}
               >
                 {catalog.data?.map((item) => (
-                  <option key={item.software_id} value={item.software_id}>
-                    {item.name} · {item.version}
-                  </option>
+                  <option key={item.software_id} value={item.software_id}>{item.name}</option>
                 ))}
               </select>
             </label>
             {software.operations.length > 1 && (
               <label>
                 分析操作
-                <select
-                  value={operation.id}
-                  onChange={(event) => setOperationId(event.target.value)}
-                >
+                <select value={operation?.id} onChange={(event) => setOperationId(event.target.value)}>
                   {software.operations.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.name}
-                    </option>
+                    <option key={item.id} value={item.id}>{item.name}</option>
                   ))}
                 </select>
               </label>
             )}
           </div>
-          <OperationPanel
-            key={`${software.package_sha256}:${operation.id}`}
-            owner={owner}
-            project={project}
-            software={software}
-            operation={operation}
-            onViewResults={onViewResults}
-          />
-        </>
+        )}
+      </header>
+      {catalog.isPending && <p role="status">正在读取分析软件…</p>}
+      {catalog.error && <p role="alert">软件目录读取失败：{String(catalog.error)}</p>}
+      {catalog.data?.length === 0 && <p>尚未登记分析软件。</p>}
+      {software && operation && (
+        <OperationStudio
+          key={`${software.package_sha256}:${operation.id}`}
+          owner={owner}
+          project={project}
+          software={software}
+          operation={operation}
+        />
       )}
     </section>
   );
 }
 
-function OperationPanel({
+function OperationStudio({
   owner,
   project,
   software,
   operation,
-  onViewResults,
 }: {
   owner: string;
   project: string;
   software: SoftwarePackage;
   operation: SoftwareOperation;
-  onViewResults?: () => void;
 }) {
   const client = useQueryClient();
-  const submissions = useRef(
-    new Map<string, { key: string; analysisId?: string }>(),
-  );
+  const signal = useNdtScope(owner, `${project}:software:${software.software_id}:${operation.id}`);
+  const submissions = useRef(new Map<string, { key: string; analysisId?: string }>());
   const parameterSaves = useRef(new Map<string, string>());
-  const [batch, setBatch] = useState<
-    Array<{ filename: string; state: string; error?: string }>
-  >([]);
-  const [submitting, setSubmitting] = useState(false);
-  const [offset, setOffset] = useState(0);
-  const [selected, setSelected] = useState<Record<string, Dataset>>({});
-  const [previewId, setPreviewId] = useState("");
-  const [parameterMode, setParameterMode] = useState<
-    "saved" | "original" | "override"
-  >("saved");
-  const override = parameterMode === "override";
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [selectedId, setSelectedId] = useState("");
+  const [imported, setImported] = useState<Dataset | null>(null);
+  const [modeOverride, setModeOverride] = useState<{
+    datasetId: string;
+    version: number;
+    mode: ParameterMode;
+  } | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [draftMode, setDraftMode] = useState<ParameterMode>("original");
   const [values, setValues] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
-  const [saveMessage, setSaveMessage] = useState("");
-  const [saveErrors, setSaveErrors] = useState<string[]>([]);
-  const [result, setResult] = useState<PreflightResult | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [running, setRunning] = useState(false);
   const [error, setError] = useState("");
-  const signal = useNdtScope(
-    owner,
-    `${project}:software:${software.software_id}:${operation.id}`,
-  );
+  const [activeAnalysisId, setActiveAnalysisId] = useState("");
+
   const items = useQuery({
-    queryKey: [...ndtKey(owner, project), "datasets", offset],
-    queryFn: ({ signal }) => listDatasets(project, offset, signal),
+    queryKey: [...ndtKey(owner, project), "datasets", 0],
+    queryFn: ({ signal }) => listDatasets(project, 0, signal),
     gcTime: 0,
     retry: false,
   });
-  const chosen = Object.values(selected);
-  const compatible = (item: Dataset) =>
-    operation.input_formats.includes(item.source_format);
+  const compatible = (item: Dataset) => operation.input_formats.includes(item.source_format);
+  const datasets = (items.data ?? []).filter(compatible);
+  if (imported && !datasets.some((item) => item.dataset_id === imported.dataset_id)) datasets.unshift(imported);
+  const dataset = imported?.dataset_id === selectedId
+    ? imported
+    : datasets.find((item) => item.dataset_id === selectedId) ?? datasets[0];
+  const runMode: ParameterMode = modeOverride?.datasetId === dataset?.dataset_id && modeOverride?.version === dataset?.version
+    ? modeOverride?.mode ?? "original"
+    : dataset && Object.keys(dataset.parameters).length > 0 ? "custom" : "original";
 
-  const previewDataset =
-    selected[previewId] ??
-    items.data?.find((item) => item.dataset_id === previewId) ??
-    chosen[0];
+  const analyses = useQuery({
+    queryKey: [...ndtKey(owner, project), "analyses", 0],
+    queryFn: ({ signal }) => listAnalyses(project, 0, signal),
+    gcTime: 0,
+    retry: false,
+    refetchInterval: (query) => query.state.data?.some((item) => ["queued", "running", "cancel_requested"].includes(item.state)) ? 3000 : false,
+  });
+  const analysis = activeAnalysisId
+    ? analyses.data?.find((item) => item.analysis_id === activeAnalysisId)
+    : analyses.data?.find((item) => item.dataset_id === dataset?.dataset_id && item.dataset_version === dataset.version);
+  const terminal = Boolean(analysis && ["succeeded", "failed", "cancelled", "needs_attention"].includes(analysis.state));
+  const result = useQuery({
+    queryKey: [...ndtKey(owner, project), "analysis-result", analysis?.analysis_id ?? ""],
+    queryFn: ({ signal }) => getAnalysisResult(project, analysis!.analysis_id, signal),
+    enabled: terminal,
+    gcTime: 0,
+    retry: false,
+  });
 
-  function selectedParameters(): Dataset["parameters"] | null {
-    if (!override) return parameterMode === "saved" ? null : {};
-    const parameters: Dataset["parameters"] = {};
-    for (const field of operation.parameters) {
-      const value = values[field.name];
-      if (value?.trim())
-        parameters[field.name] = {
-          value:
-            field.kind === "number" || field.kind === "integer"
-              ? Number(value)
-              : value,
-          unit: field.unit,
-          source: "工作台人工输入",
-        };
-    }
-    return parameters;
+  useEffect(() => {
+    const element = dialog.current;
+    if (!element) return;
+    if (settingsOpen && !element.open) element.showModal();
+    if (!settingsOpen && element.open) element.close();
+  }, [settingsOpen]);
+
+  function openSettings() {
+    if (!dataset) return;
+    setDraftMode(runMode);
+    setValues(Object.fromEntries(operation.parameters.map((field) => {
+      const saved = dataset.parameters[field.name]?.value;
+      const original = field.source_field ? dataset.software_metadata?.pole_values[field.source_field] : undefined;
+      return [field.name, String(saved ?? (field.name === "pole_mode" ? "0" : original ?? ""))];
+    })));
+    setError("");
+    setSettingsOpen(true);
   }
 
-  async function saveParameters() {
-    if (busy || !chosen.length || !override) return;
+  function customParameters(): Dataset["parameters"] {
+    return Object.fromEntries(operation.parameters.map((field) => [
+      field.name,
+      {
+        value: field.kind === "number" || field.kind === "integer" ? Number(values[field.name]) : (values[field.name] ?? ""),
+        unit: field.unit,
+        source: "工作台人工输入",
+      },
+    ]));
+  }
+
+  async function saveCustom() {
+    if (!dataset || saving) return;
     const current = signal();
-    const parameters = selectedParameters()!;
-    setBusy(true);
+    const parameters = customParameters();
     setSaving(true);
-    setSaveMessage("");
-    setSaveErrors([]);
-    setResult(null);
     setError("");
     try {
-      // Input validation is independent of whether the native runner is available.
-      const checked = await preflightSoftware(
-        project,
-        software,
-        operation,
-        chosen,
-        parameters,
-        current,
-      );
+      const checked = await preflightSoftware(project, software, operation, [dataset], parameters, current);
       if (current.aborted) return;
-      if (checked.items.some((item) => !item.input_ready)) {
-        setSaveErrors(
-          checked.items.flatMap((item) =>
-            item.checks
-              .filter((check) => check.id === "input")
-              .flatMap((check) =>
-                check.messages.map(
-                  (message) =>
-                    `${selected[item.dataset_id]?.filename ?? item.dataset_id}：${message}`,
-                ),
-              ),
-          ),
-        );
+      const input = checked.items[0];
+      if (!input?.input_ready) {
+        const messages = input?.checks.flatMap((check) => check.messages).join(" ");
+        throw new Error(messages?.length ? messages : "输入数据未就绪。");
+      }
+      if (JSON.stringify(dataset.parameters) === JSON.stringify(parameters)) {
+        setModeOverride({ datasetId: dataset.dataset_id, version: dataset.version, mode: "custom" });
+        setSettingsOpen(false);
         return;
       }
-      let saved = 0;
-      const failures: string[] = [];
-      for (const item of chosen) {
-        if (current.aborted) return;
-        // Already confirmed items are skipped when retrying a partial batch.
-        if (JSON.stringify(item.parameters) === JSON.stringify(parameters)) {
-          saved++;
-          continue;
-        }
-        const fingerprint = JSON.stringify([
-          item.dataset_id,
-          item.version,
-          parameters,
-        ]);
-        const key =
-          parameterSaves.current.get(fingerprint) ?? createId();
-        parameterSaves.current.set(fingerprint, key);
-        try {
-          const updated = await validateDataset(
-            project,
-            { ...item, parameters },
-            item.waveform_format,
-            key,
-            current,
-          );
-          if (current.aborted) return;
-          setSelected((previous) => ({
-            ...previous,
-            [updated.dataset_id]: updated,
-          }));
-          saved++;
-        } catch (caught) {
-          if (current.aborted) return;
-          failures.push(
-            `${item.filename}：保存未确认，${String(caught)}。网络中断可重试保存；版本冲突请刷新数据后核对。`,
-          );
-        }
-      }
-      setSaveErrors(failures);
-      setSaveMessage(`参数已保存至 ${saved} / ${chosen.length} 组数据。`);
-      if (failures.length === 0) setParameterMode("saved");
-      await client.invalidateQueries({
-        queryKey: [...ndtKey(owner, project), "datasets"],
-      });
-      await client.invalidateQueries({
-        queryKey: [...ndtKey(owner, project), "dataset"],
-      });
+      const fingerprint = JSON.stringify([dataset.dataset_id, dataset.version, parameters]);
+      const key = parameterSaves.current.get(fingerprint) ?? createId();
+      parameterSaves.current.set(fingerprint, key);
+      const updated = await validateDataset(project, { ...dataset, parameters }, dataset.waveform_format, key, current);
+      if (current.aborted) return;
+      setImported(updated);
+      setSelectedId(updated.dataset_id);
+      setModeOverride({ datasetId: updated.dataset_id, version: updated.version, mode: "custom" });
+      setActiveAnalysisId("");
+      setSettingsOpen(false);
+      await client.invalidateQueries({ queryKey: [...ndtKey(owner, project), "datasets"] });
     } catch (caught) {
-      if (!current.aborted)
-        setSaveErrors([`参数未保存：${String(caught)}。请重试保存。`]);
+      if (!current.aborted) setError(`参数保存失败：${String(caught)}`);
     } finally {
-      if (!current.aborted) {
-        setBusy(false);
-        setSaving(false);
-      }
+      if (!current.aborted) setSaving(false);
     }
   }
 
-  async function preflight() {
-    if (busy || !chosen.length) return;
+  async function runAnalysis() {
+    if (!dataset || running) return;
     const current = signal();
-    setBusy(true);
+    const parameters = runMode === "custom" ? dataset.parameters : {};
+    setRunning(true);
     setError("");
-    setResult(null);
-    setBatch([]);
     try {
-      const checked = await preflightSoftware(
-        project,
-        software,
-        operation,
-        chosen,
-        selectedParameters(),
-        current,
-      );
-      if (!current.aborted) setResult(checked);
+      const checked = await preflightSoftware(project, software, operation, [dataset], parameters, current);
+      if (current.aborted) return;
+      const item = checked.items[0];
+      if (!item?.can_submit) {
+        const messages = item?.checks.flatMap((check) => check.messages).join(" ");
+        throw new Error(messages?.length ? messages : "当前数据暂不能分析。");
+      }
+      const request = softwareAnalysisRequest(software, operation, dataset, parameters);
+      const fingerprint = JSON.stringify(request);
+      if (analysis && ["succeeded", "failed", "cancelled"].includes(analysis.state)) submissions.current.delete(fingerprint);
+      const submission = submissions.current.get(fingerprint) ?? { key: createId() };
+      submissions.current.set(fingerprint, submission);
+      if (!submission.analysisId) {
+        const job = await submitSoftwareAnalysis(project, request, submission.key, current);
+        submission.analysisId = job.analysis_id;
+      }
+      if (current.aborted) return;
+      setActiveAnalysisId(submission.analysisId);
+      await analyses.refetch();
     } catch (caught) {
-      if (!current.aborted) setError(`检查未完成：${String(caught)}`);
+      if (!current.aborted) setError(`分析未开始：${String(caught)}`);
     } finally {
-      if (!current.aborted) setBusy(false);
-    }
-  }
-
-  async function submitBatch() {
-    if (busy || !result?.summary.executable) return;
-    const current = signal();
-    const eligible = chosen.filter((item) =>
-      result.items.some(
-        (check) =>
-          check.dataset_id === item.dataset_id &&
-          check.dataset_version === item.version &&
-          check.can_submit,
-      ),
-    );
-    setBusy(true);
-    setSubmitting(true);
-    setError("");
-    const rows = eligible.map((item) => ({
-      filename: item.filename,
-      state: "待提交",
-      error: undefined as string | undefined,
-    }));
-    setBatch([...rows]);
-    try {
-      for (const [index, item] of eligible.entries()) {
-        if (current.aborted) break;
-        const request = softwareAnalysisRequest(
-          software,
-          operation,
-          item,
-          selectedParameters() ?? item.parameters,
-        );
-        const fingerprint = JSON.stringify(request);
-        const submission = submissions.current.get(fingerprint) ?? {
-          key: createId(),
-        };
-        submissions.current.set(fingerprint, submission);
-        try {
-          if (!submission.analysisId) {
-            const job = await submitSoftwareAnalysis(
-              project,
-              request,
-              submission.key,
-              current,
-            );
-            submission.analysisId = job.analysis_id;
-          }
-          rows[index] = {
-            filename: item.filename,
-            state: "已提交",
-            error: undefined,
-          };
-        } catch (caught) {
-          if (current.aborted) break;
-          rows[index] = {
-            filename: item.filename,
-            state: "提交未确认",
-            error: String(caught),
-          };
-        }
-        if (!current.aborted) setBatch([...rows]);
-      }
-      if (!current.aborted)
-        await client.invalidateQueries({
-          queryKey: [...ndtKey(owner, project), "analyses"],
-        });
-    } finally {
-      if (!current.aborted) {
-        setBusy(false);
-        setSubmitting(false);
-      }
+      if (!current.aborted) setRunning(false);
     }
   }
 
   return (
     <>
-      {software.runtime.blockers.length > 0 && (
-        <p role="alert">{software.runtime.blockers.join(" ")}</p>
-      )}
+      {software.runtime.blockers.length > 0 && <p role="alert">{software.runtime.blockers.join(" ")}</p>}
       {operation.input_formats.includes("telegraphpole-oac3-bin-v1") && (
-        <SoftwarePairImport owner={owner} project={project} />
+        <SoftwarePairImport
+          owner={owner}
+          project={project}
+          onImported={(item) => {
+            setImported(item);
+            setSelectedId(item.dataset_id);
+            setModeOverride(null);
+            setActiveAnalysisId("");
+            setError("");
+          }}
+        />
       )}
-      <form
-        className={styles.submit}
-        onSubmit={(event) => {
-          event.preventDefault();
-          void preflight();
-        }}
+      {items.error && <p role="alert">数据读取失败：{String(items.error)}</p>}
+      {items.isPending && <p role="status">正在读取项目数据…</p>}
+      {dataset ? (
+        <>
+          <div className={styles.datasetBar}>
+            <label>
+              当前数据
+              <select
+                value={dataset.dataset_id}
+                onChange={(event) => {
+                  setSelectedId(event.target.value);
+                  setActiveAnalysisId("");
+                  setError("");
+                }}
+              >
+                {datasets.map((item) => (
+                  <option key={item.dataset_id} value={item.dataset_id}>{item.filename} · v{item.version}</option>
+                ))}
+              </select>
+            </label>
+            <span>{dataset.software_metadata?.records ?? "—"} 条记录 · {dataset.software_metadata?.channels ?? "—"} 通道</span>
+          </div>
+          <div className={styles.analysisWorkspace}>
+            <div className={styles.wavePane}>
+              <RawWaveform
+                key={`${dataset.dataset_id}:${dataset.version}`}
+                owner={owner}
+                project={project}
+                dataset={dataset}
+              />
+            </div>
+            <aside className={styles.resultPane} aria-label="分析操作与结果">
+              <div className={styles.resultHeader}>
+                <div>
+                  <h3>分析结果</h3>
+                  <span>{runMode === "custom" ? "已保存自定义参数" : "SDK 读取原文件参数"}</span>
+                </div>
+                <button type="button" onClick={openSettings}>分析参数设定</button>
+              </div>
+              <button
+                type="button"
+                className={styles.runButton}
+                disabled={running || !software.runtime.can_execute}
+                onClick={() => void runAnalysis()}
+              >
+                {running ? "正在启动分析…" : "分析数据"}
+              </button>
+              {error && <p role="alert" className={styles.inlineError}>{error}</p>}
+              <CurrentResult
+                analysis={analysis}
+                submitted={Boolean(activeAnalysisId)}
+                pending={result.isPending}
+                queryError={result.error}
+                result={result.data}
+              />
+            </aside>
+          </div>
+          <AnalysisHistory owner={owner} project={project} currentId={analysis?.analysis_id ?? ""} />
+        </>
+      ) : !items.isPending && (
+        <div className={styles.emptyState}>
+          <h3>上传数据后查看波形</h3>
+          <p>选择同名的 BIN 与 OAC3 文件，上传完成后自动显示双通道原始波形。</p>
+        </div>
+      )}
+      <dialog
+        ref={dialog}
+        className={styles.parameterDialog}
+        aria-labelledby="parameter-dialog-title"
+        onClose={() => setSettingsOpen(false)}
+        onCancel={() => setSettingsOpen(false)}
       >
-        <div className={styles.layout}>
-          <div>
-            <div className={styles.toolbar}>
-              <h3 className={styles.anchor}>选择数据 · 已选 {chosen.length}</h3>
-              <button
-                type="button"
-                disabled={busy || items.isFetching}
-                onClick={() => {
-                  setSelected({});
-                  setPreviewId("");
-                  setResult(null);
-                  void items.refetch();
-                }}
-              >
-                刷新数据
-              </button>
-            </div>
-            {items.isPending && <p role="status">正在读取数据…</p>}
-            {items.error && <p role="alert">{String(items.error)}</p>}
-            {items.data?.length === 0 && (
-              <p>此页没有数据，可先导入成对原件。</p>
-            )}
-            <div className={styles.selection}>
-              {items.data?.map((item) => (
-                <div
-                  key={item.dataset_id}
-                  className={styles.dataRow}
-                  data-preview={previewDataset?.dataset_id === item.dataset_id}
-                >
-                  <label>
+        <form onSubmit={(event) => {
+          event.preventDefault();
+          if (!dataset) return;
+          if (draftMode === "original") {
+            setModeOverride({ datasetId: dataset.dataset_id, version: dataset.version, mode: "original" });
+            setSettingsOpen(false);
+            setError("");
+          } else void saveCustom();
+        }}>
+          <div className={styles.dialogHeader}>
+            <h3 id="parameter-dialog-title">分析参数设定</h3>
+            <button type="button" aria-label="关闭参数设定" onClick={() => setSettingsOpen(false)}>关闭</button>
+          </div>
+          <div className={styles.parameterChoices} role="group" aria-label="参数来源">
+            <label>
+              <input type="radio" name="parameter-source" checked={draftMode === "original"} onChange={() => setDraftMode("original")} />
+              使用原文件参数
+            </label>
+            <label>
+              <input type="radio" name="parameter-source" checked={draftMode === "custom"} onChange={() => setDraftMode("custom")} />
+              自定义参数
+            </label>
+          </div>
+          {draftMode === "original" ? (
+            <dl className={styles.originalParameters}>
+              {operation.parameters.filter((field) => field.source_field).map((field) => (
+                <div key={field.name}>
+                  <dt>{field.label}</dt>
+                  <dd>{dataset?.software_metadata?.pole_values[field.source_field!] ?? "文件未提供"}</dd>
+                </div>
+              ))}
+            </dl>
+          ) : (
+            <div className={styles.parameterFields}>
+              {operation.parameters.map((field) => (
+                <label key={field.name}>
+                  {field.label}
+                  {field.kind === "choice" ? (
+                    <select required value={values[field.name] ?? ""} onChange={(event) => setValues({ ...values, [field.name]: event.target.value })}>
+                      <option value="">请选择</option>
+                      {field.choices.map((choice) => <option key={choice} value={choice}>{field.choice_labels?.[choice] ?? choice}</option>)}
+                    </select>
+                  ) : (
                     <input
-                      type="checkbox"
-                      disabled={
-                        busy ||
-                        !compatible(item) ||
-                        (!selected[item.dataset_id] && chosen.length >= 100)
-                      }
-                      checked={Boolean(selected[item.dataset_id])}
-                      onChange={(event) => {
-                        setResult(null);
-                        if (event.target.checked) setPreviewId(item.dataset_id);
-                        setSelected((previous) => {
-                          const next = { ...previous };
-                          if (event.target.checked)
-                            next[item.dataset_id] = item;
-                          else delete next[item.dataset_id];
-                          return next;
-                        });
-                      }}
+                      required
+                      type={field.kind === "text" ? "text" : "number"}
+                      step={field.kind === "integer" ? 1 : "any"}
+                      min={field.minimum ?? undefined}
+                      max={field.maximum ?? undefined}
+                      value={values[field.name] ?? ""}
+                      onChange={(event) => setValues({ ...values, [field.name]: event.target.value })}
                     />
-                    <span>
-                      {item.filename} · v
-                      {selected[item.dataset_id]?.version ?? item.version}
-                      <small>
-                        {!compatible(item)
-                          ? "不适用此操作"
-                          : item.validation_status === "valid"
-                            ? "文件结构已校验"
-                            : "待校验"}
-                      </small>
-                    </span>
-                  </label>
-                  {compatible(item) && (
-                    <button
-                      type="button"
-                      aria-pressed={
-                        previewDataset?.dataset_id === item.dataset_id
-                      }
-                      aria-label={`预览 ${item.filename} v${item.version}`}
-                      onClick={() => setPreviewId(item.dataset_id)}
-                    >
-                      波形
-                    </button>
                   )}
-                </div>
+                </label>
               ))}
+              {software.runtime.parameter_blockers?.map((message) => <p role="alert" key={message}>{message}</p>)}
             </div>
-            <button
-              type="button"
-              disabled={busy || offset === 0 || items.isFetching}
-              onClick={() => setOffset(Math.max(0, offset - 50))}
-            >
-              上一页
-            </button>
-            <button
-              type="button"
-              disabled={busy || items.data?.length !== 50 || items.isFetching}
-              onClick={() => setOffset(offset + 50)}
-            >
-              下一页
-            </button>
-            {chosen.length > 0 && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  setSelected({});
-                  setPreviewId("");
-                  setResult(null);
-                }}
-              >
-                清除选择
-              </button>
-            )}
-          </div>
-          <div>
-            <h3>分析参数</h3>
-            {operation.parameters.length > 0 && (
-              <label className={styles.parameterMode}>
-                参数来源
-                <select
-                  value={parameterMode}
-                  disabled={busy}
-                  onChange={(event) => {
-                    const enabled = event.target.value === "override";
-                    setParameterMode(
-                      event.target.value as "saved" | "original" | "override",
-                    );
-                    setResult(null);
-                    setSaveMessage("");
-                    setSaveErrors([]);
-                    if (enabled) {
-                      const source =
-                        previewDataset?.software_metadata?.pole_values ?? {};
-                      setValues(
-                        Object.fromEntries(
-                          operation.parameters.map((field) => [
-                            field.name,
-                            parameterMode === "saved" &&
-                            previewDataset?.parameters[field.name] !== undefined
-                              ? String(
-                                  previewDataset.parameters[field.name]!.value,
-                                )
-                              : field.name === "pole_mode"
-                                ? "0"
-                                : field.source_field &&
-                                    source[field.source_field] !== undefined
-                                  ? String(source[field.source_field])
-                                  : "",
-                          ]),
-                        ),
-                      );
-                    }
-                  }}
-                >
-                  <option value="saved">各组使用已保存参数</option>
-                  <option value="original">各组使用原文件参数</option>
-                  <option value="override">统一修改本次所选数据</option>
-                </select>
-              </label>
-            )}
-            {parameterMode === "saved" && (
-              <p className={styles.muted}>未保存过参数的数据沿用原文件。</p>
-            )}
-            {override && (
-              <>
-                <p className={styles.muted}>
-                  以下参数应用到本次选中的全部 {chosen.length}{" "}
-                  组数据，长度沿用原文件单位。
-                </p>
-                {software.runtime.parameter_blockers?.map((message) => (
-                  <p role="alert" key={message}>
-                    {message}
-                  </p>
-                ))}
-                {operation.parameters.map((field) => (
-                  <label key={field.name}>
-                    {field.label}
-                    {field.kind === "choice" ? (
-                      <select
-                        required
-                        disabled={busy}
-                        value={values[field.name] ?? ""}
-                        onChange={(event) => {
-                          setResult(null);
-                          setSaveMessage("");
-                          setSaveErrors([]);
-                          setValues({
-                            ...values,
-                            [field.name]: event.target.value,
-                          });
-                        }}
-                      >
-                        <option value="">请选择</option>
-                        {field.choices.map((choice) => (
-                          <option key={choice} value={choice}>
-                            {field.choice_labels?.[choice] ?? choice}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <input
-                        required
-                        disabled={busy}
-                        type={field.kind === "text" ? "text" : "number"}
-                        step={field.kind === "integer" ? 1 : "any"}
-                        min={field.minimum ?? undefined}
-                        max={field.maximum ?? undefined}
-                        maxLength={500}
-                        value={values[field.name] ?? ""}
-                        onChange={(event) => {
-                          setResult(null);
-                          setSaveMessage("");
-                          setSaveErrors([]);
-                          setValues({
-                            ...values,
-                            [field.name]: event.target.value,
-                          });
-                        }}
-                      />
-                    )}
-                  </label>
-                ))}
-                <div className={styles.parameterActions}>
-                  <button
-                    type="button"
-                    disabled={busy || chosen.length === 0}
-                    onClick={(event) => {
-                      if (event.currentTarget.form?.reportValidity())
-                        void saveParameters();
-                    }}
-                  >
-                    {saving
-                      ? "正在保存…"
-                      : `保存参数${chosen.length ? `（${chosen.length} 组）` : ""}`}
-                  </button>
-                  {!saving && !saveMessage && (
-                    <span className={styles.muted}>修改尚未保存</span>
-                  )}
-                </div>
-              </>
-            )}
-            {saveMessage && <p role="status">{saveMessage}</p>}
-            {saveErrors.length > 0 && (
-              <ul role="alert">
-                {saveErrors.map((message, index) => (
-                  <li key={index}>{message}</li>
-                ))}
-              </ul>
-            )}
-            {!override && previewDataset?.software_metadata && (
-              <dl className={styles.originalParameters}>
-                {operation.parameters
-                  .filter(
-                    (field) =>
-                      field.source_field !== null ||
-                      (parameterMode === "saved" &&
-                        previewDataset.parameters[field.name]),
-                  )
-                  .map((field) => {
-                    const value =
-                      parameterMode === "saved" &&
-                      previewDataset.parameters[field.name]
-                        ? previewDataset.parameters[field.name]!.value
-                        : previewDataset.software_metadata?.pole_values[
-                            field.source_field!
-                          ];
-                    return (
-                      <div key={field.name}>
-                        <dt>{field.label}</dt>
-                        <dd>
-                          {value === undefined
-                            ? "文件未提供"
-                            : (field.choice_labels?.[String(value)] ?? value)}
-                        </dd>
-                      </div>
-                    );
-                  })}
-              </dl>
-            )}
-          </div>
-        </div>
-        {previewDataset?.source_format === "telegraphpole-oac3-bin-v1" ? (
-          <RawWaveform
-            key={`${previewDataset.dataset_id}:${previewDataset.version}`}
-            owner={owner}
-            project={project}
-            dataset={previewDataset}
-          />
-        ) : (
-          <p className={styles.muted}>选择数据或点击波形以预览原始记录。</p>
-        )}
-        <button type="submit" disabled={busy || chosen.length === 0}>
-          {busy && !submitting && !saving
-            ? "正在检查…"
-            : `检查运行条件${chosen.length ? `（${chosen.length} 组）` : ""}`}
-        </button>
-        <button
-          type="button"
-          className={styles.runButton}
-          disabled={
-            busy || !result?.summary.executable || !software.runtime.can_execute
-          }
-          onClick={() => void submitBatch()}
-          title={result ? undefined : "先选择数据并检查运行条件"}
-        >
-          {submitting
-            ? "正在提交…"
-            : `提交运行${result?.summary.executable ? `（${result.summary.executable} 组）` : ""}`}
-        </button>
-        <p className={styles.muted}>
-          厂商原始输出仅供复核，指标单位与工程结论需确认。
-        </p>
-      </form>
-      {batch.length > 0 && (
-        <div className={styles.result} role="region" aria-label="批量提交状态">
-          <p role="status">
-            已提交 {batch.filter((item) => item.state === "已提交").length} /{" "}
-            {batch.length} 组。
-          </p>
-          <a
-            className={styles.actionLink}
-            href="#analysis-tasks"
-            onClick={
-              onViewResults
-                ? (event) => {
-                    event.preventDefault();
-                    onViewResults();
-                  }
-                : undefined
-            }
-          >
-            查看运行任务与结果
-          </a>
-          {batch.some((item) => item.error) && (
-            <p>未确认项可再次点击提交，沿用原请求继续确认。</p>
           )}
-          <details open={batch.some((item) => item.error)}>
-            <summary>逐项提交状态</summary>
-            <ul>
-              {batch.map((item, index) => (
-                <li key={index}>
-                  {item.filename} · {item.state}
-                  {item.error && <p role="alert">{item.error}</p>}
-                </li>
-              ))}
-            </ul>
-          </details>
-        </div>
-      )}
-      {error && <p role="alert">{error}</p>}
-      {result && (
-        <div
-          className={styles.result}
-          role="region"
-          aria-label="运行条件检查结果"
-        >
-          <h3>检查结果</h3>
-          <p role="status">
-            共 {result.summary.total} 组，输入就绪 {result.summary.input_ready}{" "}
-            组，可执行 {result.summary.executable} 组。
-          </p>
-          {result.items.map((item) => (
-            <details key={item.dataset_id} open={!item.input_ready}>
+          {settingsOpen && error && <p role="alert">{error}</p>}
+          <div className={styles.dialogActions}>
+            <button type="button" onClick={() => setSettingsOpen(false)}>取消</button>
+            <button type="submit" disabled={saving}>{saving ? "正在保存…" : draftMode === "custom" ? "保存自定义参数" : "使用原文件参数"}</button>
+          </div>
+        </form>
+      </dialog>
+    </>
+  );
+}
+
+function CurrentResult({
+  analysis,
+  submitted,
+  pending,
+  queryError,
+  result,
+}: {
+  analysis: Analysis | undefined;
+  submitted: boolean;
+  pending: boolean;
+  queryError: Error | null;
+  result: Awaited<ReturnType<typeof getAnalysisResult>> | undefined;
+}) {
+  if (!analysis) return <p className={styles.resultPlaceholder}>{submitted ? "正在分析数据…" : "选择参数后点击“分析数据”，结果将在这里显示。"}</p>;
+  if (["queued", "running", "cancel_requested"].includes(analysis.state)) return <p role="status" className={styles.resultPlaceholder}>正在分析数据…</p>;
+  if (pending) return <p role="status" className={styles.resultPlaceholder}>正在读取分析结果…</p>;
+  if (queryError) return <p role="alert">结果读取失败：{String(queryError)}</p>;
+  if (result?.error_code) return <p role="alert">{analysisErrorMessage(result.error_code)}</p>;
+  if (!result?.vendor_result) return <p className={styles.resultPlaceholder}>本次分析未返回可展示的结果。</p>;
+
+  const metrics = ["Fcu", "fB", "fL", "finclination"] as const;
+  function exportResult() {
+    if (!result) return;
+    const content = JSON.stringify({
+      analysis_id: result.analysis_id,
+      result_id: result.result_id,
+      vendor_result: result.vendor_result,
+      record_results: result.record_results ?? [],
+      warnings: result.warnings,
+      provenance: result.provenance,
+    }, null, 2);
+    const url = URL.createObjectURL(new Blob([content], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `analysis-${result.analysis_id}.json`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+  return (
+    <div className={styles.currentResult}>
+      <div className={styles.resultIdentity}>
+        <strong>{String(result.vendor_result.lineName ?? "电杆检测")}</strong>
+        <span>{String(result.vendor_result.poleNumber ?? "")}</span>
+        <span>{String(result.vendor_result.detectedDate ?? "")}</span>
+      </div>
+      <div className={styles.resultMetrics}>
+        {metrics.filter((key) => result.vendor_result?.[key] !== undefined).map((key) => (
+          <div key={key}>
+            <span>{key}</span>
+            <strong>{String(result.vendor_result![key])}</strong>
+          </div>
+        ))}
+      </div>
+      <p className={styles.resultScope}>
+        SDK 返回 {String(result.vendor_result.roundCount ?? "—")} 条记录的总体结果。
+      </p>
+      <RecordResultsTable records={result.record_results} total={Number(result.vendor_result.roundCount ?? 0)} />
+      <details className={styles.rawFields}>
+        <summary>查看全部厂商字段</summary>
+        <dl>
+          {Object.entries(result.vendor_result).map(([key, value]) => (
+            <div key={key}><dt>{key}</dt><dd>{String(value)}</dd></div>
+          ))}
+        </dl>
+      </details>
+      <button type="button" className={styles.exportButton} onClick={exportResult}>导出结果 JSON</button>
+    </div>
+  );
+}
+
+function AnalysisHistory({ owner, project, currentId }: { owner: string; project: string; currentId: string }) {
+  const [open, setOpen] = useState(false);
+  const [offset, setOffset] = useState(0);
+  const items = useQuery({
+    queryKey: [...ndtKey(owner, project), "analyses", offset],
+    queryFn: ({ signal }) => listAnalyses(project, offset, signal),
+    enabled: open,
+    gcTime: 0,
+    retry: false,
+  });
+  return (
+    <details id="analysis-tasks" className={styles.history} onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>历史运行结果</summary>
+      {open && (
+        <div>
+          {items.isPending && <p role="status">正在读取历史结果…</p>}
+          {items.error && <p role="alert">历史结果读取失败：{String(items.error)}</p>}
+          {items.data?.filter((item) => item.analysis_id !== currentId).map((item) => (
+            <details key={item.analysis_id} className={styles.historyItem}>
               <summary>
-                {selected[item.dataset_id]?.filename ?? item.dataset_id} · v
-                {item.dataset_version} ·{" "}
-                {item.can_submit
-                  ? "可提交运行"
-                  : item.input_ready
-                    ? "输入就绪，执行受阻"
-                    : "输入需处理"}
+                <span>{item.filename ?? item.dataset_id} · v{item.dataset_version}</span>
+                <span>{item.created_at ? new Date(item.created_at).toLocaleString() : ""}</span>
               </summary>
-              <ul>
-                {item.checks.flatMap((check) =>
-                  check.messages.map((message, index) => (
-                    <li key={`${check.id}:${index}`}>{message}</li>
-                  )),
-                )}
-              </ul>
+              {item.attempt && ["succeeded", "failed", "cancelled"].includes(item.state) ? (
+                <AnalysisResultPanel owner={owner} project={project} analysis={item.analysis_id} />
+              ) : <p>{item.state === "running" ? "分析中" : "暂无执行结果"}</p>}
             </details>
           ))}
+          {items.data?.length === 0 && <p>暂无历史结果。</p>}
+          <div className={styles.historyPaging}>
+            <button type="button" disabled={offset === 0 || items.isFetching} onClick={() => setOffset(Math.max(0, offset - 50))}>上一页</button>
+            <button type="button" disabled={items.data?.length !== 50 || items.isFetching} onClick={() => setOffset(offset + 50)}>下一页</button>
+          </div>
         </div>
       )}
-    </>
+    </details>
   );
 }

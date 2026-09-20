@@ -3,14 +3,12 @@
 import { useQueryClient } from "@tanstack/react-query";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { logout } from "@/features/auth/api";
 
 import { useNdtWorkspace } from "./agentic-shell";
-import { AnalysisList } from "./analysis-list";
 import type { NdtProject } from "./api";
-import { Datasets } from "./datasets";
 import { Deliverables } from "./deliverables";
 import { useNdtQuery } from "./hooks";
 import { SoftwareWorkbench } from "./software-workbench";
@@ -75,95 +73,15 @@ export function NdtDataCenter() {
       </header>
       <CenterProjectPicker />
       {project ? (
-        <DataCenterPanels
-          key={`${user.id}:${project.project_id}`}
-          owner={user.id}
-          project={project.project_id}
-        />
+        <section className={styles.pagePanel}>
+          <SoftwareWorkbench
+            key={`${user.id}:${project.project_id}`}
+            owner={user.id}
+            project={project.project_id}
+          />
+        </section>
       ) : null}
     </main>
-  );
-}
-
-function DataCenterPanels({
-  owner,
-  project,
-}: {
-  owner: string;
-  project: string;
-}) {
-  const [view, setView] = useState("software");
-  useEffect(() => {
-    const sync = () =>
-      setView(
-        window.location.hash === "#analysis-tasks"
-          ? "results"
-          : window.location.hash === "#datasets"
-            ? "datasets"
-            : "software",
-      );
-    sync();
-    window.addEventListener("hashchange", sync);
-    window.addEventListener("popstate", sync);
-    return () => {
-      window.removeEventListener("hashchange", sync);
-      window.removeEventListener("popstate", sync);
-    };
-  }, []);
-  function switchView(next: string) {
-    setView(next);
-    window.history.replaceState(
-      null,
-      "",
-      `${window.location.pathname}${window.location.search}#${next === "results" ? "analysis-tasks" : next}`,
-    );
-  }
-  return (
-    <>
-      <div className={styles.tabs} aria-label="数据分析功能">
-        {[
-          ["datasets", "检测数据"],
-          ["software", "软件操作"],
-          ["results", "运行结果"],
-        ].map(([id, label]) => (
-          <button
-            key={id}
-            aria-pressed={view === id}
-            aria-controls={`data-center-${id}`}
-            onClick={() => switchView(id!)}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-      <section
-        id="data-center-software"
-        hidden={view !== "software"}
-        className={styles.pagePanel}
-      >
-        <SoftwareWorkbench
-          owner={owner}
-          project={project}
-          onViewResults={() => switchView("results")}
-        />
-      </section>
-      <section
-        id="data-center-results"
-        hidden={view !== "results"}
-        className={styles.pagePanel}
-        aria-label="运行结果"
-      >
-        <h2>运行结果</h2>
-        {view === "results" && <AnalysisList owner={owner} project={project} />}
-      </section>
-      <section
-        id="data-center-datasets"
-        hidden={view !== "datasets"}
-        className={styles.pagePanel}
-      >
-        {view === "datasets" && <Datasets owner={owner} project={project} />}
-      </section>
-    </>
   );
 }
 

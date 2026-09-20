@@ -2,7 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 
-import { analysisResultUrl, getAnalysisResult, ndtKey } from "./workbench-api";
+import { analysisResultUrl, getAnalysisResult, ndtKey, type AnalysisResult } from "./workbench-api";
 
 import styles from "./software-workbench.module.css";
 
@@ -28,6 +28,51 @@ const errors: Record<string, string> = {
   stop_unconfirmed: "未能确认执行进程全部停止，需要管理员核查。",
   process_control_unavailable: "系统进程管理不可用，未继续执行 SDK。",
 };
+
+export function analysisErrorMessage(code: string): string {
+  return errors[code] ?? "执行未成功，请核对运行记录。";
+}
+
+export function RecordResultsTable({
+  records,
+  total,
+}: {
+  records: AnalysisResult["record_results"];
+  total: number;
+}) {
+  const byIndex = new Map(records?.map((item) => [item.record_index, item]) ?? []);
+  const columns = Array.from(new Set(records?.flatMap((item) => Object.keys(item.measurements)) ?? []));
+  const count = Math.min(Math.max(total, 0), 800);
+  if (count === 0) return null;
+  return (
+    <div className={styles.recordResults}>
+      <h4>逐条记录结果</h4>
+      <div className={styles.tableScroll}>
+        <table className={styles.metrics}>
+          <thead>
+            <tr>
+              <th scope="col">记录</th>
+              {columns.length > 0 ? columns.map((key) => <th key={key} scope="col">{key}</th>) : <th scope="col">分析值</th>}
+            </tr>
+          </thead>
+          <tbody>
+            {Array.from({ length: count }, (_, index) => {
+              const item = byIndex.get(index);
+              return (
+                <tr key={index}>
+                  <th scope="row">{index + 1}</th>
+                  {columns.length > 0
+                    ? columns.map((key) => <td key={key}>{item?.measurements[key] ?? "—"}</td>)
+                    : <td className={styles.muted}>SDK 未返回逐条分析值</td>}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
 
 const fields = [
   ["roundCount", "记录数", "组"],
@@ -67,7 +112,7 @@ export function AnalysisResultPanel({
     <section className={styles.execution} aria-label="SDK 运行结果">
       {result.error_code && (
         <p role="alert">
-          {errors[result.error_code] ?? "执行未成功，请核对运行记录。"}
+          {analysisErrorMessage(result.error_code)}
         </p>
       )}
       {result.elapsed_seconds !== null && (
@@ -102,6 +147,7 @@ export function AnalysisResultPanel({
               </tbody>
             </table>
           </div>
+          <RecordResultsTable records={result.record_results} total={Number(result.vendor_result.roundCount ?? 0)} />
           <a
             className={styles.actionLink}
             href={analysisResultUrl(project, analysis)}

@@ -1,10 +1,11 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { createId } from "@/shared/lib/ids";
 
+import type { Dataset } from "./datasets-api";
 import { useNdtScope } from "./hooks";
 import { importDatasetPair, pairSoftwareFiles } from "./software-api";
 import { ndtKey } from "./workbench-api";
@@ -15,65 +16,62 @@ interface ImportItem {
   binary: File;
   metadata: File;
   key: string;
-  state: "pending" | "running" | "succeeded" | "failed";
+  state: "pending" | "succeeded" | "failed";
   error?: string;
 }
 
 export function SoftwarePairImport({
   owner,
   project,
+  onImported,
 }: {
   owner: string;
   project: string;
+  onImported: (dataset: Dataset) => void;
 }) {
   const client = useQueryClient();
   const signal = useNdtScope(owner, `${project}:software-import`);
+  const input = useRef<HTMLInputElement>(null);
   const [items, setItems] = useState<ImportItem[]>([]);
   const [errors, setErrors] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
-  const pending = items.filter((item) => item.state !== "succeeded");
-  const complete = items.length - pending.length;
 
-  async function upload() {
-    if (busy || !pending.length || errors.length) return;
+  async function upload(rows: ImportItem[]) {
+    if (busy || !rows.length) return;
     const current = signal();
     setBusy(true);
+    setErrors([]);
+    let firstImported: Dataset | null = null;
     try {
-      for (const item of pending) {
-        if (current.aborted) break;
-        setItems((rows) =>
-          rows.map((row) =>
-            row.key === item.key
-              ? { ...row, state: "running", error: undefined }
-              : row,
-          ),
-        );
+      for (const item of rows.filter((row) => row.state !== "succeeded")) {
+        if (current.aborted) return;
         try {
-          await importDatasetPair(
+          const dataset = await importDatasetPair(
             project,
             item.binary,
             item.metadata,
             item.key,
             current,
           );
-          if (current.aborted) break;
-          setItems((rows) =>
-            rows.map((row) =>
-              row.key === item.key ? { ...row, state: "succeeded" } : row,
+          if (current.aborted) return;
+          firstImported ??= dataset;
+          setItems((previous) =>
+            previous.map((row) =>
+              row.key === item.key ? { ...row, state: "succeeded", error: undefined } : row,
             ),
           );
-        } catch (error) {
-          if (current.aborted) break;
-          // Retain each pair's key after an uncertain response.
-          setItems((rows) =>
-            rows.map((row) =>
+        } catch (caught) {
+          if (current.aborted) return;
+          setItems((previous) =>
+            previous.map((row) =>
               row.key === item.key
-                ? { ...row, state: "failed", error: String(error) }
+                ? { ...row, state: "failed", error: String(caught) }
                 : row,
             ),
           );
         }
       }
+      if (firstImported) onImported(firstImported);
       if (!current.aborted)
         await client.invalidateQueries({
           queryKey: [...ndtKey(owner, project), "datasets"],
@@ -85,75 +83,44 @@ export function SoftwarePairImport({
 
   if (process.env.NEXT_PUBLIC_NDT_DATASET_IMPORT_ENABLED === "false")
     return null;
+
   return (
     <div className={styles.importArea}>
-      <label>
-        导入电杆数据
-        <input
-          type="file"
-          accept=".bin,.oac3"
-          multiple
-          disabled={busy}
-          onChange={(event) => {
-            const paired = pairSoftwareFiles(
-              Array.from(event.target.files ?? []),
-            );
-            setErrors(paired.errors);
-            setItems(
-              paired.pairs.map((pair) => ({
-                ...pair,
-                key: createId(),
-                state: "pending",
-              })),
-            );
-          }}
-        />
-      </label>
-      <p className={styles.muted}>
-        同时选择同名的 BIN 与 OAC3，可一次选择多组。
-      </p>
-      {errors.length > 0 && (
-        <ul role="alert">
-          {errors.map((error, index) => (
-            <li key={index}>{error}</li>
-          ))}
-        </ul>
+      <input
+        ref={input}
+        className={styles.visuallyHidden}
+        type="file"
+        accept=".bin,.oac3"
+        multiple
+        disabled={busy}
+        aria-label="选择电杆数据文件"
+        onChange={(event) => {
+          const paired = pairSoftwareFiles(Array.from(event.target.files ?? []));
+          const next = paired.pairs.map((pair) => ({
+            ...pair,
+            key: createId(),
+            state: "pending" as const,
+          }));
+          setErrors(paired.errors);
+          setItems(next);
+          event.target.value = "";
+          if (paired.errors.length === 0) void upload(next);
+        }}
+      />
+      <button type="button" disabled={busy} onClick={() => input.current?.click()}>
+        {busy ? "正在上传…" : "上传数据"}
+      </button>
+      <span className={styles.muted}>选择同名 BIN 与 OAC3，可同时上传多组。</span>
+      {items.some((item) => item.state === "failed") && (
+        <button type="button" disabled={busy} onClick={() => void upload(items)}>
+          重试未完成项
+        </button>
       )}
-      {items.length > 0 && (
-        <>
-          <p role="status">
-            {complete} / {items.length} 组已入库
-          </p>
-          <button
-            disabled={busy || !pending.length || errors.length > 0}
-            onClick={() => void upload()}
-          >
-            {busy
-              ? "正在导入…"
-              : complete > 0 || items.some((item) => item.state === "failed")
-                ? "重试未完成项"
-                : `导入 ${items.length} 组数据`}
-          </button>
-          <details open={items.some((item) => item.state === "failed")}>
-            <summary>逐项导入状态</summary>
-            <ul>
-              {items.map((item) => (
-                <li key={item.key}>
-                  {item.binary.name} ·{" "}
-                  {
-                    {
-                      pending: "待导入",
-                      running: "正在导入",
-                      succeeded: "已入库",
-                      failed: "导入未确认",
-                    }[item.state]
-                  }
-                  {item.error && <p role="alert">{item.error}</p>}
-                </li>
-              ))}
-            </ul>
-          </details>
-        </>
+      {errors.length > 0 && <p role="alert">{errors.join(" ")}</p>}
+      {items.some((item) => item.error) && (
+        <p role="alert">
+          {items.filter((item) => item.error).map((item) => `${item.binary.name}：${item.error}`).join(" ")}
+        </p>
       )}
     </div>
   );
