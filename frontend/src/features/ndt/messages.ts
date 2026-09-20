@@ -9,6 +9,18 @@ import {
   type LocalMessage,
 } from "@/features/chat/message-utils";
 
+export function visibleNdtAnswer(content: string, userPrompt?: string) {
+  if (/成果\s*ID|内容哈希|content_hash|存储状态/i.test(userPrompt ?? ""))
+    return content;
+  return content
+    .split(/\n\s*\n/)
+    .filter(
+      (block) => !/^\s*成果\s*ID\s*[:：]/.test(block.replace(/\*\*/g, "")),
+    )
+    .join("\n\n")
+    .trim();
+}
+
 /** Restore tool events from real persisted messages, including waits and failures. */
 export function normalizeNdtMessages(
   data: { messages?: ChatMessage[] } | ChatMessage[] | undefined,
@@ -19,7 +31,9 @@ export function normalizeNdtMessages(
   const latest = new Map<string, StreamAction>();
   const terminalRuns = new Set(
     runs
-      .filter((run) => ["success", "error", "timeout", "interrupted"].includes(run.status))
+      .filter((run) =>
+        ["success", "error", "timeout", "interrupted"].includes(run.status),
+      )
       .map((run) => run.run_id),
   );
   for (const item of raw)
@@ -27,7 +41,9 @@ export function normalizeNdtMessages(
       if (action.kind !== "tool") continue;
       latest.set(
         action.id,
-        action.status === "running" && item.run_id && terminalRuns.has(item.run_id)
+        action.status === "running" &&
+          item.run_id &&
+          terminalRuns.has(item.run_id)
           ? {
               ...action,
               status: "unconfirmed",
@@ -66,6 +82,9 @@ export function normalizeNdtMessages(
       result.push({
         ...message,
         id: item.id ?? `history-${item.seq ?? index}`,
+        content: actions.some((action) => action.status === "running")
+          ? ""
+          : message.content,
         actions: pending,
       });
       pending = [];

@@ -7,22 +7,6 @@ import {
 
 import type { NdtDeliverable, NdtDeliverableKind } from "./api";
 
-export interface Readiness {
-  version: number;
-  version_id: string;
-  can_approve: boolean;
-  can_finalize: boolean;
-  blockers: string[];
-  current_reviews: string[];
-  reviews: Array<{
-    review_id: string;
-    version_id: string;
-    findings: string;
-    reviewer_id: string;
-    created_at: string;
-  }>;
-}
-
 export interface Analysis {
   analysis_id: string;
   project_id: string;
@@ -62,29 +46,6 @@ export function createCandidate(
       signal,
     },
   );
-}
-
-export function getReadiness(value: string, signal?: AbortSignal) {
-  return apiJson<Readiness>(`${deliverablePath(value)}/readiness`, { signal });
-}
-
-export function reviewDraft(
-  value: string,
-  body: {
-    expected_version: number;
-    version_id: string;
-    content_hash: string;
-    findings: string;
-  },
-  key: string,
-  signal?: AbortSignal,
-) {
-  return apiJson<unknown>(`${deliverablePath(value)}/review`, {
-    method: "POST",
-    headers: { "Idempotency-Key": key },
-    body: jsonBody(body),
-    signal,
-  });
 }
 
 export function listAnalyses(

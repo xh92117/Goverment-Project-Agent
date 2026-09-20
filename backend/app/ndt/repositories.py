@@ -24,7 +24,6 @@ from app.ndt.models import (
     NdtArtifactRow,
     NdtDatasetRow,
     NdtDatasetVersionRow,
-    NdtDeliverableReviewRow,
     NdtDeliverableRow,
     NdtDeliverableVersionRow,
     NdtEvidenceRefRow,
@@ -844,77 +843,6 @@ class NdtRepository:
                 deliverable_version=version,
                 response_json=response_json,
             )
-
-    async def review_deliverable(self, owner: str, deliverable_id: str, *, expected_revision: int, version_id: str, expected_hash: str, findings: str, idempotency_key: str, request_hash: str) -> dict:
-        async with self._sf() as session:
-            claim = await self._claim_in_session(session, owner_user_id=owner, operation="ndt.deliverable.review", idempotency_key=idempotency_key, request_hash=request_hash)
-            if not claim.claimed:
-                if claim.record.state == "completed" and isinstance(claim.record.response_json, dict):
-                    return claim.record.response_json
-                raise NdtRepositoryError("Review request is still being recovered.")
-            head = await session.scalar(select(NdtDeliverableRow).where(NdtDeliverableRow.owner_user_id == owner, NdtDeliverableRow.deliverable_id == deliverable_id))
-            if head is None:
-                raise NdtRepositoryError("Deliverable is unavailable.")
-            version = await session.scalar(
-                select(NdtDeliverableVersionRow).where(
-                    NdtDeliverableVersionRow.owner_user_id == owner,
-                    NdtDeliverableVersionRow.project_id == head.project_id,
-                    NdtDeliverableVersionRow.deliverable_id == deliverable_id,
-                    NdtDeliverableVersionRow.deliverable_version_id == version_id,
-                )
-            )
-            if head.status != "draft" or head.revision != expected_revision or head.current_version_id != version_id or version is None or version.content_hash != expected_hash or content_hash(version.content) != expected_hash:
-                raise NdtRepositoryError("Draft version or hash changed; reload before review.")
-            now = _utcnow()
-            changed = await session.execute(
-                update(NdtDeliverableRow)
-                .where(
-                    NdtDeliverableRow.owner_user_id == owner,
-                    NdtDeliverableRow.deliverable_id == deliverable_id,
-                    NdtDeliverableRow.revision == expected_revision,
-                    NdtDeliverableRow.current_version_id == version_id,
-                    NdtDeliverableRow.status == "draft",
-                )
-                .values(revision=expected_revision + 1, updated_at=now)
-            )
-            if changed.rowcount != 1:
-                raise NdtRepositoryError("Draft changed; reload before review.")
-            review = NdtDeliverableReviewRow(
-                review_id=uuid4().hex,
-                owner_user_id=owner,
-                project_id=head.project_id,
-                deliverable_id=deliverable_id,
-                version_id=version_id,
-                revision=expected_revision + 1,
-                content_hash=expected_hash,
-                title=head.title,
-                findings=findings,
-                created_at=now,
-            )
-            session.add(review)
-            response = self._review_json(review)
-            self._complete_in_session(claim.record, resource_kind="deliverable_review", resource_id=review.review_id, resource_revision=review.revision, response_json=response)
-            await session.commit()
-            return response
-
-    @staticmethod
-    def _review_json(row: NdtDeliverableReviewRow) -> dict:
-        return {
-            "review_id": row.review_id,
-            "reviewer_id": row.owner_user_id,
-            "version_id": row.version_id,
-            "version": row.revision,
-            "content_hash": row.content_hash,
-            "title": row.title,
-            "findings": row.findings,
-            "created_at": row.created_at.replace(tzinfo=UTC).isoformat(),
-            "status": "draft",
-        }
-
-    async def list_deliverable_reviews(self, owner: str, deliverable_id: str) -> list[dict]:
-        async with self._sf() as session:
-            rows = await session.scalars(select(NdtDeliverableReviewRow).where(NdtDeliverableReviewRow.owner_user_id == owner, NdtDeliverableReviewRow.deliverable_id == deliverable_id).order_by(NdtDeliverableReviewRow.revision))
-            return [self._review_json(row) for row in rows]
 
     async def update_deliverable_idempotently(
         self,

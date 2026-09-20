@@ -91,8 +91,12 @@ function streamActionSummary(actions: StreamAction[]) {
     (action) => action.status === "running",
   ).length;
   const errors = actions.filter((action) => action.status === "error").length;
-  const unconfirmed = actions.filter((action) => action.status === "unconfirmed").length;
-  const waiting = actions.filter((action) => action.status === "waiting").length;
+  const unconfirmed = actions.filter(
+    (action) => action.status === "unconfirmed",
+  ).length;
+  const waiting = actions.filter(
+    (action) => action.status === "waiting",
+  ).length;
   if (running) return `${running} 个进行中`;
   if (errors) return `${errors} 个失败`;
   if (unconfirmed) return `${unconfirmed} 项结果未确认`;
@@ -195,8 +199,10 @@ function AssistantMessage({
   onRegenerate,
   onCopied,
   actions,
+  prepareContent,
 }: {
   actions?: React.ReactNode;
+  prepareContent?: (content: string, userPrompt?: string) => string;
   assistantName: string;
   message: LocalMessage;
   userPrompt?: string;
@@ -205,7 +211,9 @@ function AssistantMessage({
   onRegenerate?: (prompt: string, assistantIds: string[]) => void;
   onCopied?: () => void;
 }) {
-  const assistant = prepareAssistantContent(stripEmoji(message.content));
+  const visibleContent =
+    prepareContent?.(message.content, userPrompt) ?? message.content;
+  const assistant = prepareAssistantContent(stripEmoji(visibleContent));
   const canRegenerate = Boolean(userPrompt && onRegenerate);
   const actionPanel = message.actions?.length ? (
     <StreamActionList actions={message.actions} isStreaming={isStreaming} />
@@ -229,7 +237,7 @@ function AssistantMessage({
               <button
                 type="button"
                 title="复制回答"
-                onClick={() => copyText(message.content, onCopied)}
+                onClick={() => copyText(visibleContent, onCopied)}
               >
                 <CopyIcon />
               </button>
@@ -277,8 +285,10 @@ export function MessageList({
   onRegenerate,
   onDeleteMessages,
   renderAssistantActions,
+  prepareAssistantContent: prepareContent,
 }: {
   renderAssistantActions?: (message: LocalMessage) => React.ReactNode;
+  prepareAssistantContent?: (content: string, userPrompt?: string) => string;
   assistantName?: string;
   messages: LocalMessage[];
   endRef?: RefObject<HTMLDivElement | null>;
@@ -331,6 +341,7 @@ export function MessageList({
               isStreaming={isRunning && index === turns.length - 1}
               onRegenerate={isRunning ? undefined : onRegenerate}
               actions={renderAssistantActions?.(turn.assistant)}
+              prepareContent={prepareContent}
               onCopied={showCopiedToast}
             />
           ) : null}

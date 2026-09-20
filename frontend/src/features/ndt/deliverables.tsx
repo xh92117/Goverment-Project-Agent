@@ -3,6 +3,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 
+import { MarkdownRenderer } from "@/features/chat/markdown-renderer";
 import { apiJson, jsonBody } from "@/shared/api/client";
 import { createId } from "@/shared/lib/ids";
 
@@ -12,18 +13,15 @@ import type {
   NdtDeliverableVersion,
 } from "./api";
 import { useNdtQuery, useNdtScope } from "./hooks";
+import { ResourceActions } from "./resource-actions";
 import {
   createCandidate,
   deliverablePath,
   exportDraft,
   ndtKey,
   projectPath,
-  reviewDraft,
-  type Readiness,
 } from "./workbench-api";
 
-import { MarkdownRenderer } from "@/features/chat/markdown-renderer";
-import { ResourceActions } from "./resource-actions";
 import shell from "./agentic.module.css";
 import styles from "./workbench.module.css";
 
@@ -43,9 +41,10 @@ export function Deliverables({
     prefix,
     `${projectPath(project)}/deliverables`,
   );
-  const [selected, setSelected] = useState("");
   const [editing, setEditing] = useState("");
+  const [editOnOpen, setEditOnOpen] = useState(false);
   const editor = useRef<HTMLDialogElement>(null);
+  const unsaved = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [keyword, setKeyword] = useState("");
@@ -56,6 +55,17 @@ export function Deliverables({
       item.title.includes(keyword.trim()),
   );
   const signal = useNdtScope(owner, `${project}:deliverables`);
+  function open(item: string, edit = false) {
+    unsaved.current = false;
+    setEditOnOpen(edit);
+    setEditing(item);
+    editor.current?.showModal();
+  }
+  function closeEditor() {
+    if (unsaved.current && !window.confirm("修改尚未保存，确定放弃吗？"))
+      return;
+    editor.current?.close();
+  }
   async function create() {
     if (busy) return;
     const current = signal();
@@ -74,7 +84,7 @@ export function Deliverables({
       if (!current.aborted) {
         createRequest.current = null;
         await items.refetch();
-        setSelected(item.deliverable_id);
+        open(item.deliverable_id, true);
       }
     } catch (caught) {
       if (!current.aborted) setError(String(caught));
@@ -122,10 +132,7 @@ export function Deliverables({
             {filtered?.map((item) => (
               <tr key={item.deliverable_id}>
                 <td>
-                  <button
-                    aria-pressed={selected === item.deliverable_id}
-                    onClick={() => setSelected(item.deliverable_id)}
-                  >
+                  <button onClick={() => open(item.deliverable_id)}>
                     {item.title}
                   </button>
                 </td>
@@ -138,10 +145,7 @@ export function Deliverables({
                   <div className={shell.threadRow}>
                     <button
                       aria-label={`编辑${item.title}`}
-                      onClick={() => {
-                        setEditing(item.deliverable_id);
-                        editor.current?.showModal();
-                      }}
+                      onClick={() => open(item.deliverable_id, true)}
                     >
                       编辑
                     </button>
@@ -151,12 +155,8 @@ export function Deliverables({
                       version={item.version}
                       kind="deliverable"
                       path={deliverablePath(item.deliverable_id)}
-                      onEdited={() => {
-                        setEditing(item.deliverable_id);
-                        editor.current?.showModal();
-                      }}
+                      onEdited={() => open(item.deliverable_id, true)}
                       onDeleted={() => {
-                        if (selected === item.deliverable_id) setSelected("");
                         if (editing === item.deliverable_id) {
                           setEditing("");
                           editor.current?.close();
@@ -173,36 +173,29 @@ export function Deliverables({
       <dialog
         ref={editor}
         className={shell.fullEditor}
-        onClose={() => setEditing("")}
+        onCancel={(event) => {
+          if (unsaved.current && !window.confirm("修改尚未保存，确定放弃吗？"))
+            event.preventDefault();
+        }}
+        onClose={() => {
+          unsaved.current = false;
+          setEditing("");
+        }}
       >
-        <div className={shell.editorHeader}>
-          <h2>编辑成果</h2>
-          <button
-            aria-label="关闭成果全文"
-            onClick={() => editor.current?.close()}
-          >
-            关闭
-          </button>
-        </div>
         {editing && (
           <Draft
             key={`editor:${editing}`}
             owner={owner}
             project={project}
             value={editing}
-            fullPage
+            editOnOpen={editOnOpen}
+            onClose={closeEditor}
+            onDirtyChange={(dirty) => {
+              unsaved.current = dirty;
+            }}
           />
         )}
       </dialog>
-      {selected &&
-        items.data?.some((item) => item.deliverable_id === selected) && (
-          <Draft
-            key={selected}
-            owner={owner}
-            project={project}
-            value={selected}
-          />
-        )}
     </div>
   );
 }
@@ -211,9 +204,13 @@ function Draft({
   owner,
   project,
   value,
-  fullPage = false,
+  editOnOpen,
+  onClose,
+  onDirtyChange,
 }: {
-  fullPage?: boolean;
+  editOnOpen: boolean;
+  onClose: () => void;
+  onDirtyChange: (dirty: boolean) => void;
   owner: string;
   project: string;
   value: string;
@@ -228,17 +225,13 @@ function Draft({
     [...prefix, value, "versions"],
     `${deliverablePath(value)}/versions`,
   );
-  const readiness = useNdtQuery<Readiness>(
-    [...prefix, value, "readiness"],
-    `${deliverablePath(value)}/readiness`,
-  );
   const [versionId, setVersionId] = useState("");
   const [edit, setEdit] = useState<{
     title: string;
     content: string;
     revision: number;
   } | null>(null);
-  const [findings, setFindings] = useState("");
+  const initialEditStarted = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -259,11 +252,25 @@ function Draft({
   }
   const signal = useNdtScope(owner, `${project}:draft:${value}`);
   const version = versions.data?.find(
-    (item) => item.version_id === (versionId || readiness.data?.version_id),
+    (item) => item.version_id === (versionId || versions.data?.[0]?.version_id),
   );
-  const current = version?.version_id === readiness.data?.version_id;
-  async function act(operation: "save" | "review" | "md" | "docx") {
-    if (busy || !head.data || !version || !readiness.data) return;
+  const current = version?.version_id === versions.data?.[0]?.version_id;
+  const dirty =
+    !!edit &&
+    (edit.title !== head.data?.title || edit.content !== version?.content);
+  useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
+  useEffect(() => {
+    if (!editOnOpen || initialEditStarted.current || !head.data || !version)
+      return;
+    initialEditStarted.current = true;
+    setEdit({
+      title: head.data.title,
+      content: version.content,
+      revision: head.data.version,
+    });
+  }, [editOnOpen, head.data, version]);
+  async function act(operation: "save" | "md" | "docx") {
+    if (busy || !head.data || !version) return;
     const active = signal();
     setBusy(true);
     setError("");
@@ -285,25 +292,7 @@ function Draft({
           pendingRequest.current = null;
           setEdit(null);
           setVersionId("");
-          setNotice("已保存新正文版本，需重新复核。");
-        }
-      } else if (operation === "review") {
-        const payload = {
-          expected_version: readiness.data.version,
-          version_id: version.version_id,
-          content_hash: version.content_hash,
-          findings: findings.trim(),
-        };
-        await reviewDraft(
-          value,
-          payload,
-          mutationKey(operation, payload),
-          active,
-        );
-        if (!active.aborted) {
-          pendingRequest.current = null;
-          setFindings("");
-          setNotice("本人复核意见已记录，成果仍为草稿。");
+          setNotice("已保存新正文版本。");
         }
       } else if (operation === "md" || operation === "docx") {
         const blob = await exportDraft(
@@ -330,10 +319,51 @@ function Draft({
       if (!active.aborted) setBusy(false);
     }
   }
-  const loadError = head.error ?? versions.error ?? readiness.error;
+  const loadError = head.error ?? versions.error;
   return (
     <section aria-label="成果版本详情">
-      {(head.isPending || versions.isPending || readiness.isPending) && (
+      <header className={shell.editorHeader}>
+        <h2>成果内容</h2>
+        <div>
+          {edit ? (
+            <>
+              <button
+                disabled={busy || !edit.title.trim()}
+                onClick={() => void act("save")}
+              >
+                保存修改
+              </button>
+              <button
+                disabled={busy}
+                onClick={() => {
+                  if (dirty && !window.confirm("修改尚未保存，确定放弃吗？"))
+                    return;
+                  setEdit(null);
+                }}
+              >
+                取消编辑
+              </button>
+            </>
+          ) : current && head.data && version ? (
+            <button
+              disabled={busy}
+              onClick={() =>
+                setEdit({
+                  title: head.data.title,
+                  content: version.content,
+                  revision: head.data.version,
+                })
+              }
+            >
+              编辑
+            </button>
+          ) : null}
+          <button disabled={busy} onClick={onClose}>
+            关闭
+          </button>
+        </div>
+      </header>
+      {(head.isPending || versions.isPending) && (
         <p role="status">正在读取版本…</p>
       )}
       {(loadError ?? error) && (
@@ -351,7 +381,7 @@ function Draft({
         </p>
       )}
       {notice && <p role="status">{notice}</p>}
-      {head.data && readiness.data && (
+      {head.data && (
         <>
           <label>
             正文版本
@@ -394,43 +424,12 @@ function Draft({
                       }
                     />
                   </label>
-                  {fullPage && (
-                    <div
-                      className={shell.markdownPreview}
-                      aria-label="Markdown 预览"
-                    >
-                      <MarkdownRenderer content={edit.content} />
-                    </div>
-                  )}
-                  <button
-                    disabled={busy || !edit.title.trim()}
-                    onClick={() => void act("save")}
-                  >
-                    保存新版本
-                  </button>
-                  <button disabled={busy} onClick={() => setEdit(null)}>
-                    取消编辑
-                  </button>
                 </>
               ) : (
                 <>
                   <div className={shell.markdownPreview}>
                     <MarkdownRenderer content={version.content} />
                   </div>
-                  {current && (
-                    <button
-                      disabled={busy}
-                      onClick={() =>
-                        setEdit({
-                          title: head.data.title,
-                          content: version.content,
-                          revision: head.data.version,
-                        })
-                      }
-                    >
-                      编辑当前草稿
-                    </button>
-                  )}
                 </>
               )}
               <details>
@@ -447,51 +446,8 @@ function Draft({
               >
                 下载 Word 草稿
               </button>
-              {current && !edit && (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void act("review");
-                  }}
-                >
-                  <label>
-                    本人复核意见
-                    <textarea
-                      rows={3}
-                      value={findings}
-                      disabled={busy}
-                      required
-                      onChange={(e) => setFindings(e.target.value)}
-                    />
-                  </label>
-                  <button disabled={busy || !findings.trim()}>
-                    记录复核意见
-                  </button>
-                </form>
-              )}
             </>
           )}
-          <details>
-            <summary>复核记录（{readiness.data.reviews.length}）</summary>
-            <ul>
-              {readiness.data.reviews.map((review) => (
-                <li key={review.review_id}>
-                  {readiness.data.current_reviews.includes(review.review_id)
-                    ? "当前版本"
-                    : "历史版本"}{" "}
-                  · {review.reviewer_id} ·{" "}
-                  {new Date(review.created_at).toLocaleString()}
-                  <p>{review.findings}</p>
-                </li>
-              ))}
-            </ul>
-          </details>
-          <p>批准与定稿暂不可用：</p>
-          <ul>
-            {readiness.data.blockers.map((blocker) => (
-              <li key={blocker}>{blocker}</li>
-            ))}
-          </ul>
         </>
       )}
     </section>

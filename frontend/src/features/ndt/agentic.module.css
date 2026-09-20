@@ -722,7 +722,23 @@
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 20px;
+  flex-wrap: wrap;
+  gap: 8px;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  margin: -24px -24px 20px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--c-border);
+  background: var(--c-surface);
+}
+.editorHeader h2 {
+  margin: 0;
+}
+.editorHeader > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .markdownPreview {
   overflow-wrap: anywhere;
@@ -738,11 +754,18 @@
   touch-action: none;
   user-select: none;
 }
-.resizeHandle[data-side="left"] { right: -4px; }
-.resizeHandle[data-side="right"] { left: -4px; }
+.resizeHandle[data-side="left"] {
+  right: -4px;
+}
+.resizeHandle[data-side="right"] {
+  left: -4px;
+}
 .resizeHandle:hover,
 .resizeHandle:focus-visible,
-.resizeHandle:active { background: var(--c-primary-50); outline: 1px solid var(--c-primary); }
+.resizeHandle:active {
+  background: var(--c-primary-50);
+  outline: 1px solid var(--c-primary);
+}
 .centerProjectPicker {
   display: flex;
   align-items: end;
@@ -750,8 +773,13 @@
   gap: 12px;
   margin-bottom: 20px;
 }
-.centerProjectPicker label { flex: 0 1 360px; min-width: 0; }
-.centerProjectPicker select { width: 100%; }
+.centerProjectPicker label {
+  flex: 0 1 360px;
+  min-width: 0;
+}
+.centerProjectPicker select {
+  width: 100%;
+}
 
 .attachments {
   list-style: none;

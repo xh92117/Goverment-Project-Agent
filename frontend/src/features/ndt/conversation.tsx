@@ -44,7 +44,7 @@ import {
   loadNdtHistoryPage,
   mergeNdtHistory,
 } from "./history";
-import { normalizeNdtMessages } from "./messages";
+import { normalizeNdtMessages, visibleNdtAnswer } from "./messages";
 import { modes } from "./workbench";
 import type { NdtMode } from "./workbench";
 
@@ -188,9 +188,13 @@ export function NdtConversation({
           { signal: current.signal },
         );
         if (current.signal.aborted) return;
-        const previousRuns = new Map(historyRuns.current.map((run) => [run.run_id, run.status]));
+        const previousRuns = new Map(
+          historyRuns.current.map((run) => [run.run_id, run.status]),
+        );
         historyRuns.current = runs;
-        const visibleRunIds = new Set(history.current.map((item) => item.run_id));
+        const visibleRunIds = new Set(
+          history.current.map((item) => item.run_id),
+        );
         const newlyEndedVisibleRun = runs.some(
           (run) =>
             visibleRunIds.has(run.run_id) &&
@@ -240,7 +244,9 @@ export function NdtConversation({
         // A terminal status can close old steps without new messages. Preserve
         // the live response until this run's messages have reached history.
         if (!current.signal.aborted && (historyUpdated || newlyEndedVisibleRun))
-          setMessages(normalizeNdtMessages(history.current, historyRuns.current));
+          setMessages(
+            normalizeNdtMessages(history.current, historyRuns.current),
+          );
         setRunChecked(true);
         if (!current.signal.aborted && active)
           timer = setTimeout(() => void poll(), 3000);
@@ -340,6 +346,7 @@ export function NdtConversation({
         currentThread = created.thread_id;
       }
       const answerId = createId();
+      const seenToolActions = new Set<string>();
       setMessages((items) => [
         ...items,
         { id: createId(), role: "user", content },
@@ -377,12 +384,18 @@ export function NdtConversation({
             );
         },
         onAction: (action: StreamAction) => {
-          if (!signal.aborted)
+          if (!signal.aborted) {
+            const startsTool =
+              action.kind === "tool" &&
+              action.status === "running" &&
+              !seenToolActions.has(action.id);
+            if (startsTool) seenToolActions.add(action.id);
             setMessages((items) =>
               items.map((item) =>
                 item.id === answerId
                   ? {
                       ...item,
+                      content: startsTool ? "" : item.content,
                       actions: [
                         ...(item.actions ?? []).filter(
                           (old) => old.id !== action.id,
@@ -393,6 +406,7 @@ export function NdtConversation({
                   : item,
               ),
             );
+          }
         },
       });
     } catch (caught) {
@@ -697,6 +711,7 @@ export function NdtConversation({
             )}
             <MessageList
               messages={messages}
+              prepareAssistantContent={visibleNdtAnswer}
               endRef={endRef}
               isRunning={busy || !!remoteRun}
               assistantName="NDT 助手"

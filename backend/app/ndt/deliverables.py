@@ -1,12 +1,6 @@
-"""Phase 8 candidate templates and draft-only review contracts.
-
-No authority is inferred from free-form Markdown or a review finding. Material
-gates remain closed until real result/evidence binding and U06 are accepted.
-"""
+"""NDT candidate draft templates."""
 
 from typing import Literal
-
-from pydantic import Field
 
 from app.ndt.schemas import _RequestModel
 
@@ -40,15 +34,7 @@ class CandidateRequest(_RequestModel):
     kind: Literal["plan", "report"]
 
 
-class ReviewRequest(_RequestModel):
-    expected_version: int = Field(ge=1)
-    version_id: str = Field(min_length=1, max_length=64)
-    content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    findings: str = Field(min_length=1, max_length=20000)
-
-
 def candidate_markdown(kind: Literal["plan", "report"]) -> str:
     title = "无损检测方案" if kind == "plan" else "无损检测报告"
     sections = [f"# {title}候选模板", f"草稿，未经批准，不作为工程结论。模板版本 {TEMPLATE_VERSION}。", *[f"## {heading}\n\n{text}" for heading, text in SECTIONS[kind]]]
-    sections.append("## 复核与批准\n\n| 字段 | 记录 |\n| --- | --- |\n| 编制人 | 待确认 |\n| 复核人 | 待确认 |\n| 批准人 | 待确认 |\n| 签署日期 | 待确认 |\n\n本人可以复核；复核记录不表示批准或定稿。")
     return "\n\n".join(sections) + "\n"
