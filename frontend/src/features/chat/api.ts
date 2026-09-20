@@ -32,7 +32,7 @@ export interface RunRecord {
   message_count?: number;
 }
 
-export type StreamActionStatus = "running" | "completed" | "error";
+export type StreamActionStatus = "running" | "waiting" | "completed" | "error";
 
 export interface StreamAction {
   id: string;
@@ -388,17 +388,13 @@ function extractToolCallsFromRecord(
   candidates.forEach((candidate) => {
     const toolCalls = candidate.tool_calls ?? candidate.tool_call_chunks;
     if (!Array.isArray(toolCalls)) return;
-    toolCalls.forEach((rawCall, index) => {
+    toolCalls.forEach((rawCall) => {
       const call = asRecord(rawCall);
       if (!call) return;
       const fn = asRecord(call.function);
       const name =
         asString(call.name) ?? asString(call.tool_name) ?? asString(fn?.name);
-      const callId =
-        asString(call.id) ??
-        asString(call.tool_call_id) ??
-        asString(call.index) ??
-        (name ? `${name}-${index}` : null);
+      const callId = asString(call.id) ?? asString(call.tool_call_id);
       if (!callId || !name) return;
       const args = call.args ?? call.arguments ?? fn?.arguments ?? call.input;
       actions.push({
@@ -449,16 +445,16 @@ function extractToolResultFromRecord(
       failed: "操作失败",
       interrupted: "操作已中断",
     };
+    let status: StreamActionStatus = "completed";
+    if (state === "running") status = "running";
+    else if (state === "waiting_parameters") status = "waiting";
+    else if (["blocked", "failed", "interrupted"].includes(state ?? ""))
+      status = "error";
     return {
       id: `tool:${toolCallId}`,
       kind: "tool",
       toolName,
-      status:
-        state === "succeeded"
-          ? "completed"
-          : ["blocked", "failed", "interrupted"].includes(state ?? "")
-            ? "error"
-            : "running",
+      status,
       title: state ? (labels[state] ?? `操作状态：${state}`) : "操作结果待确认",
       detail:
         asString(result?.error_code) ??

@@ -90,8 +90,10 @@ function streamActionSummary(actions: StreamAction[]) {
     (action) => action.status === "running",
   ).length;
   const errors = actions.filter((action) => action.status === "error").length;
+  const waiting = actions.filter((action) => action.status === "waiting").length;
   if (running) return `${running} 个进行中`;
   if (errors) return `${errors} 个失败`;
+  if (waiting) return `${waiting} 项待补充参数`;
   return "已完成";
 }
 
