@@ -20,7 +20,7 @@
 
 ## 仍需现场验收
 
-1. 在目标 Linux 机器确认固定主机名、授权文件绝对路径与有效授权，运行真实 BIN/OAC3 样本；检查 `.so` 依赖、执行输出、任务恢复和厂商进程清理。
+1. 用户已提供 Linux SDK 目录 `/home/scit/apps/ndt-agent/instrument-sdks/telegraphpole/linux/`；部署脚本默认会从此仓库目录读取 `TelegraphPole.lic`。当前工作机以 `scit@192.168.20.250` 只读 SSH 连接被拒绝，尚不能确认服务器上该文件存在或授权有效。取得访问后，确认固定主机名并运行真实 BIN/OAC3 样本；检查 `.so` 依赖、执行输出、任务恢复和厂商进程清理。
 2. 提供独立预期值与容差、指标单位/舍入规则，以及许可明确的标准材料和报告模板。逐字段比对后再决定权威数字与 EvidenceRef 的渲染规则。
 3. 对已有生产结果做只读审计：筛选 `environment_json.platform=windows` 但实际来自 Linux 的记录；如存在，再制定保留原记录与修正审计痕迹的迁移方案。
 
