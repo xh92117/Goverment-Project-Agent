@@ -142,7 +142,7 @@ if [ "${compose_args[0]:-}" = "up" ]; then
     has_explicit_service=false
     for arg in "${compose_args[@]}"; do
         case "$arg" in
-            nginx|frontend|gateway|provisioner)
+            nginx|frontend|gateway|worker|provisioner)
                 has_explicit_service=true
                 break
                 ;;
@@ -151,7 +151,7 @@ if [ "${compose_args[0]:-}" = "up" ]; then
 
     if [ "$has_explicit_service" = false ]; then
         sandbox_mode="$(detect_sandbox_mode)"
-        server_services=(frontend gateway nginx)
+        server_services=(frontend gateway worker nginx)
         if [ "$sandbox_mode" = "provisioner" ]; then
             server_services+=(provisioner)
         else

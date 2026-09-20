@@ -163,6 +163,7 @@ export function AnalysisResultPanel({
       )}
       <details>
         <summary>结果来源与版本</summary>
+        {result.result_id && <p>结果 ID {result.result_id}</p>}
         <p>执行器 {result.adapter_version}</p>
         <p>结果摘要 {result.output_sha256}</p>
         <pre className={styles.json}>

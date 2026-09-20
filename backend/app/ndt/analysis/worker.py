@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import signal
 import threading
 from uuid import uuid4
 
@@ -11,7 +12,7 @@ from app.ndt.analysis.artifacts import analysis_root, store_execution
 from app.ndt.analysis.repository import AnalysisRepository
 from app.ndt.datasets import DatasetService
 from app.ndt.services import NdtProjectService
-from app.ndt.software_runtime import RESULT_WARNINGS, execute_vendor, runtime_adapter_version, runtime_binary_hashes
+from app.ndt.software_runtime import RESULT_WARNINGS, execute_vendor, runtime_adapter_version, runtime_binary_hashes, runtime_platform
 
 logger = logging.getLogger(__name__)
 
@@ -48,10 +49,10 @@ class NativeAnalysisWorker:
         projects = NdtProjectService(owner_user_id=owner, repository=self.repository, project_store=make_project_store(owner))
         return DatasetService(owner=owner, repository=self.repository, projects=projects, paths=self.paths, max_file_bytes=None)
 
-    async def start(self):
+    async def start(self) -> bool:
         if os.name not in {"nt", "posix"}:
             logger.warning("Native analysis worker is unsupported on os.name=%s", os.name)
-            return
+            return False
 
         path = self.paths.base_dir / "software" / ".native-worker.lock"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -61,11 +62,12 @@ class NativeAnalysisWorker:
         except OSError:
             handle.close()
             logger.info("Native analysis worker is already owned by another Gateway process")
-            return
+            return False
         self.lock = handle
         try:
             await self.repository.recover_interrupted()
             self.task = asyncio.create_task(self._loop(), name="ndt-native-analysis")
+            return True
         except BaseException:
             self.lock.close()
             self.lock = None
@@ -112,6 +114,7 @@ class NativeAnalysisWorker:
             "vendor_json": None,
             "elapsed_seconds": None,
             "adapter_version": runtime_adapter_version(),
+            "platform": runtime_platform(),
             "binary_sha256": runtime_binary_hashes(),
             "warnings": RESULT_WARNINGS,
         }
@@ -167,3 +170,44 @@ class NativeAnalysisWorker:
                     raise
                 await asyncio.sleep(0.1)
         return True
+
+
+async def main() -> None:
+    """Run the native queue as the sole process of its Linux container."""
+    if os.name != "posix":
+        raise RuntimeError("Standalone native analysis worker requires Linux")
+    from app.gateway.config import get_gateway_config
+    from app.ndt.migrations import ensure_schema
+    from deerflow.config.app_config import get_app_config
+    from deerflow.config.paths import get_paths
+    from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine_from_config
+
+    await init_engine_from_config(get_app_config().database, include_auth_models=get_gateway_config().enable_local_auth)
+    try:
+        engine = get_engine()
+        factory = get_session_factory()
+        if engine is None or factory is None:
+            raise RuntimeError("Native analysis requires a persistent database")
+        await ensure_schema(engine)
+        worker = NativeAnalysisWorker(factory, get_paths())
+        if not await worker.start():
+            raise RuntimeError("Native analysis worker lock is held by another process")
+        stopping = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for name in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(name, stopping.set)
+        shutdown = asyncio.create_task(stopping.wait(), name="ndt-worker-shutdown")
+        try:
+            done, _pending = await asyncio.wait({shutdown, worker.task}, return_when=asyncio.FIRST_COMPLETED)
+            if worker.task in done:
+                worker.task.result()
+                raise RuntimeError("Native analysis worker stopped unexpectedly")
+        finally:
+            shutdown.cancel()
+            await worker.close()
+    finally:
+        await close_engine()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

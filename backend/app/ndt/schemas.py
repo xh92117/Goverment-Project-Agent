@@ -70,17 +70,19 @@ class NdtDeliverableCreateRequest(_RequestModel):
     kind: Literal["plan", "report"]
     title: str = Field(min_length=1, max_length=255)
     content: str = Field(max_length=2_000_000)
+    analysis_result_ids: list[str] = Field(default_factory=list, max_length=50)
 
 
 class NdtDeliverablePatchRequest(_RequestModel):
     expected_version: int = Field(ge=1)
     title: str | None = Field(default=None, max_length=255)
     content: str | None = Field(default=None, max_length=2_000_000)
+    analysis_result_ids: list[str] | None = Field(default=None, max_length=50)
 
     @model_validator(mode="after")
     def require_change(self) -> NdtDeliverablePatchRequest:
-        if self.title is None and self.content is None:
-            raise ValueError("Provide title or content.")
+        if self.title is None and self.content is None and self.analysis_result_ids is None:
+            raise ValueError("Provide title, content, or analysis result IDs.")
         if isinstance(self.title, str) and not self.title.strip():
             raise ValueError("Deliverable title is required.")
         return self
@@ -114,4 +116,5 @@ class NdtDeliverableVersionResponse(BaseModel):
     version: int = Field(ge=1)
     content: str
     content_hash: str
+    analysis_result_ids: list[str] = Field(default_factory=list)
     created_at: str

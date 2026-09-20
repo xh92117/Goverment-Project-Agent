@@ -5,7 +5,7 @@ from typing import Literal
 from app.ndt.schemas import _RequestModel
 
 TEMPLATE_VERSION = "ndt-candidate-v1"
-GATES = ["正式审批与定稿服务不可用", "需完成结果与标准证据的核验绑定", "需确认工程判据、签署责任及报告格式"]
+GATES = ["需完成真实样本的独立数值核验", "需完成结果与标准证据的核验绑定", "需确认工程判据、签署责任及报告格式"]
 SECTIONS = {
     "plan": [
         ("项目概况", "项目地点、结构、构件和现场条件待确认。"),
@@ -36,5 +36,5 @@ class CandidateRequest(_RequestModel):
 
 def candidate_markdown(kind: Literal["plan", "report"]) -> str:
     title = "无损检测方案" if kind == "plan" else "无损检测报告"
-    sections = [f"# {title}候选模板", f"草稿，未经批准，不作为工程结论。模板版本 {TEMPLATE_VERSION}。", *[f"## {heading}\n\n{text}" for heading, text in SECTIONS[kind]]]
+    sections = [f"# {title}候选模板", f"仅为草稿，不作为工程结论。模板版本 {TEMPLATE_VERSION}。", *[f"## {heading}\n\n{text}" for heading, text in SECTIONS[kind]]]
     return "\n\n".join(sections) + "\n"

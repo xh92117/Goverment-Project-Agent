@@ -7,7 +7,7 @@ from sqlalchemy import select, update
 
 from app.ndt.models import NdtAnalysisAttemptRow, NdtAnalysisRequestRow, NdtAnalysisResultRow, NdtArtifactRow, NdtIdempotencyRecordRow
 from app.ndt.repositories import NdtIdempotencyConflict, NdtRepository, NdtRepositoryError
-from app.ndt.software_runtime import ADAPTER_VERSION, RECIPE_ID
+from app.ndt.software_runtime import RECIPE_ID
 
 
 def execution_artifact_id(attempt_id: str) -> str:
@@ -79,7 +79,8 @@ class AnalysisRepository(NdtRepository):
 
     async def recover_interrupted(self):
         # Called only after acquiring this machine's exclusive worker file lock.
-        # Job Objects kill child processes when their old Gateway owner exits.
+        # On Linux the dedicated worker container owns the vendor process;
+        # container termination clears its process group before another claim.
         async with self._sf() as session:
             rows = (await session.scalars(select(NdtAnalysisRequestRow).where(NdtAnalysisRequestRow.recipe_id == RECIPE_ID, NdtAnalysisRequestRow.state.in_(("running", "cancel_requested"))))).all()
             for row in rows:
@@ -133,13 +134,13 @@ class AnalysisRepository(NdtRepository):
                             attempt_id=attempt.attempt_id,
                             output_artifact_id=stored.artifact_id,
                             output_sha256=stored.sha256,
-                            metrics_json={},
+                            metrics_json=execution["vendor_result"],
                             warnings_json=execution["warnings"],
                             provenance_json=row.validation_snapshot_json,
                             result_schema_version="ndt-vendor-json-v1",
                             recipe_version=row.recipe_version,
-                            adapter_version=ADAPTER_VERSION,
-                            environment_json={"binary_sha256": execution["binary_sha256"], "platform": "windows"},
+                            adapter_version=execution["adapter_version"],
+                            environment_json={"binary_sha256": execution["binary_sha256"], "platform": execution["platform"]},
                             result_hash=stored.sha256,
                             accepted_at=datetime.now(UTC),
                         )

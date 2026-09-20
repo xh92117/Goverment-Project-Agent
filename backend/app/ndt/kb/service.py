@@ -88,18 +88,20 @@ def _chunks(request: StandardImport) -> list[dict]:
 
 
 class StandardsService:
-    def __init__(self, *, owner: str, scope: Literal["private", "public"]):
+    def __init__(self, *, owner: str, scope: Literal["private", "public"], public_write: bool = False):
         if not owner:
             raise PermissionError("Authenticated identity required")
-        from deerflow.runtime.user_context import get_current_user
-        user = get_current_user()
-        if scope == "public" and (user is None or getattr(user, "system_role", None) != "admin"):
-            raise PermissionError("Public knowledge is available to administrators only")
         self.owner = owner
         self.scope = scope
+        self.public_write = public_write
         self.store = KnowledgeGenerations(standard_storage_root(owner, scope))
 
+    def _require_write(self) -> None:
+        if self.scope == "public" and not self.public_write:
+            raise PermissionError("Public standards writes require administrator authorization")
+
     def build(self, request: StandardImport, key: str) -> dict:
+        self._require_write()
         digest = hashlib.sha256(_json_bytes(request.model_dump(mode="json"))).hexdigest()
 
         def builder(directory: Path) -> list[KnowledgeIndexEntry]:
@@ -153,6 +155,7 @@ class StandardsService:
         return self.store.build(f"{self.owner}:build:{key}", digest, builder)
 
     def activate(self, generation: str, *, expected_version: int, key: str) -> dict:
+        self._require_write()
         return self.store.activate(generation, expected_version=expected_version, key=f"{self.owner}:activate:{key}")
 
     def catalog(self, generation: str | None = None) -> dict:
@@ -180,6 +183,7 @@ class StandardsService:
         return {"generation": catalog["generation"], "scope": self.scope, "metadata": metadata}
 
     def update_status(self, standard_id: str, request: StatusUpdate, *, key: str) -> dict:
+        self._require_write()
         if not any(self._has_standard(standard_id, record["id"]) for record in self.store.list() if record["status"] == "ready"):
             raise KeyError(standard_id)
         status = StandardStatus.model_validate(request.model_dump(exclude={"expected_version"})).model_dump(mode="json")
@@ -241,6 +245,7 @@ class StandardsService:
         return {"generation": pinned, "scope": self.scope, "clause_id": clause_id, "metadata": {**safe_metadata, "license": license.model_dump()}, "content": text}
 
     def update_license(self, standard_id: str, license: StandardLicense, *, expected_version: int, key: str) -> dict:
+        self._require_write()
         # Historical generations are retained; policies govern every read of them.
         found = False
         for record in self.store.list():

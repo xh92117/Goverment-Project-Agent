@@ -385,6 +385,7 @@ def execute_vendor(work: Path, raw: Path, metadata: Path, snapshot: dict, stop: 
         "exit_code": exit_code,
         "elapsed_seconds": round(time.monotonic() - started, 3),
         "adapter_version": adapter_version,
+        "platform": selected,
         "binary_sha256": binary_hashes,
         "warnings": RESULT_WARNINGS if not parameters else [RESULT_WARNINGS[0], "按本次统一参数调用 SetPoleInfo；原始文件与已有特征点保留。"],
     }

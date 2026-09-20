@@ -116,6 +116,7 @@ export interface AnalysisResult {
   elapsed_seconds: number | null;
   warnings: string[];
   adapter_version: string;
+  platform: "windows" | "linux";
   provenance: Record<string, unknown>;
   binary_sha256: Record<string, string>;
 }

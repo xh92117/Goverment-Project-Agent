@@ -217,5 +217,6 @@ class AnalysisService:
             "warnings": value["warnings"],
             "provenance": value["provenance"],
             "adapter_version": value["adapter_version"],
+            "platform": value.get("platform", "linux" if "linux" in value["adapter_version"] else "windows"),
             "binary_sha256": value["binary_sha256"],
         }

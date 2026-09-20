@@ -75,23 +75,23 @@ python scripts/ndt_baseline.py backend --label auth-rerun --auth true --tests te
 
 `python scripts/ndt_baseline.py ndt-startup --label stage4-real-http` 在临时状态中运行真实 Gateway + 三账号 Cookie/CSRF，核查标准检索、条款、Evidence、状态变更及许可撤销，并验证 Dataset 原件、版本、权限和聊天删除。标准搜索评测复用 `scripts/evaluate_search_quality.py --ndt-synthetic`；真实人工标注结果用 `--ndt`，缺失 claim 复核的指标为 N/A，详见阶段 3 契约。
 
-阶段 1 已冻结并注册 owner-scoped NDT Project 与 Deliverable 草稿/版本 API。领域 metadata、状态、版本、幂等记录和引用表存于应用层的 expand-only schema；旧 Project 的 generic metadata、普通文件和旧草稿 API 不能修改 NDT 权威对象。初始 header schema/示例及阶段 1 HTTP 契约均位于 `contracts/ndt/`。阶段 1 验收时未实施的四模式页面已在阶段 9 接通；native analysis 和正式审签仍属待验收内容。
+阶段 1 已冻结并注册 owner-scoped NDT Project 与 Deliverable 草稿/版本 API。领域 metadata、状态、版本、幂等记录和引用表存于应用层的 expand-only schema；旧 Project 的 generic metadata、普通文件和旧草稿 API 不能修改 NDT 权威对象。初始 header schema/示例及阶段 1 HTTP 契约均位于 `contracts/ndt/`。阶段 1 验收时未实施的四模式页面已在阶段 9 接通；native analysis 的 Linux 真实验收仍待完成。成果复核/审签流程已按用户最新指令移除。
 
 ## 阶段 8 当前进度
 
-新增候选方案/报告、本人草稿复核和版本化草稿导出；业务验收仍受材料门槛限制。
+新增候选方案/报告、正文编辑、不可变版本和草稿导出；可关联已接纳分析结果的原始字段与来源。单位、判据和正式工程报告仍受材料门槛限制。
 见 [契约](../../contracts/ndt/phase8-drafts.md) 和 [阶段报告](stages/08-report.md)。
 使用 `tests/test_ndt_stage8.py` 及 `ndt-startup` 的真实 Cookie/CSRF 探针验证。
 # 阶段 9 工作台
 
-新增 `/workspace/ndt`，已接通现有可用的四模式、候选成果、复核和草稿版本下载。
+新增 `/workspace/ndt`，已接通现有可用的四模式、候选成果编辑和草稿版本下载。
 实现范围、验收记录及上游材料限制见 [阶段 9 报告](stages/09-report.md)。
-真实分析、结果图表、正式审批及首版完整业务验收仍待上游门槛关闭。
+真实 Linux 分析、结果图表及首版完整业务验收仍待上游门槛关闭。
 
 ## 阶段 10 检测数据界面
 
 新增原件上传、显式格式校验、历史版本、双传感器有界原始预览与认证下载。
-Recipe/正式结果接口未就绪，真实软件闭环与全量阶段验收继续后置。
+已有 Recipe 查询、分析任务和厂商原始结果入口；真实 Linux 软件闭环、工程数值与全量阶段验收继续后置。
 见 [消费契约](../../contracts/ndt/phase10-datasets-ui.md) 和 [阶段报告](stages/10-report.md)。
 
 ## 阶段 11 验收预检

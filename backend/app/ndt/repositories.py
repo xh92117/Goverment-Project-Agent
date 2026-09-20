@@ -21,10 +21,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.ndt.models import (
     NdtAnalysisAttemptRow,
     NdtAnalysisRequestRow,
+    NdtAnalysisResultRow,
     NdtArtifactRow,
     NdtDatasetRow,
     NdtDatasetVersionRow,
     NdtDeliverableRow,
+    NdtDeliverableVersionAnalysisResultRow,
     NdtDeliverableVersionRow,
     NdtEvidenceRefRow,
     NdtIdempotencyRecordRow,
@@ -71,6 +73,42 @@ class NdtRepository:
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._sf = session_factory
+
+    @staticmethod
+    async def _version_result_ids(session: AsyncSession, owner: str, project: str, version_id: str) -> list[str]:
+        rows = await session.scalars(
+            select(NdtDeliverableVersionAnalysisResultRow.result_id)
+            .where(
+                NdtDeliverableVersionAnalysisResultRow.owner_user_id == owner,
+                NdtDeliverableVersionAnalysisResultRow.project_id == project,
+                NdtDeliverableVersionAnalysisResultRow.deliverable_version_id == version_id,
+            )
+            .order_by(NdtDeliverableVersionAnalysisResultRow.ordinal)
+        )
+        return list(rows)
+
+    @staticmethod
+    async def _attach_version_results(session: AsyncSession, owner: str, project: str, version_id: str, result_ids: list[str]) -> None:
+        if len(set(result_ids)) != len(result_ids):
+            raise NdtRepositoryError("Duplicate analysis result IDs are not allowed.")
+        for ordinal, result_id in enumerate(result_ids):
+            accepted = await session.scalar(
+                select(NdtAnalysisResultRow.result_id).where(
+                    NdtAnalysisResultRow.owner_user_id == owner,
+                    NdtAnalysisResultRow.project_id == project,
+                    NdtAnalysisResultRow.result_id == result_id,
+                    NdtAnalysisResultRow.accepted_at.is_not(None),
+                )
+            )
+            if accepted is None:
+                raise NdtRepositoryError("Analysis result is not accepted in this project.")
+            session.add(NdtDeliverableVersionAnalysisResultRow(
+                owner_user_id=owner,
+                project_id=project,
+                deliverable_version_id=version_id,
+                result_id=result_id,
+                ordinal=ordinal,
+            ))
 
     @staticmethod
     async def _claim_in_session(
@@ -593,11 +631,13 @@ class NdtRepository:
         deliverable_type: str,
         title: str,
         content: str,
+        analysis_result_ids: list[str] | None = None,
         operation: str,
         idempotency_key: str,
         request_hash: str,
         response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow], dict],
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
+        analysis_result_ids = analysis_result_ids or []
         async with self._sf() as session:
             claim = await self._claim_in_session(
                 session,
@@ -636,6 +676,7 @@ class NdtRepository:
                 )
                 session.add(version)
                 await session.flush()
+                await self._attach_version_results(session, owner_user_id, project_id, version.deliverable_version_id, analysis_result_ids)
                 row.current_version_id = version.deliverable_version_id
                 response_json = response_json_factory(row, version)
                 self._complete_in_session(
@@ -726,6 +767,21 @@ class NdtRepository:
         async with self._sf() as session:
             return list((await session.execute(stmt)).scalars())
 
+    async def get_version_result_ids(self, owner_user_id: str, project_id: str, version_id: str) -> list[str]:
+        async with self._sf() as session:
+            return await self._version_result_ids(session, owner_user_id, project_id, version_id)
+
+    async def get_accepted_result_by_id(self, owner_user_id: str, project_id: str, result_id: str) -> NdtAnalysisResultRow | None:
+        async with self._sf() as session:
+            return await session.scalar(
+                select(NdtAnalysisResultRow).where(
+                    NdtAnalysisResultRow.owner_user_id == owner_user_id,
+                    NdtAnalysisResultRow.project_id == project_id,
+                    NdtAnalysisResultRow.result_id == result_id,
+                    NdtAnalysisResultRow.accepted_at.is_not(None),
+                )
+            )
+
     async def _update_deliverable_idempotently(
         self,
         owner_user_id: str,
@@ -735,12 +791,13 @@ class NdtRepository:
         expected_revision: int,
         content: str | None,
         title: str | None,
+        analysis_result_ids: list[str] | None,
         operation: str,
         idempotency_key: str,
         request_hash: str,
         resource_kind: str,
         resource_id_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow], str],
-        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow], dict],
+        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str]], dict],
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         async with self._sf() as session:
             claim = await self._claim_in_session(
@@ -786,6 +843,7 @@ class NdtRepository:
             next_revision = expected_revision + 1
             next_content = current.content if content is None else content
             next_title = head.title if title is None else title
+            next_result_ids = analysis_result_ids if analysis_result_ids is not None else await self._version_result_ids(session, owner_user_id, project_id, current.deliverable_version_id)
             version = NdtDeliverableVersionRow(
                 deliverable_version_id=uuid4().hex,
                 owner_user_id=owner_user_id,
@@ -801,6 +859,7 @@ class NdtRepository:
             session.add(version)
             try:
                 await session.flush()
+                await self._attach_version_results(session, owner_user_id, project_id, version.deliverable_version_id, next_result_ids)
                 updated_at = _utcnow()
                 result = await session.execute(
                     update(NdtDeliverableRow)
@@ -825,7 +884,7 @@ class NdtRepository:
                 head.revision = next_revision
                 head.current_version_id = version.deliverable_version_id
                 head.updated_at = updated_at
-                response_json = response_json_factory(head, version)
+                response_json = response_json_factory(head, version, next_result_ids)
                 self._complete_in_session(
                     claim.record,
                     resource_kind=resource_kind,
@@ -853,10 +912,11 @@ class NdtRepository:
         expected_revision: int,
         content: str | None,
         title: str | None,
+        analysis_result_ids: list[str] | None,
         operation: str,
         idempotency_key: str,
         request_hash: str,
-        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow], dict],
+        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str]], dict],
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         return await self._update_deliverable_idempotently(
             owner_user_id,
@@ -865,6 +925,7 @@ class NdtRepository:
             expected_revision=expected_revision,
             content=content,
             title=title,
+            analysis_result_ids=analysis_result_ids,
             operation=operation,
             idempotency_key=idempotency_key,
             request_hash=request_hash,
@@ -883,7 +944,7 @@ class NdtRepository:
         operation: str,
         idempotency_key: str,
         request_hash: str,
-        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow], dict],
+        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str]], dict],
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         return await self._update_deliverable_idempotently(
             owner_user_id,
@@ -892,6 +953,7 @@ class NdtRepository:
             expected_revision=expected_revision,
             content=None,
             title=None,
+            analysis_result_ids=None,
             operation=operation,
             idempotency_key=idempotency_key,
             request_hash=request_hash,

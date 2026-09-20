@@ -193,7 +193,20 @@ class NdtProjectService:
             raise NdtConflictError("Draft content integrity check failed.")
         # No source resolver is invoked: free text cannot acquire authoritative
         # evidence/result semantics or permission to read local image paths.
-        return f"# NDT 草稿导出\n\n未经批准，不作为工程结论。正文及其中的签署文字均为未验证草稿。\n\n版本 ID：{version.version_id}\n\n内容 SHA256\n\n{version.content_hash}\n\n" + "\n\n".join(GATES) + "\n\n" + version.content
+        markdown = f"# NDT 草稿导出\n\n仅为草稿，不作为工程结论。正文及其中的签署文字均为未验证草稿。\n\n版本 ID：{version.version_id}\n\n内容 SHA256\n\n{version.content_hash}\n\n" + "\n\n".join(GATES) + "\n\n" + version.content
+        if version.analysis_result_ids:
+            markdown += "\n\n## 关联分析原始结果（未经工程验证）\n\n以下字段是厂商原始输出，单位、舍入及工程判据尚未确认；正文中的数字不会因此自动获得权威性。"
+            for result_id in version.analysis_result_ids:
+                result = await self._repository.get_accepted_result_by_id(self._owner_user_id, version.project_id, result_id)
+                if result is None:
+                    raise NdtConflictError("Linked analysis result is no longer available.")
+                markdown += (
+                    f"\n\n- 结果 ID：{result.result_id}；分析 ID：{result.analysis_id}；原始输出 SHA256：{result.output_sha256}"
+                    f"；Recipe：{result.recipe_version}；Adapter：{result.adapter_version}"
+                    f"；原件 SHA256：{result.provenance_json.get('raw_sha256', '未记录')}"
+                    f"\n\n```json\n{json.dumps(result.metrics_json, ensure_ascii=False, sort_keys=True)}\n```"
+                )
+        return markdown
 
     async def create_deliverable(
         self,
@@ -210,6 +223,7 @@ class NdtProjectService:
             deliverable_type=body.kind,
             title=body.title,
             content=body.content,
+            analysis_result_ids=body.analysis_result_ids,
             operation="ndt.deliverable.create",
             idempotency_key=idempotency_key,
             request_hash=request_hash,
@@ -247,10 +261,11 @@ class NdtProjectService:
             expected_revision=body.expected_version,
             title=body.title,
             content=body.content,
+            analysis_result_ids=body.analysis_result_ids,
             operation="ndt.deliverable.update",
             idempotency_key=idempotency_key,
             request_hash=request_hash,
-            response_json_factory=lambda head, version: self._deliverable_response_from_version(head, version).model_dump(mode="json"),
+            response_json_factory=lambda head, version, _results: self._deliverable_response_from_version(head, version).model_dump(mode="json"),
         )
         self._raise_deliverable_write_failure(result.outcome)
         return NdtDeliverableResponse.model_validate(self._success_json(result.response_json))
@@ -262,7 +277,7 @@ class NdtProjectService:
             row.project_id,
             row.deliverable_id,
         )
-        return [self._version_response(version) for version in versions]
+        return [self._version_response(version, await self._repository.get_version_result_ids(self._owner_user_id, row.project_id, version.deliverable_version_id)) for version in versions]
 
     async def create_deliverable_version(
         self,
@@ -281,7 +296,7 @@ class NdtProjectService:
             operation="ndt.deliverable.version.create",
             idempotency_key=idempotency_key,
             request_hash=request_hash,
-            response_json_factory=lambda _head, version: self._version_response(version).model_dump(mode="json"),
+            response_json_factory=lambda _head, version, results: self._version_response(version, results).model_dump(mode="json"),
         )
         self._raise_deliverable_write_failure(result.outcome)
         return NdtDeliverableVersionResponse.model_validate(self._success_json(result.response_json))
@@ -296,7 +311,7 @@ class NdtProjectService:
         )
         if version is None:
             raise NdtNotFoundError("NDT deliverable version not found.")
-        return self._version_response(version)
+        return self._version_response(version, await self._repository.get_version_result_ids(self._owner_user_id, row.project_id, version.deliverable_version_id))
 
     def _ensure_project_identity(self, project_id: str, name: str) -> ProjectResponse:
         try:
@@ -355,7 +370,7 @@ class NdtProjectService:
         )
 
     @staticmethod
-    def _version_response(row: NdtDeliverableVersionRow) -> NdtDeliverableVersionResponse:
+    def _version_response(row: NdtDeliverableVersionRow, analysis_result_ids: list[str]) -> NdtDeliverableVersionResponse:
         return NdtDeliverableVersionResponse(
             version_id=row.deliverable_version_id,
             deliverable_id=row.deliverable_id,
@@ -363,6 +378,7 @@ class NdtProjectService:
             version=row.version_number,
             content=row.content,
             content_hash=row.content_hash,
+            analysis_result_ids=analysis_result_ids,
             created_at=_iso(row.created_at),
         )
 

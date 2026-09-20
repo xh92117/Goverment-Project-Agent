@@ -74,10 +74,7 @@ def search_standards(owner: str, request: StandardsSearch, *, config: RetrievalC
     config = config or RetrievalConfig.from_environment()
     if not config.enabled:
         raise PermissionError("NDT retrieval is disabled")
-    from deerflow.runtime.user_context import get_current_user
-    user = get_current_user()
-    public_allowed = user is not None and getattr(user, "system_role", None) == "admin"
-    scopes = (("private", "public") if public_allowed else ("private",)) if request.scope == "auto" else (request.scope,)
+    scopes = ("private", "public") if request.scope == "auto" else (request.scope,)
     ranked = []
     generations = {}
     warnings = []

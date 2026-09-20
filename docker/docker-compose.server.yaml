@@ -42,6 +42,7 @@ services:
     restart: unless-stopped
 
   gateway:
+    image: ndt-agent-backend:local
     build:
       context: ../
       dockerfile: backend/Dockerfile
@@ -93,6 +94,7 @@ services:
       - AGENT_BASE_SKILLS_PATH=/app/skills
       - AGENT_BASE_KNOWLEDGE_ROOT=/srv/agent-base/public-knowledge
       - NDT_SOFTWARE_RUNTIME_ROOT=/app/instrument-sdks
+      - NDT_NATIVE_WORKER_EXTERNAL=true
       - AGENT_BASE_CHANNELS_LANGGRAPH_URL=${AGENT_BASE_CHANNELS_LANGGRAPH_URL:-${DEER_FLOW_CHANNELS_LANGGRAPH_URL:-http://gateway:8001/api}}
       - AGENT_BASE_CHANNELS_GATEWAY_URL=${AGENT_BASE_CHANNELS_GATEWAY_URL:-${DEER_FLOW_CHANNELS_GATEWAY_URL:-http://gateway:8001}}
       - AGENT_BASE_INTERNAL_AUTH_TOKEN=${AGENT_BASE_INTERNAL_AUTH_TOKEN:-}
@@ -107,6 +109,34 @@ services:
       - ../.env
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    networks:
+      - ndt-agent
+    restart: unless-stopped
+
+  worker:
+    image: ndt-agent-backend:local
+    container_name: ndt-agent-worker
+    hostname: ${NDT_TELEGRAPHPOLE_RUNTIME_HOSTNAME:-ndt-sdk-0001}
+    command: ["/app/backend/.venv/bin/python", "-m", "app.ndt.analysis.worker"]
+    working_dir: /app/backend
+    init: true
+    stop_grace_period: 45s
+    volumes:
+      - ${AGENT_BASE_CONFIG_PATH:-../config.yaml}:/app/backend/config.yaml:ro
+      - ../.env:/app/backend/.env:ro
+      - ${NDT_TELEGRAPHPOLE_LINUX_LICENSE_PATH:?Set the Linux TelegraphPole license path}:/app/instrument-sdks/telegraphpole/linux/TelegraphPole.lic:ro
+      - ${AGENT_BASE_HOME:-/srv/agent-base/data}:/app/backend/.agent-base
+    environment:
+      - AGENT_BASE_PROJECT_ROOT=/app
+      - AGENT_BASE_HOME=/app/backend/.agent-base
+      - AGENT_BASE_CONFIG_PATH=/app/backend/config.yaml
+      - NDT_SOFTWARE_RUNTIME_ROOT=/app/instrument-sdks
+      - GATEWAY_ENABLE_LOCAL_AUTH=${GATEWAY_ENABLE_LOCAL_AUTH:-true}
+      - AGENT_BASE_STRICT_USER_CONTEXT=${AGENT_BASE_STRICT_USER_CONTEXT:-true}
+    env_file:
+      - ../.env
+    depends_on:
+      - gateway
     networks:
       - ndt-agent
     restart: unless-stopped

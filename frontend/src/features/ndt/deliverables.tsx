@@ -230,6 +230,7 @@ function Draft({
     title: string;
     content: string;
     revision: number;
+    analysisResultIds: string;
   } | null>(null);
   const initialEditStarted = useRef(false);
   const [busy, setBusy] = useState(false);
@@ -257,7 +258,9 @@ function Draft({
   const current = version?.version_id === versions.data?.[0]?.version_id;
   const dirty =
     !!edit &&
-    (edit.title !== head.data?.title || edit.content !== version?.content);
+    (edit.title !== head.data?.title ||
+      edit.content !== version?.content ||
+      edit.analysisResultIds !== version?.analysis_result_ids.join("\n"));
   useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
   useEffect(() => {
     if (!editOnOpen || initialEditStarted.current || !head.data || !version)
@@ -267,6 +270,7 @@ function Draft({
       title: head.data.title,
       content: version.content,
       revision: head.data.version,
+      analysisResultIds: version.analysis_result_ids.join("\n"),
     });
   }, [editOnOpen, head.data, version]);
   async function act(operation: "save" | "md" | "docx") {
@@ -281,6 +285,9 @@ function Draft({
           title: edit.title,
           content: edit.content,
           expected_version: edit.revision,
+          analysis_result_ids: edit.analysisResultIds
+            .split(/\s+/)
+            .filter(Boolean),
         };
         await apiJson<NdtDeliverable>(deliverablePath(value), {
           method: "PATCH",
@@ -352,6 +359,7 @@ function Draft({
                   title: head.data.title,
                   content: version.content,
                   revision: head.data.version,
+                  analysisResultIds: version.analysis_result_ids.join("\n"),
                 })
               }
             >
@@ -424,6 +432,17 @@ function Draft({
                       }
                     />
                   </label>
+                  <label>
+                    关联分析结果 ID（每行一个）
+                    <textarea
+                      rows={3}
+                      value={edit.analysisResultIds}
+                      disabled={busy}
+                      onChange={(e) =>
+                        setEdit({ ...edit, analysisResultIds: e.target.value })
+                      }
+                    />
+                  </label>
                 </>
               ) : (
                 <>
@@ -436,6 +455,9 @@ function Draft({
                 <summary>版本来源</summary>
                 <p>正文版本 ID：{version.version_id}</p>
                 <p>内容 SHA256：{version.content_hash}</p>
+                {version.analysis_result_ids.map((resultId) => (
+                  <p key={resultId}>分析结果 ID：{resultId}</p>
+                ))}
               </details>
               <button disabled={busy || !!edit} onClick={() => void act("md")}>
                 下载 Markdown 草稿

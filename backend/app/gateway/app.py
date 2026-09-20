@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -245,7 +246,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         from deerflow.persistence.engine import get_session_factory
 
         native_factory = get_session_factory()
-        native_worker = NativeAnalysisWorker(native_factory, get_paths()) if native_factory is not None else None
+        external_native_worker = os.getenv("NDT_NATIVE_WORKER_EXTERNAL", "").lower() in {"1", "true", "yes"}
+        native_worker = NativeAnalysisWorker(native_factory, get_paths()) if native_factory is not None and not external_native_worker else None
         if native_worker:
             await native_worker.start()
         try:

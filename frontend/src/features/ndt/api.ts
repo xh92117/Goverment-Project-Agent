@@ -41,6 +41,7 @@ export interface NdtDeliverableVersion {
   version: number;
   content: string;
   content_hash: string;
+  analysis_result_ids: string[];
   created_at: string;
 }
 
@@ -63,6 +64,7 @@ export interface CreateNdtDeliverableInput {
   kind: NdtDeliverableKind;
   title: string;
   content: string;
+  analysisResultIds?: string[];
 }
 
 export interface PatchNdtDeliverableInput {
@@ -70,6 +72,7 @@ export interface PatchNdtDeliverableInput {
   expectedVersion: number;
   title?: string;
   content?: string;
+  analysisResultIds?: string[];
 }
 
 export interface CreateNdtDeliverableVersionInput {
@@ -142,6 +145,7 @@ export function createNdtDeliverable(
       kind: input.kind,
       title: input.title,
       content: input.content,
+      analysis_result_ids: input.analysisResultIds,
     }),
   });
 }
@@ -161,6 +165,7 @@ export function patchNdtDeliverable(
       expected_version: input.expectedVersion,
       title: input.title,
       content: input.content,
+      analysis_result_ids: input.analysisResultIds,
     }),
   });
 }
