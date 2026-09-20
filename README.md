@@ -124,7 +124,7 @@ bash scripts/server-compose.sh logs -f --tail=100
 bash scripts/server-compose.sh down
 ```
 
-访问 `http://服务器IP:2026`。进入项目后可在“数据分析中心”上传同名 BIN/OAC3、查看双通道原始波形、设置参数、分析并导出结果，也可在项目对话中上传文件并要求分析；两条入口使用同一 Linux SDK worker，结果均保存到当前项目。当前 SDK 只返回总体标量结果，逐条记录的结果接口已预留，页面不会虚构逐条计算值。启动脚本提供仓库绝对路径、生成并持久化内部认证密钥；配置文件可写、技能只读挂载，业务数据保留在宿主机目录。普通 NDT 配置启动 Nginx、前端和 Gateway，Kubernetes 沙箱才需要 provisioner。`docker-compose-dev.yaml` 用于容器开发，`docker-compose.yaml` 为通用部署入口；服务器优先使用上述专用脚本。机器授权是否匹配仍以目标服务器上的首个真实任务为准。
+访问 `http://服务器IP:2026`。进入项目后可在“数据分析中心”上传同名 BIN/OAC3、查看双通道原始波形、设置参数、分析并导出结果，也可在项目对话中上传文件并要求分析；两条入口使用同一 Linux SDK worker，结果均保存到当前项目。当前 SDK 只返回总体标量结果，逐条记录的结果接口已预留，页面不会虚构逐条计算值。启动脚本提供仓库绝对路径、生成并持久化内部认证密钥；配置文件与根 `.env` 可写挂载、技能只读挂载，业务数据保留在宿主机目录。管理员在“设置 → 存储目录”保存全局目录后，修改会写入宿主机根 `.env`；重新部署前须迁移旧数据，启动脚本会读取其中的 `AGENT_BASE_HOME` 与 `AGENT_BASE_KNOWLEDGE_ROOT`。普通 NDT 配置启动 Nginx、前端和 Gateway，Kubernetes 沙箱才需要 provisioner。`docker-compose-dev.yaml` 用于容器开发，`docker-compose.yaml` 为通用部署入口；服务器优先使用上述专用脚本。机器授权是否匹配仍以目标服务器上的首个真实任务为准。
 
 ### 服务器 Docker Compose（直接启动）
 

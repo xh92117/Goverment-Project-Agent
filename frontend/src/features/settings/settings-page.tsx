@@ -20,6 +20,7 @@ import {
   createMemoryFact,
   listAgents,
   loadPdfParserConfig,
+  loadRuntimePathConfig,
   loadNdtConfiguration,
   loadManagedModels,
   loadMcpConfig,
@@ -31,6 +32,7 @@ import {
   setSkillEnabled,
   testModel,
   updatePdfParserConfig,
+  updateRuntimePathConfig,
   updateMemoryConfig,
   uploadSkill,
   listChannels,
@@ -40,9 +42,10 @@ import type {
   MCPConfig,
   PdfParserConfig,
   PdfParserConfigUpdate,
+  RuntimePathConfigUpdate,
 } from "@/features/settings/api";
-import { apiJson } from "@/shared/api/client";
 import { modelProviderOptions } from "@/features/settings/model-providers";
+import { apiJson } from "@/shared/api/client";
 
 type SettingsTab =
   | "providers"
@@ -125,6 +128,8 @@ export function SettingsPage() {
     useState<PdfParserConfigUpdate>(defaultPdfParserForm);
   const [pdfParserMessage, setPdfParserMessage] = useState("");
   const [memoryFact, setMemoryFact] = useState("");
+  const [runtimePathForm, setRuntimePathForm] = useState<RuntimePathConfigUpdate | null>(null);
+  const [runtimePathMessage, setRuntimePathMessage] = useState("");
   const [skillMessage, setSkillMessage] = useState("");
   const [testResult, setTestResult] = useState<Record<string, string>>({});
 
@@ -150,6 +155,12 @@ export function SettingsPage() {
     enabled: tab === "providers" || tab === "skills",
   });
   const channels = useQuery({ queryKey: ["channels"], queryFn: listChannels });
+  const runtimePaths = useQuery({
+    queryKey: ["runtime-paths"],
+    queryFn: loadRuntimePathConfig,
+    enabled: tab === "storage",
+    retry: false,
+  });
 
   useEffect(() => {
     if (mcp.data) setMcpText(JSON.stringify(mcp.data, null, 2));
@@ -159,6 +170,13 @@ export function SettingsPage() {
     if (pdfParser.data)
       setPdfParserForm(pdfParserFormFromConfig(pdfParser.data));
   }, [pdfParser.data]);
+
+  useEffect(() => {
+    if (runtimePaths.data) {
+      const { ndt_agent_home, runtime_home, workspace_root, knowledge_root, drafts_root, projects_root, logs_root } = runtimePaths.data;
+      setRuntimePathForm({ ndt_agent_home, runtime_home, workspace_root, knowledge_root, drafts_root, projects_root, logs_root });
+    }
+  }, [runtimePaths.data]);
 
   const createModel = useMutation({
     mutationFn: () =>
@@ -240,6 +258,15 @@ export function SettingsPage() {
       await queryClient.invalidateQueries({ queryKey: ["memory-config"] });
       await queryClient.invalidateQueries({ queryKey: ["ndt-configuration"] });
     },
+  });
+
+  const saveRuntimePaths = useMutation({
+    mutationFn: () => updateRuntimePathConfig(runtimePathForm!),
+    onSuccess: async (saved) => {
+      setRuntimePathMessage(`已保存到 ${saved.env_path}；需迁移旧数据并重启服务后生效。`);
+      await queryClient.invalidateQueries({ queryKey: ["runtime-paths"] });
+    },
+    onError: (error) => setRuntimePathMessage(`保存失败：${error.message}`),
   });
 
   const restart = useMutation({
@@ -427,6 +454,44 @@ export function SettingsPage() {
           {tab === "storage" && (
             <div className="settings-panel">
               <div className="sc-title">存储目录</div>
+              {runtimePaths.isPending && <p role="status">正在读取服务器存储配置…</p>}
+              {runtimePaths.error && <p role="alert">全局目录读取失败：{runtimePaths.error.message}</p>}
+              {runtimePathForm && (
+                <>
+                  <p>以下为服务器全局目录。保存只更新配置，不会搬移旧数据；迁移并重启服务后生效。</p>
+                  {([
+                    ["ndt_agent_home", "NDT Agent 根目录"],
+                    ["runtime_home", "运行数据目录"],
+                    ["workspace_root", "工作区目录"],
+                    ["knowledge_root", "公共知识库目录"],
+                    ["drafts_root", "草稿目录"],
+                    ["projects_root", "项目目录"],
+                    ["logs_root", "日志目录"],
+                  ] as const).map(([field, label]) => (
+                    <label key={field} className="settings-field full">
+                      <span>{label}</span>
+                      <input
+                        value={runtimePathForm[field]}
+                        onChange={(event) => {
+                          setRuntimePathMessage("");
+                          setRuntimePathForm({ ...runtimePathForm, [field]: event.target.value });
+                        }}
+                      />
+                    </label>
+                  ))}
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    disabled={saveRuntimePaths.isPending || Object.values(runtimePathForm).some((value) => !value.trim())}
+                    onClick={() => saveRuntimePaths.mutate()}
+                  >
+                    <SaveIcon size={15} />
+                    {saveRuntimePaths.isPending ? "保存中…" : "保存存储目录"}
+                  </button>
+                  {runtimePathMessage && <p role={saveRuntimePaths.isError ? "alert" : "status"}>{runtimePathMessage}</p>}
+                </>
+              )}
+              <div className="sc-title small">当前账号目录</div>
               {personalStorage.isPending && <p role="status">正在读取…</p>}
               {personalStorage.error && (
                 <p role="alert">{personalStorage.error.message}</p>
@@ -823,25 +888,22 @@ export function SettingsPage() {
 
               <div className="sc-title small">通道</div>
               <div className="provider-list">
-                {channels.data?.channels?.map((channel) => (
-                  <div key={channel.name} className="mcp-row">
+                {Object.entries(channels.data?.channels ?? {}).map(([name, channel]) => (
+                  <div key={name} className="mcp-row">
                     <span
-                      className={`mcp-dot ${channel.enabled === false ? "off" : ""}`}
+                      className={`mcp-dot ${!channel.running ? "off" : ""}`}
                     />
                     <div>
-                      <strong>{channel.name}</strong>
+                      <strong>{name}</strong>
                       <span>
-                        {channel.status?.trim()
-                          ? channel.status
-                          : channel.enabled === false
-                            ? "disabled"
-                            : "enabled"}
+                        {!channel.enabled ? "未启用" : channel.running ? "运行中" : "未运行"}
                       </span>
                     </div>
                     <button
                       type="button"
                       className="ghost-btn"
-                      onClick={() => restart.mutate(channel.name)}
+                      disabled={!channel.enabled || restart.isPending}
+                      onClick={() => restart.mutate(name)}
                     >
                       <RefreshCwIcon size={14} />
                       重启
@@ -849,6 +911,7 @@ export function SettingsPage() {
                   </div>
                 ))}
               </div>
+              {channels.error && <p role="alert">通道状态读取失败：{channels.error.message}</p>}
             </div>
           ) : null}
         </section>

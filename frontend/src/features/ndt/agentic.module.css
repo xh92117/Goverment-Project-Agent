@@ -59,6 +59,29 @@
   background: var(--c-surface-2);
   color: var(--c-primary);
 }
+.uploadControl {
+  position: relative;
+  overflow: hidden;
+}
+.uploadControl:focus-within {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 3px;
+}
+.uploadControl[data-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.uploadInput {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.uploadInput:disabled {
+  cursor: not-allowed;
+}
 .avatar {
   margin-left: auto;
   display: flex;

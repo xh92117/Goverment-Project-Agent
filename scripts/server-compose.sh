@@ -21,7 +21,22 @@ if [ ! -f "$REPO_ROOT/frontend/.env" ]; then
     exit 1
 fi
 
+env_file_path() {
+    local key="$1"
+    local line value
+    line="$(grep -m 1 -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$REPO_ROOT/.env" || true)"
+    value="${line#*=}"
+    value="${value%$'\r'}"
+    if [[ "$value" == \"*\" || "$value" == \'*\' ]]; then
+        value="${value:1:${#value}-2}"
+    fi
+    printf '%s' "$value"
+}
+
+# The settings page persists host paths in .env; shell overrides remain explicit.
+export AGENT_BASE_HOME="${AGENT_BASE_HOME:-$(env_file_path AGENT_BASE_HOME)}"
 export AGENT_BASE_HOME="${AGENT_BASE_HOME:-$SERVER_STATE_ROOT/data}"
+export AGENT_BASE_KNOWLEDGE_ROOT="${AGENT_BASE_KNOWLEDGE_ROOT:-$(env_file_path AGENT_BASE_KNOWLEDGE_ROOT)}"
 export AGENT_BASE_KNOWLEDGE_ROOT="${AGENT_BASE_KNOWLEDGE_ROOT:-$SERVER_STATE_ROOT/public-knowledge}"
 export AGENT_BASE_CONFIG_PATH="${AGENT_BASE_CONFIG_PATH:-$REPO_ROOT/config.yaml}"
 export AGENT_BASE_EXTENSIONS_CONFIG_PATH="${AGENT_BASE_EXTENSIONS_CONFIG_PATH:-$REPO_ROOT/extensions_config.json}"

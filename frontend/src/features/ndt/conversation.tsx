@@ -72,7 +72,6 @@ export function NdtConversation({
   const [input, setInput] = useState("");
   const attachments = useConversationUploads(user.id, project);
   const clearAttachments = attachments.clear;
-  const fileInput = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -508,50 +507,39 @@ export function NdtConversation({
         }}
       />
       <div className={styles.composerToolbar}>
-        <input
-          ref={fileInput}
-          type="file"
-          multiple
-          hidden
-          aria-label="检测附件文件"
-          onChange={(event) => {
-            const files = Array.from(event.currentTarget.files ?? []);
-            event.currentTarget.value = "";
-            if (!files.length || !project) return;
-            try {
-              const added = groupConversationFiles(files);
-              if (attachments.uploads.length + added.length > 100)
-                throw new Error("每条消息最多附加 100 组检测数据。");
-              attachments.setUploads((rows) => [...rows, ...added]);
-              setError("");
-              void attachments.upload(added, controller.current!.signal);
-            } catch (caught) {
-              setError(String(caught));
-            }
-          }}
-        />
-        <button
-          type="button"
-          className={styles.iconButton}
+        <label
+          className={`${styles.iconButton} ${styles.uploadControl}`}
           title={
             project
               ? "上传检测文件，保存到当前项目"
               : "请先选择项目，以保存检测数据"
           }
-          aria-label="上传检测数据"
-          disabled={
-            !project ||
-            busy ||
-            attachments.uploading ||
-            !!remoteRun ||
-            loading ||
-            !threadValid ||
-            (!!thread && !runChecked)
-          }
-          onClick={() => fileInput.current?.click()}
+          data-disabled={!project || attachments.uploading}
         >
-          <Paperclip size={18} />
-        </button>
+          <Paperclip size={18} aria-hidden="true" />
+          <input
+            className={styles.uploadInput}
+            type="file"
+            multiple
+            disabled={!project || attachments.uploading}
+            aria-label="检测附件文件"
+            onChange={(event) => {
+              const files = Array.from(event.currentTarget.files ?? []);
+              event.currentTarget.value = "";
+              if (!files.length || !project) return;
+              try {
+                const added = groupConversationFiles(files);
+                if (attachments.uploads.length + added.length > 100)
+                  throw new Error("每条消息最多附加 100 组检测数据。");
+                attachments.setUploads((rows) => [...rows, ...added]);
+                setError("");
+                void attachments.upload(added, controller.current!.signal);
+              } catch (caught) {
+                setError(String(caught));
+              }
+            }}
+          />
+        </label>
         <select
           aria-label="选择模型"
           value={model}

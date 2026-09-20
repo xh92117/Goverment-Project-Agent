@@ -62,6 +62,8 @@ services:
       # Admin settings APIs persist model/parser selections to config.yaml.
       - ${AGENT_BASE_CONFIG_PATH:-../config.yaml}:/app/backend/config.yaml
       - ${AGENT_BASE_EXTENSIONS_CONFIG_PATH:-../extensions_config.json}:/app/backend/extensions_config.json
+      # Persist admin-edited storage paths to the deployment .env on the host.
+      - ../.env:/app/backend/.env
       - ../skills:/app/skills:ro
       # Machine-bound vendor license stays outside the image and source history.
       - ${NDT_TELEGRAPHPOLE_LINUX_LICENSE_PATH:?Set the Linux TelegraphPole license path}:/app/instrument-sdks/telegraphpole/linux/TelegraphPole.lic:ro

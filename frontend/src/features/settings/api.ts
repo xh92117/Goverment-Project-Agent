@@ -317,7 +317,8 @@ export function listAgents() {
 
 export function listChannels() {
   return apiJson<{
-    channels?: Array<{ name: string; enabled?: boolean; status?: string }>;
+    service_running: boolean;
+    channels: Record<string, { enabled: boolean; running: boolean }>;
   }>("/api/channels/");
 }
 
