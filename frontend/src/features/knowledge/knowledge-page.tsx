@@ -780,7 +780,7 @@ export function KnowledgePage() {
               <h1>知识库管理</h1>
               <p>
                 普通资料完成构建后可供当前账号的 NDT
-                助手检索；标准证据需在标准库发布。普通资料不等同于授权标准条款，政策专家可联网核查官方原文。
+                助手检索；标准证据需在标准库发布。普通资料不等同于授权标准条款。政策专家可查公开网页，标准专家可在主智能体检查本地检索后查询官方目录。
               </p>
             </div>
             {canManagePublic ? (
@@ -1388,7 +1388,7 @@ export function KnowledgePage() {
                   <div className="empty-state compact">正在加载知识索引</div>
                 ) : visibleEntries.length === 0 ? (
                   <div className="empty-state compact">
-                    暂无知识，先上传文件。
+                    当前知识库为空。可上传资料；公开标准目录的联网查询由主智能体按任务需要决定。
                   </div>
                 ) : (
                   knowledgeTree.map((group) => {

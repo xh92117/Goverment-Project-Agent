@@ -9,6 +9,7 @@ owner filtering works automatically via the sentinel pattern.
 Fine-grained permission checks remain in authz.py decorators.
 """
 
+import logging
 from collections.abc import Callable
 from time import monotonic
 from uuid import uuid4
@@ -28,6 +29,8 @@ from app.gateway.internal_auth import (
 )
 from deerflow.runtime.tenant_logging import append_tenant_audit_event
 from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+logger = logging.getLogger(__name__)
 
 # Paths that never require authentication.
 _PUBLIC_PATH_PREFIXES: tuple[str, ...] = (
@@ -181,4 +184,4 @@ class AuthMiddleware(BaseHTTPMiddleware):
         except Exception:
             # Audit storage failure must not alter the HTTP result. Infrastructure
             # monitoring should alert on an unwritable runtime volume.
-            return
+            logger.exception("HTTP audit write failed request_id=%s", request_id)

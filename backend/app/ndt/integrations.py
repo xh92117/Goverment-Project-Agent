@@ -1,10 +1,13 @@
 """Explicit web tools and configured MCP servers for the NDT runtime."""
 
-from langchain_core.tools import BaseTool
+import json
+
+from langchain_core.tools import BaseTool, StructuredTool
 
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.mcp.cache import get_cached_mcp_tools
 from deerflow.reflection import resolve_variable
+from deerflow.runtime.user_context import get_current_user
 from deerflow.tools.mcp_metadata import tag_mcp_tool
 
 WEB_TOOL_NAMES = {"web_search", "web_fetch"}
@@ -42,9 +45,52 @@ def web_tools(app_config):
     return tools
 
 
+def search_scoped_web_tools(selected):
+    """Allow a worker to fetch only URLs returned by its own web searches."""
+    approved_urls: set[str] = set()
+    scoped = []
+    for original in selected:
+        if original.name == "web_search":
+            async def search(_tool=original, **kwargs):
+                query = kwargs.get("query")
+                if not isinstance(query, str) or not query.strip() or len(query) > 200 or "\n" in query:
+                    return json.dumps({"error": "Use a short public search query without project data.", "results": []})
+                result = await _tool.ainvoke(kwargs)
+                try:
+                    payload = result if isinstance(result, dict) else json.loads(result)
+                    approved_urls.update(item["url"] for item in payload.get("results", []) if isinstance(item, dict) and isinstance(item.get("url"), str))
+                except (TypeError, ValueError, KeyError):
+                    pass
+                return result
+
+            scoped.append(StructuredTool(
+                name=original.name,
+                description=original.description + " In this task, use a short public query of at most 200 characters; omit private project data.",
+                args_schema=original.args_schema,
+                coroutine=search,
+            ))
+        elif original.name == "web_fetch":
+            async def fetch(_tool=original, **kwargs):
+                if kwargs.get("url") not in approved_urls:
+                    return "Fetch blocked: search for this exact public URL in the current task first."
+                return await _tool.ainvoke(kwargs)
+
+            scoped.append(StructuredTool(
+                name=original.name,
+                description=original.description + " In this task, first use web_search; only exact URLs in its results can be fetched.",
+                args_schema=original.args_schema,
+                coroutine=fetch,
+            ))
+        else:
+            scoped.append(original)
+    return scoped
+
+
 def external_tools(app_config):
     tools = web_tools(app_config)
-    if ExtensionsConfig.from_file().get_enabled_mcp_servers():
+    # MCP servers are configured globally; without per-user grants only admins may receive them.
+    user = get_current_user()
+    if user is not None and getattr(user, "system_role", "user") == "admin" and ExtensionsConfig.from_file().get_enabled_mcp_servers():
         for tool in get_cached_mcp_tools():
             tag_mcp_tool(tool)
             tools.append(tool)

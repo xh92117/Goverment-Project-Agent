@@ -143,6 +143,8 @@ class DelegateInput(StrictInput):
     operation: Literal["delegate"]
     expert: ExpertName
     task: str = Field(min_length=1, max_length=12000)
+    allow_web: bool = Field(default=False, description="Only for the standards expert: the orchestrator authorizes a separate official-source lookup after reviewing local evidence")
+    local_check_action_id: str | None = Field(default=None, min_length=1, max_length=64, description="Required with allow_web: action ID of the completed local standards review")
 
 
 class TemporaryDelegateInput(StrictInput):
@@ -205,7 +207,12 @@ def action_tool_description(allowed_operations):
     operations = allowed_operations if allowed_operations is not None else {op for model in ACTION_TYPES for op in get_args(model.model_fields["operation"].annotation)}
     parts = ["Authorized NDT operations: " + ", ".join(sorted(operations)) + "."]
     if "delegate" in operations:
-        parts.append("Delegate domain work to a fixed expert with expert and task; send only necessary context and resource IDs.")
+        parts.append(
+            "Delegate domain work to a fixed expert with expert and task; send only necessary context and resource IDs. "
+            "For standards, first review the local evidence result and retain its action_id. "
+            "Set allow_web=true with local_check_action_id only after that local search has actually run and official web discovery is needed. "
+            "A completed worker does not prove that standards were found."
+        )
     if "delegate_temporary" in operations:
         parts.append("For work outside the fixed experts, derive role, task and minimal tools from the user's needs and current worker catalog. Every call creates a fresh context.")
     if "plan" in operations:
@@ -252,6 +259,9 @@ class NdtTools:
         self.conversation_inputs = conversation_inputs
         self.delegate = None
         self.invalidated_actions: set[str] = set()
+        self.standard_search_calls = 0
+        self.standard_evidence_count = 0
+        self.standard_generations: dict[str, str | None] = {}
 
     async def authorize(self):
         if str(require_current_user().id) != self.owner:
@@ -396,8 +406,26 @@ class NdtTools:
             if op == "delegate_temporary":
                 refs.update(expert="temporary", tools=action.tools)
                 return await self.delegate("temporary", action.task, role=action.role, tool_names=action.tools, **({"runtime": runtime} if runtime is not None else {}))
-            refs["expert"] = action.expert
-            return await self.delegate(action.expert, action.task, **({"runtime": runtime} if runtime is not None else {}))
+            if action.allow_web and action.expert != "ndt-standards-expert":
+                raise PermissionError("allow_web is only available for the standards expert")
+            if action.allow_web:
+                async with self.sf() as session:
+                    prior = await session.scalar(select(NdtActionRow).where(
+                        NdtActionRow.action_id == action.local_check_action_id,
+                        NdtActionRow.owner_user_id == self.owner,
+                        NdtActionRow.project_id == self.project_id,
+                        NdtActionRow.thread_id == self.thread_id,
+                        NdtActionRow.operation == "delegate",
+                        NdtActionRow.state == "succeeded",
+                    ))
+                previous = prior.references if prior is not None else {}
+                if previous.get("expert") != "ndt-standards-expert" or previous.get("allow_web") or not previous.get("standard_search_calls"):
+                    raise PermissionError("An executed local standards search is required before web lookup")
+            refs.update(expert=action.expert, allow_web=action.allow_web, local_check_action_id=action.local_check_action_id)
+            result = await self.delegate(action.expert, action.task, allow_web=action.allow_web, **({"runtime": runtime} if runtime is not None else {}))
+            if action.expert == "ndt-standards-expert":
+                refs.update({key: result[key] for key in ("standard_search_calls", "standard_evidence_count", "standard_generations") if key in result})
+            return result
         if op == "project":
             project = await self.authorize()
             return project.model_dump(mode="json", include={"project_id", "name", "metadata", "version", "status"})
@@ -470,6 +498,9 @@ class NdtTools:
             request = action.search.model_copy(update={"purpose": "external_model"})
             result = await asyncio.to_thread(search_standards, self.owner, request)
             refs["evidence"] = [row["reference"] for row in result["results"]]
+            self.standard_search_calls += 1
+            self.standard_evidence_count = max(self.standard_evidence_count, result["count"])
+            self.standard_generations.update(result["generations"])
             return result
         if op == "evidence":
             result = await asyncio.to_thread(read_evidence, self.owner, EvidenceRead(reference=action.reference, purpose="external_model"))

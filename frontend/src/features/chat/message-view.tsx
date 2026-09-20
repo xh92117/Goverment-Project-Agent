@@ -161,7 +161,7 @@ function CitationList({ citations }: { citations: AssistantCitation[] }) {
   if (!citations.length) return null;
   return (
     <div className="citation-list">
-      <div className="citation-list-title">来源</div>
+      <div className="citation-list-title">回答中提到的引用（未核验）</div>
       <div className="citation-items">
         {citations.map((citation, index) => (
           <div
@@ -169,7 +169,7 @@ function CitationList({ citations }: { citations: AssistantCitation[] }) {
             className={`citation-item ${citation.kind}`}
           >
             <span className="citation-kind">
-              {citation.kind === "knowledge" ? "知识库" : "网页"}
+              {citation.kind === "knowledge" ? "知识库标记" : citation.href ? "网页链接" : "引用标记"}
             </span>
             <span className="citation-main">
               {citation.href ? (

@@ -105,7 +105,7 @@ def make_ndt_agent(config, *, app_config=None):
     model_name = _resolve_model_name(cfg.get("model_name") or cfg.get("model") or agent_config.model, app_config=app_config)
     root = project_root()
     mode = cfg.get("ndt_mode", "general" if project_id == "" else "qa")
-    modes = {"general": "通用对话", "qa": "标准与专业问答", "plan": "检测方案编写", "analysis": "数据校验与结果解释", "report": "报告草稿编写"}
+    modes = {"general": "通用对话", "qa": "标准与专业问答", "plan": "检测方案编写", "analysis": "数据校验与结果解释", "report": "报告草稿编写与复核"}
     if mode not in modes:
         raise ValueError("Unknown NDT mode")
     prompt = load_agent_soul("ndt", user_id=owner)
@@ -113,7 +113,10 @@ def make_ndt_agent(config, *, app_config=None):
         prompt = (root / "configs/ndt.SOUL.example.md").read_text(encoding="utf-8")
     prompt += "\n" + COMMON_POLICY + "\n" + read_skill_body(root / "skills/public/ndt-workflow/SKILL.md")
     prompt += f"\n当前工作模式：{modes[mode]}。以用户当前请求为准。"
-    prompt += "\n面向用户的回答使用中文，只呈现结果、必要依据和待确认事项。调用专家或工具前的内部计划留在工具调用过程，不写进回答。成果保存后用名称和版本简要告知，并提示在产物面板打开；除非用户明确要求，不展示成果 ID、内容哈希或存储状态等内部字段，也不在对话中重复产物正文。"
+    prompt += (
+        "\n面向用户的回答使用中文，只呈现结果、必要依据和待确认事项。调用专家或工具前的内部计划留在工具调用过程，不写进回答。"
+        "成果保存后用名称和版本简要告知，并提示在产物面板打开；除非用户明确要求，不展示成果 ID、内容哈希或存储状态等内部字段，也不在对话中重复产物正文。"
+    )
     delegation_enabled = app_config.subagents.enabled and cfg.get("subagent_enabled", True)
     integrations = external_tools(app_config) if delegation_enabled else []
     if delegation_enabled:

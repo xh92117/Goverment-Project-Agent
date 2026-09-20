@@ -440,19 +440,25 @@
 .modeCards {
   display: flex;
   justify-content: center;
-  gap: 20px;
+  flex-wrap: wrap;
+  gap: 12px;
   margin-top: 24px;
 }
 .modeCards button {
-  width: 56px;
-  height: 56px;
+  min-width: 108px;
+  min-height: 70px;
+  padding: 8px 12px;
   border: 1px solid var(--c-border-2);
   border-radius: 12px;
-  display: grid;
-  place-items: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   background: var(--c-surface);
   color: var(--c-primary);
   transition: transform 0.15s;
+  font-size: 12px;
 }
 .modeCards button:hover {
   transform: translateY(-2px);
@@ -461,11 +467,6 @@
 .modeCards button[aria-pressed="true"] {
   background: var(--c-primary-50);
   border-color: var(--c-accent);
-}
-.modeLabel {
-  color: var(--c-muted);
-  font-size: 12px;
-  margin-top: 12px;
 }
 .messageNotice {
   padding: 8px 20px;

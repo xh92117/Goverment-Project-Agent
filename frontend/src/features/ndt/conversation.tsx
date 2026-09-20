@@ -212,9 +212,7 @@ export function NdtConversation({
           latest &&
           ["error", "timeout", "interrupted"].includes(latest.status)
         ) {
-          setError(
-            `${latest.error ?? "上次运行未完成"}（${latest.status}，运行 ID：${latest.run_id}）`,
-          );
+          setError(latest.status === "timeout" ? "上次运行超时，请重试。" : "上次运行未完成，请重试；若问题持续，请联系管理员查看运行记录。");
         }
         setRemoteRun(active);
         let after = history.current.at(-1)?.seq;
@@ -775,11 +773,11 @@ export function NdtConversation({
                   }
                 >
                   <Icon size={23} />
+                  <span>{modes[key]}</span>
                 </button>
               );
             })}
           </nav>
-          <p className={styles.modeLabel}>{modes[mode]}</p>
         </div>
       )}
       {models.error && (

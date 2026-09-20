@@ -168,7 +168,7 @@ export function StandardsPanel({
       className={styles.panel}
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
-      <summary>冲击回波标准资料</summary>
+      <summary>标准证据库（当前仅冲击回波）</summary>
       <div>
         {catalog.isPending && open && <p role="status">正在读取标准版本…</p>}
         {catalog.error && (

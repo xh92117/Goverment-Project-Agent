@@ -7,6 +7,7 @@ can enable basic web access without installing search-provider extras.
 from __future__ import annotations
 
 import html
+import ipaddress
 import json
 import re
 import threading
@@ -125,8 +126,23 @@ def _clean_text(value: str) -> str:
 
 
 def _valid_http_url(url: str) -> bool:
-    parsed = urlparse(url)
-    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").rstrip(".").lower()
+        if parsed.scheme not in {"http", "https"} or not host or parsed.username or parsed.password or parsed.port not in {None, 80, 443}:
+            return False
+        if "." not in host or host.replace(".", "").isdigit() or host.endswith((".localhost", ".local", ".internal")):
+            return False
+        try:
+            # A reader proxy must never receive private or numeric host targets.
+            ipaddress.ip_address(host)
+            return False
+        except ValueError:
+            pass
+        sensitive = {"token", "access_token", "api_key", "key", "secret", "password", "signature", "auth", "authorization"}
+        return not (sensitive & {key.lower() for key in parse_qs(parsed.query)})
+    except ValueError:
+        return False
 
 
 def _extract_redirect_target(url: str) -> str | None:
@@ -746,16 +762,16 @@ def web_search_tool(
 
 @tool("web_fetch", parse_docstring=True)
 def web_fetch_tool(url: str, max_chars: int = 12000) -> str:
-    """Fetch and extract readable Markdown from an exact URL.
+    """Fetch public HTTP(S) content through a third-party reader proxy.
 
     Only fetch URLs provided by the user or returned by web_search.
 
     Args:
-        url: Exact HTTP or HTTPS URL to fetch.
+        url: Public HTTP or HTTPS URL without credentials or sensitive query parameters.
         max_chars: Maximum characters to return.
     """
     if not _valid_http_url(url):
-        return "Invalid URL: web_fetch only accepts http(s) URLs."
+        return "Invalid URL: web_fetch requires a public http(s) URL without credentials or sensitive query parameters."
     max_chars = max(500, min(max_chars, 60000))
     try:
         return _fetch_readable_text(url, max_chars=max_chars, tool_name="web_fetch")
