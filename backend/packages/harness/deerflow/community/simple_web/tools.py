@@ -14,7 +14,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 
 import httpx
 from langchain.tools import tool
@@ -40,6 +40,7 @@ _DEFAULT_OFFICIAL_DOMAINS = [
     "mof.gov.cn",
     "moe.gov.cn",
     "samr.gov.cn",
+    "sacinfo.org.cn",
 ]
 _LOW_QUALITY_DOMAIN_KEYWORDS = (
     "peixun",
@@ -465,6 +466,38 @@ def _fetch_readable_text(url: str, *, max_chars: int, tool_name: str) -> str:
     return text
 
 
+def _fetch_direct_text(url: str, *, max_chars: int, tool_name: str) -> str:
+    if not _is_official_domain(_domain(url), _DEFAULT_OFFICIAL_DOMAINS):
+        raise PermissionError("direct fallback is limited to configured official domains")
+    headers = {"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36")}
+    with httpx.Client(
+        timeout=_timeout(tool_name),
+        follow_redirects=False,
+        headers=headers,
+        trust_env=_trust_env(tool_name),
+        http2=False,
+    ) as client:
+        current_url = url
+        for _ in range(5):
+            if not _valid_http_url(current_url) or not _is_official_domain(_domain(current_url), _DEFAULT_OFFICIAL_DOMAINS):
+                raise PermissionError("direct redirect target is not an approved official URL")
+            response = client.get(current_url)
+            if response.is_redirect:
+                location = response.headers.get("location")
+                if not location:
+                    raise RuntimeError("redirect response has no location")
+                current_url = urljoin(current_url, location)
+                continue
+            response.raise_for_status()
+            break
+        else:
+            raise RuntimeError("too many redirects")
+    text = _clean_text(response.text)
+    if len(text) > max_chars:
+        return text[:max_chars].rstrip() + "\n\n[truncated]"
+    return text
+
+
 def _flatten_json(value: Any, prefix: str = "") -> list[str]:
     if isinstance(value, dict):
         lines: list[str] = []
@@ -762,7 +795,7 @@ def web_search_tool(
 
 @tool("web_fetch", parse_docstring=True)
 def web_fetch_tool(url: str, max_chars: int = 12000) -> str:
-    """Fetch public HTTP(S) content through a third-party reader proxy.
+    """Fetch public HTTP(S) content through a reader proxy with direct fallback.
 
     Only fetch URLs provided by the user or returned by web_search.
 
@@ -775,8 +808,11 @@ def web_fetch_tool(url: str, max_chars: int = 12000) -> str:
     max_chars = max(500, min(max_chars, 60000))
     try:
         return _fetch_readable_text(url, max_chars=max_chars, tool_name="web_fetch")
-    except Exception as exc:
-        return f"Fetch request failed: {exc}"
+    except Exception as reader_exc:
+        try:
+            return _fetch_direct_text(url, max_chars=max_chars, tool_name="web_fetch")
+        except Exception as direct_exc:
+            return f"Fetch request failed: reader={reader_exc} | direct={direct_exc}"
 
 
 @tool("web_extract", parse_docstring=True)

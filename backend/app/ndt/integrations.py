@@ -1,6 +1,7 @@
 """Explicit web tools and configured MCP servers for the NDT runtime."""
 
 import json
+import re
 
 from langchain_core.tools import BaseTool, StructuredTool
 
@@ -49,9 +50,12 @@ def web_tools(app_config):
     return tools
 
 
-def search_scoped_web_tools(selected):
-    """Allow a worker to fetch only URLs returned by its own web searches."""
-    approved_urls: set[str] = set()
+def search_scoped_web_tools(selected, *, task: str = ""):
+    """Allow fetching search results and exact public URLs supplied in the task."""
+    approved_urls = {
+        match.rstrip(".,;:!?)]}，。；：！？）】》")
+        for match in re.findall(r"https?://[^\s<>\"']+", task)
+    }
     scoped = []
     for original in selected:
         if original.name == "web_search":
@@ -81,7 +85,7 @@ def search_scoped_web_tools(selected):
 
             scoped.append(StructuredTool(
                 name=original.name,
-                description=original.description + " In this task, first use web_search; only exact URLs in its results can be fetched.",
+                description=original.description + " In this task, first use web_search; an exact public URL explicitly supplied in the assignment may also be fetched.",
                 args_schema=original.args_schema,
                 coroutine=fetch,
             ))
