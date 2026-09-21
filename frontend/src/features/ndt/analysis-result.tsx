@@ -42,7 +42,10 @@ export function RecordResultsTable({
 }) {
   const byIndex = new Map(records?.map((item) => [item.record_index, item]) ?? []);
   const columns = Array.from(new Set(records?.flatMap((item) => Object.keys(item.measurements)) ?? []));
-  const count = Math.min(Math.max(total, 0), 800);
+  const count = Math.min(
+    Math.max(total, ...Array.from(byIndex.keys(), (index) => index + 1), 0),
+    800,
+  );
   if (count === 0) return null;
   return (
     <div className={styles.recordResults}>

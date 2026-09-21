@@ -24,7 +24,7 @@ from pathlib import Path
 RECIPE_ID = "telegraphpole.analyze-original"
 RECIPE_VERSION = "1.1.0"
 WINDOWS_ADAPTER_VERSION = "telegraphpole-windows-demo-v1"
-LINUX_ADAPTER_VERSION = "telegraphpole-linux-demo-v2"
+LINUX_ADAPTER_VERSION = "telegraphpole-linux-demo-v3"
 WINDOWS_BINARY_HASHES = {
     "demo.exe": "0a5b11cdf6fe72d6e94e05d4a79fe855cf6d6cd9ffff95f72254322d2607160e",
     "TelegraphPole.dll": "ecf49af7736fc253d028d7f3e2d063d1e6ddae3aadd48ebf1a4f15ec44ba78aa",
@@ -145,7 +145,7 @@ def pole_arguments(values: dict) -> list[str]:
     return [mode, *(str(value) for value in (design, exposed, mark))]
 
 
-def parse_vendor_output(output: bytes, expected: dict) -> tuple[dict, str]:
+def parse_vendor_output(output: bytes, expected: dict) -> tuple[dict, str, list[dict]]:
     try:
         text = output.decode("utf-8")
     except UnicodeDecodeError:
@@ -176,16 +176,49 @@ def parse_vendor_output(output: bytes, expected: dict) -> tuple[dict, str]:
         for key in ("Fcu", "fB", "fL", "finclination"):
             if type(result.get(key)) not in (float, int) or not math.isfinite(result[key]):
                 raise ValueError("missing numeric field")
-        # Only the observed scalar schema is accepted. No nested arbitrary payload.
+        results = result.pop("Results", None)
+        defects = result.pop("sDetectDefects", None)
+        # The updated Linux SDK adds two bounded, known nested fields. Keep the
+        # aggregate channel scalar-only and publish per-record values separately.
         if len(result) > 64 or any(
             not isinstance(value, (str, int, float)) or isinstance(value, bool) or (isinstance(value, (int, float)) and not math.isfinite(value)) or (isinstance(value, str) and len(value) > 2000) for value in result.values()
         ):
             raise ValueError("invalid result shape")
+        record_results = []
+        if results is not None:
+            measurement_fields = ("fBottom", "fH", "fTeB", "fTeT", "fTs", "fV")
+            fields = {*measurement_fields, "bAbnormality", "index"}
+            if not isinstance(results, list) or not 0 < len(results) <= 800:
+                raise ValueError("invalid record results")
+            indexes = []
+            for item in results:
+                if not isinstance(item, dict) or set(item) != fields or type(item["index"]) is not int or not 1 <= item["index"] <= 800 or type(item["bAbnormality"]) is not bool:
+                    raise ValueError("invalid record result")
+                if any(type(item[key]) not in (int, float) or not math.isfinite(item[key]) for key in measurement_fields):
+                    raise ValueError("invalid record measurement")
+                indexes.append(item["index"])
+                record_results.append(
+                    {
+                        "record_index": item["index"] - 1,
+                        "measurements": {key: item[key] for key in measurement_fields} | {"bAbnormality": str(item["bAbnormality"]).lower()},
+                    }
+                )
+            if indexes != list(range(1, len(results) + 1)):
+                raise ValueError("invalid record indexes")
+        if defects is not None:
+            if (
+                not isinstance(defects, dict)
+                or set(defects) != {"defects", "solvems"}
+                or defects["defects"] != []
+                or type(defects["solvems"]) not in (int, float)
+                or not math.isfinite(defects["solvems"])
+            ):
+                raise ValueError("invalid defect result")
         if "{" in payload[end:] or "未授权" in payload[end:]:
             raise ValueError("ambiguous output")
     except (ValueError, KeyError, OverflowError, RecursionError) as exc:
         raise NativeExecutionError("invalid_vendor_result") from exc
-    return result, payload[:end]
+    return result, payload[:end], record_results
 
 
 class WindowsJob:
@@ -285,7 +318,7 @@ class PosixProcessGroup:
 def execute_vendor(work: Path, raw: Path, metadata: Path, snapshot: dict, stop: threading.Event, parameters: dict | None = None) -> dict:
     """Run one data version in a fresh directory; stop is polled during execution."""
     started = time.monotonic()
-    code, result, vendor_json = None, None, None
+    code, result, vendor_json, record_results = None, None, None, []
     process, job = None, None
     exit_code = None
     selected = runtime_platform()
@@ -351,7 +384,7 @@ def execute_vendor(work: Path, raw: Path, metadata: Path, snapshot: dict, stop: 
             raise NativeExecutionError("output_limit")
         if any(digest(work / name) != expected for name, expected in hashes.items()):
             raise NativeExecutionError("input_modified_by_vendor")
-        result, vendor_json = parse_vendor_output((work / "stdout.bin").read_bytes(), snapshot["software_metadata"])
+        result, vendor_json, record_results = parse_vendor_output((work / "stdout.bin").read_bytes(), snapshot["software_metadata"])
     except NativeExecutionError as exc:
         code = exc.code
     except OSError as exc:
@@ -378,9 +411,7 @@ def execute_vendor(work: Path, raw: Path, metadata: Path, snapshot: dict, stop: 
         "outcome": "succeeded" if code is None else "cancelled" if code == "cancelled" else "needs_attention" if code == "stop_unconfirmed" else "failed",
         "error_code": code,
         "vendor_result": result if code is None else None,
-        # Stable result channel for a future SDK adapter that exposes per-record metrics.
-        # The current vendor GetJsonResult only returns aggregate scalar fields.
-        "record_results": [],
+        "record_results": record_results if code is None else [],
         "vendor_json": vendor_json if code is None else None,
         "exit_code": exit_code,
         "elapsed_seconds": round(time.monotonic() - started, 3),
