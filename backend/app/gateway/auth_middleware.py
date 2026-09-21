@@ -140,7 +140,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 response = await call_next(request)
             except Exception:
                 self._write_audit_event(
-                    user_id=user.id,
+                    user_id=str(user.id),
                     request=request,
                     request_id=request_id,
                     status_code=500,
@@ -149,7 +149,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 raise
             response.headers["X-Request-ID"] = request_id
             self._write_audit_event(
-                user_id=user.id,
+                user_id=str(user.id),
                 request=request,
                 request_id=request_id,
                 status_code=response.status_code,

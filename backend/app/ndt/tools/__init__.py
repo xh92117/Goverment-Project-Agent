@@ -160,6 +160,14 @@ class DelegateInput(StrictInput):
     task: str = Field(min_length=1, max_length=12000)
     allow_web: bool = Field(default=False, description="Only for the standards expert: the orchestrator authorizes a separate official-source lookup after reviewing local evidence")
     local_check_action_id: str | None = Field(default=None, min_length=1, max_length=64, description="Optional completed local standards review action; when omitted or unusable, the service runs the local review before web lookup")
+    web_research_depth: Literal["focused", "standard", "broad"] | None = Field(
+        default=None,
+        description=(
+            "For web-enabled standards or policy work, the orchestrator chooses a bounded search depth: "
+            "focused for an exact known source, standard for normal discovery, broad for cross-category research. "
+            "Omitted web work defaults to standard."
+        ),
+    )
 
 
 class TemporaryDelegateInput(StrictInput):
@@ -228,6 +236,7 @@ def action_tool_description(allowed_operations):
             "Delegate domain work to a fixed expert with expert and task; send only necessary context and resource IDs. "
             "For standards, first review the local evidence result and retain its action_id. "
             "Set allow_web=true when official web discovery is authorized and needed. Reuse local_check_action_id when available; otherwise the service first runs the required local standards review automatically. "
+            "For web-enabled standards or policy work, choose web_research_depth from focused (exact source), standard (normal discovery), or broad (cross-category research); the runtime assigns and enforces the corresponding tool budget. "
             "A completed worker does not prove that standards were found."
         )
     if "delegate_temporary" in operations:
@@ -445,6 +454,9 @@ class NdtTools:
                 return await self.delegate("temporary", action.task, role=action.role, tool_names=action.tools, **({"runtime": runtime} if runtime is not None else {}))
             if action.allow_web and action.expert != "ndt-standards-expert":
                 raise PermissionError("allow_web is only available for the standards expert")
+            web_enabled = action.expert == "ndt-policy-expert" or (action.expert == "ndt-standards-expert" and action.allow_web)
+            if action.web_research_depth is not None and not web_enabled:
+                raise PermissionError("web_research_depth requires a web-enabled standards or policy delegation")
             if action.allow_web:
                 prior = None
                 if action.local_check_action_id:
@@ -473,10 +485,23 @@ class NdtTools:
                         local_standard_evidence_count=local.get("standard_evidence_count"),
                         local_standard_generations=local.get("standard_generations"),
                     )
-            refs.update(expert=action.expert, allow_web=action.allow_web, local_check_action_id=action.local_check_action_id)
-            result = await self.delegate(action.expert, action.task, allow_web=action.allow_web, **({"runtime": runtime} if runtime is not None else {}))
+            refs.update(
+                expert=action.expert,
+                allow_web=action.allow_web,
+                local_check_action_id=action.local_check_action_id,
+                web_research_depth=action.web_research_depth or ("standard" if web_enabled else None),
+            )
+            result = await self.delegate(
+                action.expert,
+                action.task,
+                allow_web=action.allow_web,
+                web_research_depth=action.web_research_depth,
+                **({"runtime": runtime} if runtime is not None else {}),
+            )
             if action.expert == "ndt-standards-expert":
-                refs.update({key: result[key] for key in ("standard_search_calls", "standard_evidence_count", "standard_generations") if key in result})
+                refs.update({key: result[key] for key in ("standard_search_calls", "standard_evidence_count", "standard_generations", "web_audit", "web_tool_limits") if key in result})
+            elif action.expert == "ndt-policy-expert":
+                refs.update({key: result[key] for key in ("web_audit", "web_tool_limits") if key in result})
             return result
         if op == "project":
             project = await self.authorize()

@@ -1,7 +1,9 @@
 """Explicit web tools and configured MCP servers for the NDT runtime."""
 
 import json
+import logging
 import re
+from urllib.parse import urlparse
 
 from langchain_core.tools import BaseTool, StructuredTool
 
@@ -17,6 +19,7 @@ _ISOLATED_PROVIDERS = {
     "deerflow.community.aio_sandbox:AioSandboxProvider",
     "deerflow.community.aio_sandbox.aio_sandbox_provider:AioSandboxProvider",
 }
+logger = logging.getLogger(__name__)
 
 
 class WebLookupUnavailable(RuntimeError):
@@ -50,7 +53,7 @@ def web_tools(app_config):
     return tools
 
 
-def search_scoped_web_tools(selected, *, task: str = ""):
+def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), audit=None):
     """Allow fetching search results and exact public URLs supplied in the task."""
     approved_urls = {
         match.rstrip(".,;:!?)]}，。；：！？）】》")
@@ -62,13 +65,40 @@ def search_scoped_web_tools(selected, *, task: str = ""):
             async def search(_tool=original, **kwargs):
                 query = kwargs.get("query")
                 if not isinstance(query, str) or not query.strip() or len(query) > 200 or "\n" in query:
+                    if audit is not None:
+                        audit["searches"].append({"status": "rejected", "reason": "invalid_public_query"})
                     return json.dumps({"error": "Use a short public search query without project data.", "results": []})
-                result = await _tool.ainvoke(kwargs)
+                fields = getattr(_tool.args_schema, "model_fields", {})
+                if preferred_engines and "engines" in fields and not kwargs.get("engines"):
+                    kwargs["engines"] = ",".join(preferred_engines)
+                entry = {
+                    "query": query.strip(),
+                    "engines": kwargs.get("engines") or kwargs.get("engine"),
+                    "status": "started",
+                    "result_count": 0,
+                }
+                try:
+                    result = await _tool.ainvoke(kwargs)
+                except Exception as exc:
+                    entry.update(status="failed", error_type=type(exc).__name__)
+                    if audit is not None:
+                        audit["searches"].append(entry)
+                    logger.warning("NDT web search failed engines=%s error=%s", entry["engines"], type(exc).__name__)
+                    raise
                 try:
                     payload = result if isinstance(result, dict) else json.loads(result)
-                    approved_urls.update(item["url"] for item in payload.get("results", []) if isinstance(item, dict) and isinstance(item.get("url"), str))
+                    results = payload.get("results", [])
+                    approved_urls.update(item["url"] for item in results if isinstance(item, dict) and isinstance(item.get("url"), str))
+                    entry.update(
+                        status="completed",
+                        result_count=len(results),
+                        reported_error=str(payload.get("error"))[:160] if payload.get("error") else None,
+                    )
                 except (TypeError, ValueError, KeyError):
-                    pass
+                    entry.update(status="completed_unparsed")
+                if audit is not None:
+                    audit["searches"].append(entry)
+                logger.info("NDT web search completed engines=%s results=%s", entry["engines"], entry["result_count"])
                 return result
 
             scoped.append(StructuredTool(
@@ -79,9 +109,23 @@ def search_scoped_web_tools(selected, *, task: str = ""):
             ))
         elif original.name == "web_fetch":
             async def fetch(_tool=original, **kwargs):
-                if kwargs.get("url") not in approved_urls:
+                url = kwargs.get("url")
+                domain = urlparse(url).hostname if isinstance(url, str) else None
+                if url not in approved_urls:
+                    if audit is not None:
+                        audit["fetches"].append({"domain": domain, "status": "blocked", "reason": "url_not_from_current_search"})
                     return "Fetch blocked: search for this exact public URL in the current task first."
-                return await _tool.ainvoke(kwargs)
+                try:
+                    result = await _tool.ainvoke(kwargs)
+                except Exception as exc:
+                    if audit is not None:
+                        audit["fetches"].append({"domain": domain, "status": "failed", "error_type": type(exc).__name__})
+                    logger.warning("NDT web fetch failed domain=%s error=%s", domain, type(exc).__name__)
+                    raise
+                if audit is not None:
+                    audit["fetches"].append({"domain": domain, "status": "completed"})
+                logger.info("NDT web fetch completed domain=%s", domain)
+                return result
 
             scoped.append(StructuredTool(
                 name=original.name,

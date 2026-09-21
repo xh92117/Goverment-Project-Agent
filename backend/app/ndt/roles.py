@@ -13,6 +13,15 @@ EXPERT_SKILLS = {
     "ndt-quality-reviewer": "ndt-quality-review",
 }
 
+EXPERT_AUXILIARY_SKILLS = {
+    "ndt-standards-expert": ("ndt-multi-search",),
+    "ndt-policy-expert": ("ndt-multi-search",),
+}
+
+
+def expert_skill_names(name):
+    return sorted({EXPERT_SKILLS[name], *EXPERT_AUXILIARY_SKILLS.get(name, ())})
+
 COMMON_POLICY = """区分已核验证据、用户提供的信息、假设和待确认项，并注明来源与适用条件。
 工程检测结果只能引用已验证的分析服务结果，不用模型或自行编程替代权威检测计算；项目尺寸、设备信息等保留实际来源，标准限值须有条款证据。
 标准要求通过获准的 search/evidence 核验版本、适用范围、许可和不可变引用；普通资料不冒充标准证据。无检索能力或无证据时明确待核验。
@@ -53,6 +62,7 @@ def bound_expert_names(app_config, skill_name):
     bound = []
     for name, default_skill in EXPERT_SKILLS.items():
         skills = getattr(overrides.get(name), "skills", None)
-        if skill_name in (skills if skills is not None else [default_skill]):
+        effective = {*(skills if skills is not None else [default_skill]), *EXPERT_AUXILIARY_SKILLS.get(name, ())}
+        if skill_name in effective:
             bound.append(name)
     return bound
