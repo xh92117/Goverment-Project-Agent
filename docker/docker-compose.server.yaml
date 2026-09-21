@@ -123,6 +123,7 @@ services:
     stop_grace_period: 45s
     volumes:
       - ${AGENT_BASE_CONFIG_PATH:-../config.yaml}:/app/backend/config.yaml:ro
+      - ${AGENT_BASE_EXTENSIONS_CONFIG_PATH:-../extensions_config.json}:/app/backend/extensions_config.json:ro
       - ../.env:/app/backend/.env:ro
       - ${NDT_TELEGRAPHPOLE_LINUX_LICENSE_PATH:?Set the Linux TelegraphPole license path}:/app/instrument-sdks/telegraphpole/linux/TelegraphPole.lic:ro
       - ${AGENT_BASE_HOME:-/srv/agent-base/data}:/app/backend/.agent-base
@@ -130,6 +131,7 @@ services:
       - AGENT_BASE_PROJECT_ROOT=/app
       - AGENT_BASE_HOME=/app/backend/.agent-base
       - AGENT_BASE_CONFIG_PATH=/app/backend/config.yaml
+      - AGENT_BASE_EXTENSIONS_CONFIG_PATH=/app/backend/extensions_config.json
       - NDT_SOFTWARE_RUNTIME_ROOT=/app/instrument-sdks
       - GATEWAY_ENABLE_LOCAL_AUTH=${GATEWAY_ENABLE_LOCAL_AUTH:-true}
       - AGENT_BASE_STRICT_USER_CONTEXT=${AGENT_BASE_STRICT_USER_CONTEXT:-true}
