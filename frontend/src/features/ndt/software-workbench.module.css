@@ -255,6 +255,41 @@
   color: var(--c-primary-contrast);
   text-decoration: none;
 }
+.resultPublish {
+  display: grid;
+  gap: 12px;
+  margin-top: 20px;
+  padding: 16px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-sm);
+  background: var(--c-surface);
+}
+.resultPublish h4,
+.resultPublish p {
+  margin: 0;
+}
+.resultPublish label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.resultPublish select,
+.resultPublish input {
+  width: 100%;
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid var(--c-border-2);
+  border-radius: var(--r-sm);
+  background: var(--c-surface);
+  color: var(--c-text);
+}
+.resultActions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
 .history {
   margin-top: 20px;
   padding: 16px 20px;

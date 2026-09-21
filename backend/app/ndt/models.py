@@ -274,6 +274,41 @@ class NdtAnalysisResultRow(NdtBase):
     )
 
 
+class NdtPublishedAnalysisResultRow(NdtBase):
+    """An immutable accepted SDK result explicitly published to a project."""
+
+    __tablename__ = "ndt_published_analysis_results"
+
+    published_result_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    source_project_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    source_analysis_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_result_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    snapshot_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    source_result_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["owner_user_id", "project_id"],
+            ["ndt_project_profiles.owner_user_id", "ndt_project_profiles.project_id"],
+            ondelete="RESTRICT",
+            name="fk_ndt_published_results_project",
+        ),
+        ForeignKeyConstraint(
+            ["owner_user_id", "source_project_id", "source_result_id"],
+            ["ndt_analysis_results.owner_user_id", "ndt_analysis_results.project_id", "ndt_analysis_results.result_id"],
+            ondelete="RESTRICT",
+            name="fk_ndt_published_results_source",
+        ),
+        UniqueConstraint("owner_user_id", "project_id", "published_result_id", name="uq_ndt_published_results_owner_project_id"),
+        UniqueConstraint("owner_user_id", "project_id", "source_result_id", name="uq_ndt_published_results_source_project"),
+        Index("ix_ndt_published_results_owner_project", "owner_user_id", "project_id", "published_at"),
+    )
+
+
 class NdtEvidenceRefRow(NdtBase):
     """An immutable evidence snapshot reference; retrieval/indexing is later work."""
 
@@ -469,6 +504,48 @@ class NdtDeliverableVersionAnalysisResultRow(NdtBase):
     )
 
 
+class NdtDeliverableVersionPublishedResultRow(NdtBase):
+    """Confirmed project result snapshots imported by a deliverable version."""
+
+    __tablename__ = "ndt_deliverable_version_published_results"
+
+    owner_user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    deliverable_version_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    published_result_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    ordinal: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["owner_user_id", "project_id", "deliverable_version_id"],
+            [
+                "ndt_deliverable_versions.owner_user_id",
+                "ndt_deliverable_versions.project_id",
+                "ndt_deliverable_versions.deliverable_version_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_ndt_deliverable_version_published_version",
+        ),
+        ForeignKeyConstraint(
+            ["owner_user_id", "project_id", "published_result_id"],
+            [
+                "ndt_published_analysis_results.owner_user_id",
+                "ndt_published_analysis_results.project_id",
+                "ndt_published_analysis_results.published_result_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_ndt_deliverable_version_published_result",
+        ),
+        UniqueConstraint(
+            "owner_user_id",
+            "project_id",
+            "deliverable_version_id",
+            "ordinal",
+            name="uq_ndt_deliverable_version_published_ordinal",
+        ),
+    )
+
+
 class NdtDeliverableVersionArtifactRow(NdtBase):
     """Artifacts pinned by one immutable deliverable version."""
 
@@ -599,10 +676,12 @@ __all__ = [
     "NdtDeliverableVersionAnalysisResultRow",
     "NdtDeliverableVersionArtifactRow",
     "NdtDeliverableVersionEvidenceRefRow",
+    "NdtDeliverableVersionPublishedResultRow",
     "NdtDeliverableVersionRow",
     "NdtEvidenceRefRow",
     "NdtIdempotencyRecordRow",
     "NdtProjectProfileRow",
+    "NdtPublishedAnalysisResultRow",
     "NdtSchemaRevisionRow",
 ]
 

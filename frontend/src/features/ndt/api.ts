@@ -42,6 +42,7 @@ export interface NdtDeliverableVersion {
   content: string;
   content_hash: string;
   analysis_result_ids: string[];
+  published_result_ids: string[];
   created_at: string;
 }
 
@@ -65,6 +66,7 @@ export interface CreateNdtDeliverableInput {
   title: string;
   content: string;
   analysisResultIds?: string[];
+  publishedResultIds?: string[];
 }
 
 export interface PatchNdtDeliverableInput {
@@ -73,6 +75,7 @@ export interface PatchNdtDeliverableInput {
   title?: string;
   content?: string;
   analysisResultIds?: string[];
+  publishedResultIds?: string[];
 }
 
 export interface CreateNdtDeliverableVersionInput {
@@ -95,8 +98,8 @@ function ndtDeliverablePath(deliverableId: string) {
   return `${NDT_DELIVERABLES_PATH}/${encodeURIComponent(deliverableId)}`;
 }
 
-export function listNdtProjects() {
-  return apiJson<NdtProject[]>(NDT_PROJECTS_PATH);
+export function listNdtProjects(signal?: AbortSignal) {
+  return apiJson<NdtProject[]>(NDT_PROJECTS_PATH, { signal });
 }
 
 export function createNdtProject(input: CreateNdtProjectInput) {
@@ -146,6 +149,7 @@ export function createNdtDeliverable(
       title: input.title,
       content: input.content,
       analysis_result_ids: input.analysisResultIds,
+      published_result_ids: input.publishedResultIds,
     }),
   });
 }
@@ -166,6 +170,7 @@ export function patchNdtDeliverable(
       title: input.title,
       content: input.content,
       analysis_result_ids: input.analysisResultIds,
+      published_result_ids: input.publishedResultIds,
     }),
   });
 }

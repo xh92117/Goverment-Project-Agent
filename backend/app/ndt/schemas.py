@@ -71,6 +71,7 @@ class NdtDeliverableCreateRequest(_RequestModel):
     title: str = Field(min_length=1, max_length=255)
     content: str = Field(max_length=2_000_000)
     analysis_result_ids: list[str] = Field(default_factory=list, max_length=50)
+    published_result_ids: list[str] = Field(default_factory=list, max_length=50)
 
 
 class NdtDeliverablePatchRequest(_RequestModel):
@@ -78,11 +79,12 @@ class NdtDeliverablePatchRequest(_RequestModel):
     title: str | None = Field(default=None, max_length=255)
     content: str | None = Field(default=None, max_length=2_000_000)
     analysis_result_ids: list[str] | None = Field(default=None, max_length=50)
+    published_result_ids: list[str] | None = Field(default=None, max_length=50)
 
     @model_validator(mode="after")
     def require_change(self) -> NdtDeliverablePatchRequest:
-        if self.title is None and self.content is None and self.analysis_result_ids is None:
-            raise ValueError("Provide title, content, or analysis result IDs.")
+        if self.title is None and self.content is None and self.analysis_result_ids is None and self.published_result_ids is None:
+            raise ValueError("Provide title, content, or result IDs.")
         if isinstance(self.title, str) and not self.title.strip():
             raise ValueError("Deliverable title is required.")
         return self
@@ -117,4 +119,31 @@ class NdtDeliverableVersionResponse(BaseModel):
     content: str
     content_hash: str
     analysis_result_ids: list[str] = Field(default_factory=list)
+    published_result_ids: list[str] = Field(default_factory=list)
     created_at: str
+
+
+class NdtAnalysisPublishRequest(_RequestModel):
+    source_project_id: str = Field(min_length=1, max_length=255)
+    analysis_id: str = Field(min_length=1, max_length=64)
+    title: str | None = Field(default=None, min_length=1, max_length=255)
+
+
+class NdtPublishedAnalysisResultResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    published_result_id: str
+    project_id: str
+    source_project_id: str
+    source_analysis_id: str
+    source_result_id: str
+    title: str
+    software_id: str
+    recipe_id: str
+    recipe_version: str
+    adapter_version: str | None
+    metrics: dict
+    warnings: list[str]
+    record_result_count: int = Field(ge=0)
+    source_result_hash: str
+    published_at: str

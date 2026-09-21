@@ -37,10 +37,10 @@ TEMPORARY_POLICY = f"""{EXPERT_POLICY}
 完成后返回成果与验证情况，不把临时角色、任务假设或工具能力写成长期规则。"""
 
 READ_ONLY_OPERATIONS = frozenset({
-    "project", "datasets", "dataset", "capabilities", "analyses", "status", "search", "evidence", "trace", "deliverables", "draft_read", "materials_search", "materials_read",
+    "project", "datasets", "dataset", "capabilities", "analyses", "status", "search", "evidence", "trace", "deliverables", "published_results", "draft_read", "materials_search", "materials_read",
     "software_catalog", "software_sop", "software_preflight", "result",
 })
-EXPERT_OPERATIONS = READ_ONLY_OPERATIONS | {"wait_parameters", "resume", "submit", "analysis_cancel", "analysis_retry", "draft_create", "draft_update"}
+EXPERT_OPERATIONS = READ_ONLY_OPERATIONS | {"wait_parameters", "resume", "submit", "analysis_cancel", "analysis_retry", "analysis_delete", "result_publish", "draft_create", "draft_update"}
 ORCHESTRATOR_OPERATIONS = frozenset({"plan", "delegate", "delegate_temporary"})
 
 

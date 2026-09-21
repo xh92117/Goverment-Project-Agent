@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { createId } from "@/shared/lib/ids";
 
 import { AnalysisResultPanel, RecordResultsTable, analysisErrorMessage } from "./analysis-result";
+import { listNdtProjects } from "./api";
 import { listDatasets, validateDataset, type Dataset } from "./datasets-api";
 import { useNdtScope } from "./hooks";
 import { RawWaveform } from "./raw-waveform";
@@ -20,9 +21,11 @@ import {
 import { SoftwarePairImport } from "./software-pair-import";
 import {
   analysisListPollInterval,
+  deleteAnalysis,
   getAnalysisResult,
   listAnalyses,
   ndtKey,
+  publishAnalysisResult,
   type Analysis,
 } from "./workbench-api";
 
@@ -325,11 +328,17 @@ function OperationStudio({
               </button>
               {error && <p role="alert" className={styles.inlineError}>{error}</p>}
               <CurrentResult
+                owner={owner}
+                project={project}
                 analysis={analysis}
                 submitted={Boolean(activeAnalysisId)}
                 pending={result.isPending}
                 queryError={result.error}
                 result={result.data}
+                onDeleted={() => {
+                  setActiveAnalysisId("");
+                  void analyses.refetch();
+                }}
               />
             </aside>
           </div>
@@ -418,24 +427,44 @@ function OperationStudio({
 }
 
 function CurrentResult({
+  owner,
+  project,
   analysis,
   submitted,
   pending,
   queryError,
   result,
+  onDeleted,
 }: {
+  owner: string;
+  project: string;
   analysis: Analysis | undefined;
   submitted: boolean;
   pending: boolean;
   queryError: Error | null;
   result: Awaited<ReturnType<typeof getAnalysisResult>> | undefined;
+  onDeleted: () => void;
 }) {
+  const client = useQueryClient();
+  const [targetProject, setTargetProject] = useState(project);
+  const [title, setTitle] = useState("");
+  const [publishing, setPublishing] = useState(false);
+  const [publishError, setPublishError] = useState("");
+  const [notice, setNotice] = useState("");
+  const publishKey = useRef<{ signature: string; key: string } | null>(null);
+  const projects = useQuery({
+    queryKey: ["ndt", owner, "projects"],
+    queryFn: ({ signal }) => listNdtProjects(signal),
+    enabled: Boolean(result?.result_id),
+    gcTime: 0,
+    retry: false,
+  });
   if (!analysis) return <p className={styles.resultPlaceholder}>{submitted ? "正在分析数据…" : "选择参数后点击“分析数据”，结果将在这里显示。"}</p>;
   if (["queued", "running", "cancel_requested"].includes(analysis.state)) return <p role="status" className={styles.resultPlaceholder}>正在分析数据…</p>;
   if (pending) return <p role="status" className={styles.resultPlaceholder}>正在读取分析结果…</p>;
-  if (queryError) return <p role="alert">结果读取失败：{String(queryError)}</p>;
-  if (result?.error_code) return <p role="alert">{analysisErrorMessage(result.error_code)}</p>;
-  if (!result?.vendor_result) return <p className={styles.resultPlaceholder}>本次分析未返回可展示的结果。</p>;
+  if (queryError) return <><p role="alert">结果读取失败：{String(queryError)}</p><DeleteAnalysisButton owner={owner} project={project} analysis={analysis} onDeleted={onDeleted} /></>;
+  if (result?.error_code) return <><p role="alert">{analysisErrorMessage(result.error_code)}</p><DeleteAnalysisButton owner={owner} project={project} analysis={analysis} onDeleted={onDeleted} /></>;
+  if (!result?.vendor_result) return <><p className={styles.resultPlaceholder}>本次分析未返回可展示的结果。</p><DeleteAnalysisButton owner={owner} project={project} analysis={analysis} onDeleted={onDeleted} /></>;
 
   const metrics = ["Fcu", "fB", "fL", "finclination"] as const;
   function exportResult() {
@@ -454,6 +483,26 @@ function CurrentResult({
     link.download = `analysis-${result.analysis_id}.json`;
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+  async function publishResult() {
+    if (!analysis || !result?.result_id || !targetProject || publishing) return;
+    const selected = projects.data?.find((item) => item.project_id === targetProject);
+    if (!window.confirm(`确认将当前分析结果发布到项目“${selected?.name ?? targetProject}”吗？发布后可被检测报告导入。`)) return;
+    const signature = JSON.stringify([targetProject, project, analysis.analysis_id, title.trim()]);
+    if (publishKey.current?.signature !== signature) publishKey.current = { signature, key: createId() };
+    setPublishing(true);
+    setPublishError("");
+    setNotice("");
+    try {
+      await publishAnalysisResult(targetProject, project, analysis.analysis_id, title, publishKey.current.key);
+      publishKey.current = null;
+      setNotice("结果已发布，可在目标项目的成果中心“检测结果”中查询。");
+      await client.invalidateQueries({ queryKey: [...ndtKey(owner, targetProject), "published-results"] });
+    } catch (caught) {
+      setPublishError(`结果发布失败：${String(caught)}`);
+    } finally {
+      setPublishing(false);
+    }
   }
   return (
     <div className={styles.currentResult}>
@@ -482,8 +531,54 @@ function CurrentResult({
           ))}
         </dl>
       </details>
-      <button type="button" className={styles.exportButton} onClick={exportResult}>导出结果 JSON</button>
+      <div className={styles.resultPublish}>
+        <h4>确认并推送结果</h4>
+        <label>
+          目标项目
+          <select value={targetProject} disabled={publishing || projects.isPending} onChange={(event) => setTargetProject(event.target.value)}>
+            {projects.data?.map((item) => <option key={item.project_id} value={item.project_id}>{item.name}</option>)}
+          </select>
+        </label>
+        <label>
+          结果名称
+          <input value={title} maxLength={255} placeholder={`${String(result.vendor_result.lineName ?? "SDK")} 检测结果`} onChange={(event) => setTitle(event.target.value)} />
+        </label>
+        <button type="button" disabled={publishing || !targetProject} onClick={() => void publishResult()}>{publishing ? "正在推送…" : "确认并推送至项目"}</button>
+        {projects.error && <p role="alert">项目读取失败：{String(projects.error)}</p>}
+        {publishError && <p role="alert">{publishError}</p>}
+        {notice && <p role="status">{notice}</p>}
+      </div>
+      <div className={styles.resultActions}>
+        <button type="button" className={styles.exportButton} onClick={exportResult}>导出结果 JSON</button>
+        <DeleteAnalysisButton owner={owner} project={project} analysis={analysis} onDeleted={onDeleted} />
+      </div>
     </div>
+  );
+}
+
+function DeleteAnalysisButton({ owner, project, analysis, onDeleted }: { owner: string; project: string; analysis: Analysis; onDeleted: () => void }) {
+  const client = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function remove() {
+    if (busy || !window.confirm("确认删除这条分析结果吗？已推送到成果中心的结果快照不会被删除。")) return;
+    setBusy(true);
+    setError("");
+    try {
+      await deleteAnalysis(project, analysis);
+      await client.invalidateQueries({ queryKey: [...ndtKey(owner, project), "analyses"] });
+      onDeleted();
+    } catch (caught) {
+      setError(`删除失败：${String(caught)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <button type="button" disabled={busy} onClick={() => void remove()}>{busy ? "正在删除…" : "删除分析结果"}</button>
+      {error && <p role="alert">{error}</p>}
+    </>
   );
 }
 
@@ -510,8 +605,11 @@ function AnalysisHistory({ owner, project, currentId }: { owner: string; project
                 <span>{item.filename ?? item.dataset_id} · v{item.dataset_version}</span>
                 <span>{item.created_at ? new Date(item.created_at).toLocaleString() : ""}</span>
               </summary>
-              {item.attempt && ["succeeded", "failed", "cancelled"].includes(item.state) ? (
-                <AnalysisResultPanel owner={owner} project={project} analysis={item.analysis_id} />
+              {item.attempt && ["succeeded", "failed", "cancelled", "needs_attention"].includes(item.state) ? (
+                <>
+                  <AnalysisResultPanel owner={owner} project={project} analysis={item.analysis_id} />
+                  <DeleteAnalysisButton owner={owner} project={project} analysis={item} onDeleted={() => void items.refetch()} />
+                </>
               ) : <p>{item.state === "running" ? "分析中" : "暂无执行结果"}</p>}
             </details>
           ))}

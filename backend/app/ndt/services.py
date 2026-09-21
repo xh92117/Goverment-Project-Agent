@@ -17,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.gateway.project_store import ProjectResponse, ProjectStore
 from app.ndt.deliverables import GATES, candidate_markdown
-from app.ndt.models import NdtDeletedResourceRow, NdtDeliverableRow, NdtDeliverableVersionRow, NdtProjectProfileRow
+from app.ndt.models import NdtDeletedResourceRow, NdtDeliverableRow, NdtDeliverableVersionRow, NdtProjectProfileRow, NdtPublishedAnalysisResultRow
 from app.ndt.repositories import NdtIdempotencyConflict, NdtRepository, NdtRepositoryError
 from app.ndt.schemas import (
     NDT_PROJECT_TYPE,
@@ -29,6 +29,7 @@ from app.ndt.schemas import (
     NdtProjectMetadata,
     NdtProjectPatchRequest,
     NdtProjectResponse,
+    NdtPublishedAnalysisResultResponse,
 )
 from deerflow.persistence.engine import get_session_factory
 
@@ -50,6 +51,32 @@ def _iso(value: datetime) -> str:
 def _request_hash(payload: dict) -> str:
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def published_result_response(row: NdtPublishedAnalysisResultRow) -> NdtPublishedAnalysisResultResponse:
+    snapshot = row.snapshot_json
+    provenance = snapshot.get("provenance") if isinstance(snapshot.get("provenance"), dict) else {}
+    request = provenance.get("request") if isinstance(provenance.get("request"), dict) else {}
+    metrics = snapshot.get("vendor_result") if isinstance(snapshot.get("vendor_result"), dict) else {}
+    warnings = snapshot.get("warnings") if isinstance(snapshot.get("warnings"), list) else []
+    record_results = snapshot.get("record_results") if isinstance(snapshot.get("record_results"), list) else []
+    return NdtPublishedAnalysisResultResponse(
+        published_result_id=row.published_result_id,
+        project_id=row.project_id,
+        source_project_id=row.source_project_id,
+        source_analysis_id=row.source_analysis_id,
+        source_result_id=row.source_result_id,
+        title=row.title,
+        software_id=str(provenance.get("software_id") or "unknown-sdk"),
+        recipe_id=str(request.get("recipe_id") or provenance.get("recipe_id") or "unknown"),
+        recipe_version=str(request.get("recipe_version") or provenance.get("recipe_version") or "unknown"),
+        adapter_version=snapshot.get("adapter_version") if isinstance(snapshot.get("adapter_version"), str) else None,
+        metrics=metrics,
+        warnings=[str(value) for value in warnings],
+        record_result_count=len(record_results),
+        source_result_hash=row.source_result_hash,
+        published_at=_iso(row.published_at),
+    )
 
 
 class NdtProjectService:
@@ -183,6 +210,11 @@ class NdtProjectService:
         rows = await self._repository.list_deliverables(self._owner_user_id, project_id)
         return [await self._deliverable_response(row) for row in rows if not await self._deleted("deliverable", row.deliverable_id)]
 
+    async def list_published_results(self, project_id: str) -> list[NdtPublishedAnalysisResultResponse]:
+        await self.get_project(project_id)
+        rows = await self._repository.list_published_analysis_results(self._owner_user_id, project_id)
+        return [published_result_response(row) for row in rows]
+
     async def create_candidate(self, project_id: str, kind: str, *, idempotency_key: str) -> NdtDeliverableResponse:
         body = NdtDeliverableCreateRequest(kind=kind, title="无损检测方案候选稿" if kind == "plan" else "无损检测报告候选稿", content=candidate_markdown(kind))
         return await self.create_deliverable(project_id, body, idempotency_key=idempotency_key)
@@ -206,6 +238,19 @@ class NdtProjectService:
                     f"；原件 SHA256：{result.provenance_json.get('raw_sha256', '未记录')}"
                     f"\n\n```json\n{json.dumps(result.metrics_json, ensure_ascii=False, sort_keys=True)}\n```"
                 )
+        if version.published_result_ids:
+            markdown += "\n\n## 已确认并发布的检测结果\n\n以下结果由用户从数据分析中心确认后发布到本项目。"
+            for published_result_id in version.published_result_ids:
+                published = await self._repository.get_published_analysis_result(self._owner_user_id, version.project_id, published_result_id)
+                if published is None:
+                    raise NdtConflictError("Imported published result is no longer available.")
+                snapshot = published.snapshot_json
+                markdown += (
+                    f"\n\n### {published.title}"
+                    f"\n\n- 发布结果 ID：{published.published_result_id}；来源分析 ID：{published.source_analysis_id}"
+                    f"；原始结果 SHA256：{published.source_result_hash}；Adapter：{snapshot.get('adapter_version', '未记录')}"
+                    f"\n\n```json\n{json.dumps(snapshot.get('vendor_result', {}), ensure_ascii=False, sort_keys=True)}\n```"
+                )
         return markdown
 
     async def create_deliverable(
@@ -224,6 +269,7 @@ class NdtProjectService:
             title=body.title,
             content=body.content,
             analysis_result_ids=body.analysis_result_ids,
+            published_result_ids=body.published_result_ids,
             operation="ndt.deliverable.create",
             idempotency_key=idempotency_key,
             request_hash=request_hash,
@@ -262,10 +308,11 @@ class NdtProjectService:
             title=body.title,
             content=body.content,
             analysis_result_ids=body.analysis_result_ids,
+            published_result_ids=body.published_result_ids,
             operation="ndt.deliverable.update",
             idempotency_key=idempotency_key,
             request_hash=request_hash,
-            response_json_factory=lambda head, version, _results: self._deliverable_response_from_version(head, version).model_dump(mode="json"),
+            response_json_factory=lambda head, version, _results, _published: self._deliverable_response_from_version(head, version).model_dump(mode="json"),
         )
         self._raise_deliverable_write_failure(result.outcome)
         return NdtDeliverableResponse.model_validate(self._success_json(result.response_json))
@@ -277,7 +324,14 @@ class NdtProjectService:
             row.project_id,
             row.deliverable_id,
         )
-        return [self._version_response(version, await self._repository.get_version_result_ids(self._owner_user_id, row.project_id, version.deliverable_version_id)) for version in versions]
+        return [
+            self._version_response(
+                version,
+                await self._repository.get_version_result_ids(self._owner_user_id, row.project_id, version.deliverable_version_id),
+                await self._repository.get_version_published_result_ids(self._owner_user_id, row.project_id, version.deliverable_version_id),
+            )
+            for version in versions
+        ]
 
     async def create_deliverable_version(
         self,
@@ -296,7 +350,7 @@ class NdtProjectService:
             operation="ndt.deliverable.version.create",
             idempotency_key=idempotency_key,
             request_hash=request_hash,
-            response_json_factory=lambda _head, version, results: self._version_response(version, results).model_dump(mode="json"),
+            response_json_factory=lambda _head, version, results, published: self._version_response(version, results, published).model_dump(mode="json"),
         )
         self._raise_deliverable_write_failure(result.outcome)
         return NdtDeliverableVersionResponse.model_validate(self._success_json(result.response_json))
@@ -311,7 +365,11 @@ class NdtProjectService:
         )
         if version is None:
             raise NdtNotFoundError("NDT deliverable version not found.")
-        return self._version_response(version, await self._repository.get_version_result_ids(self._owner_user_id, row.project_id, version.deliverable_version_id))
+        return self._version_response(
+            version,
+            await self._repository.get_version_result_ids(self._owner_user_id, row.project_id, version.deliverable_version_id),
+            await self._repository.get_version_published_result_ids(self._owner_user_id, row.project_id, version.deliverable_version_id),
+        )
 
     def _ensure_project_identity(self, project_id: str, name: str) -> ProjectResponse:
         try:
@@ -370,7 +428,7 @@ class NdtProjectService:
         )
 
     @staticmethod
-    def _version_response(row: NdtDeliverableVersionRow, analysis_result_ids: list[str]) -> NdtDeliverableVersionResponse:
+    def _version_response(row: NdtDeliverableVersionRow, analysis_result_ids: list[str], published_result_ids: list[str]) -> NdtDeliverableVersionResponse:
         return NdtDeliverableVersionResponse(
             version_id=row.deliverable_version_id,
             deliverable_id=row.deliverable_id,
@@ -379,6 +437,7 @@ class NdtProjectService:
             content=row.content,
             content_hash=row.content_hash,
             analysis_result_ids=analysis_result_ids,
+            published_result_ids=published_result_ids,
             created_at=_iso(row.created_at),
         )
 

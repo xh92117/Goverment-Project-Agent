@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Query, Response
 from app.gateway.routers.ndt_datasets import _error, get_dataset_service
 from app.gateway.routers.ndt_projects import IdempotencyKey
 from app.ndt.analysis import AnalysisAdmissionError, AnalysisCancelRequest, AnalysisCapabilities, AnalysisService, AnalysisStatus, AnalysisSubmitRequest
+from app.ndt.schemas import NdtAnalysisPublishRequest, NdtPublishedAnalysisResultResponse
 from app.ndt.software import SoftwarePreflightRequest, SoftwareService
 from deerflow.runtime.user_context import get_effective_user_id
 
@@ -83,6 +84,29 @@ async def list_analyses(project_id: str, response: Response, limit: Annotated[in
         _error(exc)
 
 
+@router.get("/projects/{project_id}/published-results", response_model=list[NdtPublishedAnalysisResultResponse])
+async def list_published_results(project_id: str, response: Response) -> list[NdtPublishedAnalysisResultResponse]:
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return await get_analysis_service().datasets.projects.list_published_results(project_id)
+    except Exception as exc:
+        _error(exc)
+
+
+@router.post("/projects/{project_id}/published-results", response_model=NdtPublishedAnalysisResultResponse)
+async def publish_analysis_result(
+    project_id: str,
+    body: NdtAnalysisPublishRequest,
+    idempotency_key: IdempotencyKey,
+    response: Response,
+) -> NdtPublishedAnalysisResultResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return await get_analysis_service().publish(project_id, body, key=idempotency_key)
+    except Exception as exc:
+        _error(exc)
+
+
 @router.get("/projects/{project_id}/analyses/{analysis_id}", response_model=AnalysisStatus)
 async def get_analysis_status(project_id: str, analysis_id: str, response: Response) -> AnalysisStatus:
     response.headers["Cache-Control"] = "private, no-store"
@@ -97,6 +121,18 @@ async def cancel_analysis(project_id: str, analysis_id: str, body: AnalysisCance
     response.headers["Cache-Control"] = "private, no-store"
     try:
         return await get_analysis_service().cancel(project_id, analysis_id, body, key=idempotency_key)
+    except Exception as exc:
+        _error(exc)
+
+
+@router.delete("/projects/{project_id}/analyses/{analysis_id}", status_code=204)
+async def delete_analysis_result(
+    project_id: str,
+    analysis_id: str,
+    expected_revision: Annotated[int, Query(ge=1)],
+):
+    try:
+        await get_analysis_service().delete(project_id, analysis_id, expected_revision=expected_revision)
     except Exception as exc:
         _error(exc)
 

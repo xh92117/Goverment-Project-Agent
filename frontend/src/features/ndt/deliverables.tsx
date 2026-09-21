@@ -20,6 +20,7 @@ import {
   exportDraft,
   ndtKey,
   projectPath,
+  type PublishedAnalysisResult,
 } from "./workbench-api";
 
 import shell from "./agentic.module.css";
@@ -200,6 +201,38 @@ export function Deliverables({
   );
 }
 
+export function PublishedResults({ owner, project }: { owner: string; project: string }) {
+  const items = useNdtQuery<PublishedAnalysisResult[]>(
+    [...ndtKey(owner, project), "published-results"],
+    `${projectPath(project)}/published-results`,
+  );
+  return (
+    <div>
+      <p className={styles.muted}>这里显示从数据分析中心确认并推送到当前项目的结果，可在检测报告编辑时导入。</p>
+      {items.isPending && <p role="status">正在读取检测结果…</p>}
+      {items.error && <p role="alert">检测结果读取失败：{String(items.error)} <button onClick={() => void items.refetch()}>重新读取</button></p>}
+      {items.data?.length === 0 && <p>当前项目还没有已推送的检测结果。</p>}
+      {!!items.data?.length && (
+        <div className={styles.tableWrap}>
+          <table className={styles.table}>
+            <thead><tr><th>结果名称</th><th>分析软件</th><th>主要指标</th><th>推送时间</th></tr></thead>
+            <tbody>
+              {items.data.map((item) => (
+                <tr key={item.published_result_id}>
+                  <td>{item.title}</td>
+                  <td>{item.software_id}<br /><small>{item.adapter_version ?? item.recipe_version}</small></td>
+                  <td>{["Fcu", "fB", "fL", "finclination"].filter((key) => item.metrics[key] !== undefined).map((key) => `${key}: ${String(item.metrics[key])}`).join(" · ") || `${Object.keys(item.metrics).length} 个字段`}</td>
+                  <td>{new Date(item.published_at).toLocaleString()}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Draft({
   owner,
   project,
@@ -225,13 +258,19 @@ function Draft({
     [...prefix, value, "versions"],
     `${deliverablePath(value)}/versions`,
   );
+  const publishedResults = useNdtQuery<PublishedAnalysisResult[]>(
+    [...ndtKey(owner, project), "published-results"],
+    `${projectPath(project)}/published-results`,
+  );
   const [versionId, setVersionId] = useState("");
   const [edit, setEdit] = useState<{
     title: string;
     content: string;
     revision: number;
     analysisResultIds: string;
+    publishedResultIds: string[];
   } | null>(null);
+  const [showResultImport, setShowResultImport] = useState(false);
   const initialEditStarted = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -260,7 +299,8 @@ function Draft({
     !!edit &&
     (edit.title !== head.data?.title ||
       edit.content !== version?.content ||
-      edit.analysisResultIds !== version?.analysis_result_ids.join("\n"));
+      edit.analysisResultIds !== version?.analysis_result_ids.join("\n") ||
+      edit.publishedResultIds.join("\n") !== version?.published_result_ids.join("\n"));
   useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
   useEffect(() => {
     if (!editOnOpen || initialEditStarted.current || !head.data || !version)
@@ -271,6 +311,7 @@ function Draft({
       content: version.content,
       revision: head.data.version,
       analysisResultIds: version.analysis_result_ids.join("\n"),
+      publishedResultIds: version.published_result_ids,
     });
   }, [editOnOpen, head.data, version]);
   async function act(operation: "save" | "md" | "docx") {
@@ -288,6 +329,7 @@ function Draft({
           analysis_result_ids: edit.analysisResultIds
             .split(/\s+/)
             .filter(Boolean),
+          published_result_ids: edit.publishedResultIds,
         };
         await apiJson<NdtDeliverable>(deliverablePath(value), {
           method: "PATCH",
@@ -360,6 +402,7 @@ function Draft({
                   content: version.content,
                   revision: head.data.version,
                   analysisResultIds: version.analysis_result_ids.join("\n"),
+                  publishedResultIds: version.published_result_ids,
                 })
               }
             >
@@ -432,23 +475,59 @@ function Draft({
                       }
                     />
                   </label>
-                  <label>
-                    关联分析结果 ID（每行一个）
-                    <textarea
-                      rows={3}
-                      value={edit.analysisResultIds}
-                      disabled={busy}
-                      onChange={(e) =>
-                        setEdit({ ...edit, analysisResultIds: e.target.value })
-                      }
-                    />
-                  </label>
+                  {head.data.kind === "report" && (
+                    <section className={styles.resultImport} aria-label="检测结果导入">
+                      <div>
+                        <button type="button" disabled={busy} onClick={() => setShowResultImport((value) => !value)}>
+                          检测结果导入
+                        </button>
+                        <span>已选择 {edit.publishedResultIds.length} 项</span>
+                      </div>
+                      {showResultImport && (
+                        <div className={styles.resultImportList}>
+                          {publishedResults.isPending && <p role="status">正在读取已发布结果…</p>}
+                          {publishedResults.error && <p role="alert">检测结果读取失败：{String(publishedResults.error)}</p>}
+                          {publishedResults.data?.length === 0 && <p>当前项目还没有已确认并推送的检测结果。</p>}
+                          {publishedResults.data?.map((item) => (
+                            <label key={item.published_result_id}>
+                              <input
+                                type="checkbox"
+                                checked={edit.publishedResultIds.includes(item.published_result_id)}
+                                onChange={(event) => setEdit({
+                                  ...edit,
+                                  publishedResultIds: event.target.checked
+                                    ? [...edit.publishedResultIds, item.published_result_id]
+                                    : edit.publishedResultIds.filter((resultId) => resultId !== item.published_result_id),
+                                })}
+                              />
+                              <span>{item.title} · {item.software_id} · {new Date(item.published_at).toLocaleString()}</span>
+                            </label>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                  )}
+                  {edit.analysisResultIds && <p className={styles.muted}>本报告保留 {edit.analysisResultIds.split(/\s+/).filter(Boolean).length} 项旧版直接关联结果。</p>}
                 </>
               ) : (
                 <>
                   <div className={shell.markdownPreview}>
                     <MarkdownRenderer content={version.content} />
                   </div>
+                  {version.published_result_ids.length > 0 && (
+                    <section className={styles.importedResults}>
+                      <h3>已导入检测结果</h3>
+                      {version.published_result_ids.map((resultId) => {
+                        const item = publishedResults.data?.find((candidate) => candidate.published_result_id === resultId);
+                        return (
+                          <div key={resultId}>
+                            <strong>{item?.title ?? resultId}</strong>
+                            {item && <p>{["Fcu", "fB", "fL", "finclination"].filter((key) => item.metrics[key] !== undefined).map((key) => `${key}: ${String(item.metrics[key])}`).join(" · ") || `${Object.keys(item.metrics).length} 个结果字段`}</p>}
+                          </div>
+                        );
+                      })}
+                    </section>
+                  )}
                 </>
               )}
               <details>
@@ -457,6 +536,9 @@ function Draft({
                 <p>内容 SHA256：{version.content_hash}</p>
                 {version.analysis_result_ids.map((resultId) => (
                   <p key={resultId}>分析结果 ID：{resultId}</p>
+                ))}
+                {version.published_result_ids.map((resultId) => (
+                  <p key={resultId}>已发布检测结果 ID：{resultId}</p>
                 ))}
               </details>
               <button disabled={busy || !!edit} onClick={() => void act("md")}>

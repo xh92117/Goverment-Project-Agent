@@ -121,6 +121,58 @@ export function retryAnalysis(
   );
 }
 
+export function deleteAnalysis(
+  project: string,
+  analysis: Analysis,
+  signal?: AbortSignal,
+) {
+  return apiJson<void>(
+    `${projectPath(project)}/analyses/${id(analysis.analysis_id)}?expected_revision=${analysis.revision}`,
+    { method: "DELETE", signal },
+  );
+}
+
+export interface PublishedAnalysisResult {
+  published_result_id: string;
+  project_id: string;
+  source_project_id: string;
+  source_analysis_id: string;
+  source_result_id: string;
+  title: string;
+  software_id: string;
+  recipe_id: string;
+  recipe_version: string;
+  adapter_version: string | null;
+  metrics: Record<string, unknown>;
+  warnings: string[];
+  record_result_count: number;
+  source_result_hash: string;
+  published_at: string;
+}
+
+export function publishAnalysisResult(
+  targetProject: string,
+  sourceProject: string,
+  analysis: string,
+  title: string,
+  key: string,
+  signal?: AbortSignal,
+) {
+  return apiJson<PublishedAnalysisResult>(
+    `${projectPath(targetProject)}/published-results`,
+    {
+      method: "POST",
+      headers: { "Idempotency-Key": key },
+      body: jsonBody({
+        source_project_id: sourceProject,
+        analysis_id: analysis,
+        title: title.trim() || undefined,
+      }),
+      signal,
+    },
+  );
+}
+
 export interface AnalysisResult {
   analysis_id: string;
   state: string;

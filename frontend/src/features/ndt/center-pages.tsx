@@ -9,7 +9,7 @@ import { logout } from "@/features/auth/api";
 
 import { useNdtWorkspace } from "./agentic-shell";
 import type { NdtProject } from "./api";
-import { Deliverables } from "./deliverables";
+import { Deliverables, PublishedResults } from "./deliverables";
 import { useNdtQuery } from "./hooks";
 import { SoftwareWorkbench } from "./software-workbench";
 
@@ -87,12 +87,12 @@ export function NdtDataCenter() {
 
 export function NdtDeliverablesCenter() {
   const { user, project, href } = useNdtWorkspace();
-  const [kind, setKind] = useState<"plan" | "report">("report");
+  const [kind, setKind] = useState<"plan" | "report" | "result">("report");
   return (
     <main className={`${styles.page} ${controls.workbench}`}>
       <header className={styles.pageHeader}>
         <h1>成果中心</h1>
-        {project && (
+        {project && kind !== "result" && (
           <Link href={href("/workspace/ndt", { mode: kind })}>
             与智能体编制{kind === "plan" ? "方案" : "报告"}
           </Link>
@@ -114,15 +114,25 @@ export function NdtDeliverablesCenter() {
             >
               检测报告
             </button>
+            <button
+              aria-pressed={kind === "result"}
+              onClick={() => setKind("result")}
+            >
+              检测结果
+            </button>
           </div>
           <section className={styles.pagePanel}>
-            <Deliverables
-              key={`${project.project_id}:${kind}`}
-              owner={user.id}
-              project={project.project_id}
-              kind={kind}
-              filterKind
-            />
+            {kind === "result" ? (
+              <PublishedResults owner={user.id} project={project.project_id} />
+            ) : (
+              <Deliverables
+                key={`${project.project_id}:${kind}`}
+                owner={user.id}
+                project={project.project_id}
+                kind={kind}
+                filterKind
+              />
+            )}
           </section>
         </>
       ) : null}

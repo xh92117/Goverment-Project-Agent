@@ -9,7 +9,8 @@ from app.ndt.analysis.artifacts import load_execution
 from app.ndt.analysis.repository import AnalysisRepository, execution_artifact_id
 from app.ndt.dataset_schemas import ParameterSource
 from app.ndt.datasets import DatasetService
-from app.ndt.services import NdtNotFoundError, _request_hash
+from app.ndt.schemas import NdtAnalysisPublishRequest, NdtPublishedAnalysisResultResponse
+from app.ndt.services import NdtConflictError, NdtNotFoundError, _request_hash, published_result_response
 from app.ndt.software_runtime import RECIPE_ID, RECIPE_VERSION
 
 
@@ -179,8 +180,6 @@ class AnalysisService:
         return AnalysisStatus.model_validate(response)
 
     async def retry(self, project_id: str, analysis_id: str, body: AnalysisCancelRequest, *, key: str) -> AnalysisStatus:
-        from app.ndt.services import NdtConflictError
-
         status = await self.status(project_id, analysis_id)
         if status.revision != body.expected_revision or status.state not in {"failed", "cancelled", "needs_attention"}:
             raise NdtConflictError("任务状态已改变或不允许重试，请刷新。")
@@ -189,6 +188,55 @@ class AnalysisService:
         if not request:
             raise NdtConflictError("历史任务没有完整输入快照，请重新选择数据。")
         return await self.submit(project_id, AnalysisSubmitRequest.model_validate(request), key=key)
+
+    async def delete(self, project_id: str, analysis_id: str, *, expected_revision: int) -> None:
+        await self.datasets.projects.get_project(project_id)
+        await self.repository.delete_analysis_result(
+            self.datasets.owner,
+            project_id,
+            analysis_id,
+            expected_revision=expected_revision,
+        )
+
+    async def publish(
+        self,
+        project_id: str,
+        body: NdtAnalysisPublishRequest,
+        *,
+        key: str,
+    ) -> NdtPublishedAnalysisResultResponse:
+        if not key.strip() or len(key) > 255:
+            raise ValueError("Idempotency-Key must contain 1 to 255 nonblank characters.")
+        await self.datasets.projects.get_project(project_id)
+        await self.datasets.projects.get_project(body.source_project_id)
+        execution = await self.execution(body.source_project_id, body.analysis_id)
+        if execution["state"] != "succeeded" or not execution["result_id"] or not isinstance(execution["vendor_result"], dict):
+            raise NdtConflictError("Only a successful accepted analysis result can be published.")
+        accepted = await self.repository.get_accepted_result_by_id(self.datasets.owner, body.source_project_id, execution["result_id"])
+        if accepted is None:
+            raise NdtNotFoundError("Accepted analysis result not found.")
+        provenance = execution.get("provenance") if isinstance(execution.get("provenance"), dict) else {}
+        metrics = execution["vendor_result"]
+        identity = " ".join(str(metrics.get(name) or "").strip() for name in ("lineName", "poleNumber")).strip()
+        title = (body.title or identity or f"{provenance.get('software_id') or 'SDK'} 检测结果").strip()[:255]
+        snapshot = {name: value for name, value in execution.items() if name != "vendor_json"}
+        request_hash = _request_hash({"project_id": project_id, **body.model_dump(mode="json"), "source_result_hash": accepted.result_hash, "title": title})
+        result = await self.repository.publish_analysis_result_idempotently(
+            self.datasets.owner,
+            project_id,
+            source_project_id=body.source_project_id,
+            source_analysis_id=body.analysis_id,
+            source_result_id=accepted.result_id,
+            source_result_hash=accepted.result_hash,
+            title=title,
+            snapshot=snapshot,
+            idempotency_key=key,
+            request_hash=request_hash,
+            response_json_factory=lambda row: published_result_response(row).model_dump(mode="json"),
+        )
+        if result.outcome == "not_found" or not isinstance(result.response_json, dict):
+            raise NdtNotFoundError("Accepted analysis result not found.")
+        return NdtPublishedAnalysisResultResponse.model_validate(result.response_json)
 
     async def execution(self, project_id: str, analysis_id: str) -> dict:
         status = await self.status(project_id, analysis_id)

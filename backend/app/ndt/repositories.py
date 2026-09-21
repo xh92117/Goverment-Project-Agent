@@ -25,12 +25,15 @@ from app.ndt.models import (
     NdtArtifactRow,
     NdtDatasetRow,
     NdtDatasetVersionRow,
+    NdtDeletedResourceRow,
     NdtDeliverableRow,
     NdtDeliverableVersionAnalysisResultRow,
+    NdtDeliverableVersionPublishedResultRow,
     NdtDeliverableVersionRow,
     NdtEvidenceRefRow,
     NdtIdempotencyRecordRow,
     NdtProjectProfileRow,
+    NdtPublishedAnalysisResultRow,
 )
 
 T = TypeVar("T")
@@ -109,6 +112,43 @@ class NdtRepository:
                 result_id=result_id,
                 ordinal=ordinal,
             ))
+
+    @staticmethod
+    async def _version_published_result_ids(session: AsyncSession, owner: str, project: str, version_id: str) -> list[str]:
+        rows = await session.scalars(
+            select(NdtDeliverableVersionPublishedResultRow.published_result_id)
+            .where(
+                NdtDeliverableVersionPublishedResultRow.owner_user_id == owner,
+                NdtDeliverableVersionPublishedResultRow.project_id == project,
+                NdtDeliverableVersionPublishedResultRow.deliverable_version_id == version_id,
+            )
+            .order_by(NdtDeliverableVersionPublishedResultRow.ordinal)
+        )
+        return list(rows)
+
+    @staticmethod
+    async def _attach_version_published_results(session: AsyncSession, owner: str, project: str, version_id: str, published_result_ids: list[str]) -> None:
+        if len(set(published_result_ids)) != len(published_result_ids):
+            raise NdtRepositoryError("Duplicate published result IDs are not allowed.")
+        for ordinal, published_result_id in enumerate(published_result_ids):
+            published = await session.scalar(
+                select(NdtPublishedAnalysisResultRow.published_result_id).where(
+                    NdtPublishedAnalysisResultRow.owner_user_id == owner,
+                    NdtPublishedAnalysisResultRow.project_id == project,
+                    NdtPublishedAnalysisResultRow.published_result_id == published_result_id,
+                )
+            )
+            if published is None:
+                raise NdtRepositoryError("Published analysis result is not available in this project.")
+            session.add(
+                NdtDeliverableVersionPublishedResultRow(
+                    owner_user_id=owner,
+                    project_id=project,
+                    deliverable_version_id=version_id,
+                    published_result_id=published_result_id,
+                    ordinal=ordinal,
+                )
+            )
 
     @staticmethod
     async def _claim_in_session(
@@ -510,10 +550,15 @@ class NdtRepository:
             .correlate(NdtAnalysisRequestRow)
             .scalar_subquery()
         )
+        deleted = select(NdtDeletedResourceRow.resource_id).where(
+            NdtDeletedResourceRow.owner_user_id == NdtAnalysisRequestRow.owner_user_id,
+            NdtDeletedResourceRow.kind == "analysis",
+            NdtDeletedResourceRow.resource_id == NdtAnalysisRequestRow.analysis_id,
+        ).exists()
         return (
             select(NdtAnalysisRequestRow, NdtAnalysisAttemptRow)
             .outerjoin(NdtAnalysisAttemptRow, NdtAnalysisAttemptRow.attempt_id == latest)
-            .where(NdtAnalysisRequestRow.owner_user_id == owner_user_id, NdtAnalysisRequestRow.project_id == project_id)
+            .where(NdtAnalysisRequestRow.owner_user_id == owner_user_id, NdtAnalysisRequestRow.project_id == project_id, ~deleted)
         )
 
     @staticmethod
@@ -543,6 +588,30 @@ class NdtRepository:
         async with self._sf() as session:
             query = self._analysis_status_query(owner_user_id, project_id).order_by(NdtAnalysisRequestRow.created_at.desc(), NdtAnalysisRequestRow.analysis_id.desc()).limit(limit).offset(offset)
             return [self._analysis_snapshot(*rows) for rows in (await session.execute(query)).all()]
+
+    async def delete_analysis_result(self, owner_user_id: str, project_id: str, analysis_id: str, *, expected_revision: int) -> None:
+        async with self._sf() as session:
+            deleted = await session.get(NdtDeletedResourceRow, (owner_user_id, "analysis", analysis_id))
+            if deleted is not None:
+                return
+            row = await session.scalar(
+                select(NdtAnalysisRequestRow).where(
+                    NdtAnalysisRequestRow.owner_user_id == owner_user_id,
+                    NdtAnalysisRequestRow.project_id == project_id,
+                    NdtAnalysisRequestRow.analysis_id == analysis_id,
+                )
+            )
+            if row is None:
+                raise NdtRepositoryError("Analysis result not found.")
+            if row.revision != expected_revision or row.state not in {"succeeded", "failed", "cancelled", "needs_attention"}:
+                raise NdtRepositoryError("Analysis changed or is still running; reload before deleting.")
+            session.add(NdtDeletedResourceRow(owner_user_id=owner_user_id, kind="analysis", resource_id=analysis_id))
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                if await session.get(NdtDeletedResourceRow, (owner_user_id, "analysis", analysis_id)) is None:
+                    raise
 
     async def cancel_analysis_idempotently(self, owner_user_id: str, project_id: str, analysis_id: str, *, expected_revision: int, idempotency_key: str, request_hash: str) -> dict:
         """Record intent only; an executing attempt requires later stop confirmation."""
@@ -623,6 +692,110 @@ class NdtRepository:
     async def get_evidence_ref(self, owner_user_id: str, project_id: str, evidence_ref_id: str) -> NdtEvidenceRefRow | None:
         return await self._get_scoped(NdtEvidenceRefRow, owner_user_id, project_id, "evidence_ref_id", evidence_ref_id)
 
+    async def publish_analysis_result_idempotently(
+        self,
+        owner_user_id: str,
+        project_id: str,
+        *,
+        source_project_id: str,
+        source_analysis_id: str,
+        source_result_id: str,
+        source_result_hash: str,
+        title: str,
+        snapshot: dict,
+        idempotency_key: str,
+        request_hash: str,
+        response_json_factory: Callable[[NdtPublishedAnalysisResultRow], dict],
+    ) -> IdempotentWriteResult[NdtPublishedAnalysisResultRow]:
+        async with self._sf() as session:
+            claim = await self._claim_in_session(
+                session,
+                owner_user_id=owner_user_id,
+                operation="ndt.analysis.publish",
+                idempotency_key=idempotency_key,
+                request_hash=request_hash,
+            )
+            if not claim.claimed:
+                if claim.record.state == "completed" and isinstance(claim.record.response_json, dict):
+                    return IdempotentWriteResult("replayed", response_json=claim.record.response_json)
+                raise NdtRepositoryError("Analysis result publication is still being recovered.")
+            source = await session.scalar(
+                select(NdtAnalysisResultRow).where(
+                    NdtAnalysisResultRow.owner_user_id == owner_user_id,
+                    NdtAnalysisResultRow.project_id == source_project_id,
+                    NdtAnalysisResultRow.analysis_id == source_analysis_id,
+                    NdtAnalysisResultRow.result_id == source_result_id,
+                    NdtAnalysisResultRow.result_hash == source_result_hash,
+                    NdtAnalysisResultRow.accepted_at.is_not(None),
+                )
+            )
+            if source is None:
+                await session.rollback()
+                return IdempotentWriteResult("not_found")
+            existing = await session.scalar(
+                select(NdtPublishedAnalysisResultRow).where(
+                    NdtPublishedAnalysisResultRow.owner_user_id == owner_user_id,
+                    NdtPublishedAnalysisResultRow.project_id == project_id,
+                    NdtPublishedAnalysisResultRow.source_result_id == source_result_id,
+                )
+            )
+            if existing is not None:
+                if existing.title != title or existing.source_result_hash != source_result_hash:
+                    await session.rollback()
+                    raise NdtRepositoryError("This analysis result is already published to the project.")
+                response_json = response_json_factory(existing)
+                self._complete_in_session(
+                    claim.record,
+                    resource_kind="published_analysis_result",
+                    resource_id=existing.published_result_id,
+                    resource_revision=1,
+                    response_json=response_json,
+                )
+                await session.commit()
+                return IdempotentWriteResult("replayed", row=existing, response_json=response_json)
+            row = NdtPublishedAnalysisResultRow(
+                published_result_id=uuid4().hex,
+                owner_user_id=owner_user_id,
+                project_id=project_id,
+                source_project_id=source_project_id,
+                source_analysis_id=source_analysis_id,
+                source_result_id=source_result_id,
+                title=title,
+                snapshot_json=snapshot,
+                source_result_hash=source_result_hash,
+            )
+            session.add(row)
+            try:
+                await session.flush()
+                response_json = response_json_factory(row)
+                self._complete_in_session(
+                    claim.record,
+                    resource_kind="published_analysis_result",
+                    resource_id=row.published_result_id,
+                    resource_revision=1,
+                    response_json=response_json,
+                )
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                raise NdtRepositoryError("Analysis result could not be published.") from exc
+            return IdempotentWriteResult("created", row=row, response_json=response_json)
+
+    async def list_published_analysis_results(self, owner_user_id: str, project_id: str) -> list[NdtPublishedAnalysisResultRow]:
+        async with self._sf() as session:
+            rows = await session.scalars(
+                select(NdtPublishedAnalysisResultRow)
+                .where(
+                    NdtPublishedAnalysisResultRow.owner_user_id == owner_user_id,
+                    NdtPublishedAnalysisResultRow.project_id == project_id,
+                )
+                .order_by(NdtPublishedAnalysisResultRow.published_at.desc(), NdtPublishedAnalysisResultRow.published_result_id.desc())
+            )
+            return list(rows)
+
+    async def get_published_analysis_result(self, owner_user_id: str, project_id: str, published_result_id: str) -> NdtPublishedAnalysisResultRow | None:
+        return await self._get_scoped(NdtPublishedAnalysisResultRow, owner_user_id, project_id, "published_result_id", published_result_id)
+
     async def create_deliverable_idempotently(
         self,
         owner_user_id: str,
@@ -632,12 +805,14 @@ class NdtRepository:
         title: str,
         content: str,
         analysis_result_ids: list[str] | None = None,
+        published_result_ids: list[str] | None = None,
         operation: str,
         idempotency_key: str,
         request_hash: str,
         response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow], dict],
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         analysis_result_ids = analysis_result_ids or []
+        published_result_ids = published_result_ids or []
         async with self._sf() as session:
             claim = await self._claim_in_session(
                 session,
@@ -677,6 +852,7 @@ class NdtRepository:
                 session.add(version)
                 await session.flush()
                 await self._attach_version_results(session, owner_user_id, project_id, version.deliverable_version_id, analysis_result_ids)
+                await self._attach_version_published_results(session, owner_user_id, project_id, version.deliverable_version_id, published_result_ids)
                 row.current_version_id = version.deliverable_version_id
                 response_json = response_json_factory(row, version)
                 self._complete_in_session(
@@ -771,6 +947,10 @@ class NdtRepository:
         async with self._sf() as session:
             return await self._version_result_ids(session, owner_user_id, project_id, version_id)
 
+    async def get_version_published_result_ids(self, owner_user_id: str, project_id: str, version_id: str) -> list[str]:
+        async with self._sf() as session:
+            return await self._version_published_result_ids(session, owner_user_id, project_id, version_id)
+
     async def get_accepted_result_by_id(self, owner_user_id: str, project_id: str, result_id: str) -> NdtAnalysisResultRow | None:
         async with self._sf() as session:
             return await session.scalar(
@@ -792,12 +972,13 @@ class NdtRepository:
         content: str | None,
         title: str | None,
         analysis_result_ids: list[str] | None,
+        published_result_ids: list[str] | None,
         operation: str,
         idempotency_key: str,
         request_hash: str,
         resource_kind: str,
         resource_id_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow], str],
-        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str]], dict],
+        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str], list[str]], dict],
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         async with self._sf() as session:
             claim = await self._claim_in_session(
@@ -844,6 +1025,7 @@ class NdtRepository:
             next_content = current.content if content is None else content
             next_title = head.title if title is None else title
             next_result_ids = analysis_result_ids if analysis_result_ids is not None else await self._version_result_ids(session, owner_user_id, project_id, current.deliverable_version_id)
+            next_published_result_ids = published_result_ids if published_result_ids is not None else await self._version_published_result_ids(session, owner_user_id, project_id, current.deliverable_version_id)
             version = NdtDeliverableVersionRow(
                 deliverable_version_id=uuid4().hex,
                 owner_user_id=owner_user_id,
@@ -860,6 +1042,7 @@ class NdtRepository:
             try:
                 await session.flush()
                 await self._attach_version_results(session, owner_user_id, project_id, version.deliverable_version_id, next_result_ids)
+                await self._attach_version_published_results(session, owner_user_id, project_id, version.deliverable_version_id, next_published_result_ids)
                 updated_at = _utcnow()
                 result = await session.execute(
                     update(NdtDeliverableRow)
@@ -884,7 +1067,7 @@ class NdtRepository:
                 head.revision = next_revision
                 head.current_version_id = version.deliverable_version_id
                 head.updated_at = updated_at
-                response_json = response_json_factory(head, version, next_result_ids)
+                response_json = response_json_factory(head, version, next_result_ids, next_published_result_ids)
                 self._complete_in_session(
                     claim.record,
                     resource_kind=resource_kind,
@@ -913,10 +1096,11 @@ class NdtRepository:
         content: str | None,
         title: str | None,
         analysis_result_ids: list[str] | None,
+        published_result_ids: list[str] | None,
         operation: str,
         idempotency_key: str,
         request_hash: str,
-        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str]], dict],
+        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str], list[str]], dict],
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         return await self._update_deliverable_idempotently(
             owner_user_id,
@@ -926,6 +1110,7 @@ class NdtRepository:
             content=content,
             title=title,
             analysis_result_ids=analysis_result_ids,
+            published_result_ids=published_result_ids,
             operation=operation,
             idempotency_key=idempotency_key,
             request_hash=request_hash,
@@ -944,7 +1129,7 @@ class NdtRepository:
         operation: str,
         idempotency_key: str,
         request_hash: str,
-        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str]], dict],
+        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str], list[str]], dict],
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         return await self._update_deliverable_idempotently(
             owner_user_id,
@@ -954,6 +1139,7 @@ class NdtRepository:
             content=None,
             title=None,
             analysis_result_ids=None,
+            published_result_ids=None,
             operation=operation,
             idempotency_key=idempotency_key,
             request_hash=request_hash,

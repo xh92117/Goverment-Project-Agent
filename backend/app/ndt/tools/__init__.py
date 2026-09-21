@@ -21,7 +21,7 @@ from app.ndt.kb.retrieval import read_evidence, search_standards
 from app.ndt.kb.schemas import EvidenceRead, EvidenceRef, StandardsSearch
 from app.ndt.models import NdtActionRow, NdtAgentThreadRow
 from app.ndt.roles import ExpertName
-from app.ndt.schemas import NdtDeliverableCreateRequest, NdtDeliverablePatchRequest
+from app.ndt.schemas import NdtAnalysisPublishRequest, NdtDeliverableCreateRequest, NdtDeliverablePatchRequest
 from app.ndt.services import NdtConflictError, NdtNotFoundError
 from app.ndt.software import SoftwarePreflightRequest, SoftwareService
 from deerflow.runtime.user_context import require_current_user
@@ -43,7 +43,7 @@ class StrictInput(BaseModel):
 
 
 class ReadInput(StrictInput):
-    operation: Literal["project", "datasets", "capabilities", "analyses", "trace", "deliverables", "software_catalog"]
+    operation: Literal["project", "datasets", "capabilities", "analyses", "trace", "deliverables", "published_results", "software_catalog"]
 
 
 class SoftwareSopInput(StrictInput):
@@ -113,6 +113,20 @@ class AnalysisControlInput(StrictInput):
     idempotency_key: str = Field(min_length=1, max_length=255)
 
 
+class AnalysisDeleteInput(StrictInput):
+    operation: Literal["analysis_delete"]
+    analysis_id: str = Field(min_length=1, max_length=64)
+    expected_revision: int = Field(ge=1)
+
+
+class AnalysisPublishInput(StrictInput):
+    operation: Literal["result_publish"]
+    analysis_id: str = Field(min_length=1, max_length=64)
+    target_project_id: str = Field(min_length=1, max_length=255)
+    title: str | None = Field(default=None, min_length=1, max_length=255)
+    idempotency_key: str = Field(min_length=1, max_length=255)
+
+
 class SearchInput(StrictInput):
     operation: Literal["search"]
     search: StandardsSearch
@@ -161,6 +175,8 @@ ACTION_TYPES = (
     DatasetInput,
     StatusInput,
     AnalysisControlInput,
+    AnalysisDeleteInput,
+    AnalysisPublishInput,
     SearchInput,
     EvidenceInput,
     ResumeInput,
@@ -227,6 +243,8 @@ def action_tool_description(allowed_operations):
         parts.append("Persist wait_parameters before returning blocking questions to the orchestrator; resume revalidates the recorded input version.")
     if "software_catalog" in operations:
         parts.append("Discover registered software with software_catalog; read the exact software_sop version, then software_preflight. Registration and preflight do not execute native software.")
+    if "result_publish" in operations:
+        parts.append("Use result_publish only after the user confirms publishing an accepted SDK result to a target project; reports import only published_results.")
     parts.append("No raw waveforms, arbitrary host paths, metrics editing or approval.")
     return " ".join(parts)
 
@@ -369,6 +387,8 @@ class NdtTools:
         projects = self.datasets.projects
         if op == "deliverables":
             return [row.model_dump(mode="json", exclude={"content"}) for row in await projects.list_deliverables(self.project_id)]
+        if op == "published_results":
+            return [row.model_dump(mode="json") for row in await projects.list_published_results(self.project_id)]
         if op == "draft_create":
             row = await projects.create_deliverable(self.project_id, action.draft, idempotency_key=action.idempotency_key)
             refs.update(deliverable_id=row.deliverable_id, version=row.version, content_hash=row.content_hash)
@@ -483,6 +503,18 @@ class NdtTools:
             row = await method(self.project_id, action.analysis_id, AnalysisCancelRequest(expected_revision=action.expected_revision), key=action.idempotency_key)
             refs.update(analysis_id=row.analysis_id)
             return row.model_dump()
+        if op == "analysis_delete":
+            await self.analysis.delete(self.project_id, action.analysis_id, expected_revision=action.expected_revision)
+            refs.update(analysis_id=action.analysis_id)
+            return {"deleted": True, "analysis_id": action.analysis_id}
+        if op == "result_publish":
+            row = await self.analysis.publish(
+                action.target_project_id,
+                NdtAnalysisPublishRequest(source_project_id=self.project_id, analysis_id=action.analysis_id, title=action.title),
+                key=action.idempotency_key,
+            )
+            refs.update(analysis_id=action.analysis_id, published_result_id=row.published_result_id, target_project_id=action.target_project_id)
+            return row.model_dump(mode="json")
         if op == "submit":
             if self.conversation_inputs:
                 request = await attached_input(self.datasets, self.project_id, self.conversation_inputs, action.request)
