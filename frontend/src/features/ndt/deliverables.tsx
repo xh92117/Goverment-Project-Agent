@@ -339,6 +339,7 @@ function Draft({
         });
         if (!active.aborted) {
           pendingRequest.current = null;
+          setShowResultImport(false);
           setEdit(null);
           setVersionId("");
           setNotice("已保存新正文版本。");
@@ -387,6 +388,7 @@ function Draft({
                 onClick={() => {
                   if (dirty && !window.confirm("修改尚未保存，确定放弃吗？"))
                     return;
+                  setShowResultImport(false);
                   setEdit(null);
                 }}
               >
@@ -484,26 +486,37 @@ function Draft({
                         <span>已选择 {edit.publishedResultIds.length} 项</span>
                       </div>
                       {showResultImport && (
-                        <div className={styles.resultImportList}>
-                          {publishedResults.isPending && <p role="status">正在读取已发布结果…</p>}
-                          {publishedResults.error && <p role="alert">检测结果读取失败：{String(publishedResults.error)}</p>}
-                          {publishedResults.data?.length === 0 && <p>当前项目还没有已确认并推送的检测结果。</p>}
-                          {publishedResults.data?.map((item) => (
-                            <label key={item.published_result_id}>
-                              <input
-                                type="checkbox"
-                                checked={edit.publishedResultIds.includes(item.published_result_id)}
-                                onChange={(event) => setEdit({
-                                  ...edit,
-                                  publishedResultIds: event.target.checked
-                                    ? [...edit.publishedResultIds, item.published_result_id]
-                                    : edit.publishedResultIds.filter((resultId) => resultId !== item.published_result_id),
-                                })}
-                              />
-                              <span>{item.title} · {item.software_id} · {new Date(item.published_at).toLocaleString()}</span>
-                            </label>
-                          ))}
-                        </div>
+                        <>
+                          <div className={styles.resultImportList}>
+                            {publishedResults.isPending && <p role="status">正在读取已发布结果…</p>}
+                            {publishedResults.error && <p role="alert">检测结果读取失败：{String(publishedResults.error)}</p>}
+                            {publishedResults.data?.length === 0 && <p>当前项目还没有已确认并推送的检测结果。</p>}
+                            {publishedResults.data?.map((item) => (
+                              <label key={item.published_result_id}>
+                                <input
+                                  type="checkbox"
+                                  checked={edit.publishedResultIds.includes(item.published_result_id)}
+                                  onChange={(event) => setEdit({
+                                    ...edit,
+                                    publishedResultIds: event.target.checked
+                                      ? [...edit.publishedResultIds, item.published_result_id]
+                                      : edit.publishedResultIds.filter((resultId) => resultId !== item.published_result_id),
+                                  })}
+                                />
+                                <span>{item.title} · {item.software_id} · {new Date(item.published_at).toLocaleString()}</span>
+                              </label>
+                            ))}
+                          </div>
+                          <div className={styles.resultImportActions}>
+                            <button type="button" disabled={busy || !edit.title.trim()} onClick={() => void act("save")}>
+                              {busy ? "正在导入…" : "确认导入并保存报告"}
+                            </button>
+                            <button type="button" disabled={busy} onClick={() => setShowResultImport(false)}>
+                              收起选择
+                            </button>
+                          </div>
+                          <p className={styles.muted}>确认后会生成新的报告版本，并在报告预览和导出文件中显示所选检测结果。</p>
+                        </>
                       )}
                     </section>
                   )}

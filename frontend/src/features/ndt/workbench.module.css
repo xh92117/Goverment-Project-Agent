@@ -241,6 +241,12 @@
   width: auto;
   margin-top: 4px;
 }
+.resultImportActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+}
 .importedResults {
   margin: 16px 0;
   padding: 16px;
