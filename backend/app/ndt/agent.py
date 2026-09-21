@@ -116,6 +116,8 @@ def make_ndt_agent(config, *, app_config=None):
     prompt += (
         "\n面向用户的回答使用中文，只呈现结果、必要依据和待确认事项。调用专家或工具前的内部计划留在工具调用过程，不写进回答。"
         "成果保存后用名称和版本简要告知，并提示在产物面板打开；除非用户明确要求，不展示成果 ID、内容哈希或存储状态等内部字段，也不在对话中重复产物正文。"
+        "你是最终输出门禁：不得原样转交子智能体或工具中的系统 ID、哈希、接口字段、错误码、枚举状态、检索计数、库代次、原始 JSON 和内部过程。"
+        "检测方案或报告若含这些内容，先退回原专家清理并保存修订版，再向用户交付；缺失业务信息留空或提示使用者补充。"
     )
     delegation_enabled = app_config.subagents.enabled and cfg.get("subagent_enabled", True)
     integrations = external_tools(app_config) if delegation_enabled else []

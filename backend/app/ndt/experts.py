@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import yaml
 
-from app.ndt.integrations import SANDBOX_TOOL_NAMES, WEB_TOOL_NAMES, search_scoped_web_tools, temporary_tools, web_tools
+from app.ndt.integrations import SANDBOX_TOOL_NAMES, WEB_TOOL_NAMES, WebLookupUnavailable, search_scoped_web_tools, temporary_tools, web_tools
 from app.ndt.roles import EXPERT_OPERATIONS, EXPERT_POLICY, EXPERT_SKILLS, READ_ONLY_OPERATIONS, TEMPORARY_POLICY, ExpertName
 from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
 from deerflow.runtime.user_context import require_current_user
@@ -144,7 +144,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                 if allow_web and expert != "ndt-standards-expert":
                     raise PermissionError("Only the standards expert accepts orchestrator web authorization")
                 if allow_web and not {"web_search", "web_fetch"}.issubset({tool.name for tool in integrations}):
-                    raise PermissionError("Official web lookup is unavailable because web tools are not configured")
+                    raise WebLookupUnavailable("服务器未配置完整的公开网络检索服务（web_search/web_fetch）。")
                 web_enabled = expert == "ndt-policy-expert" or (expert == "ndt-standards-expert" and allow_web)
                 selected_tools = [worker_operations.tool(allowed_operations=READ_ONLY_OPERATIONS if expert == "ndt-quality-reviewer" else EXPERT_OPERATIONS), *(tool for tool in integrations if web_enabled and tool.name in WEB_TOOL_NAMES)]
                 if expert == "ndt-standards-expert" and allow_web:

@@ -73,7 +73,7 @@ def effective_ndt_config(owner, app_config):
             "memory": memory.enabled,
             "memory_injection": memory.enabled and memory.injection_enabled,
             "memory_scope": "user/project",
-            "online_policy_search": "web_search" in web,
+            "online_policy_search": {"web_search", "web_fetch"}.issubset(web),
             "temporary_workers": app_config.subagents.enabled,
             "temporary_worker_tools": sorted({"ndt_action", *temporary_tools(app_config, integrations)}) if app_config.subagents.enabled else [],
             "isolated_code_execution": isolated_execution_enabled(app_config),

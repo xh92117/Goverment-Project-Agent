@@ -3,6 +3,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 
+import { streamRun, type ThreadRecord } from "@/features/chat/api";
 import { MarkdownRenderer } from "@/features/chat/markdown-renderer";
 import { apiJson, jsonBody } from "@/shared/api/client";
 import { createId } from "@/shared/lib/ids";
@@ -25,6 +26,40 @@ import {
 
 import shell from "./agentic.module.css";
 import styles from "./workbench.module.css";
+
+async function updateReportWithImportedResults(
+  project: string,
+  deliverable: string,
+  signal: AbortSignal,
+) {
+  const threadId = createId();
+  await apiJson<ThreadRecord>("/api/threads", {
+    method: "POST",
+    signal,
+    body: jsonBody({
+      thread_id: threadId,
+      assistant_id: "ndt",
+      metadata: {
+        project_id: project,
+        source: "ndt-workbench",
+        ndt_mode: "report",
+        title: "导入检测结果并更新报告",
+      },
+    }),
+  });
+  await streamRun({
+    threadId,
+    agentId: "ndt",
+    signal,
+    context: {
+      project_id: project,
+      ndt_mode: "report",
+      output_language: "zh-CN",
+    },
+    content: `请调用报告专家更新成果中心里的当前检测报告（成果引用：${deliverable}）。先读取报告最新版本及其已关联的检测结果，再读取成果中心对应结果，把已确认的业务数据写入报告的检测对象、方法、结果、分析等适当章节，并保存新版本。同时清理现有正文中已经出现的系统 ID、哈希、schema、recipe、operation、adapter、platform、工具名、错误码、检索状态和原始 JSON；缺少业务信息时留空或提示使用者编辑。本次只完成已关联结果的数据插入和正文清理，不要为此发起网络检索。`,
+    onText: () => undefined,
+  });
+}
 
 export function Deliverables({
   owner,
@@ -215,12 +250,11 @@ export function PublishedResults({ owner, project }: { owner: string; project: s
       {!!items.data?.length && (
         <div className={styles.tableWrap}>
           <table className={styles.table}>
-            <thead><tr><th>结果名称</th><th>分析软件</th><th>主要指标</th><th>推送时间</th></tr></thead>
+            <thead><tr><th>结果名称</th><th>主要指标</th><th>推送时间</th></tr></thead>
             <tbody>
               {items.data.map((item) => (
                 <tr key={item.published_result_id}>
                   <td>{item.title}</td>
-                  <td>{item.software_id}<br /><small>{item.adapter_version ?? item.recipe_version}</small></td>
                   <td>{["Fcu", "fB", "fL", "finclination"].filter((key) => item.metrics[key] !== undefined).map((key) => `${key}: ${String(item.metrics[key])}`).join(" · ") || `${Object.keys(item.metrics).length} 个字段`}</td>
                   <td>{new Date(item.published_at).toLocaleString()}</td>
                 </tr>
@@ -317,6 +351,9 @@ function Draft({
   async function act(operation: "save" | "md" | "docx") {
     if (busy || !head.data || !version) return;
     const active = signal();
+    const importingResults =
+      operation === "save" && head.data.kind === "report" && showResultImport;
+    let savedRevision: number | null = null;
     setBusy(true);
     setError("");
     setNotice("");
@@ -331,18 +368,40 @@ function Draft({
             .filter(Boolean),
           published_result_ids: edit.publishedResultIds,
         };
-        await apiJson<NdtDeliverable>(deliverablePath(value), {
+        const saved = await apiJson<NdtDeliverable>(deliverablePath(value), {
           method: "PATCH",
           signal: active,
           headers: { "Idempotency-Key": mutationKey(operation, payload) },
           body: jsonBody(payload),
         });
+        savedRevision = saved.version;
+        if (importingResults) {
+          await updateReportWithImportedResults(project, value, active);
+          const refreshed = await apiJson<NdtDeliverableVersion[]>(
+            `${deliverablePath(value)}/versions`,
+            { signal: active },
+          );
+          const generated = refreshed[0];
+          if (
+            !generated ||
+            generated.version <= saved.version ||
+            !edit.publishedResultIds.every((resultId) =>
+              generated.published_result_ids.includes(resultId),
+            )
+          ) {
+            throw new Error("报告子智能体未保存包含所选检测结果的新版本");
+          }
+        }
         if (!active.aborted) {
           pendingRequest.current = null;
           setShowResultImport(false);
           setEdit(null);
           setVersionId("");
-          setNotice("已保存新正文版本。");
+          setNotice(
+            importingResults
+              ? "报告子智能体已插入检测结果并保存新版本。"
+              : "已保存新正文版本。",
+          );
         }
       } else if (operation === "md" || operation === "docx") {
         const blob = await exportDraft(
@@ -363,8 +422,20 @@ function Draft({
       }
       if (!active.aborted) await client.invalidateQueries({ queryKey: prefix });
     } catch (caught) {
-      if (!active.aborted)
-        setError(`${String(caught)}。版本冲突时请先取消编辑并重新读取。`);
+      if (!active.aborted) {
+        if (savedRevision !== null) {
+          pendingRequest.current = null;
+          setShowResultImport(false);
+          setEdit(null);
+          setVersionId("");
+          setError(
+            `检测结果关联已保存，但报告子智能体未完成正文更新：${String(caught)}。请重新打开报告后重试。`,
+          );
+          await client.invalidateQueries({ queryKey: prefix });
+        } else {
+          setError(`${String(caught)}。版本冲突时请先取消编辑并重新读取。`);
+        }
+      }
     } finally {
       if (!active.aborted) setBusy(false);
     }
@@ -503,19 +574,19 @@ function Draft({
                                       : edit.publishedResultIds.filter((resultId) => resultId !== item.published_result_id),
                                   })}
                                 />
-                                <span>{item.title} · {item.software_id} · {new Date(item.published_at).toLocaleString()}</span>
+                                <span>{item.title} · {new Date(item.published_at).toLocaleString()}</span>
                               </label>
                             ))}
                           </div>
                           <div className={styles.resultImportActions}>
                             <button type="button" disabled={busy || !edit.title.trim()} onClick={() => void act("save")}>
-                              {busy ? "正在导入…" : "确认导入并保存报告"}
+                              {busy ? "报告生成中…" : "确认导入并由智能体生成报告"}
                             </button>
                             <button type="button" disabled={busy} onClick={() => setShowResultImport(false)}>
                               收起选择
                             </button>
                           </div>
-                          <p className={styles.muted}>确认后会生成新的报告版本，并在报告预览和导出文件中显示所选检测结果。</p>
+                          <p className={styles.muted}>确认后将先保存选择，再由报告子智能体把业务数据写入正文并生成新版本。</p>
                         </>
                       )}
                     </section>
@@ -534,8 +605,8 @@ function Draft({
                         const item = publishedResults.data?.find((candidate) => candidate.published_result_id === resultId);
                         return (
                           <div key={resultId}>
-                            <strong>{item?.title ?? resultId}</strong>
-                            {item && <p>{["Fcu", "fB", "fL", "finclination"].filter((key) => item.metrics[key] !== undefined).map((key) => `${key}: ${String(item.metrics[key])}`).join(" · ") || `${Object.keys(item.metrics).length} 个结果字段`}</p>}
+                            <strong>{item?.title ?? "已关联检测结果"}</strong>
+                            <p>检测数据已由报告智能体写入正文。</p>
                           </div>
                         );
                       })}
@@ -543,17 +614,6 @@ function Draft({
                   )}
                 </>
               )}
-              <details>
-                <summary>版本来源</summary>
-                <p>正文版本 ID：{version.version_id}</p>
-                <p>内容 SHA256：{version.content_hash}</p>
-                {version.analysis_result_ids.map((resultId) => (
-                  <p key={resultId}>分析结果 ID：{resultId}</p>
-                ))}
-                {version.published_result_ids.map((resultId) => (
-                  <p key={resultId}>已发布检测结果 ID：{resultId}</p>
-                ))}
-              </details>
               <button disabled={busy || !!edit} onClick={() => void act("md")}>
                 下载 Markdown 草稿
               </button>

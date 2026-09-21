@@ -16,7 +16,7 @@ from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
 
 from app.gateway.project_store import ProjectResponse, ProjectStore
-from app.ndt.deliverables import GATES, candidate_markdown
+from app.ndt.deliverables import candidate_markdown
 from app.ndt.models import NdtDeletedResourceRow, NdtDeliverableRow, NdtDeliverableVersionRow, NdtProjectProfileRow, NdtPublishedAnalysisResultRow
 from app.ndt.repositories import NdtIdempotencyConflict, NdtRepository, NdtRepositoryError
 from app.ndt.schemas import (
@@ -223,35 +223,9 @@ class NdtProjectService:
         version = await self.get_deliverable_version(deliverable_id, version_id)
         if hashlib.sha256(version.content.encode("utf-8")).hexdigest() != version.content_hash:
             raise NdtConflictError("Draft content integrity check failed.")
-        # No source resolver is invoked: free text cannot acquire authoritative
-        # evidence/result semantics or permission to read local image paths.
-        markdown = f"# NDT 草稿导出\n\n仅为草稿，不作为工程结论。正文及其中的签署文字均为未验证草稿。\n\n版本 ID：{version.version_id}\n\n内容 SHA256\n\n{version.content_hash}\n\n" + "\n\n".join(GATES) + "\n\n" + version.content
-        if version.analysis_result_ids:
-            markdown += "\n\n## 关联分析原始结果（未经工程验证）\n\n以下字段是厂商原始输出，单位、舍入及工程判据尚未确认；正文中的数字不会因此自动获得权威性。"
-            for result_id in version.analysis_result_ids:
-                result = await self._repository.get_accepted_result_by_id(self._owner_user_id, version.project_id, result_id)
-                if result is None:
-                    raise NdtConflictError("Linked analysis result is no longer available.")
-                markdown += (
-                    f"\n\n- 结果 ID：{result.result_id}；分析 ID：{result.analysis_id}；原始输出 SHA256：{result.output_sha256}"
-                    f"；Recipe：{result.recipe_version}；Adapter：{result.adapter_version}"
-                    f"；原件 SHA256：{result.provenance_json.get('raw_sha256', '未记录')}"
-                    f"\n\n```json\n{json.dumps(result.metrics_json, ensure_ascii=False, sort_keys=True)}\n```"
-                )
-        if version.published_result_ids:
-            markdown += "\n\n## 已确认并发布的检测结果\n\n以下结果由用户从数据分析中心确认后发布到本项目。"
-            for published_result_id in version.published_result_ids:
-                published = await self._repository.get_published_analysis_result(self._owner_user_id, version.project_id, published_result_id)
-                if published is None:
-                    raise NdtConflictError("Imported published result is no longer available.")
-                snapshot = published.snapshot_json
-                markdown += (
-                    f"\n\n### {published.title}"
-                    f"\n\n- 发布结果 ID：{published.published_result_id}；来源分析 ID：{published.source_analysis_id}"
-                    f"；原始结果 SHA256：{published.source_result_hash}；Adapter：{snapshot.get('adapter_version', '未记录')}"
-                    f"\n\n```json\n{json.dumps(snapshot.get('vendor_result', {}), ensure_ascii=False, sort_keys=True)}\n```"
-                )
-        return markdown
+        # Source links remain attached to the immutable version for auditing.
+        # Export only the business document authored by the report/plan expert.
+        return version.content
 
     async def create_deliverable(
         self,

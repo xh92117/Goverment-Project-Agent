@@ -17,6 +17,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.ndt.analysis import AnalysisAdmissionError, AnalysisCancelRequest, AnalysisService, AnalysisSubmitRequest
 from app.ndt.conversation_inputs import ConversationInputs, attached_input
+from app.ndt.integrations import WebLookupUnavailable
 from app.ndt.kb.retrieval import read_evidence, search_standards
 from app.ndt.kb.schemas import EvidenceRead, EvidenceRef, StandardsSearch
 from app.ndt.models import NdtActionRow, NdtAgentThreadRow
@@ -158,7 +159,7 @@ class DelegateInput(StrictInput):
     expert: ExpertName
     task: str = Field(min_length=1, max_length=12000)
     allow_web: bool = Field(default=False, description="Only for the standards expert: the orchestrator authorizes a separate official-source lookup after reviewing local evidence")
-    local_check_action_id: str | None = Field(default=None, min_length=1, max_length=64, description="Required with allow_web: action ID of the completed local standards review")
+    local_check_action_id: str | None = Field(default=None, min_length=1, max_length=64, description="Optional completed local standards review action; when omitted or unusable, the service runs the local review before web lookup")
 
 
 class TemporaryDelegateInput(StrictInput):
@@ -226,7 +227,7 @@ def action_tool_description(allowed_operations):
         parts.append(
             "Delegate domain work to a fixed expert with expert and task; send only necessary context and resource IDs. "
             "For standards, first review the local evidence result and retain its action_id. "
-            "Set allow_web=true with local_check_action_id only after that local search has actually run and official web discovery is needed. "
+            "Set allow_web=true when official web discovery is authorized and needed. Reuse local_check_action_id when available; otherwise the service first runs the required local standards review automatically. "
             "A completed worker does not prove that standards were found."
         )
     if "delegate_temporary" in operations:
@@ -264,6 +265,18 @@ def draft_page(row, *, offset=0, max_chars=8000):
     content = data["content"]
     end = min(offset + max_chars, len(content))
     return {**data, "content": content[offset:end], "offset": offset, "total_chars": len(content), "next_offset": end if end < len(content) else None}
+
+
+async def linked_draft_page(projects, row, *, offset=0, max_chars=8000):
+    versions = await projects.list_deliverable_versions(row.deliverable_id)
+    current = next((version for version in versions if version.version == row.version), None)
+    if current is None:
+        raise NdtConflictError("Current draft version is unavailable")
+    return {
+        **draft_page(row, offset=offset, max_chars=max_chars),
+        "analysis_result_ids": current.analysis_result_ids,
+        "published_result_ids": current.published_result_ids,
+    }
 
 
 class NdtTools:
@@ -365,6 +378,8 @@ class NdtTools:
             state, error, result = "failed", "resource_unavailable", None
         except NdtConflictError:
             state, error, result = "failed", "stale_version", None
+        except WebLookupUnavailable as exc:
+            state, error, result = "failed", "capability_unavailable", {"message": str(exc)}
         except PermissionError:
             state, error, result = "failed", "permission_denied", None
         except AnalysisAdmissionError as exc:
@@ -392,7 +407,7 @@ class NdtTools:
         if op == "draft_create":
             row = await projects.create_deliverable(self.project_id, action.draft, idempotency_key=action.idempotency_key)
             refs.update(deliverable_id=row.deliverable_id, version=row.version, content_hash=row.content_hash)
-            return draft_page(row)
+            return await linked_draft_page(projects, row)
         if op in {"draft_read", "draft_update"}:
             row = await projects.get_deliverable(action.deliverable_id)
             if row.project_id != self.project_id:
@@ -402,7 +417,9 @@ class NdtTools:
             elif (action.offset and action.expected_version is None) or (action.expected_version is not None and action.expected_version != row.version):
                 raise NdtConflictError("Re-read the draft from offset zero with its current version")
             refs.update(deliverable_id=row.deliverable_id, version=row.version, content_hash=row.content_hash)
-            return draft_page(row, offset=action.offset, max_chars=action.max_chars) if op == "draft_read" else draft_page(row)
+            if op == "draft_read":
+                return await linked_draft_page(projects, row, offset=action.offset, max_chars=action.max_chars)
+            return await linked_draft_page(projects, row)
         if op == "materials_search":
             from deerflow.knowledge import KnowledgeIndexSearchRequest, search_knowledge_index_entries_combined
 
@@ -429,18 +446,33 @@ class NdtTools:
             if action.allow_web and action.expert != "ndt-standards-expert":
                 raise PermissionError("allow_web is only available for the standards expert")
             if action.allow_web:
-                async with self.sf() as session:
-                    prior = await session.scalar(select(NdtActionRow).where(
-                        NdtActionRow.action_id == action.local_check_action_id,
-                        NdtActionRow.owner_user_id == self.owner,
-                        NdtActionRow.project_id == self.project_id,
-                        NdtActionRow.thread_id == self.thread_id,
-                        NdtActionRow.operation == "delegate",
-                        NdtActionRow.state == "succeeded",
-                    ))
+                prior = None
+                if action.local_check_action_id:
+                    async with self.sf() as session:
+                        prior = await session.scalar(select(NdtActionRow).where(
+                            NdtActionRow.action_id == action.local_check_action_id,
+                            NdtActionRow.owner_user_id == self.owner,
+                            NdtActionRow.project_id == self.project_id,
+                            NdtActionRow.thread_id == self.thread_id,
+                            NdtActionRow.operation == "delegate",
+                            NdtActionRow.state == "succeeded",
+                        ))
                 previous = prior.references if prior is not None else {}
                 if previous.get("expert") != "ndt-standards-expert" or previous.get("allow_web") or not previous.get("standard_search_calls"):
-                    raise PermissionError("An executed local standards search is required before web lookup")
+                    local = await self.delegate(
+                        "ndt-standards-expert",
+                        action.task + "\n联网检索前先完成本地标准证据检索并报告命中与缺口；本轮不要联网。",
+                        allow_web=False,
+                        **({"runtime": runtime} if runtime is not None else {}),
+                    )
+                    if not local.get("standard_search_calls"):
+                        raise PermissionError("联网前的本地标准证据检索未实际执行")
+                    refs.update(
+                        automatic_local_check=True,
+                        local_standard_search_calls=local.get("standard_search_calls"),
+                        local_standard_evidence_count=local.get("standard_evidence_count"),
+                        local_standard_generations=local.get("standard_generations"),
+                    )
             refs.update(expert=action.expert, allow_web=action.allow_web, local_check_action_id=action.local_check_action_id)
             result = await self.delegate(action.expert, action.task, allow_web=action.allow_web, **({"runtime": runtime} if runtime is not None else {}))
             if action.expert == "ndt-standards-expert":

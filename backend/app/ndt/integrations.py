@@ -18,6 +18,10 @@ _ISOLATED_PROVIDERS = {
 }
 
 
+class WebLookupUnavailable(RuntimeError):
+    """The server has no configured public web search/fetch capability."""
+
+
 def isolated_execution_enabled(app_config):
     # LocalSandboxProvider is a host filesystem adapter, not an isolation boundary.
     return app_config.sandbox.use in _ISOLATED_PROVIDERS
