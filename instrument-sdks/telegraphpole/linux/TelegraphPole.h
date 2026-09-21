@@ -61,7 +61,28 @@ public:
     /// </summary>
     /// <param name="jsonResult"></param>
     void GetJsonResult(std::string& jsonResult);
-    
+
+    /// <summary>
+    /// 获取分析后的结果 - Json 格式
+    /// </summary>
+    /// <param name="jsonResult">     输出：JSON 字符串                     </param>
+    /// <param name="bOutputResults"> true=输出各测点逐条解析结果(Results)  </param>
+    void GetJsonResult(std::string& jsonResult, bool bOutputResults);
+
+    /// <summary>
+    /// 获取指定条的分析波形数据
+    /// </summary>
+    /// <param name="data">  输出缓冲：按通道顺序拼接的采样点（长度 = 采样点数 × 通道数） </param>
+    /// <param name="index"> 波形序号（0 ~ 波形总数-1）                            </param>
+    /// <returns> true=成功；false=data 为空 / 未打开文件 / index 越界 </returns>
+    bool GetData(float* data, int index);
+
+    /// <summary>
+    /// 修改|设置 电杆参数信息
+    /// </summary>
+    /// <param name="iElecPoleInfo"> 0=已知（使用 设计杆长/外露杆长/3m标记值）  1=未知（使用 外露杆长值|间距波速） </param>
+    void SetPoleInfo(int iElecPoleInfo);
+
     /// <summary>
     /// 修改|设置 电杆参数信息
     /// </summary>
@@ -71,5 +92,16 @@ public:
     /// <param name="fMark3">        3m标记距地高度         </param>
     void SetPoleInfo(int iElecPoleInfo,float fDesignL,float fOutL,float fMark3);
 
+    /// <summary>
+    /// 是否同步检测缺陷信息 | 缺陷检测功能处理较为耗时：≈700ms/条/次
+    /// </summary>
+    /// <param name="bEnable"> 是否启用缺陷检测                     </param>
+    /// <param name="bEnable"> 缺陷检测模式  0=精准 1=均衡 2=灵敏   </param>
+    void SetEnableDetectDefects(bool bEnable,int iMode);
 
+    /// <summary>
+    /// 设定算法模式  0：新算法->2.25版本   1：上一版算法->2.24版本
+    /// </summary>
+    /// <param name="iAlgorithmMode"></param>
+    void SetAlgorithm(int iAlgorithmMode);
 };

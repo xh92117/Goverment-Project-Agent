@@ -19,6 +19,7 @@ import {
 } from "./software-api";
 import { SoftwarePairImport } from "./software-pair-import";
 import {
+  analysisListPollInterval,
   getAnalysisResult,
   listAnalyses,
   ndtKey,
@@ -145,7 +146,7 @@ function OperationStudio({
     queryFn: ({ signal }) => listAnalyses(project, 0, signal),
     gcTime: 0,
     retry: false,
-    refetchInterval: (query) => query.state.data?.some((item) => ["queued", "running", "cancel_requested"].includes(item.state)) ? 3000 : false,
+    refetchInterval: (query) => analysisListPollInterval(activeAnalysisId, query.state.data),
   });
   const analysis = activeAnalysisId
     ? analyses.data?.find((item) => item.analysis_id === activeAnalysisId)

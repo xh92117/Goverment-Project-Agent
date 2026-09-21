@@ -24,14 +24,14 @@ from pathlib import Path
 RECIPE_ID = "telegraphpole.analyze-original"
 RECIPE_VERSION = "1.1.0"
 WINDOWS_ADAPTER_VERSION = "telegraphpole-windows-demo-v1"
-LINUX_ADAPTER_VERSION = "telegraphpole-linux-demo-v1"
+LINUX_ADAPTER_VERSION = "telegraphpole-linux-demo-v2"
 WINDOWS_BINARY_HASHES = {
     "demo.exe": "0a5b11cdf6fe72d6e94e05d4a79fe855cf6d6cd9ffff95f72254322d2607160e",
     "TelegraphPole.dll": "ecf49af7736fc253d028d7f3e2d063d1e6ddae3aadd48ebf1a4f15ec44ba78aa",
 }
 LINUX_BINARY_HASHES = {
-    "demo": "81dc7c309f511a5b5953fc577e9f499171f455e1f8672fd56a0c82f52495d840",
-    "libTelegraphPole.so": "88ccdcf90ab057c8bdc932ee49db1030b5e3042be3996c7631f6c6c02612f32e",
+    "demo": "379992998ae52459e3f8d5d5f07f7204ceae50f7cf6aea5b595bad568a610d20",
+    "libTelegraphPole.so": "7922dd938ddebe623d1a84770a10a59b7f92937732fa68ce04455198f73713ee",
 }
 # Backward-compatible exports used by old execution records and tests.
 ADAPTER_VERSION = WINDOWS_ADAPTER_VERSION

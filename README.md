@@ -144,7 +144,7 @@ export AGENT_BASE_REPO_ROOT="$(pwd)"
 
 # 检查配置、构建镜像并后台启动
 docker compose --env-file .env -f docker/docker-compose.server.yaml config --quiet
-docker compose --env-file .env -f docker/docker-compose.server.yaml up -d --build frontend gateway nginx
+docker compose --env-file .env -f docker/docker-compose.server.yaml up -d --build frontend gateway worker nginx
 
 # 查看状态、日志、停止（按需执行）
 docker compose --env-file .env -f docker/docker-compose.server.yaml ps
@@ -152,7 +152,7 @@ docker compose --env-file .env -f docker/docker-compose.server.yaml logs -f --ta
 docker compose --env-file .env -f docker/docker-compose.server.yaml down
 ```
 
-访问 `http://localhost:2026` 或 `http://服务器IP:2026`。更新代码后重新执行 `up -d --build frontend gateway nginx`；`down` 移除容器，宿主机挂载的数据目录保留。脚本启动和直接启动管理的是同一套 `ndt-agent` 服务，选择一种方式即可。
+访问 `http://localhost:2026` 或 `http://服务器IP:2026`。更新代码后重新执行 `up -d --build frontend gateway worker nginx`；`down` 移除容器，宿主机挂载的数据目录保留。`worker` 是 Linux SDK 分析队列的唯一消费者，不可省略。脚本启动和直接启动管理的是同一套 `ndt-agent` 服务，选择一种方式即可。
 
 ## 开源协议声明
 

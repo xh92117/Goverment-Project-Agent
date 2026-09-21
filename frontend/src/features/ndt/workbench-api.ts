@@ -23,6 +23,26 @@ export interface Analysis {
   created_at?: string | null;
 }
 
+const ACTIVE_ANALYSIS_STATES = new Set([
+  "queued",
+  "running",
+  "cancel_requested",
+]);
+
+export function analysisListPollInterval(
+  activeAnalysisId: string,
+  analyses: Analysis[] | undefined,
+) {
+  const active = activeAnalysisId
+    ? analyses?.find((item) => item.analysis_id === activeAnalysisId)
+    : undefined;
+  return (activeAnalysisId &&
+    (!active || ACTIVE_ANALYSIS_STATES.has(active.state))) ||
+    analyses?.some((item) => ACTIVE_ANALYSIS_STATES.has(item.state))
+    ? 3000
+    : false;
+}
+
 const id = encodeURIComponent;
 export const ndtKey = (owner: string, project: string) =>
   ["ndt", owner, project] as const;
