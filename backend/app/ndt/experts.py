@@ -9,7 +9,7 @@ from uuid import uuid4
 import yaml
 
 from app.ndt.integrations import SANDBOX_TOOL_NAMES, WEB_TOOL_NAMES, WebLookupUnavailable, search_scoped_web_tools, temporary_tools, web_tools
-from app.ndt.roles import EXPERT_AUXILIARY_SKILLS, EXPERT_OPERATIONS, EXPERT_POLICY, EXPERT_SKILLS, READ_ONLY_OPERATIONS, TEMPORARY_POLICY, ExpertName, expert_skill_names
+from app.ndt.roles import EXPERT_AUXILIARY_SKILLS, EXPERT_OPERATIONS, EXPERT_POLICY, EXPERT_SKILLS, READ_ONLY_OPERATIONS, TEMPORARY_POLICY, ExpertName, expert_skill_names, migrate_search_skills
 from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
 from deerflow.runtime.user_context import require_current_user
 from deerflow.skills.storage import get_or_new_skill_storage
@@ -46,7 +46,7 @@ def validate_expert_skills(config, available):
         raise ValueError(f"NDT expert {config.name} requires at least one professional skill")
     selected = []
     for name in config.skills:
-        if not name.startswith("ndt-") or name == "ndt-workflow":
+        if (not name.startswith("ndt-") and name not in EXPERT_AUXILIARY_SKILLS.get(config.name, ())) or name == "ndt-workflow":
             raise ValueError(f"NDT expert {config.name}: skill {name} is not an NDT professional skill")
         skill = available.get(name)
         if skill is None or not skill.enabled:
@@ -77,7 +77,7 @@ def expert_configs(prompts, app_config, *, validate_skills=True):
         # Multi-source retrieval is a safety/runtime skill for web experts, not
         # an optional persona override. Preserve existing server overrides while
         # adding it during rolling upgrades.
-        config.skills = sorted({*(config.skills or []), *EXPERT_AUXILIARY_SKILLS.get(name, ())})
+        config.skills = sorted({*migrate_search_skills(config.skills or []), *EXPERT_AUXILIARY_SKILLS.get(name, ())})
         if config.model != "inherit" and not app_config.get_model_config(config.model):
             raise ValueError(f"Unknown model for NDT expert {name}: {config.model}")
         if validate_skills:
@@ -147,7 +147,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                     description=role,
                     system_prompt=TEMPORARY_POLICY,
                     tools=[tool.name for tool in selected_tools],
-                    skills=[],
+                    skills=["agent-reach"] if set(tool_names) & WEB_TOOL_NAMES else [],
                     max_turns=app_config.subagents.max_turns or 64,
                     timeout_seconds=app_config.subagents.timeout_seconds,
                 )
@@ -192,7 +192,6 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
             selected_tools = search_scoped_web_tools(
                 selected_tools,
                 task=task,
-                preferred_engines=("bing_cn", "baidu", "360") if web_enabled else (),
                 audit=web_audit if web_enabled else None,
             )
             if operations is not None and operations.conversation_inputs:

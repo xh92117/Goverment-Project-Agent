@@ -1,7 +1,7 @@
 # NDT Agent: canonical local application template.
 # Copy to config.yaml; do not overwrite an existing configured installation.
 # No credentials or paid provider are enabled by this template.
-config_version: 17
+config_version: 18
 log_level: info
 
 # Configure a tool-calling model in Settings, or replace models: [] with:
@@ -19,16 +19,13 @@ models: []
 tools:
   - name: web_search
     group: web
-    use: deerflow.community.simple_web.tools:web_search_tool
-    # Domestic engines are attempted first; the expert may explicitly fall
-    # back to international providers when official evidence remains missing.
-    engines: [bing_cn, baidu, "360", sogou, duckduckgo]
-    official_first: true
-    timeout: 20
+    use: deerflow.community.agent_reach.tools:web_search_tool
+    # Agent-Reach routing: Exa MCP search, no local mcporter or API key.
+    timeout: 30
     trust_env: true
   - name: web_fetch
     group: web
-    use: deerflow.community.simple_web.tools:web_fetch_tool
+    use: deerflow.community.agent_reach.tools:web_fetch_tool
     timeout: 30
     trust_env: true
 tool_groups:
@@ -57,9 +54,9 @@ subagents:
   # Experts inherit the main model. Each entry may override model/budgets.
   agents:
     ndt-standards-expert:
-      skills: [ndt-multi-search, ndt-standards-review]
+      skills: [agent-reach, ndt-standards-review]
     ndt-policy-expert:
-      skills: [ndt-multi-search, ndt-policy-research]
+      skills: [agent-reach, ndt-policy-research]
     ndt-plan-engineer:
       skills: [ndt-inspection-planning]
     ndt-data-analyst:

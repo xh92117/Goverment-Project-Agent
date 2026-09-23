@@ -14,13 +14,18 @@ EXPERT_SKILLS = {
 }
 
 EXPERT_AUXILIARY_SKILLS = {
-    "ndt-standards-expert": ("ndt-multi-search",),
-    "ndt-policy-expert": ("ndt-multi-search",),
+    "ndt-standards-expert": ("agent-reach",),
+    "ndt-policy-expert": ("agent-reach",),
 }
 
 
 def expert_skill_names(name):
     return sorted({EXPERT_SKILLS[name], *EXPERT_AUXILIARY_SKILLS.get(name, ())})
+
+
+def migrate_search_skills(skills):
+    """Read old server overrides without requiring a destructive config rewrite."""
+    return sorted({"agent-reach" if skill == "ndt-multi-search" else skill for skill in skills})
 
 COMMON_POLICY = """区分已核验证据、用户提供的信息、假设和待确认项，并注明来源与适用条件。
 工程检测结果只能引用已验证的分析服务结果，不用模型或自行编程替代权威检测计算；项目尺寸、设备信息等保留实际来源，标准限值须有条款证据。
@@ -62,7 +67,7 @@ def bound_expert_names(app_config, skill_name):
     bound = []
     for name, default_skill in EXPERT_SKILLS.items():
         skills = getattr(overrides.get(name), "skills", None)
-        effective = {*(skills if skills is not None else [default_skill]), *EXPERT_AUXILIARY_SKILLS.get(name, ())}
+        effective = {*migrate_search_skills(skills if skills is not None else [default_skill]), *EXPERT_AUXILIARY_SKILLS.get(name, ())}
         if skill_name in effective:
             bound.append(name)
     return bound

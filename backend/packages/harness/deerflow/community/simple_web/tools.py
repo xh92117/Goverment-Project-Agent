@@ -119,6 +119,7 @@ def _strip_html(value: str) -> str:
 
 
 def _clean_text(value: str) -> str:
+    value = re.sub(r"<!--.*?-->|<(script|style|nav|header|footer)\b[^>]*>.*?</\1\s*>", "", value, flags=re.I | re.S)
     text = _TAG_RE.sub("\n", value)
     text = html.unescape(text)
     text = _WHITESPACE_RE.sub(" ", text)

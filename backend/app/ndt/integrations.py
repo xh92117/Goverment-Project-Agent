@@ -46,7 +46,15 @@ def web_tools(app_config):
     tools = []
     for config in app_config.tools:
         if config.group == "web" and config.name in WEB_TOOL_NAMES:
-            tool = resolve_variable(config.use, BaseTool)
+            # Upgrade the shipped HTML scraper for existing NDT installations;
+            # explicitly configured third-party providers retain their behavior.
+            use = config.use
+            if use in {
+                "deerflow.community.simple_web.tools:web_search_tool",
+                "deerflow.community.simple_web.tools:web_fetch_tool",
+            }:
+                use = use.replace(".simple_web.", ".agent_reach.")
+            tool = resolve_variable(use, BaseTool)
             if tool.name != config.name:
                 raise ValueError(f"NDT web tool name mismatch: {config.name}")
             tools.append(tool)
@@ -90,7 +98,7 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                     results = payload.get("results", [])
                     approved_urls.update(item["url"] for item in results if isinstance(item, dict) and isinstance(item.get("url"), str))
                     entry.update(
-                        status="completed",
+                        status=payload.get("status") or ("failed" if payload.get("error") else "completed"),
                         result_count=len(results),
                         reported_error=str(payload.get("error"))[:160] if payload.get("error") else None,
                     )
@@ -98,7 +106,7 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                     entry.update(status="completed_unparsed")
                 if audit is not None:
                     audit["searches"].append(entry)
-                logger.info("NDT web search completed engines=%s results=%s", entry["engines"], entry["result_count"])
+                logger.info("NDT web search status=%s engines=%s results=%s error=%s", entry["status"], entry["engines"], entry["result_count"], entry.get("reported_error"))
                 return result
 
             scoped.append(StructuredTool(
@@ -122,9 +130,17 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                         audit["fetches"].append({"domain": domain, "status": "failed", "error_type": type(exc).__name__})
                     logger.warning("NDT web fetch failed domain=%s error=%s", domain, type(exc).__name__)
                     raise
+                status = "completed"
+                try:
+                    payload = result if isinstance(result, dict) else json.loads(result)
+                    if isinstance(payload, dict):
+                        status = payload.get("status") or ("failed" if payload.get("error") else "completed")
+                except (TypeError, ValueError):
+                    if isinstance(result, str) and result.startswith(("Fetch request failed:", "Error:", "Invalid URL:")):
+                        status = "failed"
                 if audit is not None:
-                    audit["fetches"].append({"domain": domain, "status": "completed"})
-                logger.info("NDT web fetch completed domain=%s", domain)
+                    audit["fetches"].append({"domain": domain, "status": status})
+                logger.info("NDT web fetch status=%s domain=%s", status, domain)
                 return result
 
             scoped.append(StructuredTool(

@@ -34,7 +34,9 @@ Gateway 与助手发现默认选择 `ndt`，未指定助手的运行同样需要
 
 `app.ndt.analysis` 复用现有任务表提供 submit/result/cancel/retry；`software_runtime` 固定 EXE/DLL hash 和控制台协议。一个 Windows 应用目录/数据库使用一个 worker，独立工作副本受 Job Object、超时与输出阈值约束。取消需确认停止，中断任务不自动重跑，重试保留旧任务。结果先保存校验过的不可变 Artifact，再事务接纳；原始 SDK 字段不得填充尚未验证的标准化 metrics。Dataset 通用 analysis_ready 与按操作预检是不同层级。
 
-根 `config.example.yaml` 是唯一 NDT 安装模板，配置版本 17；`configs` 只保留 NDT 主智能体、SOUL、六类专家、离线基线和普通资料索引示例。`skills/public` 只发布七项 NDT 技能，实际自定义技能仍可按既有规则加载。
+根 `config.example.yaml` 是唯一 NDT 安装模板，配置版本 18；`configs` 只保留 NDT 主智能体、SOUL、六类专家、离线基线和普通资料索引示例。`skills/public` 发布七项 NDT 专业/工作流技能及 Agent-Reach 公共搜索技能，实际自定义技能仍可按既有规则加载。
+
+Agent-Reach 替代 ndt-multi-search，绑定标准/政策专家及获配网页工具的临时专家。NDT 的 web_tools 在内存中将旧 simple_web 两项默认工具映射至 agent_reach，显式配置的其他供应商保持原样；旧技能绑定在角色解析时迁移。使用既有 MCP SDK 仅调用 Exa 公共 web_search_exa，Jina 读取失败后只允许官方域名直接抓取；不执行上游 CLI，不授予 Shell，不绕过用户/项目隔离或标准联网授权。工具与审计必须区分 failed、no_results 和可读内容，不能把 HTTP 成功当作事实核验完成。
 
 默认数据根为运行账号的 `~/NDT Agent`。禁止凭磁盘上存在旧目录就回退到 GP Agent 或源码内运行目录。`GP_AGENT_HOME`、`GOVERNMENT_PROJECT_*` 只允许在 `NDT_LEGACY_PATHS_ENABLED=true` 的显式迁移中使用；常规配置用 NDT 变量。框架 `AGENT_BASE_*` 是当前有效变量，`DEER_FLOW_*` 仅为旧调用方读取兼容。
 

@@ -1,5 +1,9 @@
 # NDT Agent
 
+公共搜索技能为 [Agent-Reach](skills/public/agent-reach/SKILL.md)（NDT 适配版），替代原 `ndt-multi-search`。所有账号的标准/政策专家及获配网页工具的临时专家通过 `web_search` 使用 Exa MCP、通过 `web_fetch` 使用 Jina Reader；无需另装 mcporter、配置 API Key 或开放宿主 Shell。两项公共服务仍需部署服务器能够联网访问，失败会返回具体阶段，HTTP 200 不代表证据核验成功。
+
+新安装使用配置版本 18。已有 NDT 配置中的 `simple_web` 搜索/抓取工具和旧技能绑定会在加载时迁移到新实现，不改写模型、密钥或其他自定义搜索供应商。Linux 更新仓库文件后，执行 `bash scripts/server-compose.sh up -d --build gateway worker` 重建后端；技能目录随仓库挂载，已有对话下一轮使用新工具。此适配仅提供公开搜索与网页读取，不包含上游社交平台登录功能。
+
 ## 项目简介
 
 面向无损检测的智能体工作台，支持项目管理、标准证据检索、检测数据管理、方案与报告草稿，以及质量复核。主智能体仅编排和交付，具体工作交给标准、政策、方案、数据、报告、质检六类专家，或根据用户需求临时创建的子智能体。各子智能体使用独立消息上下文，按账号和项目限制工具权限。Windows 电杆 SDK 已支持受控批量运行与原始 JSON 结果，工程指标准确性与正式审签仍未验收。
