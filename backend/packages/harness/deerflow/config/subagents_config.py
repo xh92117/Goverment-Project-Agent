@@ -72,6 +72,21 @@ class CustomSubagentConfig(BaseModel):
     )
 
 
+class ResearchBudgetConfig(BaseModel):
+    """Request-level NDT model and research limits; batches may renew within them."""
+
+    model_config = ConfigDict(extra="forbid")
+    max_searches: int = Field(default=40, ge=1, le=500)
+    max_fetches: int = Field(default=60, ge=1, le=500)
+    max_model_calls: int = Field(default=160, ge=4, le=2000)
+    max_reported_tokens: int | None = Field(
+        default=None,
+        ge=1,
+        description="Stop starting model calls once reported request-level usage reaches this threshold; None disables this cutoff.",
+    )
+    timeout_seconds: int = Field(default=900, ge=1, le=7200)
+
+
 class SubagentsAppConfig(BaseModel):
     """Configuration for the subagent system."""
 
@@ -85,7 +100,7 @@ class SubagentsAppConfig(BaseModel):
         default=3,
         ge=1,
         le=6,
-        description="Default hard limit for task calls in one lead-agent model response when the execution mode does not specify a stricter limit.",
+        description="Default hard limit for task calls in one lead-agent model response when the execution mode does not specify a stricter limit. Excess calls return correlated tool errors.",
     )
     max_process_concurrent_subagents: int = Field(
         default=4,
@@ -120,6 +135,7 @@ class SubagentsAppConfig(BaseModel):
         default_factory=dict,
         description="User-defined subagent types keyed by agent name",
     )
+    research: ResearchBudgetConfig = Field(default_factory=ResearchBudgetConfig)
 
     @field_validator("tool_call_limits")
     @classmethod

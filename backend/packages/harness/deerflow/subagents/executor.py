@@ -2,6 +2,7 @@
 
 import asyncio
 import atexit
+import json
 import logging
 import threading
 import uuid
@@ -16,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from langchain.agents import create_agent
 from langchain.tools import BaseTool
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 
 from deerflow.agents.thread_state import SandboxState, ThreadDataState, ThreadState
@@ -37,6 +38,33 @@ if TYPE_CHECKING:
     from deerflow.tools.builtins.tool_search import DeferredToolSetup
 
 logger = logging.getLogger(__name__)
+
+
+_SUCCESS_TOOL_STATUSES = {"completed", "done", "ok", "success", "succeeded"}
+
+
+def _tool_result_succeeded(message: ToolMessage) -> bool:
+    """Classify transport and structured tool errors without retaining tool output."""
+    if message.status == "error":
+        return False
+    content = message.content
+    if isinstance(content, list):
+        content = "\n".join(block if isinstance(block, str) else str(block.get("text", "")) for block in content)
+    if not isinstance(content, str):
+        return False
+    if content.lstrip().startswith(("Error:", "Fetch blocked:", "Fetch request failed:", "Invalid URL:")):
+        return False
+    try:
+        payload = json.loads(content)
+    except (TypeError, ValueError):
+        return True
+    if isinstance(payload, dict):
+        if payload.get("isError") is True or payload.get("is_error") is True or payload.get("success") is False or payload.get("ok") is False or payload.get("error"):
+            return False
+        for key in ("status", "state"):
+            if key in payload and str(payload[key]).lower() not in _SUCCESS_TOOL_STATUSES:
+                return False
+    return True
 
 
 _previous_shutdown_isolated_subagent_loop = globals().get("_shutdown_isolated_subagent_loop")
@@ -78,6 +106,7 @@ class SubagentResult:
         started_at: When execution started.
         completed_at: When execution completed.
         ai_messages: List of complete AI messages (as dicts) generated during execution.
+        model_call_stats: Per-execution model callback counts, when a collector ran.
     """
 
     task_id: str
@@ -88,7 +117,9 @@ class SubagentResult:
     started_at: datetime | None = None
     completed_at: datetime | None = None
     ai_messages: list[dict[str, Any]] | None = None
+    tool_results: list[dict[str, Any]] = field(default_factory=list)
     token_usage_records: list[dict[str, int | str]] = field(default_factory=list)
+    model_call_stats: dict[str, int] | None = None
     usage_reported: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     execution_finished: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -575,6 +606,8 @@ class SubagentExecutor:
         if ai_messages is None:
             ai_messages = []
             result.ai_messages = ai_messages
+        seen_ai_ids = {item["id"] for item in ai_messages if item.get("id")}
+        seen_tool_messages: set[str] = set()
 
         collector: SubagentTokenCollector | None = None
         try:
@@ -631,23 +664,30 @@ class SubagentExecutor:
                 # Extract AI messages from the current state
                 messages = chunk.get("messages", [])
                 if messages:
-                    last_message = messages[-1]
-                    # Check if this is a new AI message
-                    if isinstance(last_message, AIMessage):
+                    for message in messages:
+                        if not isinstance(message, ToolMessage):
+                            continue
+                        message_key = message.id or message.tool_call_id
+                        if not message_key or message_key in seen_tool_messages:
+                            continue
+                        seen_tool_messages.add(message_key)
+                        result.tool_results.append({
+                            "tool_call_id": message.tool_call_id,
+                            "succeeded": _tool_result_succeeded(message),
+                        })
+                    for message in messages:
+                        if not isinstance(message, AIMessage):
+                            continue
+                        if message.id and message.id in seen_ai_ids:
+                            continue
                         # Convert message to dict for serialization
-                        message_dict = last_message.model_dump()
-                        # Only add if it's not already in the list (avoid duplicates)
-                        # Check by comparing message IDs if available, otherwise compare full dict
-                        message_id = message_dict.get("id")
-                        is_duplicate = False
-                        if message_id:
-                            is_duplicate = any(msg.get("id") == message_id for msg in ai_messages)
-                        else:
-                            is_duplicate = message_dict in ai_messages
-
-                        if not is_duplicate:
-                            ai_messages.append(message_dict)
-                            logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} captured AI message #{len(ai_messages)}")
+                        message_dict = message.model_dump()
+                        if message.id:
+                            seen_ai_ids.add(message.id)
+                        elif message_dict in ai_messages:
+                            continue
+                        ai_messages.append(message_dict)
+                        logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} captured AI message #{len(ai_messages)}")
 
             logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} completed async execution")
             token_usage_records = collector.snapshot_records()
@@ -748,6 +788,7 @@ class SubagentExecutor:
             # Timeout/cancellation can set the status before the final usage arrives.
             if collector is not None:
                 result.token_usage_records = collector.snapshot_records()
+                result.model_call_stats = collector.snapshot_call_stats()
 
         return result
 

@@ -6,11 +6,12 @@ handles token usage accumulation.
 
 Key design decisions:
 - on_llm_new_token is NOT implemented -- only complete messages via on_llm_end
-- on_chat_model_start captures structured prompts as llm_request (OpenAI format) and
-  extracts the first human message for run.input, because it is more reliable than
-  on_chain_start (fires on every node) — messages here are fully structured.
+- The worker records the actual graph input as run.input before model callbacks.
+  Model prompts are never treated as user input because they may include
+  middleware instructions or a previous conversation turn.
 - on_chain_start with parent_run_id=None emits a run.start trace marking root invocation.
-- on_llm_end emits llm_response in OpenAI Chat Completions format
+- on_llm_end emits llm_response in OpenAI Chat Completions format; provisional
+  research answers remain trace events until the final delivery gate accepts them.
 - Token usage accumulated in memory, written to RunRow on run completion
 - Caller identification via tags injection (lead_agent / subagent:{name} / middleware:{name})
 """
@@ -85,6 +86,8 @@ class RunJournal(BaseCallbackHandler):
         # Convenience fields
         self._last_ai_msg: str | None = None
         self._first_human_msg: str | None = None
+        self._human_input_recorded = False
+        self._research_stream_guard: dict[str, Any] | None = None
         self._msg_count = 0
         self._had_llm_error_fallback = False
         self._llm_error_fallback_message: str | None = None
@@ -188,12 +191,7 @@ class RunJournal(BaseCallbackHandler):
         tags: list[str] | None = None,
         **kwargs: Any,
     ) -> None:
-        """Capture structured prompt messages for llm_request event.
-
-        This is also the canonical place to extract the first human message:
-        messages are fully structured here, it fires only on real LLM calls,
-        and the content is never compressed by checkpoint trimming.
-        """
+        """Track a model call without treating its prompt as incoming user input."""
         rid = str(run_id)
         self._llm_start_times[rid] = time.monotonic()
         self._llm_call_index += 1
@@ -206,24 +204,6 @@ class RunJournal(BaseCallbackHandler):
             len(messages),
             [len(batch) for batch in messages],
         )
-
-        # Capture the first human message sent to any LLM in this run.
-        if not self._first_human_msg and messages:
-            for batch in reversed(messages):
-                for m in reversed(batch):
-                    if isinstance(m, HumanMessage) and m.name != "summary":
-                        caller = self._identify_caller(tags)
-                        self.set_first_human_message(m.text)
-                        self._put(
-                            event_type="llm.human.input",
-                            category="message",
-                            content=m.model_dump(),
-                            metadata={"caller": caller},
-                        )
-                        self._record_message_summary(m, caller=caller)
-                        break
-                if self._first_human_msg:
-                    break
 
     def on_llm_start(self, serialized: dict, prompts: list[str], *, run_id: UUID, parent_run_id: UUID | None = None, tags: list[str] | None = None, metadata: dict[str, Any] | None = None, **kwargs: Any) -> None:
         # Fallback: on_chat_model_start is preferred. This just tracks latency.
@@ -249,6 +229,11 @@ class RunJournal(BaseCallbackHandler):
 
         for message in messages:
             caller = self._identify_caller(tags)
+            research_hidden = bool(
+                caller == "lead_agent"
+                and self._research_stream_guard
+                and self._research_stream_guard.get("suppress")
+            )
 
             # Latency
             rid = str(run_id)
@@ -282,7 +267,7 @@ class RunJournal(BaseCallbackHandler):
             # Trace event: llm_response (OpenAI completion format)
             self._put(
                 event_type="llm.ai.response",
-                category="message",
+                category="trace" if research_hidden else "message",
                 content=message.model_dump(),
                 metadata={
                     "caller": caller,
@@ -291,7 +276,7 @@ class RunJournal(BaseCallbackHandler):
                     "llm_call_index": call_index,
                 },
             )
-            if rid not in self._counted_message_llm_run_ids:
+            if not research_hidden and rid not in self._counted_message_llm_run_ids:
                 self._record_message_summary(message, caller=caller)
 
             # Token accumulation (dedup by langchain run_id to avoid double-counting
@@ -468,6 +453,7 @@ class RunJournal(BaseCallbackHandler):
             self._total_input_tokens += record.get("input_tokens", 0) or 0
             self._total_output_tokens += record.get("output_tokens", 0) or 0
             self._total_tokens += total_tk
+            self._llm_call_count += 1
 
             caller = str(record.get("caller", ""))
             if caller.startswith("subagent:"):
@@ -482,6 +468,24 @@ class RunJournal(BaseCallbackHandler):
     def set_first_human_message(self, content: str) -> None:
         """Record the first human message for convenience fields."""
         self._first_human_msg = content[:2000] if content else None
+
+    def record_user_message(self, message: HumanMessage, *, caller: str = "lead_agent") -> None:
+        """Persist the incoming user message before middleware adds internal prompts."""
+        if self._human_input_recorded:
+            return
+        self._human_input_recorded = True
+        self.set_first_human_message(self._message_text(message))
+        self._put(
+            event_type="llm.human.input",
+            category="message",
+            content=message.model_dump(),
+            metadata={"caller": caller},
+        )
+        self._record_message_summary(message, caller=caller)
+
+    def set_research_stream_guard(self, guard: dict[str, Any]) -> None:
+        """Keep provisional research output in the audit trace, not chat history."""
+        self._research_stream_guard = guard
 
     def record_middleware(self, tag: str, *, name: str, hook: str, action: str, changes: dict) -> None:
         """Record a middleware state-change event.
@@ -504,7 +508,7 @@ class RunJournal(BaseCallbackHandler):
             content={"name": name, "hook": hook, "action": action, "changes": changes},
         )
 
-    def record_assistant_message(self, content: str, *, caller: str = "lead_agent") -> None:
+    def record_assistant_message(self, content: str, *, caller: str = "lead_agent", append: bool = False) -> None:
         """Record a user-visible assistant message produced outside a raw LLM callback."""
         text = content.strip()
         if not text:
@@ -516,7 +520,10 @@ class RunJournal(BaseCallbackHandler):
             content=message.model_dump(),
             metadata={"caller": caller},
         )
+        previous = self._last_ai_msg
         self._record_message_summary(message, caller="lead_agent")
+        if append and previous:
+            self._last_ai_msg = (previous + "\n\n" + text)[:2000]
 
     async def flush(self) -> None:
         """Force flush remaining buffer. Called in worker's finally block."""

@@ -267,7 +267,7 @@ def _build_middlewares(
 
         middlewares.append(DeferredToolFilterMiddleware(deferred_setup.deferred_names, deferred_setup.catalog_hash))
 
-    # Add SubagentLimitMiddleware to truncate excess parallel task calls
+    # Return correlated tool errors for excess parallel task calls.
     subagent_enabled = cfg.get("subagent_enabled", False)
     if subagent_enabled:
         max_concurrent_subagents = cfg.get("max_concurrent_subagents", 3)

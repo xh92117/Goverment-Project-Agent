@@ -1,76 +1,78 @@
-"""Middleware to enforce maximum concurrent subagent tool calls per model response."""
+"""Bound subagent calls per model response without hiding rejected tasks."""
 
+import json
 import logging
+from collections.abc import Awaitable, Callable
 from typing import override
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
-from langgraph.runtime import Runtime
+from langchain_core.messages import ToolMessage
+from langgraph.prebuilt.tool_node import ToolCallRequest
+from langgraph.types import Command
 
-from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
 from deerflow.subagents.executor import MAX_CONCURRENT_SUBAGENTS
 
 logger = logging.getLogger(__name__)
 
-# Valid range for max_concurrent_subagents
-MIN_SUBAGENT_LIMIT = 2
+# Match the configuration schema, which allows one task per response.
+MIN_SUBAGENT_LIMIT = 1
 MAX_SUBAGENT_LIMIT = 6
 
 
 def _clamp_subagent_limit(value: int) -> int:
-    """Clamp subagent limit to valid range [2, 6]."""
+    """Clamp subagent limit to valid range [1, 6]."""
     return max(MIN_SUBAGENT_LIMIT, min(MAX_SUBAGENT_LIMIT, value))
 
 
 class SubagentLimitMiddleware(AgentMiddleware[AgentState]):
-    """Truncates excess 'task' tool calls from a single model response.
+    """Return a tool error for excess 'task' calls from one model response.
 
-    When an LLM generates more than max_concurrent parallel task tool calls
-    in one response, this middleware keeps only the first max_concurrent and
-    discards the rest. This is more reliable than prompt-based limits.
+    The AI message stays intact, so every rejected task has a matching
+    ToolMessage and the lead can resubmit it in a later turn if needed.
 
     Args:
         max_concurrent: Maximum number of concurrent subagent calls allowed.
-            Defaults to MAX_CONCURRENT_SUBAGENTS (3). Clamped to [2, 6].
+            Defaults to MAX_CONCURRENT_SUBAGENTS (3). Clamped to [1, 6].
     """
 
     def __init__(self, max_concurrent: int = MAX_CONCURRENT_SUBAGENTS):
         super().__init__()
         self.max_concurrent = _clamp_subagent_limit(max_concurrent)
 
-    def _truncate_task_calls(self, state: AgentState) -> dict | None:
-        messages = state.get("messages", [])
-        if not messages:
+    def _blocked_message(self, request: ToolCallRequest) -> ToolMessage | None:
+        call = request.tool_call
+        if call.get("name") != "task":
             return None
-
-        last_msg = messages[-1]
-        if getattr(last_msg, "type", None) != "ai":
+        call_id = str(call.get("id") or "")
+        ordinal = None
+        for message in reversed(list((request.state or {}).get("messages") or [])):
+            if getattr(message, "type", None) != "ai":
+                continue
+            task_calls = [item for item in (getattr(message, "tool_calls", None) or []) if item.get("name") == "task"]
+            ordinal = next((index for index, item in enumerate(task_calls, 1) if call_id and item.get("id") == call_id), None)
+            break
+        if ordinal is not None and ordinal <= self.max_concurrent:
             return None
-
-        tool_calls = getattr(last_msg, "tool_calls", None)
-        if not tool_calls:
-            return None
-
-        # Count task tool calls
-        task_indices = [i for i, tc in enumerate(tool_calls) if tc.get("name") == "task"]
-        if len(task_indices) <= self.max_concurrent:
-            return None
-
-        # Build set of indices to drop (excess task calls beyond the limit)
-        indices_to_drop = set(task_indices[self.max_concurrent :])
-        truncated_tool_calls = [tc for i, tc in enumerate(tool_calls) if i not in indices_to_drop]
-
-        dropped_count = len(indices_to_drop)
-        logger.warning(f"Truncated {dropped_count} excess task tool call(s) from model response (limit: {self.max_concurrent})")
-
-        # Replace the AIMessage with truncated tool_calls (same id triggers replacement)
-        updated_msg = clone_ai_message_with_tool_calls(last_msg, truncated_tool_calls)
-        return {"messages": [updated_msg]}
+        reason = "subagent_response_limit" if ordinal is not None else "subagent_call_unmatched"
+        logger.warning("Blocked subagent tool call id=%s reason=%s limit=%s", call_id, reason, self.max_concurrent)
+        return ToolMessage(
+            content=json.dumps({
+                "status": "blocked", "error_code": reason, "tool_call_id": call_id,
+                "limit": self.max_concurrent,
+                "next_action": "Resubmit this task in a later model response if it is still required.",
+            }),
+            tool_call_id=call_id or "missing_tool_call_id",
+            name="task",
+            status="error",
+        )
 
     @override
-    def after_model(self, state: AgentState, runtime: Runtime) -> dict | None:
-        return self._truncate_task_calls(state)
+    def wrap_tool_call(self, request: ToolCallRequest, handler: Callable[[ToolCallRequest], ToolMessage | Command]) -> ToolMessage | Command:
+        blocked = self._blocked_message(request)
+        return blocked if blocked is not None else handler(request)
 
     @override
-    async def aafter_model(self, state: AgentState, runtime: Runtime) -> dict | None:
-        return self._truncate_task_calls(state)
+    async def awrap_tool_call(self, request: ToolCallRequest, handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]]) -> ToolMessage | Command:
+        blocked = self._blocked_message(request)
+        return blocked if blocked is not None else await handler(request)

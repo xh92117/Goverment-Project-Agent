@@ -28,6 +28,8 @@ from app.ndt.models import (
     NdtDeletedResourceRow,
     NdtDeliverableRow,
     NdtDeliverableVersionAnalysisResultRow,
+    NdtDeliverableVersionEvidenceRefRow,
+    NdtDeliverableVersionPlanRow,
     NdtDeliverableVersionPublishedResultRow,
     NdtDeliverableVersionRow,
     NdtEvidenceRefRow,
@@ -76,6 +78,105 @@ class NdtRepository:
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._sf = session_factory
+
+    @staticmethod
+    async def _project_facts_snapshot(session: AsyncSession, owner: str, project: str) -> dict:
+        profile = await session.scalar(select(NdtProjectProfileRow).where(
+            NdtProjectProfileRow.owner_user_id == owner,
+            NdtProjectProfileRow.project_id == project,
+        ))
+        if profile is None:
+            raise NdtRepositoryError("Project is unavailable.")
+        return {"project_id": project, "project_revision": profile.revision, "metadata": profile.metadata_json}
+
+    @staticmethod
+    async def _version_plan_id(session: AsyncSession, owner: str, project: str, version_id: str) -> str | None:
+        return await session.scalar(select(NdtDeliverableVersionPlanRow.source_plan_version_id).where(
+            NdtDeliverableVersionPlanRow.owner_user_id == owner,
+            NdtDeliverableVersionPlanRow.project_id == project,
+            NdtDeliverableVersionPlanRow.deliverable_version_id == version_id,
+        ))
+
+    @staticmethod
+    async def _attach_version_plan(session: AsyncSession, owner: str, project: str, version_id: str, source_plan_version_id: str | None) -> None:
+        if source_plan_version_id is None:
+            return
+        source = await session.scalar(select(NdtDeliverableVersionRow).where(
+            NdtDeliverableVersionRow.owner_user_id == owner,
+            NdtDeliverableVersionRow.project_id == project,
+            NdtDeliverableVersionRow.deliverable_version_id == source_plan_version_id,
+        ))
+        if source is None:
+            raise NdtRepositoryError("Source plan version is not available in this project.")
+        head = await session.scalar(select(NdtDeliverableRow).where(
+            NdtDeliverableRow.owner_user_id == owner,
+            NdtDeliverableRow.project_id == project,
+            NdtDeliverableRow.deliverable_id == source.deliverable_id,
+            NdtDeliverableRow.deliverable_type == "plan",
+        ))
+        if head is None:
+            raise NdtRepositoryError("Source version is not a plan.")
+        deleted = await session.scalar(select(NdtDeletedResourceRow.resource_id).where(
+            NdtDeletedResourceRow.owner_user_id == owner,
+            NdtDeletedResourceRow.kind == "deliverable",
+            NdtDeletedResourceRow.resource_id == head.deliverable_id,
+        ))
+        if deleted is not None:
+            raise NdtRepositoryError("Source plan is deleted.")
+        session.add(NdtDeliverableVersionPlanRow(
+            owner_user_id=owner,
+            project_id=project,
+            deliverable_version_id=version_id,
+            source_plan_version_id=source_plan_version_id,
+        ))
+
+    @staticmethod
+    async def _result_plan_version(session: AsyncSession, owner: str, project: str, result_ids: list[str], report_plan_version_id: str | None) -> str | None:
+        linked = set()
+        for result_id in result_ids:
+            result = await session.scalar(select(NdtAnalysisResultRow).where(
+                NdtAnalysisResultRow.owner_user_id == owner,
+                NdtAnalysisResultRow.project_id == project,
+                NdtAnalysisResultRow.result_id == result_id,
+                NdtAnalysisResultRow.accepted_at.is_not(None),
+            ))
+            if result is None:
+                raise NdtRepositoryError("Analysis result is not accepted in this project.")
+            source = result.provenance_json.get("request", {}).get("source_plan_version_id")
+            if source:
+                linked.add(source)
+        if len(linked) > 1 or (report_plan_version_id is not None and linked and linked != {report_plan_version_id}):
+            raise NdtRepositoryError("Report plan version does not match its analysis results.")
+        return report_plan_version_id or next(iter(linked), None)
+
+    @staticmethod
+    async def _version_evidence_ref_ids(session: AsyncSession, owner: str, project: str, version_id: str) -> list[str]:
+        rows = await session.scalars(select(NdtDeliverableVersionEvidenceRefRow.evidence_ref_id).where(
+            NdtDeliverableVersionEvidenceRefRow.owner_user_id == owner,
+            NdtDeliverableVersionEvidenceRefRow.project_id == project,
+            NdtDeliverableVersionEvidenceRefRow.deliverable_version_id == version_id,
+        ).order_by(NdtDeliverableVersionEvidenceRefRow.ordinal))
+        return list(rows)
+
+    @staticmethod
+    async def _attach_version_evidence_refs(session: AsyncSession, owner: str, project: str, version_id: str, evidence_ref_ids: list[str]) -> None:
+        if len(evidence_ref_ids) != len(set(evidence_ref_ids)):
+            raise NdtRepositoryError("Duplicate evidence references are not allowed.")
+        for ordinal, evidence_ref_id in enumerate(evidence_ref_ids):
+            exists = await session.scalar(select(NdtEvidenceRefRow.evidence_ref_id).where(
+                NdtEvidenceRefRow.owner_user_id == owner,
+                NdtEvidenceRefRow.project_id == project,
+                NdtEvidenceRefRow.evidence_ref_id == evidence_ref_id,
+            ))
+            if exists is None:
+                raise NdtRepositoryError("Evidence reference is not available in this project.")
+            session.add(NdtDeliverableVersionEvidenceRefRow(
+                owner_user_id=owner,
+                project_id=project,
+                deliverable_version_id=version_id,
+                evidence_ref_id=evidence_ref_id,
+                ordinal=ordinal,
+            ))
 
     @staticmethod
     async def _version_result_ids(session: AsyncSession, owner: str, project: str, version_id: str) -> list[str]:
@@ -571,6 +672,7 @@ class NdtRepository:
             "raw_sha256": row.raw_sha256,
             "recipe_id": row.recipe_id,
             "recipe_version": row.recipe_version,
+            "source_plan_version_id": row.validation_snapshot_json.get("request", {}).get("source_plan_version_id"),
             "state": row.state,
             "revision": row.revision,
             "attempt": None if attempt is None else {"attempt_id": attempt.attempt_id, "attempt_number": attempt.attempt_number, "state": attempt.state},
@@ -686,6 +788,7 @@ class NdtRepository:
             standard_version=standard_version,
             clause_locator=clause_locator,
             index_generation=index_generation,
+            retrieved_at=_utcnow(),
         )
         return await self._create(row, "Evidence reference could not be registered.")
 
@@ -806,6 +909,8 @@ class NdtRepository:
         content: str,
         analysis_result_ids: list[str] | None = None,
         published_result_ids: list[str] | None = None,
+        source_plan_version_id: str | None = None,
+        evidence_ref_ids: list[str] | None = None,
         operation: str,
         idempotency_key: str,
         request_hash: str,
@@ -813,6 +918,9 @@ class NdtRepository:
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         analysis_result_ids = analysis_result_ids or []
         published_result_ids = published_result_ids or []
+        evidence_ref_ids = evidence_ref_ids or []
+        if deliverable_type != "report" and source_plan_version_id is not None:
+            raise NdtRepositoryError("Only reports can cite a source plan version.")
         async with self._sf() as session:
             claim = await self._claim_in_session(
                 session,
@@ -839,6 +947,8 @@ class NdtRepository:
             session.add(row)
             try:
                 await session.flush()
+                if deliverable_type == "report":
+                    source_plan_version_id = await self._result_plan_version(session, owner_user_id, project_id, analysis_result_ids, source_plan_version_id)
                 version = NdtDeliverableVersionRow(
                     deliverable_version_id=uuid4().hex,
                     owner_user_id=owner_user_id,
@@ -847,12 +957,14 @@ class NdtRepository:
                     version_number=1,
                     content=content,
                     content_hash=content_hash(content),
-                    project_facts_snapshot_json={},
+                    project_facts_snapshot_json=await self._project_facts_snapshot(session, owner_user_id, project_id),
                 )
                 session.add(version)
                 await session.flush()
                 await self._attach_version_results(session, owner_user_id, project_id, version.deliverable_version_id, analysis_result_ids)
                 await self._attach_version_published_results(session, owner_user_id, project_id, version.deliverable_version_id, published_result_ids)
+                await self._attach_version_plan(session, owner_user_id, project_id, version.deliverable_version_id, source_plan_version_id)
+                await self._attach_version_evidence_refs(session, owner_user_id, project_id, version.deliverable_version_id, evidence_ref_ids)
                 row.current_version_id = version.deliverable_version_id
                 response_json = response_json_factory(row, version)
                 self._complete_in_session(
@@ -925,6 +1037,23 @@ class NdtRepository:
         async with self._sf() as session:
             return (await session.execute(stmt)).scalar_one_or_none()
 
+    async def get_plan_version(self, owner_user_id: str, project_id: str, version_id: str) -> NdtDeliverableVersionRow | None:
+        async with self._sf() as session:
+            version = await session.scalar(select(NdtDeliverableVersionRow).where(
+                NdtDeliverableVersionRow.owner_user_id == owner_user_id,
+                NdtDeliverableVersionRow.project_id == project_id,
+                NdtDeliverableVersionRow.deliverable_version_id == version_id,
+            ))
+            if version is None:
+                return None
+            head = await session.scalar(select(NdtDeliverableRow).where(
+                NdtDeliverableRow.owner_user_id == owner_user_id,
+                NdtDeliverableRow.project_id == project_id,
+                NdtDeliverableRow.deliverable_id == version.deliverable_id,
+                NdtDeliverableRow.deliverable_type == "plan",
+            ))
+            return version if head is not None else None
+
     async def list_deliverable_versions(
         self,
         owner_user_id: str,
@@ -951,6 +1080,138 @@ class NdtRepository:
         async with self._sf() as session:
             return await self._version_published_result_ids(session, owner_user_id, project_id, version_id)
 
+    async def get_version_source_plan_id(self, owner_user_id: str, project_id: str, version_id: str) -> str | None:
+        async with self._sf() as session:
+            return await self._version_plan_id(session, owner_user_id, project_id, version_id)
+
+    async def get_version_evidence_ref_ids(self, owner_user_id: str, project_id: str, version_id: str) -> list[str]:
+        async with self._sf() as session:
+            return await self._version_evidence_ref_ids(session, owner_user_id, project_id, version_id)
+
+    async def get_version_evidence_refs(self, owner_user_id: str, project_id: str, version_id: str) -> list[NdtEvidenceRefRow]:
+        async with self._sf() as session:
+            ids = await self._version_evidence_ref_ids(session, owner_user_id, project_id, version_id)
+            rows = []
+            for evidence_ref_id in ids:
+                row = await session.scalar(select(NdtEvidenceRefRow).where(
+                    NdtEvidenceRefRow.owner_user_id == owner_user_id,
+                    NdtEvidenceRefRow.project_id == project_id,
+                    NdtEvidenceRefRow.evidence_ref_id == evidence_ref_id,
+                ))
+                if row is not None:
+                    rows.append(row)
+            return rows
+
+    async def get_version_analysis_lineage(self, owner_user_id: str, project_id: str, version_id: str) -> list[dict]:
+        async with self._sf() as session:
+            linked_ids = await self._version_result_ids(session, owner_user_id, project_id, version_id)
+            lineage = []
+            for result_id in linked_ids:
+                result = await session.scalar(select(NdtAnalysisResultRow).where(
+                    NdtAnalysisResultRow.owner_user_id == owner_user_id,
+                    NdtAnalysisResultRow.project_id == project_id,
+                    NdtAnalysisResultRow.result_id == result_id,
+                ))
+                request = await session.scalar(select(NdtAnalysisRequestRow).where(
+                    NdtAnalysisRequestRow.owner_user_id == owner_user_id,
+                    NdtAnalysisRequestRow.project_id == project_id,
+                    NdtAnalysisRequestRow.analysis_id == result.analysis_id,
+                ))
+                lineage.append({
+                    "result_id": result_id,
+                    "analysis_id": result.analysis_id,
+                    "source_plan_version_id": request.validation_snapshot_json.get("request", {}).get("source_plan_version_id"),
+                    "dataset_id": request.dataset_id,
+                    "dataset_version": request.dataset_revision,
+                    "raw_sha256": request.raw_sha256,
+                    "recipe_id": request.recipe_id,
+                    "recipe_version": request.recipe_version,
+                    "output_sha256": result.output_sha256,
+                })
+            return lineage
+
+    async def get_version_published_lineage(self, owner_user_id: str, project_id: str, version_id: str) -> list[dict]:
+        async with self._sf() as session:
+            linked_ids = await self._version_published_result_ids(session, owner_user_id, project_id, version_id)
+            lineage = []
+            for published_id in linked_ids:
+                published = await session.scalar(select(NdtPublishedAnalysisResultRow).where(
+                    NdtPublishedAnalysisResultRow.owner_user_id == owner_user_id,
+                    NdtPublishedAnalysisResultRow.project_id == project_id,
+                    NdtPublishedAnalysisResultRow.published_result_id == published_id,
+                ))
+                provenance = published.snapshot_json.get("provenance")
+                provenance = provenance if isinstance(provenance, dict) else {}
+                request = provenance.get("request")
+                request = request if isinstance(request, dict) else {}
+                lineage.append({
+                    "published_result_id": published_id,
+                    "source_project_id": published.source_project_id,
+                    "analysis_id": published.source_analysis_id,
+                    "result_id": published.source_result_id,
+                    "result_hash": published.source_result_hash,
+                    "source_plan_version_id": request.get("source_plan_version_id"),
+                    "dataset_id": request.get("dataset_id"),
+                    "dataset_version": request.get("dataset_version"),
+                    "raw_sha256": request.get("raw_sha256"),
+                })
+            return lineage
+
+    async def get_version_revalidation_reasons(self, owner_user_id: str, project_id: str, version: NdtDeliverableVersionRow, source_plan_version_id: str | None, analysis_lineage: list[dict], published_lineage: list[dict]) -> list[str]:
+        reasons = []
+        async with self._sf() as session:
+            profile = await session.scalar(select(NdtProjectProfileRow).where(
+                NdtProjectProfileRow.owner_user_id == owner_user_id,
+                NdtProjectProfileRow.project_id == project_id,
+            ))
+            pinned_revision = version.project_facts_snapshot_json.get("project_revision")
+            if pinned_revision is None:
+                reasons.append("project_facts_not_pinned")
+            elif profile is None or profile.revision != pinned_revision:
+                reasons.append("project_facts_changed")
+            if source_plan_version_id:
+                source = await session.scalar(select(NdtDeliverableVersionRow).where(
+                    NdtDeliverableVersionRow.owner_user_id == owner_user_id,
+                    NdtDeliverableVersionRow.project_id == project_id,
+                    NdtDeliverableVersionRow.deliverable_version_id == source_plan_version_id,
+                ))
+                head = None if source is None else await session.scalar(select(NdtDeliverableRow).where(
+                    NdtDeliverableRow.owner_user_id == owner_user_id,
+                    NdtDeliverableRow.project_id == project_id,
+                    NdtDeliverableRow.deliverable_id == source.deliverable_id,
+                ))
+                deleted_plan = None if head is None else await session.scalar(select(NdtDeletedResourceRow.resource_id).where(
+                    NdtDeletedResourceRow.owner_user_id == owner_user_id,
+                    NdtDeletedResourceRow.kind == "deliverable",
+                    NdtDeletedResourceRow.resource_id == head.deliverable_id,
+                ))
+                if head is None or deleted_plan is not None or head.current_version_id != source_plan_version_id:
+                    reasons.append("source_plan_changed")
+            for entry in analysis_lineage:
+                if source_plan_version_id and entry["source_plan_version_id"] is None:
+                    reasons.append("analysis_plan_unpinned:" + entry["result_id"])
+                elif source_plan_version_id and entry["source_plan_version_id"] != source_plan_version_id:
+                    reasons.append("analysis_plan_mismatch:" + entry["result_id"])
+                dataset = await session.scalar(select(NdtDatasetRow).where(
+                    NdtDatasetRow.owner_user_id == owner_user_id,
+                    NdtDatasetRow.project_id == project_id,
+                    NdtDatasetRow.dataset_id == entry["dataset_id"],
+                ))
+                if dataset is None or dataset.revision != entry["dataset_version"]:
+                    reasons.append("dataset_changed:" + entry["dataset_id"])
+            for entry in published_lineage:
+                if not entry["dataset_id"] or not entry["dataset_version"]:
+                    reasons.append("published_lineage_incomplete:" + entry["published_result_id"])
+                    continue
+                dataset = await session.scalar(select(NdtDatasetRow).where(
+                    NdtDatasetRow.owner_user_id == owner_user_id,
+                    NdtDatasetRow.project_id == entry["source_project_id"],
+                    NdtDatasetRow.dataset_id == entry["dataset_id"],
+                ))
+                if dataset is None or dataset.revision != entry["dataset_version"]:
+                    reasons.append("source_dataset_changed:" + entry["source_project_id"] + ":" + entry["dataset_id"])
+        return list(dict.fromkeys(reasons))
+
     async def get_accepted_result_by_id(self, owner_user_id: str, project_id: str, result_id: str) -> NdtAnalysisResultRow | None:
         async with self._sf() as session:
             return await session.scalar(
@@ -973,12 +1234,15 @@ class NdtRepository:
         title: str | None,
         analysis_result_ids: list[str] | None,
         published_result_ids: list[str] | None,
+        source_plan_version_id: str | None,
+        source_plan_version_supplied: bool,
+        evidence_ref_ids: list[str] | None,
         operation: str,
         idempotency_key: str,
         request_hash: str,
         resource_kind: str,
         resource_id_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow], str],
-        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str], list[str]], dict],
+        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str], list[str], str | None, list[str]], dict],
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         async with self._sf() as session:
             claim = await self._claim_in_session(
@@ -1026,6 +1290,12 @@ class NdtRepository:
             next_title = head.title if title is None else title
             next_result_ids = analysis_result_ids if analysis_result_ids is not None else await self._version_result_ids(session, owner_user_id, project_id, current.deliverable_version_id)
             next_published_result_ids = published_result_ids if published_result_ids is not None else await self._version_published_result_ids(session, owner_user_id, project_id, current.deliverable_version_id)
+            next_plan_version_id = source_plan_version_id if source_plan_version_supplied else await self._version_plan_id(session, owner_user_id, project_id, current.deliverable_version_id)
+            next_evidence_ref_ids = evidence_ref_ids if evidence_ref_ids is not None else await self._version_evidence_ref_ids(session, owner_user_id, project_id, current.deliverable_version_id)
+            if head.deliverable_type != "report" and next_plan_version_id is not None:
+                raise NdtRepositoryError("Only reports can cite a source plan version.")
+            if head.deliverable_type == "report":
+                next_plan_version_id = await self._result_plan_version(session, owner_user_id, project_id, next_result_ids, next_plan_version_id)
             version = NdtDeliverableVersionRow(
                 deliverable_version_id=uuid4().hex,
                 owner_user_id=owner_user_id,
@@ -1034,7 +1304,7 @@ class NdtRepository:
                 version_number=next_revision,
                 content=next_content,
                 content_hash=content_hash(next_content),
-                project_facts_snapshot_json=current.project_facts_snapshot_json,
+                project_facts_snapshot_json=await self._project_facts_snapshot(session, owner_user_id, project_id),
                 template_version=current.template_version,
                 prompt_version=current.prompt_version,
             )
@@ -1043,6 +1313,8 @@ class NdtRepository:
                 await session.flush()
                 await self._attach_version_results(session, owner_user_id, project_id, version.deliverable_version_id, next_result_ids)
                 await self._attach_version_published_results(session, owner_user_id, project_id, version.deliverable_version_id, next_published_result_ids)
+                await self._attach_version_plan(session, owner_user_id, project_id, version.deliverable_version_id, next_plan_version_id)
+                await self._attach_version_evidence_refs(session, owner_user_id, project_id, version.deliverable_version_id, next_evidence_ref_ids)
                 updated_at = _utcnow()
                 result = await session.execute(
                     update(NdtDeliverableRow)
@@ -1067,7 +1339,7 @@ class NdtRepository:
                 head.revision = next_revision
                 head.current_version_id = version.deliverable_version_id
                 head.updated_at = updated_at
-                response_json = response_json_factory(head, version, next_result_ids, next_published_result_ids)
+                response_json = response_json_factory(head, version, next_result_ids, next_published_result_ids, next_plan_version_id, next_evidence_ref_ids)
                 self._complete_in_session(
                     claim.record,
                     resource_kind=resource_kind,
@@ -1097,10 +1369,13 @@ class NdtRepository:
         title: str | None,
         analysis_result_ids: list[str] | None,
         published_result_ids: list[str] | None,
+        source_plan_version_id: str | None,
+        source_plan_version_supplied: bool,
+        evidence_ref_ids: list[str] | None,
         operation: str,
         idempotency_key: str,
         request_hash: str,
-        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str], list[str]], dict],
+        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str], list[str], str | None, list[str]], dict],
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         return await self._update_deliverable_idempotently(
             owner_user_id,
@@ -1111,6 +1386,9 @@ class NdtRepository:
             title=title,
             analysis_result_ids=analysis_result_ids,
             published_result_ids=published_result_ids,
+            source_plan_version_id=source_plan_version_id,
+            source_plan_version_supplied=source_plan_version_supplied,
+            evidence_ref_ids=evidence_ref_ids,
             operation=operation,
             idempotency_key=idempotency_key,
             request_hash=request_hash,
@@ -1129,7 +1407,7 @@ class NdtRepository:
         operation: str,
         idempotency_key: str,
         request_hash: str,
-        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str], list[str]], dict],
+        response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str], list[str], str | None, list[str]], dict],
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         return await self._update_deliverable_idempotently(
             owner_user_id,
@@ -1140,6 +1418,9 @@ class NdtRepository:
             title=None,
             analysis_result_ids=None,
             published_result_ids=None,
+            source_plan_version_id=None,
+            source_plan_version_supplied=False,
+            evidence_ref_ids=None,
             operation=operation,
             idempotency_key=idempotency_key,
             request_hash=request_hash,

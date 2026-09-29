@@ -2,9 +2,9 @@
 
 The system prompt is kept fully static for maximum prefix-cache reuse across users
 and sessions.  The current date is always injected.  Per-user memory is also injected
-when ``memory.injection_enabled`` is True in the app config.  Both are delivered once
-per conversation as a dedicated <system-reminder> HumanMessage inserted before the
-first user message (frozen-snapshot pattern).
+when ``memory.injection_enabled`` is True in the app config.  Both are delivered as a
+dedicated <system-reminder> HumanMessage inserted before the first user message.
+Project memory is refreshed in that message on later turns when it changes.
 
 When a conversation spans midnight the middleware detects the date change and injects
 a lightweight date-update reminder as a separate HumanMessage before the current turn.
@@ -97,9 +97,8 @@ class DynamicContextMiddleware(AgentMiddleware):
     First turn
     ----------
     Prepends a full system-reminder (memory + date) to the first HumanMessage and
-    persists it (same message ID).  The first message is then frozen for the whole
-    session — its content never changes again, so the prefix cache can hit on every
-    subsequent turn.
+    persists it (same message ID).  Project-scoped reminders are refreshed when the
+    saved project memory changes, so a long-lived thread sees later project updates.
 
     Midnight crossing
     -----------------
@@ -238,30 +237,45 @@ class DynamicContextMiddleware(AgentMiddleware):
             reminder_msg, user_msg = self._make_reminder_and_user_messages(messages[first_idx], full_reminder)
             return {"messages": [reminder_msg, user_msg]}
 
+        refreshed: list[HumanMessage] = []
+        context = {**(runtime_context if isinstance(runtime_context, dict) else {}), **self._memory_scope}
+        if context.get("project_id"):
+            first_reminder = next((m for m in messages if is_dynamic_context_reminder(m)), None)
+            if first_reminder is not None:
+                full_reminder = self._build_full_reminder(runtime_context)
+                if first_reminder.content != full_reminder:
+                    refreshed.append(
+                        HumanMessage(
+                            content=full_reminder,
+                            id=first_reminder.id,
+                            additional_kwargs=first_reminder.additional_kwargs,
+                        )
+                    )
+
         if continue_after_tool_stop:
             last_human_idx = next((i for i in reversed(range(len(messages))) if _is_user_injection_target(messages[i])), None)
             if last_human_idx is None:
-                return None
+                return {"messages": refreshed} if refreshed else None
             reminder_msg, user_msg = self._make_reminder_and_user_messages(
                 messages[last_human_idx],
                 self._build_continue_after_tool_stop_reminder(),
             )
             reminder_msg.additional_kwargs[_CONTINUE_AFTER_TOOL_STOP_REMINDER_KEY] = True
             logger.info("DynamicContextMiddleware: injected continue-after-tool-stop reminder before current turn")
-            return {"messages": [reminder_msg, user_msg]}
+            return {"messages": [*refreshed, reminder_msg, user_msg]}
 
         if last_date == current_date:
             # ── Same day: nothing to do ──────────────────────────────────────────
-            return None
+            return {"messages": refreshed} if refreshed else None
 
         # ── Midnight crossed: inject date-update reminder as a separate HumanMessage ──
         last_human_idx = next((i for i in reversed(range(len(messages))) if _is_user_injection_target(messages[i])), None)
         if last_human_idx is None:
-            return None
+            return {"messages": refreshed} if refreshed else None
 
         reminder_msg, user_msg = self._make_reminder_and_user_messages(messages[last_human_idx], self._build_date_update_reminder())
         logger.info("DynamicContextMiddleware: midnight crossing detected — injected date update before current turn")
-        return {"messages": [reminder_msg, user_msg]}
+        return {"messages": [*refreshed, reminder_msg, user_msg]}
 
     @override
     def before_agent(self, state, runtime: Runtime) -> dict | None:

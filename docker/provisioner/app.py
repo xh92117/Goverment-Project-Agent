@@ -32,11 +32,12 @@ from __future__ import annotations
 import logging
 import os
 import re
+import secrets
 import time
 from contextlib import asynccontextmanager
 
 import urllib3
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
 from kubernetes.client.rest import ApiException
@@ -214,6 +215,8 @@ def _ensure_namespace() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global core_v1
+    if not os.environ.get("PROVISIONER_AUTH_TOKEN"):
+        raise RuntimeError("PROVISIONER_AUTH_TOKEN must be configured for the provisioner and Gateway")
     _wait_for_kubeconfig()
     core_v1 = _init_k8s_client()
     _ensure_namespace()
@@ -221,7 +224,18 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Agent Base Sandbox Provisioner", lifespan=lifespan)
+async def require_service_auth(request: Request) -> None:
+    if request.url.path == "/health":
+        return
+    token = os.environ.get("PROVISIONER_AUTH_TOKEN")
+    if not token:
+        raise HTTPException(status_code=503, detail="Provisioner authentication is not configured")
+    authorization = request.headers.get("Authorization", "")
+    if not secrets.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
+        raise HTTPException(status_code=401, detail="Service authentication required")
+
+
+app = FastAPI(title="Agent Base Sandbox Provisioner", lifespan=lifespan, dependencies=[Depends(require_service_auth)])
 
 
 # ── Request / Response models ───────────────────────────────────────────

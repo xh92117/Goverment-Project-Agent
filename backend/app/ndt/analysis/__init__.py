@@ -34,6 +34,7 @@ class AnalysisSubmitRequest(BaseModel):
     package_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     recipe_id: str = Field(min_length=1, max_length=128)
     recipe_version: str = Field(min_length=1, max_length=128)
+    source_plan_version_id: str | None = Field(default=None, min_length=1, max_length=64)
     parameters: dict[Annotated[str, Field(min_length=1, max_length=80)], ParameterSource] = Field(default_factory=dict, max_length=32)
 
 
@@ -63,6 +64,7 @@ class AnalysisStatus(BaseModel):
     raw_sha256: str
     recipe_id: str
     recipe_version: str
+    source_plan_version_id: str | None = None
     state: str  # Preserve unrecognized persisted states; never invent a terminal state.
     revision: int
     attempt: AnalysisAttemptStatus | None
@@ -146,6 +148,8 @@ class AnalysisService:
         replay = await self.repository.replay(self.datasets.owner, key, request_hash)
         if replay is not None:
             return AnalysisStatus.model_validate(replay)
+        if body.source_plan_version_id is not None:
+            await self.datasets.projects.require_plan_version(project_id, body.source_plan_version_id)
         snapshot = await self.datasets.get(project_id, body.dataset_id, version=body.dataset_version)
         if snapshot.raw_sha256 != body.raw_sha256:
             raise AnalysisAdmissionError("input_hash_mismatch")

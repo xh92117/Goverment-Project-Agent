@@ -1,7 +1,7 @@
 ---
 name: ndt-policy-research
 description: 查找并核对检测相关政策和监管文件的官方原文、地区、日期及适用条件。
-allowed-tools: [ndt_action, web_search, web_fetch]
+allowed-tools: [ndt_action, web_search, web_fetch, research_progress]
 ---
 
 # 政策检索

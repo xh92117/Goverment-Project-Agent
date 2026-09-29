@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from langchain_core.messages import AIMessage, AIMessageChunk
 from langgraph.checkpoint.base import empty_checkpoint
 
 if TYPE_CHECKING:
@@ -68,7 +69,47 @@ def _build_runtime_context(
             runtime_ctx.setdefault(key, value)
     if app_config is not None:
         runtime_ctx["app_config"] = app_config
+    # Shared mutable sentinel survives LangGraph's shallow runtime context merge.
+    # ResearchMiddleware controls it; caller-supplied context cannot enable it.
+    runtime_ctx["__research_stream_guard"] = {"suppress": False, "message_ids": set()}
     return runtime_ctx
+
+
+def _guard_research_stream_chunk(mode: str, chunk: Any, guard: dict[str, Any]) -> Any | None:
+    """Suppress provisional AI events and remove their IDs from later snapshots."""
+    suppressed = guard["message_ids"]
+    if not guard["suppress"] and not suppressed:
+        return chunk
+
+    def safe_message(message: Any) -> bool:
+        return any(message.additional_kwargs.get(key) for key in
+                   ("research_delivery_gated", "deerflow_error_fallback", "safety_termination", "refusal", "loop_termination"))
+
+    def raw_ai(value: Any) -> list[Any]:
+        if isinstance(value, (AIMessage, AIMessageChunk)):
+            return [] if safe_message(value) else [value]
+        if isinstance(value, dict):
+            return [message for item in value.values() for message in raw_ai(item)]
+        if isinstance(value, (list, tuple)):
+            return [message for item in value for message in raw_ai(item)]
+        return []
+
+    if mode in {"messages", "updates"} and guard["suppress"]:
+        provisional = raw_ai(chunk[0] if mode == "messages" and isinstance(chunk, tuple) else chunk)
+        if provisional:
+            suppressed.update(message.id for message in provisional if message.id)
+            return None
+    if mode == "values" and isinstance(chunk, dict) and isinstance(chunk.get("messages"), list):
+        messages = chunk["messages"]
+        if guard["suppress"] and messages and isinstance(messages[-1], (AIMessage, AIMessageChunk)):
+            latest = messages[-1]
+            if not safe_message(latest) and latest.id:
+                suppressed.add(latest.id)
+        visible = [message for message in messages if getattr(message, "id", None) not in suppressed
+                   or (isinstance(message, (AIMessage, AIMessageChunk)) and safe_message(message))]
+        if len(visible) != len(messages):
+            return {**chunk, "messages": visible}
+    return chunk
 
 
 @dataclass(frozen=True)
@@ -177,6 +218,9 @@ async def run_agent(
                 track_token_usage=getattr(run_events_config, "track_token_usage", True),
                 progress_reporter=lambda snapshot: run_manager.update_run_progress(run_id, **snapshot),
             )
+            user_message = _extract_human_message(graph_input)
+            if user_message is not None:
+                journal.record_user_message(user_message)
 
         # 1. Mark running
         await run_manager.set_status(run_id, RunStatus.running)
@@ -224,6 +268,9 @@ async def run_agent(
         # runtime-internal channel; user code must not depend on the key name.
         if journal is not None:
             runtime_ctx["__run_journal"] = journal
+        research_stream_guard = runtime_ctx["__research_stream_guard"]
+        if journal is not None:
+            journal.set_research_stream_guard(research_stream_guard)
         _install_runtime_context(config, runtime_ctx)
         runtime = Runtime(context=cast(Any, runtime_ctx), store=store)
         config.setdefault("configurable", {})["__pregel_runtime"] = runtime
@@ -313,6 +360,9 @@ async def run_agent(
                     logger.info("Run %s abort requested — stopping", run_id)
                     break
                 llm_error_fallback_message = llm_error_fallback_message or _extract_llm_error_fallback_message(chunk)
+                chunk = _guard_research_stream_chunk(single_mode, chunk, research_stream_guard)
+                if chunk is None:
+                    continue
                 sse_event = _lg_mode_to_sse_event(single_mode)
                 await bridge.publish(run_id, sse_event, serialize(chunk, mode=single_mode))
         else:
@@ -332,6 +382,9 @@ async def run_agent(
                     continue
 
                 llm_error_fallback_message = llm_error_fallback_message or _extract_llm_error_fallback_message(chunk)
+                chunk = _guard_research_stream_chunk(mode, chunk, research_stream_guard)
+                if chunk is None:
+                    continue
                 sse_event = _lg_mode_to_sse_event(mode)
                 await bridge.publish(run_id, sse_event, serialize(chunk, mode=mode))
 
@@ -651,7 +704,7 @@ def _extract_human_message(graph_input: dict) -> HumanMessage | None:
     Returns a LangChain HumanMessage so callers can use .model_dump() to get
     the checkpoint-aligned serialization format.
     """
-    from langchain_core.messages import HumanMessage
+    from langchain_core.messages import BaseMessage, HumanMessage
 
     messages = graph_input.get("messages")
     if not messages:
@@ -659,12 +712,13 @@ def _extract_human_message(graph_input: dict) -> HumanMessage | None:
     last = messages[-1] if isinstance(messages, list) else messages
     if isinstance(last, HumanMessage):
         return last
+    if isinstance(last, BaseMessage):
+        return None
     if isinstance(last, str):
         return HumanMessage(content=last) if last else None
-    if hasattr(last, "content"):
-        content = last.content
-        return HumanMessage(content=content)
     if isinstance(last, dict):
+        if last.get("role", last.get("type")) not in {"user", "human"}:
+            return None
         content = last.get("content", "")
         return HumanMessage(content=content) if content else None
     return None

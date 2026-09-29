@@ -49,8 +49,10 @@ class LocalAuthProvider(AuthProvider):
 
         if needs_rehash(user.password_hash):
             try:
-                user.password_hash = await hash_password_async(password)
-                await self._repo.update_user(user)
+                new_hash = await hash_password_async(password)
+                if not await self._repo.rehash_password(str(user.id), user.password_hash, new_hash):
+                    return None
+                user.password_hash = new_hash
             except Exception:
                 # Rehash is an opportunistic upgrade; a transient DB error must not
                 # prevent an otherwise-valid login from succeeding.
@@ -83,6 +85,13 @@ class LocalAuthProvider(AuthProvider):
         )
         return await self._repo.create_user(user)
 
+    async def create_first_admin(self, email: str, password: str) -> User:
+        user = User(email=email, password_hash=await hash_password_async(password), system_role="admin", needs_setup=False)
+        return await self._repo.create_first_admin(user)
+
+    async def replace_credentials(self, user: User, *, expected_password_hash: str | None) -> User:
+        return await self._repo.replace_credentials(user, expected_password_hash=expected_password_hash)
+
     async def get_user_by_oauth(self, provider: str, oauth_id: str) -> User | None:
         """Get user by OAuth provider and ID."""
         return await self._repo.get_user_by_oauth(provider, oauth_id)
@@ -99,9 +108,9 @@ class LocalAuthProvider(AuthProvider):
         """Update an existing user."""
         return await self._repo.update_user(user)
 
-    async def rotate_token_version(self, user_id: str) -> int:
+    async def rotate_token_version(self, user_id: str, *, expected_password_hash: str | None = None) -> int:
         """Atomically replace every older login session for this user."""
-        return await self._repo.rotate_token_version(user_id)
+        return await self._repo.rotate_token_version(user_id, expected_password_hash=expected_password_hash)
 
     async def get_user_by_email(self, email: str) -> User | None:
         """Get user by email."""

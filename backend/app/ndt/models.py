@@ -428,6 +428,33 @@ class NdtDeliverableVersionRow(NdtBase):
     )
 
 
+class NdtDeliverableVersionPlanRow(NdtBase):
+    """A report version pins one immutable source plan version."""
+
+    __tablename__ = "ndt_deliverable_version_plans"
+
+    owner_user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    deliverable_version_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source_plan_version_id: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["owner_user_id", "project_id", "deliverable_version_id"],
+            ["ndt_deliverable_versions.owner_user_id", "ndt_deliverable_versions.project_id", "ndt_deliverable_versions.deliverable_version_id"],
+            ondelete="RESTRICT",
+            name="fk_ndt_report_version_plan_report",
+        ),
+        ForeignKeyConstraint(
+            ["owner_user_id", "project_id", "source_plan_version_id"],
+            ["ndt_deliverable_versions.owner_user_id", "ndt_deliverable_versions.project_id", "ndt_deliverable_versions.deliverable_version_id"],
+            ondelete="RESTRICT",
+            name="fk_ndt_report_version_plan_source",
+        ),
+        Index("ix_ndt_report_version_plan_source", "owner_user_id", "project_id", "source_plan_version_id"),
+    )
+
+
 class NdtDeliverableVersionEvidenceRefRow(NdtBase):
     """Evidence references pinned by one immutable deliverable version."""
 
@@ -623,6 +650,25 @@ class NdtAgentThreadRow(NdtBase):
     )
 
 
+class NdtExecutionPlanRow(NdtBase):
+    """Durable bounded plan state; stores deliveries and receipts, never hidden reasoning."""
+
+    __tablename__ = "ndt_execution_plans"
+    plan_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    thread_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="running")
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    definition_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    results_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    __table_args__ = (
+        Index("ix_ndt_execution_plan_scope", "owner_user_id", "thread_id", "project_id", "updated_at"),
+    )
+
+
 class NdtActionRow(NdtBase):
     """Operational trace only: no messages, source text or hidden reasoning."""
 
@@ -676,9 +722,11 @@ __all__ = [
     "NdtDeliverableVersionAnalysisResultRow",
     "NdtDeliverableVersionArtifactRow",
     "NdtDeliverableVersionEvidenceRefRow",
+    "NdtDeliverableVersionPlanRow",
     "NdtDeliverableVersionPublishedResultRow",
     "NdtDeliverableVersionRow",
     "NdtEvidenceRefRow",
+    "NdtExecutionPlanRow",
     "NdtIdempotencyRecordRow",
     "NdtProjectProfileRow",
     "NdtPublishedAnalysisResultRow",

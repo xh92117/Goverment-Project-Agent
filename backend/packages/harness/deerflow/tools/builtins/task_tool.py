@@ -45,7 +45,11 @@ def _token_usage_cache_enabled(app_config: "AppConfig | None") -> bool:
 
 def _cache_subagent_usage(tool_call_id: str, usage: dict | None, *, enabled: bool = True) -> None:
     if enabled and usage:
-        _subagent_usage_cache[tool_call_id] = usage
+        previous = _subagent_usage_cache.get(tool_call_id, {})
+        _subagent_usage_cache[tool_call_id] = {
+            key: (previous.get(key, 0) or 0) + (usage.get(key, 0) or 0)
+            for key in ("input_tokens", "output_tokens", "total_tokens")
+        }
 
 
 def _runtime_value(runtime: Runtime | None, key: str) -> Any:

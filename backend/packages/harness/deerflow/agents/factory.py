@@ -268,7 +268,7 @@ def _assemble_from_features(
             from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
 
             chain.append(SubagentLimitMiddleware())
-        from deerflow.tools.builtins import task_tool
+        from deerflow.tools.builtins.task_tool import task_tool
 
         extra_tools.append(task_tool)
 

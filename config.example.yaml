@@ -20,7 +20,9 @@ tools:
   - name: web_search
     group: web
     use: deerflow.community.agent_reach.tools:web_search_tool
-    # Agent-Reach routing: Exa MCP search, no local mcporter or API key.
+    # Each call uses one enabled provider; the researcher may change engines.
+    # Baidu AI Search is first when BAIDU_SEARCH_API_KEY is set; otherwise Exa is first.
+    providers: [baidu, exa, bing_cn]
     timeout: 30
     trust_env: true
   - name: web_fetch
@@ -51,6 +53,14 @@ subagents:
   max_process_concurrent_subagents: 4
   max_turns: 64
   timeout_seconds: 300
+  # Per-request research ceilings, shared by renewed batches and parallel experts.
+  research:
+    max_searches: 40
+    max_fetches: 60
+    max_model_calls: 160
+    # Optional reported-token cutoff for this request; unset means unlimited.
+    # max_reported_tokens: 100000
+    timeout_seconds: 900
   # Experts inherit the main model. Each entry may override model/budgets.
   agents:
     ndt-standards-expert:

@@ -19,8 +19,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.gateway.auth.models import User
-from app.gateway.auth.repositories.base import UserNotFoundError, UserRepository
-from deerflow.persistence.user.model import UserRow
+from app.gateway.auth.repositories.base import CredentialsChangedError, UserNotFoundError, UserRepository
+from deerflow.persistence.user.model import AdminBootstrapRow, UserRow
 
 
 class SQLiteUserRepository(UserRepository):
@@ -75,6 +75,40 @@ class SQLiteUserRepository(UserRepository):
                 raise ValueError(f"Email already registered: {user.email}") from exc
         return user
 
+    async def create_first_admin(self, user: User) -> User:
+        if user.system_role != "admin":
+            raise ValueError("First user must be an administrator")
+        try:
+            async with self._sf() as session, session.begin():
+                # The unique insert serializes even requests from different workers.
+                # Any later failure rolls the claim back with the user insert.
+                session.add(AdminBootstrapRow(id="first_admin"))
+                await session.flush()
+                if await session.scalar(select(UserRow.id).where(UserRow.system_role == "admin").limit(1)):
+                    raise ValueError("System already initialized")
+                session.add(self._user_to_row(user))
+        except IntegrityError as exc:
+            raise ValueError("System already initialized or account already exists") from exc
+        return user
+
+    async def replace_credentials(self, user: User, *, expected_password_hash: str | None) -> User:
+        stmt = (
+            update(UserRow)
+            .where(UserRow.id == str(user.id), UserRow.password_hash == expected_password_hash)
+            .values(email=user.email, password_hash=user.password_hash, needs_setup=user.needs_setup, token_version=UserRow.token_version + 1)
+            .returning(UserRow)
+        )
+        async with self._sf() as session, session.begin():
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            if row is None:
+                raise CredentialsChangedError("Credentials changed; sign in again")
+            return self._row_to_user(row)
+
+    async def rehash_password(self, user_id: str, expected_hash: str, new_hash: str) -> bool:
+        stmt = update(UserRow).where(UserRow.id == user_id, UserRow.password_hash == expected_hash).values(password_hash=new_hash).returning(UserRow.id)
+        async with self._sf() as session, session.begin():
+            return (await session.execute(stmt)).scalar_one_or_none() is not None
+
     async def get_user_by_id(self, user_id: str) -> User | None:
         async with self._sf() as session:
             row = await session.get(UserRow, user_id)
@@ -88,15 +122,11 @@ class SQLiteUserRepository(UserRepository):
             return self._row_to_user(row) if row is not None else None
 
     async def update_user(self, user: User) -> User:
+        """Update a user snapshot; credential changes must use replace_credentials."""
         async with self._sf() as session:
             row = await session.get(UserRow, str(user.id))
             if row is None:
-                # Hard fail on concurrent delete: callers (reset_admin,
-                # password change handlers, _ensure_admin_user) all
-                # fetched the user just before this call, so a missing
-                # row here means the row vanished underneath us. Silent
-                # success would let the caller log "password reset" for
-                # a row that no longer exists.
+                # Never report a successful update after a concurrent delete.
                 raise UserNotFoundError(f"User {user.id} no longer exists")
             row.email = user.email
             row.password_hash = user.password_hash
@@ -104,19 +134,22 @@ class SQLiteUserRepository(UserRepository):
             row.oauth_provider = user.oauth_provider
             row.oauth_id = user.oauth_id
             row.needs_setup = user.needs_setup
-            # Session versions are monotonic. A stale object from an
-            # opportunistic password rehash must never revive older JWTs.
+            # General updates cannot revive an older session version.
             row.token_version = max(row.token_version, user.token_version)
             await session.commit()
         return user
 
-    async def rotate_token_version(self, user_id: str) -> int:
+    async def rotate_token_version(self, user_id: str, *, expected_password_hash: str | None = None) -> int:
         stmt = update(UserRow).where(UserRow.id == user_id).values(token_version=UserRow.token_version + 1).returning(UserRow.token_version)
+        if expected_password_hash is not None:
+            stmt = stmt.where(UserRow.password_hash == expected_password_hash)
         async with self._sf() as session:
             result = await session.execute(stmt)
             token_version = result.scalar_one_or_none()
             if token_version is None:
                 await session.rollback()
+                if expected_password_hash is not None:
+                    raise CredentialsChangedError("Credentials changed; sign in again")
                 raise UserNotFoundError(f"User {user_id} no longer exists")
             await session.commit()
             return int(token_version)

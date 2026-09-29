@@ -524,6 +524,9 @@ function Draft({
           </label>
           {version && (
             <>
+              {version.revalidation_reasons.length > 0 && (
+                <p role="alert" className={styles.muted}>上游项目资料或引用已变化，请复核后保存新版本。</p>
+              )}
               {edit ? (
                 <>
                   <label>

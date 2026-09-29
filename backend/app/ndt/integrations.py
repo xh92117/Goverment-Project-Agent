@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+import time
 from urllib.parse import urlparse
 
 from langchain_core.tools import BaseTool, StructuredTool
@@ -31,14 +32,22 @@ def isolated_execution_enabled(app_config):
     return app_config.sandbox.use in _ISOLATED_PROVIDERS
 
 
-def temporary_tools(app_config, integrations=()):
+def temporary_tools(app_config, integrations=(), *, conversation_files=False):
     """Server-owned capability catalog; a generated role cannot expand it."""
-    forbidden = {"ndt_action", "ask_clarification", "task", "delegate", "delegate_temporary", "setup_agent", "update_agent", "skill_manage", *SANDBOX_TOOL_NAMES}
+    forbidden = {
+        "ndt_action", "research_progress", "research_review", "ask_clarification", "task",
+        "delegate", "delegate_temporary", "setup_agent", "update_agent", "skill_manage",
+        "read_conversation_file", "write_conversation_file", *SANDBOX_TOOL_NAMES,
+    }
     result = {tool.name: tool for tool in integrations if tool.name not in forbidden}
     if isolated_execution_enabled(app_config):
         from deerflow.sandbox import tools as sandbox_tools
 
         result.update({name: getattr(sandbox_tools, f"{name}_tool") for name in sorted(SANDBOX_TOOL_NAMES)})
+    elif conversation_files:
+        from app.ndt.conversation_files import read_conversation_file, write_conversation_file
+
+        result.update({read_conversation_file.name: read_conversation_file, write_conversation_file.name: write_conversation_file})
     return result
 
 
@@ -61,12 +70,15 @@ def web_tools(app_config):
     return tools
 
 
-def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), audit=None):
+def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), audit=None, research=None):
     """Allow fetching search results and exact public URLs supplied in the task."""
-    approved_urls = {
+    if research is not None and audit is None:
+        audit = research.audit
+    approved_urls = research.task.approved_urls if research else set()
+    approved_urls.update({
         match.rstrip(".,;:!?)]}，。；：！？）】》")
         for match in re.findall(r"https?://[^\s<>\"']+", task)
-    }
+    })
     scoped = []
     for original in selected:
         if original.name == "web_search":
@@ -85,27 +97,62 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                     "status": "started",
                     "result_count": 0,
                 }
+                if research:
+                    denied = research.take("web_search")
+                    if denied:
+                        return json.dumps({"status": "blocked", "reason": denied, "results": [], "next_action": "Submit research_progress with gaps and next_strategy; the orchestrator can renew this batch within the run budget."})
+                started = time.monotonic()
                 try:
                     result = await _tool.ainvoke(kwargs)
                 except Exception as exc:
                     entry.update(status="failed", error_type=type(exc).__name__)
                     if audit is not None:
                         audit["searches"].append(entry)
+                    if research:
+                        research.task.searches.append(entry)
                     logger.warning("NDT web search failed engines=%s error=%s", entry["engines"], type(exc).__name__)
                     raise
+                finally:
+                    entry["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+                    if research:
+                        research.finish_call()
                 try:
                     payload = result if isinstance(result, dict) else json.loads(result)
+                    if not isinstance(payload, dict) or not isinstance(payload.get("results", []), list):
+                        raise ValueError("Unrecognized search result")
                     results = payload.get("results", [])
+                    if research:
+                        from deerflow.community.simple_web.tools import _valid_http_url
+
+                        results = [item for item in results if isinstance(item, dict) and isinstance(item.get("url"), str) and _valid_http_url(item["url"])]
+                        payload["results"] = results
                     approved_urls.update(item["url"] for item in results if isinstance(item, dict) and isinstance(item.get("url"), str))
                     entry.update(
                         status=payload.get("status") or ("failed" if payload.get("error") else "completed"),
                         result_count=len(results),
                         reported_error=str(payload.get("error"))[:160] if payload.get("error") else None,
+                        provider=payload.get("provider"),
                     )
+                    if research:
+                        from app.ndt.research import canonical_url
+                        duplicates = 0
+                        for item in results:
+                            if not isinstance(item, dict) or not isinstance(item.get("url"), str) or not _valid_http_url(item["url"]):
+                                continue
+                            key = canonical_url(item["url"])
+                            item["previously_seen"] = key in research.task.seen_urls
+                            duplicates += int(item["previously_seen"])
+                            research.task.seen_urls.add(key)
+                        entry.update(duplicate_count=duplicates, new_url_count=len(results) - duplicates)
+                        payload["research_feedback"] = {"duplicate_count": duplicates, "new_url_count": len(results) - duplicates,
+                                                        "remaining_batch": dict(research.remaining), "note": "New URLs are candidates, not verified evidence. Check relevance; rewrite query or switch an available engine when unproductive."}
+                        result = json.dumps(payload, ensure_ascii=False)
                 except (TypeError, ValueError, KeyError):
                     entry.update(status="completed_unparsed")
                 if audit is not None:
                     audit["searches"].append(entry)
+                if research:
+                    research.task.searches.append(dict(entry))
                 logger.info("NDT web search status=%s engines=%s results=%s error=%s", entry["status"], entry["engines"], entry["result_count"], entry.get("reported_error"))
                 return result
 
@@ -123,23 +170,59 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                     if audit is not None:
                         audit["fetches"].append({"domain": domain, "status": "blocked", "reason": "url_not_from_current_search"})
                     return "Fetch blocked: search for this exact public URL in the current task first."
+                if research:
+                    for source in research.task.evidence.values():
+                        if source["url"] == url:
+                            if research.report or research.closed:
+                                return json.dumps({"status": "blocked", "reason": "checkpoint_submitted"})
+                            audit["fetches"].append({"url": url, "domain": domain, "status": "ok", "cached_in_research": True})
+                            return json.dumps({"status": "ok", **source, "cached_in_research": True}, ensure_ascii=False)
+                    denied = research.take("web_fetch")
+                    if denied:
+                        return json.dumps({"status": "blocked", "reason": denied, "next_action": "Submit research_progress with current evidence, gaps and next_strategy."})
+                started = time.monotonic()
                 try:
                     result = await _tool.ainvoke(kwargs)
                 except Exception as exc:
                     if audit is not None:
-                        audit["fetches"].append({"domain": domain, "status": "failed", "error_type": type(exc).__name__})
+                        entry = {"url": url, "domain": domain, "status": "failed", "error_type": type(exc).__name__}
+                        audit["fetches"].append(entry)
+                        if research:
+                            research.task.fetches.append(entry)
                     logger.warning("NDT web fetch failed domain=%s error=%s", domain, type(exc).__name__)
                     raise
+                finally:
+                    if research:
+                        research.finish_call()
                 status = "completed"
+                content = ""
+                diagnostics = {}
                 try:
                     payload = result if isinstance(result, dict) else json.loads(result)
                     if isinstance(payload, dict):
                         status = payload.get("status") or ("failed" if payload.get("error") else "completed")
+                        content = payload.get("content", "")
+                        diagnostics = {key: payload[key] for key in ("error", "provider", "truncated") if key in payload}
                 except (TypeError, ValueError):
                     if isinstance(result, str) and result.startswith(("Fetch request failed:", "Error:", "Invalid URL:")):
                         status = "failed"
+                    elif isinstance(result, str):
+                        content = result
+                if research:
+                    from deerflow.community.agent_reach.tools import _readable_body
+
+                    evidence_id = None
+                    if status in {"ok", "completed"} and isinstance(content, str) and _readable_body(content):
+                        evidence_id = research.source(url, content[:60000])
+                    elif status in {"ok", "completed"}:
+                        status = "unreadable"
+                    result = json.dumps({**diagnostics, "status": status, "url": url, "content": content[:60000] if isinstance(content, str) else "", "evidence_id": evidence_id,
+                                         "duplicate_of": research.task.evidence[evidence_id].get("duplicate_of") if evidence_id else None}, ensure_ascii=False)
                 if audit is not None:
-                    audit["fetches"].append({"domain": domain, "status": status})
+                    entry = {"url": url, "domain": domain, "status": status, "elapsed_ms": int((time.monotonic() - started) * 1000)}
+                    audit["fetches"].append(entry)
+                    if research:
+                        research.task.fetches.append(dict(entry))
                 logger.info("NDT web fetch status=%s domain=%s", status, domain)
                 return result
 

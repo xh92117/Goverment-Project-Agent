@@ -11,24 +11,31 @@ from uuid import uuid4
 from fastapi import HTTPException
 from langchain.tools import ToolRuntime
 from langchain_core.tools import InjectedToolArg, StructuredTool
-from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.ndt.analysis import AnalysisAdmissionError, AnalysisCancelRequest, AnalysisService, AnalysisSubmitRequest
 from app.ndt.conversation_inputs import ConversationInputs, attached_input
+from app.ndt.delegation import DelegationExecutionError, trace_from_runtime
 from app.ndt.integrations import WebLookupUnavailable
 from app.ndt.kb.retrieval import read_evidence, search_standards
 from app.ndt.kb.schemas import EvidenceRead, EvidenceRef, StandardsSearch
 from app.ndt.models import NdtActionRow, NdtAgentThreadRow
-from app.ndt.roles import ExpertName
+from app.ndt.planning import PlanConflictError, PlanNotFoundError, PlanStore, execute_persisted_plan, plan_summary, plan_view
+from app.ndt.research import ResearchGoalsChanged
+from app.ndt.roles import EXPERT_OPERATIONS, READ_ONLY_OPERATIONS, ExpertName
 from app.ndt.schemas import NdtAnalysisPublishRequest, NdtDeliverableCreateRequest, NdtDeliverablePatchRequest
 from app.ndt.services import NdtConflictError, NdtNotFoundError
 from app.ndt.software import SoftwarePreflightRequest, SoftwareService
 from deerflow.runtime.user_context import require_current_user
 
-TOOL_VERSION = "ndt-tools-v1"
+TOOL_VERSION = "ndt-tools-v3"
 logger = logging.getLogger(__name__)
+
+
+def _evidence_key(reference):
+    return ":".join(reference[field] for field in ("scope", "generation", "clause_id"))
 
 
 class EvidenceContextInvalid(PermissionError):
@@ -44,7 +51,13 @@ class StrictInput(BaseModel):
 
 
 class ReadInput(StrictInput):
-    operation: Literal["project", "datasets", "capabilities", "analyses", "trace", "deliverables", "published_results", "software_catalog"]
+    operation: Literal["project", "capabilities", "trace", "deliverables", "published_results", "software_catalog"]
+
+
+class PaginatedReadInput(StrictInput):
+    operation: Literal["datasets", "analyses"]
+    limit: int = Field(default=100, ge=1, le=100)
+    offset: int = Field(default=0, ge=0, description="Use next_offset from the previous page to continue discovery")
 
 
 class SoftwareSopInput(StrictInput):
@@ -105,6 +118,13 @@ class DatasetInput(StrictInput):
 class StatusInput(StrictInput):
     operation: Literal["status", "result"]
     analysis_id: str = Field(min_length=1, max_length=64)
+    wait_seconds: int = Field(default=0, ge=0, le=60, description="For result only: wait up to this many seconds for an accepted analysis result")
+
+    @model_validator(mode="after")
+    def validate_wait(self):
+        if self.operation != "result" and self.wait_seconds:
+            raise ValueError("wait_seconds is only valid for result")
+        return self
 
 
 class AnalysisControlInput(StrictInput):
@@ -143,9 +163,137 @@ class ResumeInput(StrictInput):
     action_id: str = Field(min_length=1, max_length=64)
 
 
+class PlanNode(StrictInput):
+    node_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")
+    worker: ExpertName | Literal["temporary"]
+    task: str = Field(min_length=1, max_length=7000)
+    depends_on: list[str] = Field(default_factory=list, max_length=11)
+    acceptance: Literal["delivery", "tool_executed", "ndt_action_verified", "analysis_succeeded"] = Field(
+        default="delivery",
+        description="delivery and tool_executed require lead review; ndt_action_verified checks named NDT operations; analysis_succeeded requires an accepted analysis result ID and output hash.",
+    )
+    required_tools: list[str] = Field(default_factory=list, max_length=8, description="Every assigned external tool that must return a successful result")
+    required_operations: list[str] = Field(
+        default_factory=list,
+        max_length=8,
+        description="Every audited NDT operation that must succeed; valid values: " + ", ".join(sorted(EXPERT_OPERATIONS - {"wait_parameters"})),
+    )
+    max_attempts: int = Field(default=2, ge=1, le=3)
+    role: str | None = Field(default=None, min_length=1, max_length=200)
+    tools: list[str] = Field(default_factory=list, max_length=16)
+    allow_web: bool = False
+    web_research_depth: Literal["focused", "standard", "broad"] | None = None
+    research_goals: list[Annotated[str, Field(min_length=1, max_length=500, pattern=r"\S")]] = Field(default_factory=list, max_length=8)
+
+    @model_validator(mode="after")
+    def validate_worker(self):
+        if self.worker == "temporary":
+            if not self.role:
+                raise ValueError("A temporary plan node requires role")
+            if self.allow_web or self.web_research_depth is not None:
+                raise ValueError("Temporary plan nodes receive web capability through tools, not allow_web or web_research_depth")
+        elif self.role is not None or self.tools:
+            raise ValueError("Fixed expert plan nodes do not accept role or tools")
+        if self.allow_web and self.worker != "ndt-standards-expert":
+            raise ValueError("Only the standards expert accepts allow_web")
+        if self.web_research_depth is not None and self.worker not in {"ndt-standards-expert", "ndt-policy-expert"}:
+            raise ValueError("Web research depth requires a standards or policy expert")
+        if self.worker == "ndt-standards-expert" and not self.allow_web and (self.web_research_depth is not None or self.research_goals):
+            raise ValueError("Standards web research requires allow_web")
+        if self.research_goals and self.worker == "temporary" and not {"web_search", "web_fetch"}.intersection(self.tools):
+            raise ValueError("Temporary research goals require an assigned web tool")
+        if len(self.required_tools) != len(set(self.required_tools)) or len(self.required_operations) != len(set(self.required_operations)):
+            raise ValueError("Plan acceptance requirements must be unique")
+        if self.acceptance == "delivery" and self.worker == "temporary" and self.tools:
+            raise ValueError("Temporary delivery nodes must be text-only; use a tool acceptance mode")
+        if self.acceptance == "tool_executed":
+            if not self.required_tools:
+                raise ValueError("tool_executed requires required_tools")
+            if "ndt_action" in self.tools:
+                raise ValueError("tool_executed cannot mix ndt_action; split the work into plan nodes")
+            if self.worker != "temporary" or set(self.required_tools) - set(self.tools):
+                raise ValueError("required_tools must be assigned to the temporary worker")
+        elif self.required_tools:
+            raise ValueError("required_tools is only valid for tool_executed")
+        if self.acceptance == "analysis_succeeded":
+            if self.worker != "ndt-data-analyst" or self.required_operations != ["result"]:
+                raise ValueError("analysis_succeeded requires ndt-data-analyst and required_operations=['result']")
+        elif self.acceptance == "ndt_action_verified":
+            if not self.required_operations or set(self.required_operations) - (EXPERT_OPERATIONS - {"wait_parameters"}):
+                raise ValueError("ndt_action_verified requires valid required_operations")
+            if self.worker == "temporary" and "ndt_action" not in self.tools:
+                raise ValueError("Temporary ndt_action_verified nodes require the ndt_action tool")
+            if self.worker == "temporary" and set(self.tools) - {"ndt_action"}:
+                raise ValueError("ndt_action_verified cannot mix external tools; split the work into plan nodes")
+            if self.worker in {"temporary", "ndt-quality-reviewer"} and set(self.required_operations) - READ_ONLY_OPERATIONS:
+                raise ValueError("This worker cannot satisfy mutating required_operations")
+        elif self.required_operations:
+            raise ValueError("required_operations is only valid for ndt_action_verified or analysis_succeeded")
+        return self
+
+
+class PlanReview(StrictInput):
+    node_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")
+    answer_sha256: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    note: str = Field(min_length=10, max_length=1000, pattern=r"\S")
+
+
 class PlanInput(StrictInput):
     operation: Literal["plan"]
-    steps: list[Literal["standards", "policy", "plan", "analysis", "report", "quality_review", "temporary"]] = Field(min_length=1, max_length=7)
+    steps: list[Literal["standards", "policy", "plan", "analysis", "report", "quality_review", "temporary"]] = Field(default_factory=list, max_length=7)
+    nodes: list[PlanNode] = Field(default_factory=list, max_length=12)
+    list_saved: bool = False
+    list_limit: int = Field(default=20, ge=1, le=50)
+    list_offset: int = Field(default=0, ge=0)
+    include_completed: bool = False
+    inspect_plan_id: str | None = Field(default=None, min_length=32, max_length=32, pattern=r"^[0-9a-f]{32}$")
+    inspect_node_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")
+    resume_plan_id: str | None = Field(default=None, min_length=32, max_length=32, pattern=r"^[0-9a-f]{32}$")
+    expected_revision: int | None = Field(default=None, ge=1)
+    retry_nodes: list[Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")]] | None = Field(
+        default=None, min_length=1, max_length=12
+    )
+    reviewed_nodes: list[PlanReview] = Field(default_factory=list, max_length=12)
+    resume_instruction: str | None = Field(default=None, min_length=1, max_length=2000)
+
+    @model_validator(mode="after")
+    def validate_plan(self):
+        if sum((bool(self.steps), bool(self.nodes), self.list_saved, self.inspect_plan_id is not None, self.resume_plan_id is not None)) != 1:
+            raise ValueError("Provide legacy steps, executable nodes, list_saved, inspect_plan_id, or resume_plan_id")
+        if self.inspect_node_id is not None and self.inspect_plan_id is None:
+            raise ValueError("inspect_node_id requires inspect_plan_id")
+        if not self.list_saved and (self.list_limit != 20 or self.list_offset != 0 or self.include_completed):
+            raise ValueError("Plan list options require list_saved")
+        if self.resume_plan_id is not None:
+            if self.expected_revision is None:
+                raise ValueError("Plan resume requires expected_revision")
+            if self.retry_nodes is not None and len(self.retry_nodes) != len(set(self.retry_nodes)):
+                raise ValueError("Plan retry_nodes must be unique")
+            if len(self.reviewed_nodes) != len({review.node_id for review in self.reviewed_nodes}):
+                raise ValueError("Plan reviewed_nodes must be unique")
+            return self
+        if self.expected_revision is not None or self.retry_nodes is not None or self.reviewed_nodes or self.resume_instruction is not None:
+            raise ValueError("Plan resume fields require resume_plan_id")
+        if not self.nodes:
+            return self
+        node_ids = [node.node_id for node in self.nodes]
+        if len(node_ids) != len(set(node_ids)):
+            raise ValueError("Plan node IDs must be unique")
+        known = set(node_ids)
+        dependencies = {}
+        for node in self.nodes:
+            if node.node_id in node.depends_on or len(node.depends_on) != len(set(node.depends_on)):
+                raise ValueError("Plan dependencies must be unique and cannot reference the same node")
+            if set(node.depends_on) - known:
+                raise ValueError("Plan dependency references an unknown node")
+            dependencies[node.node_id] = set(node.depends_on)
+        remaining = dict(dependencies)
+        while remaining:
+            ready = {node_id for node_id, needs in remaining.items() if not needs}
+            if not ready:
+                raise ValueError("Plan dependencies must form an acyclic graph")
+            remaining = {node_id: needs - ready for node_id, needs in remaining.items() if node_id not in ready}
+        return self
 
 
 class SubmitInput(StrictInput):
@@ -154,7 +302,15 @@ class SubmitInput(StrictInput):
     idempotency_key: str = Field(min_length=1, max_length=255)
 
 
-class DelegateInput(StrictInput):
+class ResearchDelegateInput(StrictInput):
+    research_id: str | None = Field(default=None, min_length=1, max_length=64, description="Continue a web research task returned in this same run; preserves evidence and cumulative budget")
+    research_goals: list[Annotated[str, Field(min_length=1, max_length=500, pattern=r"\S")]] = Field(
+        default_factory=list, max_length=8,
+        description="Concrete questions to verify with public sources. On continuation omit this field to preserve the original goals; put the next strategy in task.",
+    )
+
+
+class DelegateInput(ResearchDelegateInput):
     operation: Literal["delegate"]
     expert: ExpertName
     task: str = Field(min_length=1, max_length=12000)
@@ -163,22 +319,26 @@ class DelegateInput(StrictInput):
     web_research_depth: Literal["focused", "standard", "broad"] | None = Field(
         default=None,
         description=(
-            "For web-enabled standards or policy work, the orchestrator chooses a bounded search depth: "
+            "For web-enabled standards or policy work, choose an initial batch size, renewable within the run budget: "
             "focused for an exact known source, standard for normal discovery, broad for cross-category research. "
             "Omitted web work defaults to standard."
         ),
     )
 
 
-class TemporaryDelegateInput(StrictInput):
+class TemporaryDelegateInput(ResearchDelegateInput):
     operation: Literal["delegate_temporary"]
     role: str = Field(min_length=1, max_length=200, description="Role derived from this user's task, not a fixed expert name")
     task: str = Field(min_length=1, max_length=12000, description="Goal, necessary inputs or resource IDs, expected deliverable and acceptance checks; do not copy the whole conversation")
-    tools: list[str] = Field(default_factory=list, max_length=16, description="Only required tool names from the current temporary-worker catalog; empty means a text-only task")
+    tools: list[str] = Field(
+        default_factory=list, max_length=16,
+        description="Required names from the current temporary-worker catalog. Empty starts a text-only task; with research_id it reuses that task's authorized tools within the same scope and role.",
+    )
 
 
 ACTION_TYPES = (
     ReadInput,
+    PaginatedReadInput,
     SoftwareSopInput,
     SoftwarePreflightInput,
     DatasetInput,
@@ -236,15 +396,48 @@ def action_tool_description(allowed_operations):
             "Delegate domain work to a fixed expert with expert and task; send only necessary context and resource IDs. "
             "For standards, first review the local evidence result and retain its action_id. "
             "Set allow_web=true when official web discovery is authorized and needed. Reuse local_check_action_id when available; otherwise the service first runs the required local standards review automatically. "
-            "For web-enabled standards or policy work, choose web_research_depth from focused (exact source), standard (normal discovery), or broad (cross-category research); the runtime assigns and enforces the corresponding tool budget. "
+            "For web-enabled standards or policy work, web_research_depth chooses the initial batch size, not the total research allowance. "
             "A completed worker does not prove that standards were found."
         )
     if "delegate_temporary" in operations:
-        parts.append("For work outside the fixed experts, derive role, task and minimal tools from the user's needs and current worker catalog. Every call creates a fresh context.")
+        parts.append(
+            "For work outside the fixed experts, derive role, task and minimal tools from the user's needs and current worker catalog. "
+            "Every distinct assignment creates a fresh context; an identical assignment in the same run may reuse its verified executor result."
+        )
+    if operations & {"delegate", "delegate_temporary"}:
+        parts.append(
+            "Inspect delegation_receipt: execution_status only describes the executor, actions are server-recorded NDT tool outcomes, "
+            "and verification.business_complete is deliberately unset. Validate unverified text or required lead review before dependent writes. "
+            "For web research, define research_goals; inspect the returned research evidence, gaps and next_strategy. "
+            "Continue valuable unfinished work using the same research_id and permissions. All batches share the request budget. "
+            "ready_for_review requires checking citation meaning; partial is not completion. "
+            "Do not abandon important gaps solely because one batch was unproductive."
+        )
     if "plan" in operations:
-        parts.append("Record the required specialist steps. The orchestrator does not read source documents or execute the work.")
+        parts.append(
+            "Use plan(list_saved=true) to find unfinished plans in the current project or standalone conversation. "
+            "Use plan(inspect_plan_id=...) for status and nodes; inspect_node_id reads one complete saved node for lead review. "
+            "For a multi-step request, submit executable nodes instead of legacy steps. Give every node a stable node_id, explicit dependencies, one worker, a bounded task and the weakest safe acceptance rule. "
+            "Independent ready nodes run concurrently; longer dependency chains start first. The service passes bounded accepted upstream output to dependants, "
+            "retries failed verification up to max_attempts, and blocks dependants after failure or required lead review. "
+            "Use delivery only for tool-free text work; tool_executed with exact required_tools when external calls must return successful results; both stop for explicit lead review before downstream use. "
+            "ndt_action_verified with exact required_operations for project reads or writes, and analysis_succeeded with required_operations=['result'] for a completed accepted analysis result. "
+            "A successful submit only queues an analysis; place an analysis_succeeded node before any node that needs its result, and call result(wait_seconds=60) to wait briefly for completion. "
+            "Split work into dependent nodes instead of mixing acceptance modes in one node. "
+            "Keep text handoffs concise; long business outputs should be saved by the responsible expert and passed downstream through audited output references. "
+            "Web research can continue under the same research_id within max_attempts, but evidence review remains a lead-agent gate. Legacy steps only records a plan and does not execute it. "
+            "When a saved plan is not completed, resume it with resume_plan_id and its latest expected_revision; "
+            "after inspecting a review_required node, pass reviewed_nodes with its node_id, exact answer_sha256 and a concrete review note, "
+            "or use retry_nodes to rerun it. "
+            "Completed nodes are immutable and reused, while unfinished downstream nodes are released after their selected dependency succeeds."
+        )
     if "search" in operations:
         parts.append("Use search/evidence for licensed standards, materials_search/materials_read for ordinary documents; verify sources before claiming requirements.")
+    if operations & {"datasets", "analyses"}:
+        parts.append(
+            "datasets/analyses return items, offset, limit and next_offset. Follow next_offset until null before claiming a complete list or that a record is absent; stop earlier when the requested record is found. "
+            "These are live lists: restart at offset 0 if records are added or deleted during discovery."
+        )
     if "draft_read" in operations:
         parts.append("For draft_read/materials_read, follow next_offset until null before a complete review; pin expected_version/expected_hash from the first page.")
     if "draft_create" in operations:
@@ -277,14 +470,20 @@ def draft_page(row, *, offset=0, max_chars=8000):
 
 
 async def linked_draft_page(projects, row, *, offset=0, max_chars=8000):
-    versions = await projects.list_deliverable_versions(row.deliverable_id)
-    current = next((version for version in versions if version.version == row.version), None)
-    if current is None:
+    current = await projects.get_current_deliverable_version(row.deliverable_id)
+    if current.version != row.version:
         raise NdtConflictError("Current draft version is unavailable")
     return {
         **draft_page(row, offset=offset, max_chars=max_chars),
+        "version_id": current.version_id,
         "analysis_result_ids": current.analysis_result_ids,
         "published_result_ids": current.published_result_ids,
+        "source_plan_version_id": current.source_plan_version_id,
+        "evidence_ref_ids": current.evidence_ref_ids,
+        "project_facts_snapshot": current.project_facts_snapshot,
+        "analysis_lineage": current.analysis_lineage,
+        "published_result_lineage": current.published_result_lineage,
+        "revalidation_reasons": current.revalidation_reasons,
     }
 
 
@@ -299,9 +498,11 @@ class NdtTools:
         self.conversation_inputs = conversation_inputs
         self.delegate = None
         self.invalidated_actions: set[str] = set()
+        self._delegation_state = {"revision": 0}
         self.standard_search_calls = 0
         self.standard_evidence_count = 0
         self.standard_generations: dict[str, str | None] = {}
+        self.plan_store = PlanStore(session_factory, owner=self.owner, thread_id=thread_id, project_id=project_id)
 
     async def authorize(self):
         if str(require_current_user().id) != self.owner:
@@ -338,7 +539,7 @@ class NdtTools:
             return [{key: getattr(row, key) for key in ("action_id", "operation", "tool_version", "state", "references", "error_code", "elapsed_ms")} for row in rows]
 
     async def revalidate_evidence(self):
-        """Do not resend previously licensed snippets after permission revocation."""
+        """Reject historical context when evidence access or observed status changes."""
         await self.authorize()
         async with self.sf() as session:
             rows = await session.execute(
@@ -352,14 +553,18 @@ class NdtTools:
                 )
             )
             rows = rows.all()
-        seen = set()
+        current_statuses = {}
         try:
             for _, refs in rows:
                 for reference in refs.get("evidence", []):
-                    key = (reference["scope"], reference["generation"], reference["clause_id"])
-                    if key not in seen:
-                        await asyncio.to_thread(read_evidence, self.owner, EvidenceRead(reference=EvidenceRef.model_validate(reference), purpose="external_model"))
-                        seen.add(key)
+                    key = _evidence_key(reference)
+                    if key not in current_statuses:
+                        evidence = await asyncio.to_thread(read_evidence, self.owner, EvidenceRead(reference=EvidenceRef.model_validate(reference), purpose="external_model"))
+                        current_statuses[key] = evidence["current_status"]
+                    # Compare every observation, even when another action read the same clause.
+                    # Legacy actions without a snapshot require a one-time context reset too.
+                    if refs.get("evidence_statuses", {}).get(key) != current_statuses[key]:
+                        raise ValueError("Evidence status requires a fresh model context")
         except (PermissionError, KeyError, FileNotFoundError, ValueError) as exc:
             # These actions will be excluded only together with a checkpoint context reset.
             raise EvidenceContextInvalid([action_id for action_id, _ in rows]) from exc
@@ -378,6 +583,16 @@ class NdtTools:
             if allowed_operations is not None and action.operation not in allowed_operations:
                 raise PermissionError("Operation is not available to this NDT expert")
             result = await self.dispatch(action, references, **({"runtime": runtime} if runtime is not None else {}))
+            if action.operation in {"delegate", "delegate_temporary"} and result.get("execution_status") == "failed":
+                state, error = "failed", "tool_failed"
+            elif action.operation in {"delegate", "delegate_temporary"} and result.get("execution_status") == "not_started":
+                state, error = "blocked", "research_budget_unavailable"
+            elif action.operation == "plan" and result.get("schema_version") == "ndt-execution-plan-v1" and result.get("status") == "failed":
+                state, error = "failed", "plan_failed"
+            elif action.operation == "plan" and result.get("schema_version") == "ndt-execution-plan-v1" and result.get("status") == "review_required":
+                state, error = "blocked", "plan_review_required"
+            elif action.operation == "plan" and result.get("schema_version") == "ndt-execution-plan-v1" and result.get("status") == "blocked":
+                state, error = "blocked", "plan_blocked"
             if action.operation == "wait_parameters":
                 state = "waiting_parameters"
         except asyncio.CancelledError:
@@ -387,8 +602,17 @@ class NdtTools:
             state, error, result = "failed", "resource_unavailable", None
         except NdtConflictError:
             state, error, result = "failed", "stale_version", None
+        except PlanNotFoundError:
+            state, error, result = "failed", "resource_unavailable", None
+        except PlanConflictError:
+            state, error, result = "failed", "stale_version", None
         except WebLookupUnavailable as exc:
             state, error, result = "failed", "capability_unavailable", {"message": str(exc)}
+        except ResearchGoalsChanged as exc:
+            state, error, result = "failed", "research_goals_changed", {"message": str(exc)}
+        except DelegationExecutionError as exc:
+            state, error, result = "failed", "tool_failed", None
+            references["delegation_receipt"] = exc.receipt
         except PermissionError:
             state, error, result = "failed", "permission_denied", None
         except AnalysisAdmissionError as exc:
@@ -399,12 +623,30 @@ class NdtTools:
             logger.exception("NDT action failed thread=%s action=%s operation=%s", self.thread_id, action_id, action.operation)
             state, error, result = "failed", "tool_failed", None
         finally:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            delegation_trace = trace_from_runtime(runtime)
+            if delegation_trace is not None:
+                references.setdefault("delegation_id", delegation_trace.delegation_id)
             async with self.sf() as session:
                 await session.execute(
-                    update(NdtActionRow).where(NdtActionRow.action_id == action_id, NdtActionRow.owner_user_id == self.owner).values(state=state, error_code=error, references=references, elapsed_ms=int((time.monotonic() - started) * 1000))
+                    update(NdtActionRow).where(NdtActionRow.action_id == action_id, NdtActionRow.owner_user_id == self.owner).values(state=state, error_code=error, references=references, elapsed_ms=elapsed_ms)
                 )
                 await session.commit()
-        return {"action_id": action_id, "state": state, "error_code": error, "data": result}
+            if state == "succeeded" and action.operation not in READ_ONLY_OPERATIONS | {"delegate", "delegate_temporary", "plan", "wait_parameters"}:
+                self._delegation_state["revision"] += 1
+            if delegation_trace is not None:
+                delegation_trace.record(
+                    action_id=action_id,
+                    operation=action.operation,
+                    state=state,
+                    error_code=error,
+                    references=references,
+                    elapsed_ms=elapsed_ms,
+                )
+        output = {"action_id": action_id, "state": state, "error_code": error, "data": result}
+        if result is None and "delegation_receipt" in references:
+            output["delegation_receipt"] = references["delegation_receipt"]
+        return output
 
     async def dispatch(self, action, refs, *, runtime=None):
         op = action.operation
@@ -449,15 +691,19 @@ class NdtTools:
         if op in {"delegate", "delegate_temporary"}:
             if self.delegate is None:
                 raise PermissionError("Delegation unavailable")
+            research_args = {key: getattr(action, key) for key in ("research_id", "research_goals") if getattr(action, key)}
             if op == "delegate_temporary":
                 refs.update(expert="temporary", tools=action.tools)
-                return await self.delegate("temporary", action.task, role=action.role, tool_names=action.tools, **({"runtime": runtime} if runtime is not None else {}))
+                result = await self.delegate("temporary", action.task, role=action.role, tool_names=action.tools, **research_args, **({"runtime": runtime} if runtime is not None else {}))
+                refs["tools"] = result.get("tools", action.tools)
+                refs.update({key: result[key] for key in ("research", "web_audit", "web_tool_limits", "delegation_receipt") if key in result})
+                return result
             if action.allow_web and action.expert != "ndt-standards-expert":
                 raise PermissionError("allow_web is only available for the standards expert")
             web_enabled = action.expert == "ndt-policy-expert" or (action.expert == "ndt-standards-expert" and action.allow_web)
             if action.web_research_depth is not None and not web_enabled:
                 raise PermissionError("web_research_depth requires a web-enabled standards or policy delegation")
-            if action.allow_web:
+            if action.allow_web and not action.research_id:
                 prior = None
                 if action.local_check_action_id:
                     async with self.sf() as session:
@@ -485,6 +731,8 @@ class NdtTools:
                         local_standard_evidence_count=local.get("standard_evidence_count"),
                         local_standard_generations=local.get("standard_generations"),
                     )
+                    if "delegation_receipt" in local:
+                        refs["local_check_delegation_receipt"] = local["delegation_receipt"]
             refs.update(
                 expert=action.expert,
                 allow_web=action.allow_web,
@@ -496,12 +744,17 @@ class NdtTools:
                 action.task,
                 allow_web=action.allow_web,
                 web_research_depth=action.web_research_depth,
+                **research_args,
                 **({"runtime": runtime} if runtime is not None else {}),
             )
             if action.expert == "ndt-standards-expert":
                 refs.update({key: result[key] for key in ("standard_search_calls", "standard_evidence_count", "standard_generations", "web_audit", "web_tool_limits") if key in result})
             elif action.expert == "ndt-policy-expert":
                 refs.update({key: result[key] for key in ("web_audit", "web_tool_limits") if key in result})
+            if "research" in result:
+                refs["research"] = result["research"]
+            if "delegation_receipt" in result:
+                refs["delegation_receipt"] = result["delegation_receipt"]
             return result
         if op == "project":
             project = await self.authorize()
@@ -522,8 +775,20 @@ class NdtTools:
             refs.update({key: result[key] for key in ("software_id", "software_version", "package_sha256", "operation_id", "operation_version", "sop_version")})
             refs["inputs"] = [item.model_dump(mode="json", exclude={"parameters"}) for item in action.request.inputs]
             return result
-        if op == "datasets":
-            return [dataset_summary(row) for row in await self.datasets.list(self.project_id, limit=100, offset=0)]
+        if op in {"datasets", "analyses"}:
+            reader = self.datasets.list if op == "datasets" else self.analysis.list
+            rows = await reader(self.project_id, limit=action.limit, offset=action.offset)
+            end = action.offset + len(rows)
+            # Keep the service's 100-row cap; probe one row only when this page is full.
+            # ponytail: reuse live offset pages; snapshot cursors can prevent shifts during concurrent writes.
+            has_more = len(rows) == action.limit and bool(await reader(self.project_id, limit=1, offset=end))
+            refs.update(offset=action.offset, limit=action.limit)
+            return {
+                "items": [dataset_summary(row) if op == "datasets" else row.model_dump() for row in rows],
+                "offset": action.offset,
+                "limit": action.limit,
+                "next_offset": end if has_more else None,
+            }
         if op in {"dataset", "wait_parameters"}:
             row = await self.datasets.get(self.project_id, action.dataset_id)
             if row.version != action.expected_version:
@@ -545,13 +810,21 @@ class NdtTools:
             if current.version != previous["dataset_version"] or current.raw_sha256 != previous["raw_sha256"]:
                 raise NdtConflictError("Re-read and confirm current Dataset")
             return dataset_summary(current)
-        if op == "analyses":
-            return [row.model_dump() for row in await self.analysis.list(self.project_id, limit=100, offset=0)]
         if op == "status":
             row = await self.analysis.status(self.project_id, action.analysis_id)
             refs.update(analysis_id=row.analysis_id, attempt_id=row.attempt.attempt_id if row.attempt else None, recipe_id=row.recipe_id, recipe_version=row.recipe_version)
             return row.model_dump()
         if op == "result":
+            if action.wait_seconds:
+                deadline = time.monotonic() + action.wait_seconds
+                while True:
+                    status = await self.analysis.status(self.project_id, action.analysis_id)
+                    if status.state == "succeeded":
+                        break
+                    if status.state not in {"queued", "running", "cancel_requested"} or time.monotonic() >= deadline:
+                        refs.update(analysis_id=action.analysis_id, result_id=None, output_sha256=None)
+                        return {"analysis_id": action.analysis_id, "state": status.state, "result_id": None, "output_sha256": None}
+                    await asyncio.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
             result = await self.analysis.execution(self.project_id, action.analysis_id)
             refs.update(analysis_id=action.analysis_id, result_id=result["result_id"], output_sha256=result["output_sha256"])
             return {key: value for key, value in result.items() if key != "vendor_json"}
@@ -587,17 +860,55 @@ class NdtTools:
             request = action.search.model_copy(update={"purpose": "external_model"})
             result = await asyncio.to_thread(search_standards, self.owner, request)
             refs["evidence"] = [row["reference"] for row in result["results"]]
+            refs["evidence_statuses"] = {_evidence_key(row["reference"]): row["current_status"] for row in result["results"]}
             self.standard_search_calls += 1
             self.standard_evidence_count = max(self.standard_evidence_count, result["count"])
             self.standard_generations.update(result["generations"])
             return result
         if op == "evidence":
-            result = await asyncio.to_thread(read_evidence, self.owner, EvidenceRead(reference=action.reference, purpose="external_model"))
+            result, evidence_ref_id = await projects.read_and_pin_standard_evidence(self.project_id, action.reference)
             refs["evidence"] = [result["reference"]]
-            return result
+            refs["evidence_statuses"] = {_evidence_key(result["reference"]): result["current_status"]}
+            refs["evidence_ref_id"] = evidence_ref_id
+            return {**result, "evidence_ref_id": evidence_ref_id}
         if op == "plan":
             refs["steps"] = action.steps
-            return {"steps": action.steps, "human_confirmation_points": ["missing_parameters", "engineering_conclusions", "approve", "finalize"]}
+            if action.list_saved:
+                rows, next_offset = await self.plan_store.list(limit=action.list_limit, offset=action.list_offset, include_completed=action.include_completed)
+                return {"plans": [plan_summary(row) for row in rows], "next_offset": next_offset}
+            if action.inspect_plan_id is not None:
+                row = await self.plan_store.read(action.inspect_plan_id)
+                refs.update(plan_id=row.plan_id, plan_revision=row.revision)
+                return plan_view(row, node_id=action.inspect_node_id)
+            if not action.nodes:
+                if action.resume_plan_id is None:
+                    return {"steps": action.steps, "human_confirmation_points": ["missing_parameters", "engineering_conclusions", "approve", "finalize"]}
+
+            async def execute_node(node_action):
+                return await self.execute(node_action, allowed_operations={"delegate", "delegate_temporary"}, runtime=runtime)
+
+            result = await execute_persisted_plan(
+                action,
+                store=self.plan_store,
+                execute_action=execute_node,
+                node_factory=PlanNode.model_validate,
+            )
+            refs.update(
+                plan_id=result["plan_id"],
+                plan_revision=result["revision"],
+                plan_status=result["status"],
+                plan_nodes=[
+                    {
+                        "node_id": node["node_id"],
+                        "state": node["state"],
+                        "reason": node["reason"],
+                        "action_ids": [attempt["action_id"] for attempt in node["attempts"] if attempt["action_id"]],
+                        "delegation_ids": [attempt["delegation_id"] for attempt in node["attempts"] if attempt["delegation_id"]],
+                    }
+                    for node in result["nodes"]
+                ],
+            )
+            return result
         if op == "trace":
             return await self.trace()
         raise ValueError("Unsupported NDT operation")

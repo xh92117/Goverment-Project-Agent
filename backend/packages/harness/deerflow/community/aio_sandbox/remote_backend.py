@@ -18,6 +18,7 @@ Architecture:
 from __future__ import annotations
 
 import logging
+import os
 
 import requests
 
@@ -100,10 +101,17 @@ class RemoteSandboxBackend(SandboxBackend):
 
     # ── Provisioner API calls ─────────────────────────────────────────────
 
+    @staticmethod
+    def _auth_headers() -> dict[str, str]:
+        token = os.environ.get("PROVISIONER_AUTH_TOKEN")
+        if not token:
+            raise RuntimeError("PROVISIONER_AUTH_TOKEN must be configured for the provisioner and Gateway")
+        return {"Authorization": f"Bearer {token}"}
+
     def _provisioner_list(self) -> list[SandboxInfo]:
         """GET /api/sandboxes → list all running sandboxes."""
         try:
-            resp = requests.get(f"{self._provisioner_url}/api/sandboxes", timeout=10)
+            resp = requests.get(f"{self._provisioner_url}/api/sandboxes", headers=self._auth_headers(), timeout=10)
             resp.raise_for_status()
             data = resp.json()
             if not isinstance(data, dict):
@@ -137,6 +145,7 @@ class RemoteSandboxBackend(SandboxBackend):
         try:
             resp = requests.post(
                 f"{self._provisioner_url}/api/sandboxes",
+                headers=self._auth_headers(),
                 json={
                     "sandbox_id": sandbox_id,
                     "thread_id": thread_id,
@@ -160,6 +169,7 @@ class RemoteSandboxBackend(SandboxBackend):
         try:
             resp = requests.delete(
                 f"{self._provisioner_url}/api/sandboxes/{sandbox_id}",
+                headers=self._auth_headers(),
                 timeout=15,
             )
             if resp.ok:
@@ -174,6 +184,7 @@ class RemoteSandboxBackend(SandboxBackend):
         try:
             resp = requests.get(
                 f"{self._provisioner_url}/api/sandboxes/{sandbox_id}",
+                headers=self._auth_headers(),
                 timeout=10,
             )
             if resp.ok:
@@ -188,6 +199,7 @@ class RemoteSandboxBackend(SandboxBackend):
         try:
             resp = requests.get(
                 f"{self._provisioner_url}/api/sandboxes/{sandbox_id}",
+                headers=self._auth_headers(),
                 timeout=10,
             )
             if resp.status_code == 404:

@@ -72,6 +72,14 @@ class NdtDeliverableCreateRequest(_RequestModel):
     content: str = Field(max_length=2_000_000)
     analysis_result_ids: list[str] = Field(default_factory=list, max_length=50)
     published_result_ids: list[str] = Field(default_factory=list, max_length=50)
+    source_plan_version_id: str | None = Field(default=None, min_length=1, max_length=64)
+    evidence_ref_ids: list[str] = Field(default_factory=list, max_length=50)
+
+    @model_validator(mode="after")
+    def validate_lineage(self) -> NdtDeliverableCreateRequest:
+        if self.kind != "report" and self.source_plan_version_id is not None:
+            raise ValueError("Only reports can cite a source plan version.")
+        return self
 
 
 class NdtDeliverablePatchRequest(_RequestModel):
@@ -80,10 +88,12 @@ class NdtDeliverablePatchRequest(_RequestModel):
     content: str | None = Field(default=None, max_length=2_000_000)
     analysis_result_ids: list[str] | None = Field(default=None, max_length=50)
     published_result_ids: list[str] | None = Field(default=None, max_length=50)
+    source_plan_version_id: str | None = Field(default=None, min_length=1, max_length=64)
+    evidence_ref_ids: list[str] | None = Field(default=None, max_length=50)
 
     @model_validator(mode="after")
     def require_change(self) -> NdtDeliverablePatchRequest:
-        if self.title is None and self.content is None and self.analysis_result_ids is None and self.published_result_ids is None:
+        if self.title is None and self.content is None and self.analysis_result_ids is None and self.published_result_ids is None and "source_plan_version_id" not in self.model_fields_set and self.evidence_ref_ids is None:
             raise ValueError("Provide title, content, or result IDs.")
         if isinstance(self.title, str) and not self.title.strip():
             raise ValueError("Deliverable title is required.")
@@ -120,6 +130,12 @@ class NdtDeliverableVersionResponse(BaseModel):
     content_hash: str
     analysis_result_ids: list[str] = Field(default_factory=list)
     published_result_ids: list[str] = Field(default_factory=list)
+    source_plan_version_id: str | None = None
+    evidence_ref_ids: list[str] = Field(default_factory=list)
+    project_facts_snapshot: dict = Field(default_factory=dict)
+    analysis_lineage: list[dict] = Field(default_factory=list)
+    published_result_lineage: list[dict] = Field(default_factory=list)
+    revalidation_reasons: list[str] = Field(default_factory=list)
     created_at: str
 
 

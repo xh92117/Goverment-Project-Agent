@@ -43,6 +43,12 @@ export interface NdtDeliverableVersion {
   content_hash: string;
   analysis_result_ids: string[];
   published_result_ids: string[];
+  source_plan_version_id: string | null;
+  evidence_ref_ids: string[];
+  project_facts_snapshot: Record<string, unknown>;
+  analysis_lineage: Record<string, unknown>[];
+  published_result_lineage: Record<string, unknown>[];
+  revalidation_reasons: string[];
   created_at: string;
 }
 
@@ -67,6 +73,8 @@ export interface CreateNdtDeliverableInput {
   content: string;
   analysisResultIds?: string[];
   publishedResultIds?: string[];
+  sourcePlanVersionId?: string | null;
+  evidenceRefIds?: string[];
 }
 
 export interface PatchNdtDeliverableInput {
@@ -76,6 +84,8 @@ export interface PatchNdtDeliverableInput {
   content?: string;
   analysisResultIds?: string[];
   publishedResultIds?: string[];
+  sourcePlanVersionId?: string | null;
+  evidenceRefIds?: string[];
 }
 
 export interface CreateNdtDeliverableVersionInput {
@@ -150,6 +160,8 @@ export function createNdtDeliverable(
       content: input.content,
       analysis_result_ids: input.analysisResultIds,
       published_result_ids: input.publishedResultIds,
+      source_plan_version_id: input.sourcePlanVersionId,
+      evidence_ref_ids: input.evidenceRefIds,
     }),
   });
 }
@@ -171,6 +183,8 @@ export function patchNdtDeliverable(
       content: input.content,
       analysis_result_ids: input.analysisResultIds,
       published_result_ids: input.publishedResultIds,
+      source_plan_version_id: input.sourcePlanVersionId,
+      evidence_ref_ids: input.evidenceRefIds,
     }),
   });
 }

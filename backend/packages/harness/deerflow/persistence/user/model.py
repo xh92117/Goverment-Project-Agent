@@ -19,6 +19,13 @@ from sqlalchemy.orm import Mapped, mapped_column
 from deerflow.persistence.base import Base
 
 
+class AdminBootstrapRow(Base):
+    """Transactionally claimed singleton for one-shot first-admin creation."""
+
+    __tablename__ = "admin_bootstrap"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+
+
 class UserRow(Base):
     __tablename__ = "users"
 

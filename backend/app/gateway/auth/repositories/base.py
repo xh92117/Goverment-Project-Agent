@@ -15,6 +15,10 @@ class UserNotFoundError(LookupError):
     """
 
 
+class CredentialsChangedError(ValueError):
+    """Credentials changed after the caller verified its user snapshot."""
+
+
 class UserRepository(ABC):
     """Abstract interface for user data storage.
 
@@ -35,6 +39,21 @@ class UserRepository(ABC):
         Raises:
             ValueError: If email already exists
         """
+        raise NotImplementedError
+
+    @abstractmethod
+    async def create_first_admin(self, user: User) -> User:
+        """Atomically claim initialization and create the first administrator."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def replace_credentials(self, user: User, *, expected_password_hash: str | None) -> User:
+        """Replace credentials and increment the persisted session version atomically."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def rehash_password(self, user_id: str, expected_hash: str, new_hash: str) -> bool:
+        """Upgrade an unchanged hash without overwriting concurrent credential changes."""
         raise NotImplementedError
 
     @abstractmethod
@@ -79,7 +98,7 @@ class UserRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def rotate_token_version(self, user_id: str) -> int:
+    async def rotate_token_version(self, user_id: str, *, expected_password_hash: str | None = None) -> int:
         """Atomically increment and return the user's active token version.
 
         Concurrent successful logins must receive distinct versions so only
@@ -87,6 +106,7 @@ class UserRepository(ABC):
 
         Raises:
             UserNotFoundError: If the user no longer exists.
+            CredentialsChangedError: If the verified password hash no longer matches.
         """
         raise NotImplementedError
 

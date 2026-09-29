@@ -9,6 +9,7 @@ from ipaddress import ip_address, ip_network
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, EmailStr, Field, field_validator
+from sqlalchemy.exc import IntegrityError
 
 from app.gateway.auth import (
     UserResponse,
@@ -17,6 +18,7 @@ from app.gateway.auth import (
 from app.gateway.auth.config import get_auth_config
 from app.gateway.auth.errors import AuthErrorCode, AuthErrorResponse
 from app.gateway.auth.models import LoginAccount
+from app.gateway.auth.repositories.base import CredentialsChangedError
 from app.gateway.csrf_middleware import is_secure_request
 from app.gateway.deps import get_current_user_from_request, get_local_provider
 
@@ -293,8 +295,11 @@ async def login_local(
             detail=AuthErrorResponse(code=AuthErrorCode.INVALID_CREDENTIALS, message="Incorrect email or password").model_dump(),
         )
 
+    try:
+        token_version = await get_local_provider().rotate_token_version(str(user.id), expected_password_hash=user.password_hash)
+    except CredentialsChangedError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=AuthErrorResponse(code=AuthErrorCode.INVALID_CREDENTIALS, message="Credentials changed; sign in again").model_dump()) from exc
     _record_login_success(client_ip)
-    token_version = await get_local_provider().rotate_token_version(str(user.id))
     token = create_access_token(str(user.id), token_version=token_version)
     _set_session_cookie(response, token, request)
 
@@ -361,15 +366,20 @@ async def change_password(request: Request, response: Response, body: ChangePass
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=AuthErrorResponse(code=AuthErrorCode.EMAIL_ALREADY_EXISTS, message="Email already in use").model_dump())
         user.email = body.new_email
 
-    # Update password + bump version
+    # The repository increments the current DB version, not this stale snapshot.
+    expected_password_hash = user.password_hash
     user.password_hash = await hash_password_async(body.new_password)
-    user.token_version += 1
 
     # Clear setup flag if this is the setup flow
     if user.needs_setup and body.new_email is not None:
         user.needs_setup = False
 
-    await provider.update_user(user)
+    try:
+        user = await provider.replace_credentials(user, expected_password_hash=expected_password_hash)
+    except CredentialsChangedError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=AuthErrorResponse(code=AuthErrorCode.INVALID_CREDENTIALS, message="Credentials changed; sign in again").model_dump()) from exc
+    except IntegrityError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=AuthErrorResponse(code=AuthErrorCode.EMAIL_ALREADY_EXISTS, message="Email already in use").model_dump()) from exc
 
     # Re-issue cookie with new token_version
     token = create_access_token(str(user.id), token_version=user.token_version)
@@ -480,9 +490,9 @@ async def initialize_admin(request: Request, response: Response, body: Initializ
         )
 
     try:
-        user = await get_local_provider().create_user(email=body.email, password=body.password, system_role="admin", needs_setup=False)
+        user = await get_local_provider().create_first_admin(email=body.email, password=body.password)
     except ValueError:
-        # DB unique-constraint race: another concurrent request beat us.
+        # The database serializes initialization across all workers.
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=AuthErrorResponse(code=AuthErrorCode.SYSTEM_ALREADY_INITIALIZED, message="System already initialized").model_dump(),

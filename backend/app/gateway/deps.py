@@ -199,8 +199,10 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         # Initialize repositories — one get_session_factory() call for all.
         sf = get_session_factory()
         if sf is not None:
+            from app.ndt.planning import recover_running_plans
             from deerflow.persistence.run import RunRepository
 
+            await recover_running_plans(sf)
             app.state.run_store = RunRepository(sf)
         else:
             from deerflow.runtime.runs.store.memory import MemoryRunStore

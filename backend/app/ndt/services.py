@@ -7,8 +7,10 @@ the application database rather than legacy generic Project metadata.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import sqlite3
 from datetime import UTC, datetime
 from uuid import NAMESPACE_URL, uuid5
 
@@ -17,7 +19,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.gateway.project_store import ProjectResponse, ProjectStore
 from app.ndt.deliverables import candidate_markdown
-from app.ndt.models import NdtDeletedResourceRow, NdtDeliverableRow, NdtDeliverableVersionRow, NdtProjectProfileRow, NdtPublishedAnalysisResultRow
+from app.ndt.models import NdtDeletedResourceRow, NdtDeliverableRow, NdtDeliverableVersionRow, NdtEvidenceRefRow, NdtProjectProfileRow, NdtPublishedAnalysisResultRow
 from app.ndt.repositories import NdtIdempotencyConflict, NdtRepository, NdtRepositoryError
 from app.ndt.schemas import (
     NDT_PROJECT_TYPE,
@@ -169,6 +171,45 @@ class NdtProjectService:
         project = self._project_store.get_owned(project_id)
         return self._project_response(profile, project)
 
+    async def require_plan_version(self, project_id: str, version_id: str) -> NdtDeliverableVersionRow:
+        await self.get_project(project_id)
+        version = await self._repository.get_plan_version(self._owner_user_id, project_id, version_id)
+        if version is None or await self._deleted("deliverable", version.deliverable_id):
+            raise NdtNotFoundError("Plan version is not available in this project.")
+        return version
+
+    async def read_and_pin_standard_evidence(self, project_id: str, reference) -> tuple[dict, str]:
+        """Retain an owner/project-scoped evidence snapshot without storing clause text."""
+        from app.ndt.kb.retrieval import read_evidence
+        from app.ndt.kb.schemas import EvidenceRead
+
+        await self.get_project(project_id)
+        result = await asyncio.to_thread(read_evidence, self._owner_user_id, EvidenceRead(reference=reference, purpose="external_model"))
+        metadata = result["metadata"]
+        snapshot = {
+            "reference": result["reference"],
+            "current_status": result["current_status"],
+            "document_status": {key: metadata.get(key) for key in ("status", "status_source", "status_checked_on")},
+            "warnings": result["warnings"],
+            "standard_number": metadata.get("standard_number"),
+            "edition": metadata.get("edition"),
+            "clause_number": metadata.get("number"),
+        }
+        row = await self._repository.create_evidence_ref(
+            self._owner_user_id,
+            project_id,
+            scope=reference.scope,
+            source_hash=reference.source_sha256,
+            access_policy="authorized_external_model_read",
+            evidence_schema_version=reference.schema_version,
+            snapshot_json=snapshot,
+            standard_code=metadata.get("standard_number"),
+            standard_version=metadata.get("edition"),
+            clause_locator=metadata.get("number"),
+            index_generation=reference.generation,
+        )
+        return result, row.evidence_ref_id
+
     async def update_project(
         self,
         project_id: str,
@@ -244,6 +285,8 @@ class NdtProjectService:
             content=body.content,
             analysis_result_ids=body.analysis_result_ids,
             published_result_ids=body.published_result_ids,
+            source_plan_version_id=body.source_plan_version_id,
+            evidence_ref_ids=body.evidence_ref_ids,
             operation="ndt.deliverable.create",
             idempotency_key=idempotency_key,
             request_hash=request_hash,
@@ -283,10 +326,13 @@ class NdtProjectService:
             content=body.content,
             analysis_result_ids=body.analysis_result_ids,
             published_result_ids=body.published_result_ids,
+            source_plan_version_id=body.source_plan_version_id,
+            source_plan_version_supplied="source_plan_version_id" in body.model_fields_set,
+            evidence_ref_ids=body.evidence_ref_ids,
             operation="ndt.deliverable.update",
             idempotency_key=idempotency_key,
             request_hash=request_hash,
-            response_json_factory=lambda head, version, _results, _published: self._deliverable_response_from_version(head, version).model_dump(mode="json"),
+            response_json_factory=lambda head, version, _results, _published, _source_plan, _evidence: self._deliverable_response_from_version(head, version).model_dump(mode="json"),
         )
         self._raise_deliverable_write_failure(result.outcome)
         return NdtDeliverableResponse.model_validate(self._success_json(result.response_json))
@@ -298,14 +344,7 @@ class NdtProjectService:
             row.project_id,
             row.deliverable_id,
         )
-        return [
-            self._version_response(
-                version,
-                await self._repository.get_version_result_ids(self._owner_user_id, row.project_id, version.deliverable_version_id),
-                await self._repository.get_version_published_result_ids(self._owner_user_id, row.project_id, version.deliverable_version_id),
-            )
-            for version in versions
-        ]
+        return [await self._version_with_lineage(version) for version in versions]
 
     async def create_deliverable_version(
         self,
@@ -324,10 +363,11 @@ class NdtProjectService:
             operation="ndt.deliverable.version.create",
             idempotency_key=idempotency_key,
             request_hash=request_hash,
-            response_json_factory=lambda _head, version, results, published: self._version_response(version, results, published).model_dump(mode="json"),
+            response_json_factory=lambda _head, version, results, published, source_plan, evidence: self._version_response(version, results, published, source_plan, evidence).model_dump(mode="json"),
         )
         self._raise_deliverable_write_failure(result.outcome)
-        return NdtDeliverableVersionResponse.model_validate(self._success_json(result.response_json))
+        created = NdtDeliverableVersionResponse.model_validate(self._success_json(result.response_json))
+        return await self.get_deliverable_version(deliverable_id, created.version_id)
 
     async def get_deliverable_version(self, deliverable_id: str, version_id: str) -> NdtDeliverableVersionResponse:
         row = await self._deliverable_head_or_raise(deliverable_id)
@@ -339,11 +379,48 @@ class NdtProjectService:
         )
         if version is None:
             raise NdtNotFoundError("NDT deliverable version not found.")
-        return self._version_response(
-            version,
-            await self._repository.get_version_result_ids(self._owner_user_id, row.project_id, version.deliverable_version_id),
-            await self._repository.get_version_published_result_ids(self._owner_user_id, row.project_id, version.deliverable_version_id),
-        )
+        return await self._version_with_lineage(version)
+
+    async def get_current_deliverable_version(self, deliverable_id: str) -> NdtDeliverableVersionResponse:
+        row = await self._deliverable_head_or_raise(deliverable_id)
+        if not row.current_version_id:
+            raise NdtNotFoundError("NDT deliverable has no current version.")
+        version = await self._repository.get_deliverable_version(self._owner_user_id, row.project_id, deliverable_id, row.current_version_id)
+        if version is None:
+            raise NdtNotFoundError("NDT deliverable version not found.")
+        return await self._version_with_lineage(version)
+
+    async def _version_with_lineage(self, version: NdtDeliverableVersionRow) -> NdtDeliverableVersionResponse:
+        owner, project_id, version_id = self._owner_user_id, version.project_id, version.deliverable_version_id
+        result_ids = await self._repository.get_version_result_ids(owner, project_id, version_id)
+        published_ids = await self._repository.get_version_published_result_ids(owner, project_id, version_id)
+        source_plan = await self._repository.get_version_source_plan_id(owner, project_id, version_id)
+        evidence = await self._repository.get_version_evidence_refs(owner, project_id, version_id)
+        analysis_lineage = await self._repository.get_version_analysis_lineage(owner, project_id, version_id)
+        published_lineage = await self._repository.get_version_published_lineage(owner, project_id, version_id)
+        reasons = await self._repository.get_version_revalidation_reasons(owner, project_id, version, source_plan, analysis_lineage, published_lineage)
+        if evidence:
+            reasons.extend(await asyncio.to_thread(self._evidence_revalidation_reasons, evidence))
+        return self._version_response(version, result_ids, published_ids, source_plan, [ref.evidence_ref_id for ref in evidence], analysis_lineage, published_lineage, list(dict.fromkeys(reasons)))
+
+    def _evidence_revalidation_reasons(self, evidence: list[NdtEvidenceRefRow]) -> list[str]:
+        from app.ndt.kb.service import StandardsService
+
+        reasons = []
+        for ref in evidence:
+            try:
+                reference = ref.snapshot_json["reference"]
+                previous_status = ref.snapshot_json["current_status"]
+                document_status = ref.snapshot_json["document_status"]
+                service = StandardsService(owner=self._owner_user_id, scope=ref.scope)
+                current_status = service.current_status({"standard_id": reference["standard_id"], **document_status})
+                if current_status != previous_status:
+                    reasons.append("standard_status_changed:" + ref.evidence_ref_id)
+                if service.store.state()["active"] != ref.index_generation:
+                    reasons.append("standard_index_changed:" + ref.evidence_ref_id)
+            except (KeyError, OSError, ValueError, sqlite3.Error):
+                reasons.append("standard_evidence_unavailable:" + ref.evidence_ref_id)
+        return reasons
 
     def _ensure_project_identity(self, project_id: str, name: str) -> ProjectResponse:
         try:
@@ -402,7 +479,16 @@ class NdtProjectService:
         )
 
     @staticmethod
-    def _version_response(row: NdtDeliverableVersionRow, analysis_result_ids: list[str], published_result_ids: list[str]) -> NdtDeliverableVersionResponse:
+    def _version_response(
+        row: NdtDeliverableVersionRow,
+        analysis_result_ids: list[str],
+        published_result_ids: list[str],
+        source_plan_version_id: str | None,
+        evidence_ref_ids: list[str],
+        analysis_lineage: list[dict] | None = None,
+        published_result_lineage: list[dict] | None = None,
+        revalidation_reasons: list[str] | None = None,
+    ) -> NdtDeliverableVersionResponse:
         return NdtDeliverableVersionResponse(
             version_id=row.deliverable_version_id,
             deliverable_id=row.deliverable_id,
@@ -412,6 +498,12 @@ class NdtProjectService:
             content_hash=row.content_hash,
             analysis_result_ids=analysis_result_ids,
             published_result_ids=published_result_ids,
+            source_plan_version_id=source_plan_version_id,
+            evidence_ref_ids=evidence_ref_ids,
+            project_facts_snapshot=row.project_facts_snapshot_json,
+            analysis_lineage=analysis_lineage or [],
+            published_result_lineage=published_result_lineage or [],
+            revalidation_reasons=revalidation_reasons or [],
             created_at=_iso(row.created_at),
         )
 

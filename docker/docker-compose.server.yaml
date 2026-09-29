@@ -58,7 +58,8 @@ services:
     # The tested vendor binary reported the ephemeral container hostname as
     # its machine code. Keep that value stable across container recreation.
     hostname: ${NDT_TELEGRAPHPOLE_RUNTIME_HOSTNAME:-ndt-sdk-0001}
-    command: sh -c "cd /app/backend && PYTHONPATH=. uv run --no-sync uvicorn app.gateway.app:app --host 0.0.0.0 --port 8001 --workers ${GATEWAY_WORKERS:-4}"
+    # Run control and stream ownership are process-local; keep one worker.
+    command: sh -c "cd /app/backend && PYTHONPATH=. uv run --no-sync uvicorn app.gateway.app:app --host 0.0.0.0 --port 8001 --workers 1"
     volumes:
       # Admin settings APIs persist model/parser selections to config.yaml.
       - ${AGENT_BASE_CONFIG_PATH:-../config.yaml}:/app/backend/config.yaml
@@ -98,6 +99,7 @@ services:
       - AGENT_BASE_CHANNELS_LANGGRAPH_URL=${AGENT_BASE_CHANNELS_LANGGRAPH_URL:-${DEER_FLOW_CHANNELS_LANGGRAPH_URL:-http://gateway:8001/api}}
       - AGENT_BASE_CHANNELS_GATEWAY_URL=${AGENT_BASE_CHANNELS_GATEWAY_URL:-${DEER_FLOW_CHANNELS_GATEWAY_URL:-http://gateway:8001}}
       - AGENT_BASE_INTERNAL_AUTH_TOKEN=${AGENT_BASE_INTERNAL_AUTH_TOKEN:-}
+      - PROVISIONER_AUTH_TOKEN=${PROVISIONER_AUTH_TOKEN:-}
       - GATEWAY_ENABLE_LOCAL_AUTH=${GATEWAY_ENABLE_LOCAL_AUTH:-true}
       - AGENT_BASE_STRICT_USER_CONTEXT=${AGENT_BASE_STRICT_USER_CONTEXT:-true}
       - AGENT_BASE_HOST_BASE_DIR=${AGENT_BASE_HOME:-/srv/agent-base/data}
@@ -156,6 +158,7 @@ services:
       - ~/.kube/config:/root/.kube/config:ro
     environment:
       - K8S_NAMESPACE=agent-base
+      - PROVISIONER_AUTH_TOKEN=${PROVISIONER_AUTH_TOKEN:-}
       - SANDBOX_IMAGE=enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest
       - SKILLS_HOST_PATH=${AGENT_BASE_REPO_ROOT:?Use scripts/server-compose.sh or set the absolute repository root}/skills
       - THREADS_HOST_PATH=${AGENT_BASE_HOME:-/srv/agent-base/data}/threads

@@ -28,6 +28,7 @@ services:
       - ~/.kube/config:/root/.kube/config:ro
     environment:
       - K8S_NAMESPACE=agent-base
+      - PROVISIONER_AUTH_TOKEN=${PROVISIONER_AUTH_TOKEN:-}
       - SANDBOX_IMAGE=enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest
       # Host paths for K8s HostPath volumes (must be absolute paths accessible by K8s node)
       # On Docker Desktop/OrbStack, use your actual host paths like /Users/username/...
@@ -173,6 +174,7 @@ services:
       - AGENT_BASE_CHANNELS_LANGGRAPH_URL=${AGENT_BASE_CHANNELS_LANGGRAPH_URL:-${DEER_FLOW_CHANNELS_LANGGRAPH_URL:-http://gateway:8001/api}}
       - AGENT_BASE_CHANNELS_GATEWAY_URL=${AGENT_BASE_CHANNELS_GATEWAY_URL:-${DEER_FLOW_CHANNELS_GATEWAY_URL:-http://gateway:8001}}
       - AGENT_BASE_INTERNAL_AUTH_TOKEN=${AGENT_BASE_INTERNAL_AUTH_TOKEN:-}
+      - PROVISIONER_AUTH_TOKEN=${PROVISIONER_AUTH_TOKEN:-}
       - AGENT_BASE_HOST_BASE_DIR=${AGENT_BASE_ROOT}/backend/.agent-base
       - AGENT_BASE_HOST_SKILLS_PATH=${AGENT_BASE_ROOT}/skills
       - AGENT_BASE_SANDBOX_HOST=host.docker.internal

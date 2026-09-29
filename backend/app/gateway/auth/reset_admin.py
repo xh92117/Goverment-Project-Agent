@@ -64,10 +64,10 @@ async def _run(email: str | None) -> int:
             return 1
 
         new_password = secrets.token_urlsafe(16)
+        expected_password_hash = user.password_hash
         user.password_hash = hash_password(new_password)
-        user.token_version += 1
         user.needs_setup = True
-        await repo.update_user(user)
+        await repo.replace_credentials(user, expected_password_hash=expected_password_hash)
 
         cred_path = write_initial_credentials(user.email, new_password, label="reset")
         print(f"Password reset for: {user.email}")

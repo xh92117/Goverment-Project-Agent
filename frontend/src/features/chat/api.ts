@@ -132,16 +132,21 @@ export function tokenUsage(threadId: string) {
   }>(`/api/threads/${encodeURIComponent(threadId)}/token-usage`);
 }
 
-export function uploadFile(threadId: string, file: File) {
+export function uploadFiles(threadId: string, files: File[], signal?: AbortSignal) {
   const form = new FormData();
-  form.append("file", file);
-  return apiJson<unknown>(
+  files.forEach((file) => form.append("files", file));
+  return apiJson<{ success: boolean; files: Array<{ filename: string; size: number }> }>(
     `/api/threads/${encodeURIComponent(threadId)}/uploads`,
     {
       method: "POST",
       body: form,
+      signal,
     },
   );
+}
+
+export function uploadFile(threadId: string, file: File, signal?: AbortSignal) {
+  return uploadFiles(threadId, [file], signal);
 }
 
 export function uploadLimits(threadId: string) {
@@ -595,6 +600,7 @@ export function isRawKnowledgePayload(content: string) {
 export async function streamRun({
   threadId,
   content,
+  files,
   context,
   signal,
   onText,
@@ -604,6 +610,7 @@ export async function streamRun({
 }: {
   threadId: string;
   content: string;
+  files?: Array<{ filename: string; size: number }>;
   context?: Record<string, unknown>;
   signal?: AbortSignal;
   onText: (chunk: string) => void;
@@ -619,7 +626,7 @@ export async function streamRun({
       headers: { "Content-Type": "application/json" },
       body: jsonBody({
         assistant_id: agentId,
-        input: { messages: [{ type: "human", content }] },
+        input: { messages: [{ type: "human", content, ...(files?.length ? { additional_kwargs: { files } } : {}) }] },
         context,
         stream_mode: ["messages", "updates", "custom"],
         if_not_exists: "create",
@@ -642,6 +649,7 @@ export async function streamRun({
   const actionSignatures = new Map<string, string>();
   const latestActions = new Map<string, StreamAction>();
   let runError: string | null = null;
+  const streamedText = new Map<string, string>();
 
   function emitAction(action: StreamAction) {
     const signature = `${action.status}:${action.title}:${action.detail ?? ""}:${action.toolName ?? ""}`;
@@ -679,7 +687,31 @@ export async function streamRun({
         if (!eventType || eventType === "messages") {
           const text = extractMessageContent(parsed);
           // LangGraph messages are deltas; repeated text and whitespace are meaningful.
-          if (text !== null) onText(text);
+          if (text !== null) {
+            const message = asRecord(Array.isArray(parsed) ? parsed[0] : null);
+            const nested = asRecord(message?.kwargs) ?? asRecord(message?.data);
+            const id = asString(message?.id) ?? asString(nested?.id);
+            if (id) streamedText.set(id, (streamedText.get(id) ?? "") + text);
+            onText(text);
+          }
+        } else if (eventType === "updates" && agentId === "ndt") {
+          // The research middleware appends links after model streaming ends.
+          // Render only that suffix, never replay ordinary state snapshots.
+          for (const update of Object.values(asRecord(parsed) ?? {})) {
+            const messages = asRecord(update)?.messages;
+            if (!Array.isArray(messages)) continue;
+            for (const item of messages) {
+              const message = asRecord(item);
+              const id = asString(message?.id);
+              if (!id || asRecord(message?.additional_kwargs)?.research_sources_appended !== true) continue;
+              const previous = streamedText.get(id);
+              const full = extractMessageContent([message, {}]);
+              if (previous === undefined || !full?.startsWith(previous)) continue;
+              const suffix = full.slice(previous.length);
+              if (suffix) onText(suffix);
+              streamedText.set(id, full);
+            }
+          }
         }
       } catch {
         // Ignore non-JSON SSE payloads.

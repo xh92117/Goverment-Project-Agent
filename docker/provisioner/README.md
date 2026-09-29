@@ -53,6 +53,14 @@ Host machine with a running Kubernetes cluster (Docker Desktop K8s, OrbStack, mi
 
 ## API Endpoints
 
+All sandbox endpoints require `Authorization: Bearer <PROVISIONER_AUTH_TOKEN>`.
+Configure the same separate random `PROVISIONER_AUTH_TOKEN` in the Gateway and
+provisioner environments (the Compose templates pass it from the root `.env`).
+The provisioner refuses to start without it. `/health` remains unauthenticated.
+Nginx does not expose `/api/sandboxes`; use the internal service address only.
+The authenticated Gateway derives `user_id` from its user context. This service
+credential grants lifecycle access across tenants and must never reach browsers.
+
 ### `GET /health`
 Health check endpoint.
 
@@ -224,26 +232,29 @@ The compose file:
 
 ### Manual API Testing
 
+Export `PROVISIONER_AUTH_TOKEN` in the operator shell with the configured service
+secret before running the internal API examples below.
+
 ```bash
 # Health check
 curl http://localhost:8002/health
 
 # Create a sandbox (via provisioner container for internal DNS)
-docker exec agent-base-provisioner curl -X POST http://localhost:8002/api/sandboxes \
+docker exec ndt-agent-provisioner curl -H "Authorization: Bearer ${PROVISIONER_AUTH_TOKEN}" -X POST http://localhost:8002/api/sandboxes \
   -H "Content-Type: application/json" \
   -d '{"sandbox_id":"test-001","thread_id":"thread-001","user_id":"user-001"}'
 
 # Check sandbox status
-docker exec agent-base-provisioner curl http://localhost:8002/api/sandboxes/test-001
+docker exec ndt-agent-provisioner curl -H "Authorization: Bearer ${PROVISIONER_AUTH_TOKEN}" http://localhost:8002/api/sandboxes/test-001
 
 # List all sandboxes
-docker exec agent-base-provisioner curl http://localhost:8002/api/sandboxes
+docker exec ndt-agent-provisioner curl -H "Authorization: Bearer ${PROVISIONER_AUTH_TOKEN}" http://localhost:8002/api/sandboxes
 
 # Verify Pod and Service in K8s
 kubectl get pod,svc -n agent-base -l sandbox-id=test-001
 
 # Delete sandbox
-docker exec agent-base-provisioner curl -X DELETE http://localhost:8002/api/sandboxes/test-001
+docker exec ndt-agent-provisioner curl -H "Authorization: Bearer ${PROVISIONER_AUTH_TOKEN}" -X DELETE http://localhost:8002/api/sandboxes/test-001
 ```
 
 ### Verify from Backend Containers
@@ -252,7 +263,7 @@ Once a sandbox is created, the backend containers (gateway, langgraph) can acces
 
 ```bash
 # Get sandbox URL from provisioner
-SANDBOX_URL=$(docker exec agent-base-provisioner curl -s http://localhost:8002/api/sandboxes/test-001 | jq -r .sandbox_url)
+SANDBOX_URL=$(docker exec ndt-agent-provisioner curl -H "Authorization: Bearer ${PROVISIONER_AUTH_TOKEN}" -s http://localhost:8002/api/sandboxes/test-001 | jq -r .sandbox_url)
 
 # Test from gateway container
 docker exec agent-base-gateway curl -s $SANDBOX_URL/v1/sandbox
@@ -348,4 +359,3 @@ docker exec agent-base-gateway curl -s $SANDBOX_URL/v1/sandbox
 - [ ] Multi-cluster support (route to different K8s clusters)
 - [ ] Pod affinity/anti-affinity rules for better placement
 - [ ] NetworkPolicy templates for sandbox isolation
-

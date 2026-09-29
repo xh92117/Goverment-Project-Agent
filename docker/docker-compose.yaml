@@ -16,7 +16,7 @@
 #   AGENT_BASE_DOCKER_SOCKET         - Docker socket path, default /var/run/docker.sock
 #   AGENT_BASE_REPO_ROOT             - repo root (used for skills host path in DooD)
 #   BETTER_AUTH_SECRET               — required for frontend auth/session security
-#   AGENT_BASE_INTERNAL_AUTH_TOKEN   - shared internal Gateway auth token for multi-worker IM channels
+#   AGENT_BASE_INTERNAL_AUTH_TOKEN   - shared internal Gateway auth token for IM channels
 #
 # LangSmith tracing is disabled by default (LANGSMITH_TRACING=false).
 # Set LANGSMITH_TRACING=true and LANGSMITH_API_KEY in .env to enable it.
@@ -78,7 +78,8 @@ services:
         UV_INDEX_URL: ${UV_INDEX_URL:-https://pypi.org/simple}
         UV_EXTRAS: ${UV_EXTRAS:-}
     container_name: ndt-agent-gateway
-    command: sh -c "cd /app/backend && PYTHONPATH=. uv run --no-sync uvicorn app.gateway.app:app --host 0.0.0.0 --port 8001 --workers ${GATEWAY_WORKERS:-4}"
+    # Run control and stream ownership are process-local; keep one worker.
+    command: sh -c "cd /app/backend && PYTHONPATH=. uv run --no-sync uvicorn app.gateway.app:app --host 0.0.0.0 --port 8001 --workers 1"
     volumes:
       # Admin settings APIs persist model/parser selections to config.yaml.
       - ${AGENT_BASE_CONFIG_PATH:-${DEER_FLOW_CONFIG_PATH}}:/app/backend/config.yaml
@@ -113,6 +114,7 @@ services:
       - AGENT_BASE_CHANNELS_LANGGRAPH_URL=${AGENT_BASE_CHANNELS_LANGGRAPH_URL:-${DEER_FLOW_CHANNELS_LANGGRAPH_URL:-http://gateway:8001/api}}
       - AGENT_BASE_CHANNELS_GATEWAY_URL=${AGENT_BASE_CHANNELS_GATEWAY_URL:-${DEER_FLOW_CHANNELS_GATEWAY_URL:-http://gateway:8001}}
       - AGENT_BASE_INTERNAL_AUTH_TOKEN=${AGENT_BASE_INTERNAL_AUTH_TOKEN}
+      - PROVISIONER_AUTH_TOKEN=${PROVISIONER_AUTH_TOKEN:-}
       # Production is multi-user and fail-closed by default. Override only for
       # an explicitly trusted single-user deployment.
       - GATEWAY_ENABLE_LOCAL_AUTH=${GATEWAY_ENABLE_LOCAL_AUTH:-true}
@@ -148,6 +150,7 @@ services:
       - ~/.kube/config:/root/.kube/config:ro
     environment:
       - K8S_NAMESPACE=agent-base
+      - PROVISIONER_AUTH_TOKEN=${PROVISIONER_AUTH_TOKEN:-}
       - SANDBOX_IMAGE=enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest
       - SKILLS_HOST_PATH=${AGENT_BASE_REPO_ROOT:-${DEER_FLOW_REPO_ROOT}}/skills
       - THREADS_HOST_PATH=${AGENT_BASE_HOME}/threads

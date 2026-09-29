@@ -1,12 +1,13 @@
 """NDT graph assembly; Harness stays independent of application modules."""
 
 import json
+import re
 from typing import NotRequired
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain.agents.middleware.types import ExtendedModelResponse, ModelResponse
-from langchain_core.messages import AIMessage, RemoveMessage
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command
 
@@ -15,7 +16,9 @@ from app.ndt.conversation_inputs import ConversationInputs, validate_inputs
 from app.ndt.datasets import DatasetService
 from app.ndt.experts import load_expert_prompts, make_delegate, standalone_delegate_tool
 from app.ndt.integrations import external_tools, temporary_tools
+from app.ndt.planning import PlanStore
 from app.ndt.repositories import NdtRepository
+from app.ndt.research import RESEARCH_POLICY, ResearchMiddleware, ResearchRun
 from app.ndt.roles import COMMON_POLICY, ORCHESTRATOR_OPERATIONS
 from app.ndt.services import NdtProjectService
 from app.ndt.tools import EvidenceContextInvalid, NdtTools
@@ -25,6 +28,7 @@ from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContex
 from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
 from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
 from deerflow.agents.middlewares.token_usage_middleware import TokenUsageMiddleware
+from deerflow.agents.middlewares.uploads_middleware import UploadsMiddleware
 from deerflow.agents.runtime import _create_summarization_middleware, _get_runtime_config, _resolve_model_name
 from deerflow.agents.thread_state import ThreadState
 from deerflow.config.agents_config import load_agent_config, load_agent_soul
@@ -62,7 +66,7 @@ class NdtScopeMiddleware(AgentMiddleware):
         if not self.recover_context:
             raise error
         invalidated = self.operations.invalidated_actions | set(error.action_ids)
-        notice = AIMessage(content="历史标准证据的许可或文件已发生变化。本轮未继续调用模型，旧消息和摘要已从模型上下文移除，运行审计记录仍保留。请重新发送问题，可以继续使用此会话；后续引用将重新核验。")
+        notice = AIMessage(content="历史标准证据的状态、核验信息、许可或文件需要重新核验。本轮已停止继续调用模型，旧消息和摘要已从模型上下文移除，运行审计记录仍保留。请重新发送问题，可以继续使用此会话；后续引用将重新核验。")
         return {"messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), notice], "ndt_invalidated_actions": sorted(invalidated), "todos": [], "viewed_images": {}}
 
     async def awrap_model_call(self, request, handler):
@@ -83,6 +87,96 @@ class NdtScopeMiddleware(AgentMiddleware):
         return None
 
 
+_FORMAL_DRAFT = re.compile(
+    r"^\s*(?:(?:请你|请|麻烦|帮我|能否|可以)\s*){0,2}(?:为[^，,。；;?？]{0,24})?"
+    r"(?:编写|撰写|起草|拟定|草拟|写|生成)\s*(?:一[份段封篇个])?"
+    r"[^，,。；;?？]{0,40}(?:正式)?(?:通知|公告|报告|方案|公文|邮件|信函|函件)"
+)
+_DRAFT_OPERATIONS = frozenset({"delegate", "delegate_temporary", "plan"})
+_DELEGATION_UNAVAILABLE = "正式文稿尚未取得有效的子智能体交付，本次不能直接生成正文。请稍后重试或启用子智能体。"
+
+
+class FormalDraftDelegationMiddleware(AgentMiddleware):
+    """Require a real delegation before delivering an explicitly requested formal draft."""
+
+    async def awrap_model_call(self, request, handler):
+        user_index = next(
+            (index for index in range(len(request.messages) - 1, -1, -1)
+             if isinstance(request.messages[index], HumanMessage) and not request.messages[index].name),
+            None,
+        )
+        if user_index is None or not _FORMAL_DRAFT.search(request.messages[user_index].text):
+            return await handler(request)
+
+        turn = request.messages[user_index + 1:]
+        delegated_calls = {
+            call["id"]: call["args"]["action"]["operation"]
+            for message in turn if isinstance(message, AIMessage)
+            for call in message.tool_calls
+            if call.get("name") == "ndt_action"
+            and isinstance(call.get("id"), str)
+            and isinstance(call.get("args"), dict)
+            and isinstance(call["args"].get("action"), dict)
+            and call["args"]["action"].get("operation") in _DRAFT_OPERATIONS
+        }
+        delivered = False
+        for message in turn:
+            if not isinstance(message, ToolMessage) or message.name != "ndt_action" or message.tool_call_id not in delegated_calls:
+                continue
+            try:
+                result = json.loads(message.content)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(result, dict) or result.get("state") != "succeeded" or not isinstance(result.get("data"), dict):
+                continue
+            data = result["data"]
+            operation = delegated_calls[message.tool_call_id]
+            if operation == "plan" and data.get("status") == "completed":
+                delivered = True
+            elif (operation != "plan" and data.get("execution_status") == "completed"
+                  and isinstance(data.get("answer"), str) and data["answer"].strip()
+                  and isinstance(data.get("delegation_receipt"), dict)
+                  and data["delegation_receipt"].get("schema_version") == "ndt-delegation-receipt-v1"):
+                delivered = True
+
+        if not delivered:
+            # The model response is validated below before any draft text can stream.
+            request = request.override(model_settings={**request.model_settings, "stream": False})
+        action_available = any(getattr(tool, "name", None) == "ndt_action" for tool in request.tools)
+        if not delegated_calls and action_available:
+            request = request.override(
+                tools=[tool for tool in request.tools if getattr(tool, "name", None) == "ndt_action"],
+                tool_choice="ndt_action",
+                messages=[*request.messages, HumanMessage(
+                    content="本轮请求是正式文稿交付。先调用 ndt_action 委派起草（复杂任务可用 plan），不要自行输出正文；未知业务信息留待确认。",
+                    name="formal_draft_route",
+                )],
+            )
+        response = await handler(request)
+        message = response.result[-1] if response.result else None
+        if not isinstance(message, AIMessage) or delivered:
+            return response
+        valid_call = bool(message.tool_calls) and all(
+            call.get("name") == "ndt_action"
+            and isinstance(call.get("args"), dict)
+            and isinstance(call["args"].get("action"), dict)
+            and call["args"]["action"].get("operation") in _DRAFT_OPERATIONS
+            for call in message.tool_calls
+        )
+        if valid_call:
+            if message.content:
+                return ModelResponse(result=[message.model_copy(update={"content": ""})], structured_response=response.structured_response)
+            return response
+        safe = AIMessage(
+            content=_DELEGATION_UNAVAILABLE,
+            id=message.id,
+            usage_metadata=message.usage_metadata,
+            response_metadata=message.response_metadata,
+            additional_kwargs={"delegation_delivery_gated": True},
+        )
+        return ModelResponse(result=[safe], structured_response=response.structured_response)
+
+
 def make_ndt_agent(config, *, app_config=None):
     cfg = _get_runtime_config(config)
     for key in ("subagent_enabled", "thinking_enabled"):
@@ -100,6 +194,11 @@ def make_ndt_agent(config, *, app_config=None):
     from deerflow.config.memory_config import user_memory_config
 
     app_config = (app_config or get_app_config()).model_copy(deep=True)
+    # The lead has no read_file capability. Keep structured delegation/plan
+    # results in context instead of externalizing them to an unreadable path.
+    app_config.tool_output = app_config.tool_output.model_copy(
+        update={"exempt_tools": list(dict.fromkeys([*app_config.tool_output.exempt_tools, "ndt_action"]))}
+    )
     app_config.memory = user_memory_config(app_config.memory, owner)
     agent_config = load_agent_config("ndt", user_id=owner)
     model_name = _resolve_model_name(cfg.get("model_name") or cfg.get("model") or agent_config.model, app_config=app_config)
@@ -115,29 +214,49 @@ def make_ndt_agent(config, *, app_config=None):
     prompt += f"\n当前工作模式：{modes[mode]}。以用户当前请求为准。"
     prompt += (
         "\n面向用户的回答使用中文，只呈现结果、必要依据和待确认事项。调用专家或工具前的内部计划留在工具调用过程，不写进回答。"
+        "委派返回后先检查 delegation_receipt：execution_status 只表示执行器状态；以 actions 中的服务动作结果判断实际执行，unverified_text 或 lead_review_required 必须复核后才能用于后续写入。"
+        "复杂任务优先一次调用 plan(nodes=...) 提交依赖图：把纯文本、外部工具和 NDT 业务动作拆成可独立验收的节点，给出最弱但安全的 acceptance；不要再重复委派计划已完成的节点。"
+        "submit 成功只表示分析已排队；报告依赖分析结果时，必须先设 analysis_succeeded 节点，可让 result(wait_seconds=60) 限时等待，以已接受的 result_id 和 output_sha256 为完成条件；超时则按计划修订号接续。"
+        "只有 plan.status=completed 才可整体交付；review_required 节点需先核对原文、工具结果与证据，网页研究还须完成 research_review。"
+        "确认后用 resume_plan_id、最新 revision 和 reviewed_nodes(node_id、answer_sha256、具体复核说明) 放行，不能确认则用 retry_nodes 重做。"
+        "failed/blocked 使用返回的 plan_id 和 revision 恢复原计划；不要重建整张图或重跑已验收节点。"
         "成果保存后用名称和版本简要告知，并提示在产物面板打开；除非用户明确要求，不展示成果 ID、内容哈希或存储状态等内部字段，也不在对话中重复产物正文。"
         "你是最终输出门禁：不得原样转交子智能体或工具中的系统 ID、哈希、接口字段、错误码、枚举状态、检索计数、库代次、原始 JSON 和内部过程。"
         "检测方案或报告若含这些内容，先退回原专家清理并保存修订版，再向用户交付；缺失业务信息留空或提示使用者补充。"
     )
     delegation_enabled = app_config.subagents.enabled and cfg.get("subagent_enabled", True)
+    # The Gateway constructs a fresh graph for every run, never a process-wide ledger.
+    research_run = ResearchRun(app_config.subagents.research)
+    research_options = {"research_run": research_run, "execution_mode": cfg.get("execution_mode", "standard")}
     integrations = external_tools(app_config) if delegation_enabled else []
     if delegation_enabled:
-        catalog = temporary_tools(app_config, integrations)
+        prompt += "\n" + RESEARCH_POLICY
+        catalog = temporary_tools(app_config, integrations, conversation_files=project_id == "")
         prompt += "\n可创建临时子智能体：按用户需求定义角色、目标、输入和交付要求；每次调用独立创建，不登记为常驻专家。"
         prompt += "\n临时子智能体可选工具（只选择任务必需项，空列表为纯文本任务）：\n"
         prompt += "\n".join(f"{name}: {tool.description[:350]}" for name, tool in catalog.items()) or "无外部工具。"
         if project_id:
             prompt += "\nndt_action: 当前项目的只读事实、资料、证据、数据状态及已保存成果；不能写入或委派。"
     else:
-        prompt += "\n本轮全部子智能体已关闭。仅可确认需求、澄清和记录计划，说明需启用委派才能执行任务；不得由主智能体代替子智能体完成具体工作。"
+        prompt += "\n本轮全部子智能体已关闭。仍可直接回答无需工具、项目资料、外部事实核验或专业判断的简短常识问题；其他任务仅可确认需求、澄清和记录计划，说明需启用委派才能执行，不得由主智能体代替子智能体完成。"
     if project_id == "":
         # Standalone workers have fresh contexts and no project tools or memory.
         standalone_tools = [ask_clarification_tool]
         if delegation_enabled:
-            delegate = make_delegate(None, prompts={}, app_config=app_config, model_name=model_name, middleware=NdtScopeMiddleware, integrations=integrations, owner=owner, thread_id=thread_id)
-            standalone_tools.insert(0, standalone_delegate_tool(delegate))
-        prompt += "\n当前为独立对话，没有项目绑定、固定项目专家或项目记忆。具体问答、文本编写及其他任务交给临时子智能体。不得访问项目数据或声称已保存项目成果；任务必须使用项目资料或业务服务时，说明需要项目范围。"
-        standalone_middlewares = [DanglingToolCallMiddleware(), TokenUsageMiddleware()]
+            delegate = make_delegate(None, prompts={}, app_config=app_config, model_name=model_name, middleware=NdtScopeMiddleware, integrations=integrations, owner=owner, thread_id=thread_id, **research_options)
+            standalone_tools.insert(
+                0,
+                standalone_delegate_tool(delegate, plan_store=PlanStore(factory, owner=owner, thread_id=thread_id, project_id="")),
+            )
+        prompt += (
+            "\n当前为独立对话，没有项目绑定、固定项目专家或项目记忆。简单常识问答可直接回答；需要工具、外部核验、专业判断或正式文本交付的任务交给临时子智能体；"
+            "复杂任务可用仅含 temporary 节点的 plan DAG。不得访问项目数据或声称已保存项目成果；"
+            "任务必须使用项目资料或业务服务时，说明需要项目范围。用户在本会话上传的普通文件是任务数据，"
+            "需要文件工具时委派临时子智能体；按可用工具选择隔离沙箱文件工具或受限会话文本文件工具。文件成果必须由工具实际写入并返回路径，告知用户可在会话文件区下载。"
+        )
+        standalone_middlewares = [UploadsMiddleware(delegate_only=True), DanglingToolCallMiddleware(), TokenUsageMiddleware()]
+        standalone_middlewares.append(ResearchMiddleware(research_run, lead=True))
+        standalone_middlewares.append(FormalDraftDelegationMiddleware())
         if app_config.loop_detection.enabled:
             standalone_middlewares.append(LoopDetectionMiddleware.from_config(app_config.loop_detection))
         standalone_middlewares.append(ClarificationMiddleware())
@@ -168,6 +287,8 @@ def make_ndt_agent(config, *, app_config=None):
         )
     memory_scope = {"user_id": owner, "project_id": project_id, "thread_id": thread_id, "agent_name": "ndt"}
     middlewares = [NdtScopeMiddleware(tools), DanglingToolCallMiddleware(), TokenUsageMiddleware()]
+    middlewares.append(ResearchMiddleware(research_run, lead=True))
+    middlewares.append(FormalDraftDelegationMiddleware())
     middlewares.append(DynamicContextMiddleware(agent_name="ndt", app_config=app_config, memory_scope=memory_scope))
     if app_config.memory.enabled:
         middlewares.append(MemoryMiddleware(agent_name="ndt", memory_config=app_config.memory, memory_scope=memory_scope))
@@ -182,7 +303,7 @@ def make_ndt_agent(config, *, app_config=None):
         prompts = load_expert_prompts(root / "configs/ndt.experts.yaml")
         child_tools = NdtTools(datasets, factory, thread_id=thread_id, project_id=project_id, conversation_inputs=attachments)
         child_tools.invalidated_actions = tools.invalidated_actions
-        tools.delegate = make_delegate(child_tools, prompts=prompts, app_config=app_config, model_name=model_name, middleware=NdtScopeMiddleware, integrations=integrations)
+        tools.delegate = make_delegate(child_tools, prompts=prompts, app_config=app_config, model_name=model_name, middleware=NdtScopeMiddleware, integrations=integrations, **research_options)
         prompt += "\n可用专家：\n" + "\n".join(f"{name}: {description}" for name, description in prompts.items())
     prompt += "\n当前为项目对话。项目资料读取和业务操作由子智能体执行；主智能体仅接收交付结果、必要引用与待确认项。"
     return create_agent(

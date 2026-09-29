@@ -1,6 +1,6 @@
 "use client";
 
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 
 import { createId } from "@/shared/lib/ids";
@@ -126,20 +126,29 @@ function OperationStudio({
   const [saving, setSaving] = useState(false);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState("");
-  const [activeAnalysisId, setActiveAnalysisId] = useState("");
+  const [activeSubmission, setActiveSubmission] = useState<{
+    analysisId: string;
+    datasetId: string;
+    datasetVersion: number;
+  } | null>(null);
 
-  const items = useQuery({
-    queryKey: [...ndtKey(owner, project), "datasets", 0],
-    queryFn: ({ signal }) => listDatasets(project, 0, signal),
+  const items = useInfiniteQuery({
+    queryKey: [...ndtKey(owner, project), "datasets", "software-pages"],
+    queryFn: ({ signal, pageParam }) => listDatasets(project, pageParam, signal),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage, pages) => lastPage.length === 50 ? pages.length * 50 : undefined,
     gcTime: 0,
     retry: false,
   });
   const compatible = (item: Dataset) => operation.input_formats.includes(item.source_format);
-  const datasets = (items.data ?? []).filter(compatible);
+  const datasets = [...new Map((items.data?.pages.flat() ?? []).filter(compatible).map((item) => [item.dataset_id, item])).values()];
   if (imported && !datasets.some((item) => item.dataset_id === imported.dataset_id)) datasets.unshift(imported);
   const dataset = imported?.dataset_id === selectedId
     ? imported
     : datasets.find((item) => item.dataset_id === selectedId) ?? datasets[0];
+  const activeAnalysisId = activeSubmission?.datasetId === dataset?.dataset_id && activeSubmission?.datasetVersion === dataset?.version
+    ? activeSubmission?.analysisId ?? ""
+    : "";
   const runMode: ParameterMode = modeOverride?.datasetId === dataset?.dataset_id && modeOverride?.version === dataset?.version
     ? modeOverride?.mode ?? "original"
     : dataset && Object.keys(dataset.parameters).length > 0 ? "custom" : "original";
@@ -152,7 +161,7 @@ function OperationStudio({
     refetchInterval: (query) => analysisListPollInterval(activeAnalysisId, query.state.data),
   });
   const analysis = activeAnalysisId
-    ? analyses.data?.find((item) => item.analysis_id === activeAnalysisId)
+    ? analyses.data?.find((item) => item.analysis_id === activeAnalysisId && item.dataset_id === dataset?.dataset_id && item.dataset_version === dataset.version)
     : analyses.data?.find((item) => item.dataset_id === dataset?.dataset_id && item.dataset_version === dataset.version);
   const terminal = Boolean(analysis && ["succeeded", "failed", "cancelled", "needs_attention"].includes(analysis.state));
   const result = useQuery({
@@ -220,7 +229,7 @@ function OperationStudio({
       setImported(updated);
       setSelectedId(updated.dataset_id);
       setModeOverride({ datasetId: updated.dataset_id, version: updated.version, mode: "custom" });
-      setActiveAnalysisId("");
+      setActiveSubmission(null);
       setSettingsOpen(false);
       await client.invalidateQueries({ queryKey: [...ndtKey(owner, project), "datasets"] });
     } catch (caught) {
@@ -233,6 +242,7 @@ function OperationStudio({
   async function runAnalysis() {
     if (!dataset || running) return;
     const current = signal();
+    const submittedDataset = { datasetId: dataset.dataset_id, datasetVersion: dataset.version };
     const parameters = runMode === "custom" ? dataset.parameters : {};
     setRunning(true);
     setError("");
@@ -246,7 +256,8 @@ function OperationStudio({
       }
       const request = softwareAnalysisRequest(software, operation, dataset, parameters);
       const fingerprint = JSON.stringify(request);
-      if (analysis && ["succeeded", "failed", "cancelled"].includes(analysis.state)) submissions.current.delete(fingerprint);
+      // Only retire a known finished submission; a lost response keeps its key.
+      if (terminal && submissions.current.get(fingerprint)?.analysisId === analysis?.analysis_id) submissions.current.delete(fingerprint);
       const submission = submissions.current.get(fingerprint) ?? { key: createId() };
       submissions.current.set(fingerprint, submission);
       if (!submission.analysisId) {
@@ -254,7 +265,7 @@ function OperationStudio({
         submission.analysisId = job.analysis_id;
       }
       if (current.aborted) return;
-      setActiveAnalysisId(submission.analysisId);
+      setActiveSubmission({ ...submittedDataset, analysisId: submission.analysisId });
       await analyses.refetch();
     } catch (caught) {
       if (!current.aborted) setError(`分析未开始：${String(caught)}`);
@@ -274,13 +285,20 @@ function OperationStudio({
             setImported(item);
             setSelectedId(item.dataset_id);
             setModeOverride(null);
-            setActiveAnalysisId("");
+            setActiveSubmission(null);
             setError("");
           }}
         />
       )}
       {items.error && <p role="alert">数据读取失败：{String(items.error)}</p>}
       {items.isPending && <p role="status">正在读取项目数据…</p>}
+      {items.hasNextPage && (
+        <div className={styles.historyPaging}>
+          <button type="button" disabled={items.isFetchingNextPage} onClick={() => void items.fetchNextPage()}>
+            {items.isFetchingNextPage ? "正在加载数据…" : "加载更多数据"}
+          </button>
+        </div>
+      )}
       {dataset ? (
         <>
           <div className={styles.datasetBar}>
@@ -290,7 +308,7 @@ function OperationStudio({
                 value={dataset.dataset_id}
                 onChange={(event) => {
                   setSelectedId(event.target.value);
-                  setActiveAnalysisId("");
+                  setActiveSubmission(null);
                   setError("");
                 }}
               >
@@ -336,7 +354,7 @@ function OperationStudio({
                 queryError={result.error}
                 result={result.data}
                 onDeleted={() => {
-                  setActiveAnalysisId("");
+                  setActiveSubmission(null);
                   void analyses.refetch();
                 }}
               />
