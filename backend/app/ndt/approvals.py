@@ -21,6 +21,7 @@ from app.ndt.approval_store import ApprovalConflict
 from app.ndt.roles import READ_ONLY_OPERATIONS
 from deerflow.runtime.user_context import require_current_user
 from deerflow.sandbox.file_versions import approved_file_versions
+from deerflow.tools.mcp_metadata import is_mcp_tool
 from deerflow.tools.results import normalize_tool_result, tool_result_succeeded
 
 # A plan node keeps its identity across a pause, independently of sibling tasks.
@@ -238,8 +239,9 @@ class ApprovalRuntime:
         if row["state"] == "pending":
             interrupt({"approval_id": row["approval_id"]})
         current = await self.on_owner_loop(self.store.get, row["approval_id"])
-        if current["state"] != "decided":
+        while current["state"] != "decided":
             interrupt({"approval_id": row["approval_id"]})
+            current = await self.on_owner_loop(self.store.get, row["approval_id"])
         return current["decision"]["option_id"], current
 
     async def resolve(self, row, *, return_row=False):
@@ -255,23 +257,49 @@ class ApprovalRuntime:
             budget = self.research.snapshot() if self.research is not None else {}
             budget.update(phase_model_calls=self.app_config.subagents.approvals.max_model_calls_per_phase,
                           phase_tool_calls=self.app_config.subagents.approvals.max_tool_calls_per_phase)
-            replacement = await self.request(current["phase_id"], reason="scope_expansion",
-                operation="stage_continue",
-                arguments={"proposal": current["approval_id"], "instruction": instruction},
-                binding={**current["proposal"]["binding"], "operation": "stage_continue", "tools": info["tools"]},
-                summary="调整后的阶段方案：保留已有资料，按新要求重新规划尚未完成的任务。\n用户要求：" + instruction,
-                preview="1. 根据新要求重新整理剩余目标：" + instruction +
-                        "\n2. 在列明的工具、资源和剩余额度内进行读取与核验。" +
-                        "\n3. 原操作不执行；后续提交、修改、发布或删除仍须另行授权。",
-                budget=budget)
-            choice, replacement = await self.wait(replacement)
-            if choice in {"adjust", "stop"}:
-                return await self.resolve(replacement, return_row=return_row)
+            # Follow the saved adjustment chain before checking today's tool
+            # scope, so a catalogue change cannot discard a later instruction.
+            replacement = next((item for item in self.approvals if item["phase_id"] == current["phase_id"]
+                and item["state"] in {"pending", "decided"}
+                and item["proposal"]["operation"] == "stage_continue"
+                and not item["proposal"]["arguments"].get("previous_approval")
+                and item["proposal"]["arguments"].get("proposal") == current["approval_id"]
+                and item["proposal"]["arguments"].get("instruction") == instruction), None)
+            if replacement is None:
+                replacement = await self.request(current["phase_id"], reason="scope_expansion",
+                    operation="stage_continue",
+                    arguments={"proposal": current["approval_id"], "instruction": instruction},
+                    binding={**current["proposal"]["binding"], "operation": "stage_continue", "tools": info["tools"]},
+                    summary="调整后的阶段方案：保留已有资料，按新要求重新规划尚未完成的任务。\n用户要求：" + instruction,
+                    preview="1. 根据新要求重新整理剩余目标：" + instruction +
+                            "\n2. 在列明的工具、资源和剩余额度内进行读取与核验。" +
+                            "\n3. 原操作不执行；后续提交、修改、发布或删除仍须另行授权。",
+                    budget=budget, invocation_id=row["proposal"].get("invocation_id", ""))
+            choice, replacement = await self.resolve(replacement, return_row=True)
+            if choice == "stop":
+                return (choice, replacement) if return_row else choice
+            instruction = replacement["proposal"]["arguments"].get("instruction", instruction)
             current = replacement
             with self.state_lock:
                 info = self.state["lead"] if current["phase_id"] == "lead" else self.state["children"][current["phase_id"]]
                 info["instruction"] = instruction
                 info["adjusted_invocation"] = row["proposal"].get("invocation_id", "")
+                cancelled = info.setdefault("cancelled_tool_calls", [])
+                cancelled.extend(call_id for call_id in row["proposal"]["arguments"].get("tool_call_ids", []) if call_id not in cancelled)
+        if choice in {"once", "phase"} and current["proposal"]["operation"] == "stage_continue":
+            proposal = current["proposal"]
+            info = self.state["lead"] if current["phase_id"] == "lead" else self.state["children"][current["phase_id"]]
+            if (proposal["binding"].get("policy_hash") != policy_digest(self.app_config)
+                    or proposal["binding"].get("tools") != info["tools"]):
+                budget = self.research.snapshot() if self.research is not None else {}
+                budget.update(phase_model_calls=self.app_config.subagents.approvals.max_model_calls_per_phase,
+                              phase_tool_calls=self.app_config.subagents.approvals.max_tool_calls_per_phase)
+                replacement = await self.request(current["phase_id"], reason="scope_expansion", operation="stage_continue",
+                    arguments={**proposal["arguments"], "previous_approval": current["approval_id"]},
+                    binding={**proposal["binding"], "policy_hash": policy_digest(self.app_config), "tools": info["tools"]},
+                    summary="工具范围或策略配置已变化，请按当前方案重新确认。\n" + proposal["summary"],
+                    preview=proposal["preview"], budget=budget, invocation_id=proposal.get("invocation_id", ""))
+                choice, current = await self.resolve(replacement, return_row=True)
         return (choice, current) if return_row else choice
 
     async def apply_stage(self, approved, choice, child):
@@ -286,6 +314,7 @@ class ApprovalRuntime:
                             stage=info["stage"] + 1, lease_calls=1 if choice == "once" else None,
                             allowed_tools=list(info["tools"]))
                 applied.append(approved["approval_id"])
+                info.pop("stage_approval_id", None)
                 info.pop("stage_report", None)
                 info.pop("report_requested", None)
                 if child:
@@ -495,7 +524,7 @@ class ApprovalMiddleware(AgentMiddleware):
             step -= self.first_step
             reason = "phase_time" if self.child and self.child.deadline is not None and time.monotonic() >= self.child.deadline else "phase_budget" if info["model_calls"] >= limit or info.get("lease_calls") == 0 else (
                 "graph_checkpoint" if step >= config.get("recursion_limit", 512) - 16 else None)
-            if reason:
+            if reason or self._pending_stage_approval() is not None:
                 choice = await self._stage_request(reason)
                 if choice == "stop":
                     return {"messages": [AIMessage(content=self._partial_answer(),
@@ -539,8 +568,27 @@ class ApprovalMiddleware(AgentMiddleware):
                     lines.append("已保存的成果可在项目成果区查看：" + str(refs["deliverable_id"]))
         return "\n\n".join(lines)
 
-    async def _stage_request(self, reason):
-        row = await self._stage_proposal(reason)
+    def _pending_stage_approval(self):
+        info = self.phase_info()
+        candidates = [row for row in self.control.approvals if row["phase_id"] == info["phase_id"]
+            and row["state"] in {"pending", "decided"}
+            and row["proposal"]["operation"] == "stage_continue"
+            and row["proposal"]["binding"].get("stage") == info["stage"]
+            and (row["approval_id"] == info.get("stage_approval_id") or (
+                row["proposal"]["arguments"].get("stage") == info["stage"]
+                and not row["proposal"]["arguments"].get("trigger")))]
+        return next((row for row in candidates if row["approval_id"] == info.get("stage_approval_id")),
+                    candidates[0] if candidates else None)
+
+    async def _stage_request(self, reason, *, tool_call_ids=()):
+        # Resume the durable proposal even when a restarted execution window
+        # no longer reproduces the original time/budget boundary.
+        row = self._pending_stage_approval()
+        if row is None:
+            row = await self._stage_proposal(reason, **({"tool_call_ids": tool_call_ids} if tool_call_ids else {}))
+        with self.control.state_lock:
+            self.phase_info()["stage_approval_id"] = row["approval_id"]
+        await self.control.persist()
         choice, approved = await self.control.resolve(row, return_row=True)
         if choice != "stop":
             await self.control.on_owner_loop(self.control.apply_stage, approved, choice, self.child)
@@ -575,7 +623,7 @@ class ApprovalMiddleware(AgentMiddleware):
         await self.control.persist()
         return choice
 
-    async def _stage_proposal(self, reason, *, trigger=None):
+    async def _stage_proposal(self, reason, *, trigger=None, tool_call_ids=()):
         info = self.phase_info()
         stage = info["stage"]
         binding = {"owner": self.control.store.owner, "thread_id": self.control.store.thread_id,
@@ -592,8 +640,42 @@ class ApprovalMiddleware(AgentMiddleware):
         budget["phase_model_calls"] = self.control.app_config.subagents.approvals.max_model_calls_per_phase
         budget["phase_tool_calls"] = self.control.app_config.subagents.approvals.max_tool_calls_per_phase
         return await self.control.request(info["phase_id"], reason=reason, operation="stage_continue",
-            arguments={"stage": stage, "reason": reason, **({"trigger": trigger} if trigger else {})}, binding=binding, summary=summary,
+            arguments={"stage": stage, "reason": reason, **({"trigger": trigger} if trigger else {}),
+                       **({"tool_call_ids": list(tool_call_ids)} if tool_call_ids else {})}, binding=binding, summary=summary,
             budget=budget)
+
+    async def _cancelled_tool_result(self, call, call_id, phase_id):
+        receipt = await self.control.on_owner_loop(self.control.store.receipt, call_id)
+        uncertain = receipt is not None and receipt["state"] in {"started", "unknown", "waiting"}
+        message = ToolMessage(content=json.dumps({"status": "blocked", "effect_status": "not_started",
+            "error": "原操作未执行。请按用户确认的新阶段方案重新规划。",
+            "instruction": self.phase_info().get("instruction", "")}, ensure_ascii=False),
+            tool_call_id=call["id"], name=call["name"], status="error")
+        if uncertain:
+            return message.model_copy(update={"content": json.dumps({"status": "blocked", "effect_status": "unknown",
+                "error": "未继续原操作。此前已开始的调用结果仍需核验。",
+                "instruction": self.phase_info().get("instruction", "")}, ensure_ascii=False)})
+        await self.control.on_owner_loop(self.control.store.record_call, call_id, phase_id=phase_id,
+            tool_name=call["name"], arguments_hash=digest(call.get("args") or {}), state="completed",
+            response=message.model_dump(mode="json"))
+        return message
+
+    async def _tool_stage_request(self, request, reason):
+        phase_id = self.child.phase_id if self.child else "lead"
+        call = request.tool_call
+        call_id = digest([self.control.store.run_id, phase_id, call["id"]])
+        # Cancel the queued calls from this model response together, while
+        # completed receipts and already-started calls retain their outcomes.
+        messages = (getattr(request, "state", None) or {}).get("messages", [])
+        queued = next((message.tool_calls for message in reversed(messages)
+                       if isinstance(message, AIMessage) and any(item["id"] == call["id"] for item in message.tool_calls)), [call])
+        queued_ids = [digest([self.control.store.run_id, phase_id, item["id"]]) for item in queued]
+        choice = await self._stage_request(reason, tool_call_ids=queued_ids)
+        if choice == "stop":
+            return ToolMessage(content="用户已停止执行。", tool_call_id=call["id"], name=call["name"], status="error")
+        if call_id in self.phase_info().get("cancelled_tool_calls", []):
+            return await self._cancelled_tool_result(call, call_id, phase_id)
+        return None
 
     async def awrap_tool_call(self, request, handler):
         self.control.check_identity()
@@ -616,21 +698,30 @@ class ApprovalMiddleware(AgentMiddleware):
             self._record_success(call_id, call, message)
             await self.control.persist()
             return message
+        if call_id in self.phase_info().get("cancelled_tool_calls", []):
+            return await self._cancelled_tool_result(call, call_id, phase_id)
+        if row := self._pending_stage_approval():
+            if message := await self._tool_stage_request(request, row["proposal"]["reason_code"]):
+                return message
         read_only = call["name"] in _READ_TOOLS | _CONTROL_TOOLS or (
             call["name"] == "ndt_action" and operation in READ_ONLY_OPERATIONS | _CONTROL_OPERATIONS)
         if self.child is not None and call["name"] in self.child.info.get("read_tools", []):
             read_only = True
+        mcp_sourced = is_mcp_tool(getattr(request, "tool", None))
+        if mcp_sourced:
+            read_only = False
         if operation not in _CONTROL_TOOLS:
             if self.child and self.child.deadline is not None and time.monotonic() >= self.child.deadline:
-                if await self._stage_request("phase_time") == "stop":
-                    return ToolMessage(content="用户已停止执行。", tool_call_id=call["id"], name=call["name"], status="error")
+                if message := await self._tool_stage_request(request, "phase_time"):
+                    return message
             phase_info = self.phase_info()
             if (phase_info.get("lease_calls") == 0 or phase_info["stage_tool_calls"] >=
                     self.control.app_config.subagents.approvals.max_tool_calls_per_phase):
-                if await self._stage_request("phase_budget") == "stop":
-                    return ToolMessage(content="用户已停止执行。", tool_call_id=call["id"], name=call["name"], status="error")
+                if message := await self._tool_stage_request(request, "phase_budget"):
+                    return message
             if call["name"] != "tool_search" and call["name"] not in phase_info.get("allowed_tools", phase_info["tools"]):
-                await self._stage_request("scope_expansion")
+                if message := await self._tool_stage_request(request, "scope_expansion"):
+                    return message
         if self.child is not None and not read_only:
             binding = await self.child.binding(call, runtime=request.runtime)
             recovered = None
@@ -683,7 +774,8 @@ class ApprovalMiddleware(AgentMiddleware):
                     if info.get("lease_calls") is not None:
                         info["lease_calls"] -= 1
             if exhausted:
-                await self._stage_request("phase_budget")
+                if message := await self._tool_stage_request(request, "phase_budget"):
+                    return message
                 return await self.awrap_tool_call(request, handler)
             await self.control.persist()
         await self.control.on_owner_loop(self.control.store.record_call, call_id, phase_id=phase_id,
@@ -722,7 +814,7 @@ class ApprovalMiddleware(AgentMiddleware):
                 observed = json.loads(result.content) if isinstance(result.content, str) else {}
                 if isinstance(observed, dict) and call["name"] == "ndt_action":
                     uncertain_effect = not read_only and observed.get("error_code") in {"tool_failed", "tool_timeout", "agent_interrupted"}
-                elif isinstance(observed, dict) and observed.get("effect_status") == "not_started":
+                elif not mcp_sourced and isinstance(observed, dict) and observed.get("effect_status") == "not_started":
                     uncertain_effect = False
                     version_changed = observed.get("error_code") == "resource_version_changed"
             except (ValueError, TypeError):

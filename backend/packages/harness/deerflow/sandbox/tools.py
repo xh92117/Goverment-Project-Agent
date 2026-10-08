@@ -17,7 +17,7 @@ from deerflow.sandbox.exceptions import (
     SandboxRuntimeError,
 )
 from deerflow.sandbox.file_operation_lock import get_file_operation_lock
-from deerflow.sandbox.file_versions import FileVersionConflict, check_approved_file_version, file_version_error
+from deerflow.sandbox.file_versions import FileVersionConflict, approved_file_versions, check_approved_file_version, file_version_error
 from deerflow.sandbox.limits import effective_write_file_max_bytes
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import get_sandbox_provider
@@ -1229,15 +1229,22 @@ async def _run_sync_tool_after_async_sandbox_init(
     return await asyncio.to_thread(func, runtime, *args)
 
 
-async def file_approval_binding(runtime: Runtime, path: str) -> dict:
-    """Use the same path validation and resolution as the writer."""
-    sandbox = await ensure_sandbox_initialized_async(runtime)
-    resolved = path
+def _file_operation_path(runtime: Runtime, sandbox: Sandbox, path: str, *, for_approval: bool = False) -> str:
+    """Validate the original path before resolving one target for the whole write."""
     if is_local_sandbox(runtime):
         data = get_thread_data(runtime)
         validate_local_tool_path(path, data)
         if not _is_custom_mount_path(path):
-            resolved = _resolve_and_validate_user_data_path(path, data)
+            return _resolve_and_validate_user_data_path(path, data)
+        return path  # Custom mount resolution and permissions remain provider-owned.
+    resolve = getattr(sandbox, "file_operation_path", None)
+    return resolve(path, require_regular_file=for_approval or approved_file_versions.get() is not None) if resolve is not None else path
+
+
+async def file_approval_binding(runtime: Runtime, path: str) -> dict:
+    """Use the same path validation and resolution as the writer."""
+    sandbox = await ensure_sandbox_initialized_async(runtime)
+    resolved = await asyncio.to_thread(_file_operation_path, runtime, sandbox, path, for_approval=True)
     version = await asyncio.to_thread(sandbox.file_version, resolved)
     return {"resource_version": version, "file_guard": {"sandbox_id": sandbox.id, "path": resolved}}
 
@@ -1754,12 +1761,7 @@ def write_file_tool(
         requested_path = path
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
-        if is_local_sandbox(runtime):
-            thread_data = get_thread_data(runtime)
-            validate_local_tool_path(path, thread_data)
-            if not _is_custom_mount_path(path):
-                path = _resolve_and_validate_user_data_path(path, thread_data)
-            # Custom mount paths are resolved by LocalSandbox._resolve_path()
+        path = _file_operation_path(runtime, sandbox, path)
         with get_file_operation_lock(sandbox, path):
             check_approved_file_version(sandbox, path)
             sandbox.write_file(path, content, append)
@@ -1820,12 +1822,7 @@ def str_replace_tool(
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
         requested_path = path
-        if is_local_sandbox(runtime):
-            thread_data = get_thread_data(runtime)
-            validate_local_tool_path(path, thread_data)
-            if not _is_custom_mount_path(path):
-                path = _resolve_and_validate_user_data_path(path, thread_data)
-            # Custom mount paths are resolved by LocalSandbox._resolve_path()
+        path = _file_operation_path(runtime, sandbox, path)
         with get_file_operation_lock(sandbox, path):
             check_approved_file_version(sandbox, path)
             content = sandbox.read_file(path)

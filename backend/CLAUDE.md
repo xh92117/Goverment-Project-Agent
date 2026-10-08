@@ -10,6 +10,8 @@ Gateway 与助手发现默认选择 `ndt`，未指定助手的运行同样需要
 
 ## 必须保持的业务与安全边界
 
+- 阶段审批持久化 stage_approval_id，重启不能依赖原时限再次触发门禁；申请与标记之间的中断从同阶段持久化申请恢复。调整后取消原模型回复的未启动工具队列，保留已完成和结果未知的回执；连续调整沿持久化后继申请保留最终要求。阶段授权在共享 resolve 入口重核策略摘要与工具目录，配置变化重新申请，循环与超时恢复同样受约束。MCP 来源工具不因 readOnlyHint 或保留网页工具名称取得只读豁免，远端 not_started 声明不能证明无副作用。
+- ResearchRun 在供应商调用前通过所属 ApprovalRuntime 保存累计预留；保存失败不进入供应商。waiting_approval 纳入 include_active 用量汇总，同一逻辑运行恢复后不重复累加。当前网页事实按规范 URL 的最新正文哈希过滤旧复核，历史正文与决策不删。Aio 的审批绑定、版本检查、写入锁及读写使用容器解析的同一规范路径；NDT 审批拒绝最终符号链接，旧无审批调用保持既有行为，不能将进程内锁宣称为跨进程 CAS。
 - Gateway 的 RunManager/实时流为进程内实现，部署固定一个 worker；同一运行数据库不支持多个 Gateway 实例。首次管理员创建在同一数据库事务中领取 `admin_bootstrap` 唯一记录并插入用户。密码更改/重置使用 `replace_credentials` 原子更新凭据和数据库会话版本；登录轮换与旧哈希升级都必须比较已验证的密码哈希，不能用普通 `update_user` 覆盖并发凭据修改。
 - Kubernetes provisioner 仅用于内部服务调用，Nginx 不公开沙箱管理 API。Gateway 与 provisioner 显式共享独立的 `PROVISIONER_AUTH_TOKEN`；缺密钥拒绝服务，只有健康检查免认证。用户 ID 从 Gateway 的有效用户上下文获取，不能由浏览器直接调用沙箱管理接口。
 - 每个 NDT 运行在创建 RunRecord 前验证账号、范围与模式；项目对话还需持久化项目绑定。`NdtAgentThreadRow` 比可变 metadata 更权威；不得把普通线程直接转换成 NDT 线程。

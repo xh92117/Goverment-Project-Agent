@@ -1,5 +1,6 @@
 import base64
 import errno
+import json
 import logging
 import re
 import shlex
@@ -222,6 +223,21 @@ class AioSandbox(Sandbox):
             except Exception as e:
                 logger.error(f"Failed to list directory in sandbox: {e}")
                 return []
+
+    def file_operation_path(self, path: str, *, require_regular_file: bool = False) -> str:
+        """Resolve aliases inside this container, including missing output files."""
+        script = "import json, os, sys; p=sys.argv[1]; print(json.dumps({'path': os.path.realpath(p), 'symlink': os.path.islink(p)}))"
+        output = self.execute_command(f"python3 -c {shlex.quote(script)} {shlex.quote(path)}")
+        try:
+            resolved = json.loads(output)
+            if require_regular_file and resolved["symlink"]:
+                raise PermissionError("Only regular files may be written")
+            result = resolved["path"]
+            if not isinstance(result, str) or not result.startswith("/"):
+                raise ValueError("Invalid resolved path")
+            return result
+        except (ValueError, KeyError, TypeError) as exc:
+            raise OSError("Cannot resolve sandbox file path") from exc
 
     def file_version(self, path: str) -> str:
         quoted = shlex.quote(path)

@@ -268,6 +268,7 @@ def make_ndt_agent(config, *, app_config=None):
         if saved_research:
             research_run = ResearchRun.restore(app_config.subagents.research, saved_research)
         approval_runtime.research = research_run
+        research_run.persist_budget = approval_runtime.persist
         research_run.resume_clock()
     research_options = {"research_run": research_run, "execution_mode": cfg.get("execution_mode", "standard")}
     if approval_runtime is not None:

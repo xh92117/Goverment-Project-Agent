@@ -66,6 +66,10 @@ class Sandbox(ABC):
         except FileNotFoundError:
             return "absent"
 
+    def file_operation_path(self, path: str, *, require_regular_file: bool = False) -> str:
+        """Providers may resolve aliases before version checks and write locks."""
+        return path
+
     @abstractmethod
     def list_dir(self, path: str, max_depth=2) -> list[str]:
         """List the contents of a directory.

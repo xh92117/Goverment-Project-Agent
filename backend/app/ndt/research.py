@@ -130,10 +130,23 @@ class ResearchTask:
             self.review_history.append(copy.deepcopy(self.review))
 
     def reviewed_decisions(self):
+        # Preserve every review for audit, but changed page bodies invalidate
+        # prior current facts even before the replacement body is reviewed.
+        latest = {}
+        for index, source in enumerate(self.evidence.values()):
+            url = canonical_url(source["url"])
+            observed = (source.get("fetched_at", 0), index)
+            if url not in latest or observed > latest[url][0]:
+                latest[url] = (observed, source.get("content_hash"))
         # A later review of the same excerpt supersedes its earlier verdict.
         decisions = {}
         for review in [*self.review_history, *([self.review] if self.review else [])]:
             for item in review["decisions"]:
+                source = latest.get(canonical_url(item["url"]))
+                reviewed_source = self.evidence.get(item["evidence_id"], {})
+                content_hash = item.get("content_hash", reviewed_source.get("content_hash"))
+                if source is not None and source[1] != content_hash:
+                    continue
                 decisions[(item["goal_id"], item["evidence_id"], item["quote"])] = item
         return list(decisions.values())
 
@@ -141,8 +154,9 @@ class ResearchTask:
 class ResearchRun:
     """One graph invocation owns this ledger; workers never share conversation state."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, persist_budget=None):
         self.config = config
+        self.persist_budget = persist_budget
         # Worker executors run on another event loop/thread. No asyncio.Lock here.
         self.lock = threading.RLock()
         self.tasks = {}
@@ -182,7 +196,7 @@ class ResearchRun:
                     "tasks": {key: serial(vars(task)) for key, task in self.tasks.items()}}
 
     @classmethod
-    def restore(cls, config, saved):
+    def restore(cls, config, saved, *, persist_budget=None):
         if saved.get("version") != 1:
             raise ValueError("Unsupported research checkpoint")
         old = saved["config"]
@@ -190,7 +204,7 @@ class ResearchRun:
                   ("max_searches", "max_fetches", "max_model_calls", "timeout_seconds")}
         tokens = [value for value in (config.max_reported_tokens, old.get("max_reported_tokens")) if value is not None]
         limits["max_reported_tokens"] = min(tokens) if tokens else None
-        run = cls(config.model_copy(update=limits))
+        run = cls(config.model_copy(update=limits), persist_budget=persist_budget)
         run.used = dict(saved["used"])
         run.model_calls, run.tokens = saved["model_calls"], saved["tokens"]
         run.unknown_usage_calls = saved["unknown_usage_calls"]
@@ -281,6 +295,11 @@ class ResearchRun:
                 return False
             self.model_calls += 1
             return True
+
+    async def persist_budget_reservation(self):
+        """Commit cumulative consumption before an external request can start."""
+        if self.persist_budget is not None:
+            await self.persist_budget()
 
     def _token_limit_reached(self):
         threshold = self.config.max_reported_tokens
@@ -673,6 +692,7 @@ class ResearchMiddleware(AgentMiddleware):
                     + "只答用户原问题的必答事实和缺口，不列同页未请求的生活建议、其他日期或指标。原问题已充分核实就交付，不再发起研究或其他工作。额外内容不先执行、不展开讲述；确有价值时仅在答案末尾用一个简短可选问题询问是否继续。用户明确要求的全面范围仍需完成。日期和更新时间只适用于原文明确标注的栏目，不能把周边或资讯栏的时间当成目标预报发布时间。被问及适用性而缺少依据时明确尚未核实。\n"
                     + json.dumps(self.run.delivery_evidence(), ensure_ascii=False), name="research_delivery")])
         try:
+            await self.run.persist_budget_reservation()
             response = await handler(request)
         except BaseException:
             with self.run.lock:

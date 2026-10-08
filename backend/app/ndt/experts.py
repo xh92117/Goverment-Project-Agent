@@ -97,6 +97,8 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
     slots = asyncio.Semaphore(app_config.subagents.max_concurrent_subagents)
     delegation_registry = DelegationRegistry()
     research_run = research_run or ResearchRun(app_config.subagents.research)
+    if approval_runtime is not None:
+        research_run.persist_budget = approval_runtime.persist
     mode_budget = app_config.execution_modes.budget_for(execution_mode)
     configs = expert_configs(prompts, app_config)
     owner = operations.owner if operations is not None else owner
@@ -204,9 +206,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                 from app.ndt.approvals import ApprovalMiddleware, digest, plan_node_acceptance, plan_node_identity
                 key = digest([getattr(runtime, "tool_call_id", None) or task_fingerprint, plan_node_identity.get()])
                 child = await approval_runtime.child(key=key, assignment=assignment,
-                    tools=[tool.name for tool in selected_tools], operations=worker_operations,
-                    read_tools=[tool.name for tool in selected_tools if (tool.metadata or {}).get("readOnlyHint") is True
-                                and (tool.metadata or {}).get("destructiveHint") is not True])
+                    tools=[tool.name for tool in selected_tools], operations=worker_operations)
                 old_task_id, task_id = task_id, child.phase_id
                 child.info["acceptance"] = child.info.get("acceptance") or plan_node_acceptance.get() or {}
                 if not web_enabled:

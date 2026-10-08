@@ -116,6 +116,8 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                         return json.dumps({"status": "blocked", "reason": denied, "results": [], "next_action": "Submit research_progress with gaps and next_strategy; the orchestrator can renew this batch within the run budget."})
                 started = time.monotonic()
                 try:
+                    if research:
+                        await research.run.persist_budget_reservation()
                     result = await _tool.ainvoke(kwargs)
                 except Exception as exc:
                     entry.update(status="failed", error_type=type(exc).__name__)
@@ -177,6 +179,7 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                 description=original.description + " In this task, use a short public query of at most 200 characters; omit private project data.",
                 args_schema=original.args_schema,
                 coroutine=search,
+                metadata=original.metadata,
             ))
         elif original.name == "web_fetch":
             async def fetch(_tool=original, **kwargs):
@@ -208,6 +211,8 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                         return json.dumps({"status": "blocked", "reason": denied, "next_action": "Submit research_progress with current evidence, gaps and next_strategy."})
                 started = time.monotonic()
                 try:
+                    if research:
+                        await research.run.persist_budget_reservation()
                     result = await _tool.ainvoke(kwargs)
                 except Exception as exc:
                     if audit is not None:
@@ -273,6 +278,7 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                 description=original.description + " Fetch exact public URLs from the assignment, this task's web_search results, or its successfully read web_fetch pages.",
                 args_schema=fetch_schema,
                 coroutine=fetch,
+                metadata=original.metadata,
             ))
         else:
             scoped.append(original)
