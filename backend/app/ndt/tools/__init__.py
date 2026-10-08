@@ -166,7 +166,7 @@ class ResumeInput(StrictInput):
 class PlanNode(StrictInput):
     node_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")
     worker: ExpertName | Literal["temporary"]
-    task: str = Field(min_length=1, max_length=7000)
+    task: str = Field(min_length=1, max_length=7000, description="Only work required by the user's original request and necessary verification; exclude optional extensions.")
     depends_on: list[str] = Field(default_factory=list, max_length=11)
     acceptance: Literal["delivery", "tool_executed", "ndt_action_verified", "analysis_succeeded"] = Field(
         default="delivery",
@@ -183,7 +183,7 @@ class PlanNode(StrictInput):
     tools: list[str] = Field(default_factory=list, max_length=16)
     allow_web: bool = False
     web_research_depth: Literal["focused", "standard", "broad"] | None = None
-    research_goals: list[Annotated[str, Field(min_length=1, max_length=500, pattern=r"\S")]] = Field(default_factory=list, max_length=8)
+    research_goals: list[Annotated[str, Field(min_length=1, max_length=500, pattern=r"\S")]] = Field(default_factory=list, max_length=8, description="Required questions from the user's original request only; include its full explicit scope, never optional extensions.")
 
     @model_validator(mode="after")
     def validate_worker(self):
@@ -194,12 +194,8 @@ class PlanNode(StrictInput):
                 raise ValueError("Temporary plan nodes receive web capability through tools, not allow_web or web_research_depth")
         elif self.role is not None or self.tools:
             raise ValueError("Fixed expert plan nodes do not accept role or tools")
-        if self.allow_web and self.worker != "ndt-standards-expert":
-            raise ValueError("Only the standards expert accepts allow_web")
-        if self.web_research_depth is not None and self.worker not in {"ndt-standards-expert", "ndt-policy-expert"}:
-            raise ValueError("Web research depth requires a standards or policy expert")
-        if self.worker == "ndt-standards-expert" and not self.allow_web and (self.web_research_depth is not None or self.research_goals):
-            raise ValueError("Standards web research requires allow_web")
+        if self.worker not in {"temporary", "ndt-policy-expert"} and not self.allow_web and (self.web_research_depth is not None or self.research_goals):
+            raise ValueError("Fixed expert web research requires allow_web")
         if self.research_goals and self.worker == "temporary" and not {"web_search", "web_fetch"}.intersection(self.tools):
             raise ValueError("Temporary research goals require an assigned web tool")
         if len(self.required_tools) != len(set(self.required_tools)) or len(self.required_operations) != len(set(self.required_operations)):
@@ -306,20 +302,20 @@ class ResearchDelegateInput(StrictInput):
     research_id: str | None = Field(default=None, min_length=1, max_length=64, description="Continue a web research task returned in this same run; preserves evidence and cumulative budget")
     research_goals: list[Annotated[str, Field(min_length=1, max_length=500, pattern=r"\S")]] = Field(
         default_factory=list, max_length=8,
-        description="Concrete questions to verify with public sources. On continuation omit this field to preserve the original goals; put the next strategy in task.",
+        description="Only questions required to answer the user's original request, including necessary verification. Preserve explicitly requested comprehensive scope, but never add optional background or advice. On continuation omit this field to preserve the original goals; put the next strategy in task.",
     )
 
 
 class DelegateInput(ResearchDelegateInput):
     operation: Literal["delegate"]
     expert: ExpertName
-    task: str = Field(min_length=1, max_length=12000)
-    allow_web: bool = Field(default=False, description="Only for the standards expert: the orchestrator authorizes a separate official-source lookup after reviewing local evidence")
+    task: str = Field(min_length=1, max_length=12000, description="Original requested work, necessary context and verification; do not add unsolicited deliverables or research topics.")
+    allow_web: bool = Field(default=False, description="Authorize public web lookup for this fixed expert's task. Policy experts have web access by default; standards experts must first complete the local evidence review.")
     local_check_action_id: str | None = Field(default=None, min_length=1, max_length=64, description="Optional completed local standards review action; when omitted or unusable, the service runs the local review before web lookup")
     web_research_depth: Literal["focused", "standard", "broad"] | None = Field(
         default=None,
         description=(
-            "For web-enabled standards or policy work, choose an initial batch size, renewable within the run budget: "
+            "For authorized fixed-expert web work, choose an initial batch size, renewable within the run budget: "
             "focused for an exact known source, standard for normal discovery, broad for cross-category research. "
             "Omitted web work defaults to standard."
         ),
@@ -329,7 +325,7 @@ class DelegateInput(ResearchDelegateInput):
 class TemporaryDelegateInput(ResearchDelegateInput):
     operation: Literal["delegate_temporary"]
     role: str = Field(min_length=1, max_length=200, description="Role derived from this user's task, not a fixed expert name")
-    task: str = Field(min_length=1, max_length=12000, description="Goal, necessary inputs or resource IDs, expected deliverable and acceptance checks; do not copy the whole conversation")
+    task: str = Field(min_length=1, max_length=12000, description="Original requested goal, necessary inputs or resource IDs, deliverable and acceptance checks; do not add optional extensions or copy the whole conversation")
     tools: list[str] = Field(
         default_factory=list, max_length=16,
         description="Required names from the current temporary-worker catalog. Empty starts a text-only task; with research_id it reuses that task's authorized tools within the same scope and role.",
@@ -395,8 +391,9 @@ def action_tool_description(allowed_operations):
         parts.append(
             "Delegate domain work to a fixed expert with expert and task; send only necessary context and resource IDs. "
             "For standards, first review the local evidence result and retain its action_id. "
-            "Set allow_web=true when official web discovery is authorized and needed. Reuse local_check_action_id when available; otherwise the service first runs the required local standards review automatically. "
-            "For web-enabled standards or policy work, web_research_depth chooses the initial batch size, not the total research allowance. "
+            "Set allow_web=true when a fixed expert needs public web lookup; policy experts have it by default. "
+            "For standards, reuse local_check_action_id when available; otherwise the service first runs the required local standards review automatically. "
+            "For authorized web work, web_research_depth chooses the initial batch size, not the total research allowance. "
             "A completed worker does not prove that standards were found."
         )
     if "delegate_temporary" in operations:
@@ -408,10 +405,11 @@ def action_tool_description(allowed_operations):
         parts.append(
             "Inspect delegation_receipt: execution_status only describes the executor, actions are server-recorded NDT tool outcomes, "
             "and verification.business_complete is deliberately unset. Validate unverified text or required lead review before dependent writes. "
-            "For web research, define research_goals; inspect the returned research evidence, gaps and next_strategy. "
+            "For web research, define research_goals only from the user's required questions and necessary verification; never turn optional background or advice into goals or gaps. Inspect the returned research evidence, gaps and next_strategy. "
             "Continue valuable unfinished work using the same research_id and permissions. All batches share the request budget. "
             "ready_for_review requires checking citation meaning; partial is not completion. "
-            "Do not abandon important gaps solely because one batch was unproductive."
+            "Stop when the original request is answered with sufficient verified evidence; extra work may only be offered in one optional question at the end, never executed first. "
+            "Complete the full scope when the user explicitly requests comprehensive research. Do not abandon required gaps solely because one batch was unproductive."
         )
     if "plan" in operations:
         parts.append(
@@ -569,13 +567,74 @@ class NdtTools:
             # These actions will be excluded only together with a checkpoint context reset.
             raise EvidenceContextInvalid([action_id for action_id, _ in rows]) from exc
 
+    async def approval_binding(self, action):
+        """Read current domain versions before approving or replaying an effect."""
+        action = ActionInput(action=action).action
+        project = await self.authorize()
+        binding = {"project_version": project.version, "display": [project.name]}
+        body = action.model_dump(mode="json")
+        dataset_id = body.get("dataset_id") or (body.get("request") or {}).get("dataset_id")
+        if dataset_id:
+            dataset = await self.datasets.get(self.project_id, dataset_id)
+            binding["dataset"] = {"id": dataset.dataset_id, "version": dataset.version, "raw_sha256": dataset.raw_sha256}
+            binding["display"].append("当前版本的检测数据")
+        if body.get("deliverable_id"):
+            draft = await self.datasets.projects.get_deliverable(body["deliverable_id"])
+            if draft.project_id != self.project_id:
+                raise PermissionError("Draft belongs to another project")
+            binding["draft"] = {"id": draft.deliverable_id, "version": draft.version, "content_hash": draft.content_hash}
+            binding["display"].append("当前版本的成果草稿")
+        if body.get("analysis_id"):
+            analysis = await self.analysis.status(self.project_id, body["analysis_id"])
+            binding["analysis"] = {"id": analysis.analysis_id, "revision": analysis.revision, "state": analysis.state}
+            binding["display"].append("当前项目的分析任务")
+        if body.get("target_project_id"):
+            target = await self.datasets.projects.get_project(body["target_project_id"])
+            binding["target_project"] = {"id": target.project_id, "version": target.version}
+            binding["display"].append(target.name)
+        # A phase grant never broadens submitted data, software, parameters or
+        # expected versions. Draft content may evolve only for the same version.
+        binding["request_scope"] = {key: value for key, value in body.items()
+            if key not in {"operation", "idempotency_key", "draft", "title"}}
+        if "draft" in body:
+            binding["draft_scope"] = {key: value for key, value in body["draft"].items() if key != "content"}
+        return binding
+
+    async def reconcile_approval_call(self, action, call_id, *, runtime=None):
+        from app.ndt.approvals import digest
+        await self.authorize()
+        action = ActionInput(action=action).action
+        async with self.sf() as session:
+            row = await session.scalar(select(NdtActionRow).where(
+                NdtActionRow.action_id == digest([call_id, "ndt_action"]),
+                NdtActionRow.owner_user_id == self.owner, NdtActionRow.project_id == self.project_id,
+                NdtActionRow.thread_id == self.thread_id, NdtActionRow.operation == action.operation,
+                NdtActionRow.state == "succeeded"))
+            if row is None:
+                return None
+            trace = trace_from_runtime(runtime)
+            if trace is not None:
+                trace.record(action_id=row.action_id, operation=row.operation, state=row.state,
+                             error_code=row.error_code, references=dict(row.references), elapsed_ms=row.elapsed_ms or 0)
+            return {"action_id": row.action_id, "state": "succeeded", "error_code": None,
+                    "data": {"recovered_execution": True, "references": dict(row.references)}}
+
     async def execute(self, action, *, allowed_operations=None, runtime=None):
+        from app.ndt.approvals import current_tool_execution_id, digest
+        from langgraph.errors import GraphBubbleUp
         action = ActionInput(action=action).action
         await self.bind()
-        action_id = uuid4().hex
+        call_id = current_tool_execution_id.get()
+        action_id = digest([call_id, "ndt_action"]) if call_id else uuid4().hex
         started = time.monotonic()
         async with self.sf() as session:
-            session.add(NdtActionRow(action_id=action_id, owner_user_id=self.owner, project_id=self.project_id, thread_id=self.thread_id, operation=action.operation, tool_version=TOOL_VERSION, state="running"))
+            existing = await session.get(NdtActionRow, action_id)
+            if existing is None:
+                session.add(NdtActionRow(action_id=action_id, owner_user_id=self.owner, project_id=self.project_id, thread_id=self.thread_id, operation=action.operation, tool_version=TOOL_VERSION, state="running"))
+            elif (existing.owner_user_id, existing.project_id, existing.thread_id, existing.operation) != (self.owner, self.project_id, self.thread_id, action.operation):
+                raise PermissionError("Action replay scope mismatch")
+            else:
+                existing.state = "running"
             await session.commit()
         references = {}
         state, error = "succeeded", None
@@ -587,14 +646,21 @@ class NdtTools:
                 state, error = "failed", "tool_failed"
             elif action.operation in {"delegate", "delegate_temporary"} and result.get("execution_status") == "not_started":
                 state, error = "blocked", "research_budget_unavailable"
+            elif action.operation in {"delegate", "delegate_temporary"} and result.get("execution_status") == "waiting_approval":
+                state, error = "waiting_approval", None
             elif action.operation == "plan" and result.get("schema_version") == "ndt-execution-plan-v1" and result.get("status") == "failed":
                 state, error = "failed", "plan_failed"
             elif action.operation == "plan" and result.get("schema_version") == "ndt-execution-plan-v1" and result.get("status") == "review_required":
                 state, error = "blocked", "plan_review_required"
             elif action.operation == "plan" and result.get("schema_version") == "ndt-execution-plan-v1" and result.get("status") == "blocked":
                 state, error = "blocked", "plan_blocked"
+            elif action.operation == "plan" and result.get("status") == "waiting_approval":
+                state, error = "waiting_approval", None
             if action.operation == "wait_parameters":
                 state = "waiting_parameters"
+        except GraphBubbleUp:
+            state, error = "waiting_approval", None
+            raise
         except asyncio.CancelledError:
             state, error = "interrupted", "agent_interrupted"
             raise
@@ -698,12 +764,10 @@ class NdtTools:
                 refs["tools"] = result.get("tools", action.tools)
                 refs.update({key: result[key] for key in ("research", "web_audit", "web_tool_limits", "delegation_receipt") if key in result})
                 return result
-            if action.allow_web and action.expert != "ndt-standards-expert":
-                raise PermissionError("allow_web is only available for the standards expert")
-            web_enabled = action.expert == "ndt-policy-expert" or (action.expert == "ndt-standards-expert" and action.allow_web)
+            web_enabled = action.expert == "ndt-policy-expert" or action.allow_web
             if action.web_research_depth is not None and not web_enabled:
-                raise PermissionError("web_research_depth requires a web-enabled standards or policy delegation")
-            if action.allow_web and not action.research_id:
+                raise PermissionError("web_research_depth requires an authorized web-enabled delegation")
+            if action.expert == "ndt-standards-expert" and action.allow_web and not action.research_id:
                 prior = None
                 if action.local_check_action_id:
                     async with self.sf() as session:
@@ -749,7 +813,7 @@ class NdtTools:
             )
             if action.expert == "ndt-standards-expert":
                 refs.update({key: result[key] for key in ("standard_search_calls", "standard_evidence_count", "standard_generations", "web_audit", "web_tool_limits") if key in result})
-            elif action.expert == "ndt-policy-expert":
+            elif web_enabled:
                 refs.update({key: result[key] for key in ("web_audit", "web_tool_limits") if key in result})
             if "research" in result:
                 refs["research"] = result["research"]

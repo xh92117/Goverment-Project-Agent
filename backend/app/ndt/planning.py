@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
+from langgraph.errors import GraphBubbleUp
 from sqlalchemy import select, update
 
 from app.ndt.models import NdtExecutionPlanRow
@@ -21,7 +22,7 @@ _DEPENDENCY_CONTEXT_LIMIT = 4000
 _ANSWER_LIMIT_PER_DEPENDENCY = 1800
 _PERSISTED_ANSWER_LIMIT = 4000
 _MUTATING_OPERATIONS = EXPERT_OPERATIONS - READ_ONLY_OPERATIONS - {"wait_parameters"}
-_RESUMABLE_STATUSES = {"failed", "blocked", "review_required", "interrupted"}
+_RESUMABLE_STATUSES = {"failed", "blocked", "review_required", "interrupted", "waiting_approval"}
 logger = logging.getLogger(__name__)
 
 
@@ -315,6 +316,8 @@ def _receipt(action_result: dict[str, Any]) -> dict[str, Any] | None:
 def _assessment(node: Any, action_result: dict[str, Any]) -> tuple[str, bool, str, list[str]]:
     """Return node state, retryability, reason and warnings."""
     state = action_result.get("state")
+    if state == "waiting_approval":
+        return "waiting_approval", False, "user_authorization_required", []
     error_code = action_result.get("error_code")
     receipt = _receipt(action_result)
     data = action_result.get("data") if isinstance(action_result.get("data"), dict) else {}
@@ -445,7 +448,12 @@ async def _run_node(
     attempts = copy.deepcopy(prior_result.get("attempts", [])) if prior_result else []
     attempt_offset = max((int(item.get("attempt", 0)) for item in attempts if isinstance(item, dict)), default=0)
     task = base_task
-    if prior_result:
+    resuming_wait = prior_result is not None and prior_result.get("state") == "waiting_approval"
+    if resuming_wait:
+        task = prior_result.get("execution_task", base_task)
+        attempt_offset = max(0, attempt_offset - 1)
+        attempts = [row for row in attempts if row.get("state") != "waiting_approval"]
+    elif prior_result:
         task += _retry_instruction(str(prior_result.get("reason") or "resume_requested"), _receipt(prior_result))
     final_action_result: dict[str, Any] | None = None
     research_id = None
@@ -454,9 +462,18 @@ async def _run_node(
     for local_attempt in range(1, node.max_attempts + 1):
         attempt = attempt_offset + local_attempt
         try:
-            action_result = await execute_action(_delegation_action(node, task, research_id=research_id))
+            from app.ndt.approvals import current_tool_execution_id, digest, plan_node_identity
+            node_identity = plan_node_identity.set(f"{node.node_id}:{attempt}")
+            call_identity = current_tool_execution_id.set(digest([current_tool_execution_id.get(), node.node_id, attempt]))
+            try:
+                action_result = await execute_action(_delegation_action(node, task, research_id=research_id))
+            finally:
+                plan_node_identity.reset(node_identity)
+                current_tool_execution_id.reset(call_identity)
         except asyncio.CancelledError:
             raise
+        except GraphBubbleUp:
+            action_result = {"action_id": None, "state": "waiting_approval", "error_code": None, "data": None}
         except Exception:
             action_result = {"action_id": None, "state": "failed", "error_code": "scheduler_execution_error", "data": None}
         receipt = _receipt(action_result)
@@ -498,6 +515,7 @@ async def _run_node(
         "attempts": attempts,
         "critical_depth": critical_depth,
         "warnings": warnings,
+        "execution_task": task,
         **({"answer_sha256": hashlib.sha256(str(data["answer"]).encode("utf-8")).hexdigest()} if isinstance(data, dict) and "answer" in data else {}),
         "data": data,
         **({"delegation_receipt": final_receipt} if include_receipt else {}),
@@ -604,6 +622,9 @@ async def execute_plan(
                 await publish("running")
 
             ready = [node_id for node_id in pending if all(results.get(dependency, {}).get("state") == "completed" for dependency in by_id[node_id].depends_on)]
+            waiting = any(result["state"] == "waiting_approval" for result in results.values())
+            if waiting:
+                ready = []
             if ready:
                 rounds += 1
                 ready.sort(key=lambda node_id: (-depths[node_id], order[node_id]))
@@ -622,7 +643,13 @@ async def execute_plan(
                     pending.remove(node_id)
             if not running:
                 if pending:
-                    raise RuntimeError("Validated plan could not make progress")
+                    if waiting:
+                        for node_id in pending:
+                            results[node_id] = {**_interrupted_result(by_id[node_id], depths[node_id], previous.get(node_id)),
+                                                "state": "waiting_approval", "reason": "phase_paused"}
+                        pending.clear()
+                    else:
+                        raise RuntimeError("Validated plan could not make progress")
                 break
             completed, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
             for task in completed:
@@ -643,7 +670,9 @@ async def execute_plan(
         raise
 
     counts = Counter(result["state"] for result in results.values())
-    if counts["failed"]:
+    if counts["waiting_approval"]:
+        status = "waiting_approval"
+    elif counts["failed"]:
         status = "failed"
     elif counts["review_required"]:
         status = "review_required"
@@ -659,7 +688,7 @@ async def execute_plan(
         "status": status,
         "ready_for_delivery": status == "completed",
         "rounds": rounds,
-        "summary": {state: counts[state] for state in ("completed", "review_required", "failed", "blocked", "interrupted")},
+        "summary": {state: counts[state] for state in ("completed", "review_required", "failed", "blocked", "interrupted", "waiting_approval")},
         "nodes": ordered_results,
     }
 
@@ -673,6 +702,16 @@ async def execute_persisted_plan(
     validate_nodes: Callable[[Sequence[Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Create or claim a durable plan and run only the selected unfinished nodes."""
+    from app.ndt.approvals import current_approval_runtime, current_tool_execution_id
+    control = current_approval_runtime.get()
+    call_key = current_tool_execution_id.get()
+    saved_plan = control.state["plans"].get(call_key) if control is not None else None
+    if saved_plan and not action.resume_plan_id:
+        loaded = await store.read(saved_plan)
+        if loaded.status == "completed":
+            return {"plan_id": loaded.plan_id, "revision": loaded.revision, "status": "completed",
+                    "ready_for_delivery": True, "nodes": loaded.results, "resumed": True}
+        action = action.model_copy(update={"resume_plan_id": saved_plan, "expected_revision": loaded.revision})
     resumed = bool(action.resume_plan_id)
     selected_retry_nodes = action.retry_nodes if resumed else None
     if resumed:
@@ -709,6 +748,9 @@ async def execute_persisted_plan(
         resumed_nodes = {node.node_id for node in nodes}
         record = await store.create(nodes)
         previous_results = None
+        if control is not None:
+            control.state["plans"][call_key] = record.plan_id
+            await control.persist()
 
     revision = record.revision
 

@@ -2,8 +2,10 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { MoreHorizontal, X } from "lucide-react";
 import { useRef, useState } from "react";
+
 import { apiJson, jsonBody } from "@/shared/api/client";
 import { createId } from "@/shared/lib/ids";
+
 import styles from "./agentic.module.css";
 
 export function ResourceActions({

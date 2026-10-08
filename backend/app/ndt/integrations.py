@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 from langchain_core.tools import BaseTool, StructuredTool
 
+from deerflow.community.simple_web.tools import _valid_http_url
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.mcp.cache import get_cached_mcp_tools
 from deerflow.reflection import resolve_variable
@@ -55,14 +56,15 @@ def web_tools(app_config):
     tools = []
     for config in app_config.tools:
         if config.group == "web" and config.name in WEB_TOOL_NAMES:
-            # Upgrade the shipped HTML scraper for existing NDT installations;
-            # explicitly configured third-party providers retain their behavior.
+            # Route previously shipped NDT tools to the current search adapters.
+            # Explicit third-party providers keep their configuration.
             use = config.use
             if use in {
-                "deerflow.community.simple_web.tools:web_search_tool",
-                "deerflow.community.simple_web.tools:web_fetch_tool",
+                f"deerflow.community.{provider}.tools:{config.name}_tool"
+                for provider in ("simple_web", "agent_reach", "hybrid_search")
             }:
-                use = use.replace(".simple_web.", ".agent_reach.")
+                provider = "ddg_search" if config.name == "web_search" else "jina_ai"
+                use = f"deerflow.community.{provider}.tools:{config.name}_tool"
             tool = resolve_variable(use, BaseTool)
             if tool.name != config.name:
                 raise ValueError(f"NDT web tool name mismatch: {config.name}")
@@ -70,15 +72,26 @@ def web_tools(app_config):
     return tools
 
 
+def _public_urls(text: str) -> set[str]:
+    """Keep actual public URLs, including balanced parentheses in destinations."""
+    urls = set()
+    for match in re.findall(r"https?://[^\s<>\"']+", text):
+        url = match.rstrip(".,;:!?]}，。；：！？）】》")
+        excess_closing = max(0, url.count(")") - url.count("("))
+        trailing_closing = len(url) - len(url.rstrip(")"))
+        if removable := min(excess_closing, trailing_closing):
+            url = url[:-removable]
+        if _valid_http_url(url):
+            urls.add(url)
+    return urls
+
+
 def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), audit=None, research=None):
-    """Allow fetching search results and exact public URLs supplied in the task."""
+    """Allow task URLs, search results and links returned by readable fetched pages."""
     if research is not None and audit is None:
         audit = research.audit
     approved_urls = research.task.approved_urls if research else set()
-    approved_urls.update({
-        match.rstrip(".,;:!?)]}，。；：！？）】》")
-        for match in re.findall(r"https?://[^\s<>\"']+", task)
-    })
+    approved_urls.update(_public_urls(task))
     scoped = []
     for original in selected:
         if original.name == "web_search":
@@ -117,16 +130,20 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                     if research:
                         research.finish_call()
                 try:
-                    payload = result if isinstance(result, dict) else json.loads(result)
+                    payload = result if isinstance(result, (dict, list)) else json.loads(result)
+                    # Search providers expose either a bare list (Tavily/Exa)
+                    # or an envelope (DDGS); both must authorize fetched sources.
+                    if isinstance(payload, list):
+                        payload = {"results": payload}
                     if not isinstance(payload, dict) or not isinstance(payload.get("results", []), list):
                         raise ValueError("Unrecognized search result")
-                    results = payload.get("results", [])
-                    if research:
-                        from deerflow.community.simple_web.tools import _valid_http_url
-
-                        results = [item for item in results if isinstance(item, dict) and isinstance(item.get("url"), str) and _valid_http_url(item["url"])]
-                        payload["results"] = results
-                    approved_urls.update(item["url"] for item in results if isinstance(item, dict) and isinstance(item.get("url"), str))
+                    failed = payload.get("error") or payload.get("status") in {"error", "failed", "rejected", "blocked"}
+                    if "results" not in payload and not failed:
+                        raise ValueError("Missing search results")
+                    results = [] if failed else [item for item in payload.get("results", [])
+                                                 if isinstance(item, dict) and isinstance(item.get("url"), str) and _valid_http_url(item["url"])]
+                    payload["results"] = results
+                    approved_urls.update(item["url"] for item in results)
                     entry.update(
                         status=payload.get("status") or ("failed" if payload.get("error") else "completed"),
                         result_count=len(results),
@@ -137,8 +154,6 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                         from app.ndt.research import canonical_url
                         duplicates = 0
                         for item in results:
-                            if not isinstance(item, dict) or not isinstance(item.get("url"), str) or not _valid_http_url(item["url"]):
-                                continue
                             key = canonical_url(item["url"])
                             item["previously_seen"] = key in research.task.seen_urls
                             duplicates += int(item["previously_seen"])
@@ -146,9 +161,10 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                         entry.update(duplicate_count=duplicates, new_url_count=len(results) - duplicates)
                         payload["research_feedback"] = {"duplicate_count": duplicates, "new_url_count": len(results) - duplicates,
                                                         "remaining_batch": dict(research.remaining), "note": "New URLs are candidates, not verified evidence. Check relevance; rewrite query or switch an available engine when unproductive."}
-                        result = json.dumps(payload, ensure_ascii=False)
+                    result = json.dumps(payload, ensure_ascii=False)
                 except (TypeError, ValueError, KeyError):
-                    entry.update(status="completed_unparsed")
+                    entry.update(status="failed", reported_error="invalid_search_response")
+                    result = json.dumps({"status": "failed", "error": "Search provider returned an unrecognized response.", "results": []})
                 if audit is not None:
                     audit["searches"].append(entry)
                 if research:
@@ -165,17 +181,22 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
         elif original.name == "web_fetch":
             async def fetch(_tool=original, **kwargs):
                 url = kwargs.get("url")
-                domain = urlparse(url).hostname if isinstance(url, str) else None
+                if not isinstance(url, str) or not _valid_http_url(url):
+                    if audit is not None:
+                        audit["fetches"].append({"status": "rejected", "reason": "invalid_public_url"})
+                    return "Invalid URL: use a public HTTP(S) URL without credentials or sensitive query parameters."
+                domain = urlparse(url).hostname
                 if url not in approved_urls:
                     if audit is not None:
                         audit["fetches"].append({"domain": domain, "status": "blocked", "reason": "url_not_from_current_search"})
-                    return "Fetch blocked: search for this exact public URL in the current task first."
+                    return "Fetch blocked: use an exact public URL from this task, its search results, or a readable fetched page."
                 if research:
                     for source in research.task.evidence.values():
                         if source["url"] == url:
                             if research.report or research.closed:
                                 return json.dumps({"status": "blocked", "reason": "checkpoint_submitted"})
-                            audit["fetches"].append({"url": url, "domain": domain, "status": "ok", "cached_in_research": True})
+                            audit["fetches"].append({"url": url, "domain": domain, "status": "ok", "cached_in_research": True,
+                                                     "truncated": source.get("truncated", False)})
                             return json.dumps({"status": "ok", **source, "cached_in_research": True}, ensure_ascii=False)
                     denied = research.take("web_fetch")
                     if denied:
@@ -208,18 +229,26 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                         status = "failed"
                     elif isinstance(result, str):
                         content = result
+                if isinstance(content, str):
+                    # Native readers append notices outside the body limit; keep
+                    # their meaning even when the evidence body is bounded again.
+                    diagnostics["truncated"] = diagnostics.get("truncated") is True or len(content) > 60000 or bool(re.search(
+                        r"(?m)^\[Reader notice: content truncated to \d+ characters\.\]$|^\[truncated\]$", content
+                    ))
+                readable = status in {"ok", "completed"} and isinstance(content, str) and _readable_web_content(content)
+                if readable:
+                    approved_urls.update(_public_urls(content[:60000]))
                 if research:
-                    from deerflow.community.agent_reach.tools import _readable_body
-
                     evidence_id = None
-                    if status in {"ok", "completed"} and isinstance(content, str) and _readable_body(content):
-                        evidence_id = research.source(url, content[:60000])
+                    if readable:
+                        evidence_id = research.source(url, content[:60000], truncated=diagnostics.get("truncated", False))
                     elif status in {"ok", "completed"}:
                         status = "unreadable"
                     result = json.dumps({**diagnostics, "status": status, "url": url, "content": content[:60000] if isinstance(content, str) else "", "evidence_id": evidence_id,
                                          "duplicate_of": research.task.evidence[evidence_id].get("duplicate_of") if evidence_id else None}, ensure_ascii=False)
                 if audit is not None:
-                    entry = {"url": url, "domain": domain, "status": status, "elapsed_ms": int((time.monotonic() - started) * 1000)}
+                    entry = {"url": url, "domain": domain, "status": status, "truncated": diagnostics.get("truncated", False),
+                             "elapsed_ms": int((time.monotonic() - started) * 1000)}
                     audit["fetches"].append(entry)
                     if research:
                         research.task.fetches.append(dict(entry))
@@ -228,13 +257,29 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
 
             scoped.append(StructuredTool(
                 name=original.name,
-                description=original.description + " In this task, first use web_search; an exact public URL explicitly supplied in the assignment may also be fetched.",
+                description=original.description + " Fetch exact public URLs from the assignment, this task's web_search results, or its successfully read web_fetch pages.",
                 args_schema=original.args_schema,
                 coroutine=fetch,
             ))
         else:
             scoped.append(original)
     return scoped
+
+
+def _readable_web_content(content: str) -> bool:
+    """Reject reader error pages without discarding short valid source records."""
+    body = content.split("Markdown Content:", 1)[-1].strip()
+    # Some providers return a title even when extraction has no body.
+    prose = re.sub(r"(?m)^\s*#{1,6}\s+[^\n]*$|^\[Reader notice:[^\n]*\]$", "", body).strip()
+    if not prose:
+        return False
+    prefix = (content[:1500] + body[:1500]).lower()
+    return not any(marker in prefix for marker in (
+        "verify you are human", "just a moment...", "captcha", "access denied",
+        "403 forbidden", "web 应用防火墙", "人机识别检测", "向右滑动填充拼图",
+        "warning: target url returned error", "请完成安全验证", "访问验证", "安全验证",
+        "no content could be extracted from this page", "*no content available*",
+    ))
 
 
 def external_tools(app_config):

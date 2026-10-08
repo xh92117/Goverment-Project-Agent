@@ -25,15 +25,8 @@ import { useRouter } from "next/navigation";
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import {
-  startThreadRun,
-  stopThreadRun,
-  useActiveThreadRun,
-} from "@/legacy/declaration/active-thread-run";
 import { getThreadMessages, patchThread, searchThreads } from "@/features/chat/api";
-import { createDeclarationThread } from "@/legacy/declaration/chat-api";
 import { continuationRunContext } from "@/features/chat/continue-run";
-import { ExecutionModeToggle } from "@/legacy/declaration/execution-mode-toggle";
 import { MarkdownRenderer } from "@/features/chat/markdown-renderer";
 import { normalizeMessages } from "@/features/chat/message-utils";
 import type { LocalMessage } from "@/features/chat/message-utils";
@@ -42,11 +35,22 @@ import {
   summarizeThreadTitle,
   UNTITLED_PROJECT_THREAD_TITLE,
 } from "@/features/chat/thread-title";
-import { useExecutionMode } from "@/legacy/declaration/use-execution-mode";
 import {
   DEFAULT_WORD_FORMAT,
   WORD_FONT_OPTIONS,
 } from "@/features/exports/word-format";
+import { loadModels } from "@/features/settings/api";
+import {
+  startThreadRun,
+  stopThreadRun,
+  useActiveThreadRun,
+} from "@/legacy/declaration/active-thread-run";
+import { createDeclarationThread } from "@/legacy/declaration/chat-api";
+import { ExecutionModeToggle } from "@/legacy/declaration/execution-mode-toggle";
+import type {
+  ProjectFileNode,
+  WordFormatOptions,
+} from "@/legacy/declaration/projects/api";
 import {
   deleteProjectFile,
   downloadProjectFile,
@@ -60,11 +64,7 @@ import {
   uploadProjectFiles,
   writeProjectFile,
 } from "@/legacy/declaration/projects/api";
-import type {
-  ProjectFileNode,
-  WordFormatOptions,
-} from "@/legacy/declaration/projects/api";
-import { loadModels } from "@/features/settings/api";
+import { useExecutionMode } from "@/legacy/declaration/use-execution-mode";
 import { formatDateTime } from "@/shared/lib/format";
 import { createId } from "@/shared/lib/ids";
 

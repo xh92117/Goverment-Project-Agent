@@ -16,7 +16,7 @@ import {
   MessageSquare,
   X,
 } from "lucide-react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import {
@@ -28,6 +28,7 @@ import {
   type RunRecord,
   type StreamAction,
   type ThreadRecord,
+  type RunApprovals,
 } from "@/features/chat/api";
 import { type LocalMessage } from "@/features/chat/message-utils";
 import { MessageList } from "@/features/chat/message-view";
@@ -36,6 +37,7 @@ import { apiJson, jsonBody } from "@/shared/api/client";
 import { createId } from "@/shared/lib/ids";
 
 import { useNdtWorkspace } from "./agentic-shell";
+import { ApprovalDialog } from "./approval-dialog";
 import {
   attachmentReferences,
   groupConversationFiles,
@@ -62,7 +64,6 @@ export function NdtConversation({
   initialThread?: string;
 }) {
   const { user, href, newChat } = useNdtWorkspace();
-  const router = useRouter();
   const params = useSearchParams();
   const client = useQueryClient();
   const models = useQuery({ queryKey: ["models"], queryFn: loadModels });
@@ -92,6 +93,7 @@ export function NdtConversation({
   const historyRuns = useRef<RunRecord[]>([]);
   const [reload, setReload] = useState(0);
   const [remoteRun, setRemoteRun] = useState<RunRecord | null>(null);
+  const [approvals, setApprovals] = useState<RunApprovals | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
   const saveDialog = useRef<HTMLDialogElement>(null);
   const [saveAnswer, setSaveAnswer] = useState<LocalMessage | null>(null);
@@ -107,10 +109,14 @@ export function NdtConversation({
   }, [thread]);
   const draftKeys = useRef(new Map<string, string>());
   const controller = useRef<AbortController | null>(null);
+  const approvalRequest = useRef<AbortController | null>(null);
   const createdThread = useRef("");
   const loadedThread = useRef(initialThread);
   const endRef = useRef<HTMLDivElement>(null);
-  useEffect(() => () => controller.current?.abort(), []);
+  useEffect(() => () => {
+    controller.current?.abort();
+    approvalRequest.current?.abort();
+  }, []);
   useEffect(() => {
     const navigated = loadedThread.current !== initialThread;
     loadedThread.current = initialThread;
@@ -120,6 +126,7 @@ export function NdtConversation({
       return;
     }
     controller.current?.abort();
+    approvalRequest.current?.abort();
     const current = new AbortController();
     controller.current = current;
     setThread(initialThread);
@@ -141,6 +148,7 @@ export function NdtConversation({
     setNotice("");
     setRunId("");
     setRemoteRun(null);
+    setApprovals(null);
     setRunChecked(false);
     setSavingDraft(false);
     if (initialThread) {
@@ -211,7 +219,7 @@ export function NdtConversation({
             ["success", "error", "timeout", "interrupted"].includes(run.status),
         );
         const active =
-          runs.find((run) => ["pending", "running"].includes(run.status)) ??
+          runs.find((run) => ["pending", "running", "waiting_approval"].includes(run.status)) ??
           null;
         const latest = [...runs].sort((a, b) =>
           (b.created_at ?? "").localeCompare(a.created_at ?? ""),
@@ -224,6 +232,10 @@ export function NdtConversation({
           setError(latest.status === "timeout" ? "上次运行超时，请重试。" : "上次运行未完成，请重试；若问题持续，请联系管理员查看运行记录。");
         }
         setRemoteRun(active);
+        if (active?.status === "waiting_approval") {
+          const pending = await apiJson<RunApprovals>(`/api/threads/${encodeURIComponent(thread)}/runs/${encodeURIComponent(active.run_id)}/approvals`, { signal: current.signal });
+          if (!current.signal.aborted) setApprovals(pending);
+        } else if (!active) setApprovals(null);
         let after = history.current.at(-1)?.seq;
         let historyUpdated = false;
         while (!current.signal.aborted) {
@@ -395,6 +407,13 @@ export function NdtConversation({
             setStandaloneFiles([]);
           }
         },
+        onApprovals: (value) => {
+          if (!signal.aborted) {
+            setApprovals(value);
+            if (value.approvals.some((item) => item.state === "pending"))
+              setRemoteRun({ run_id: value.run_id, thread_id: currentThread, status: "waiting_approval" });
+          }
+        },
         onText: (chunk) => {
           if (!signal.aborted)
             setMessages((items) =>
@@ -455,6 +474,36 @@ export function NdtConversation({
     } catch (caught) {
       if (!controller.current?.signal.aborted) setError(String(caught));
     }
+  }
+
+  async function decideApproval(option: string, instruction: string, key: string) {
+    const pending = approvals?.approvals.find((item) => item.state === "pending");
+    if (!pending || !approvals) return;
+    approvalRequest.current?.abort();
+    const decision = new AbortController();
+    approvalRequest.current = decision;
+    const result = await apiJson<{ status: string; cursor?: string | null }>(
+      `/api/threads/${encodeURIComponent(thread)}/runs/${encodeURIComponent(approvals.run_id)}/approvals/${encodeURIComponent(pending.approval_id)}/decision`,
+      { method: "POST", signal: decision.signal, body: jsonBody({ option_id: option, revision: pending.revision, idempotency_key: key, instruction }) });
+    const latest = await apiJson<RunApprovals>(`/api/threads/${encodeURIComponent(thread)}/runs/${encodeURIComponent(approvals.run_id)}/approvals`, { signal: decision.signal });
+    if (decision.signal.aborted) return;
+    setApprovals(latest);
+    if (latest.approvals.some((item) => item.state === "pending")) return;
+    if (!["pending", "running"].includes(result.status)) return;
+    controller.current?.abort();
+    const current = new AbortController();
+    controller.current = current;
+    setBusy(true); setError("");
+    setRemoteRun({ run_id: approvals.run_id, thread_id: thread, status: result.status });
+    const answerId = createId();
+    setMessages((items) => [...items, { id: answerId, role: "assistant", content: "" }]);
+    void streamRun({ threadId: thread, agentId: "ndt", content: "", signal: current.signal,
+      resume: { runId: approvals.run_id, cursor: result.cursor },
+      onApprovals: (value) => { if (!current.signal.aborted) setApprovals(value); },
+      onText: (chunk) => { if (!current.signal.aborted) setMessages((items) => items.map((item) => item.id === answerId ? { ...item, content: item.content + chunk } : item)); },
+      onAction: (action) => { if (!current.signal.aborted) setMessages((items) => items.map((item) => item.id === answerId ? { ...item, actions: [...(item.actions ?? []).filter((old) => old.id !== action.id), action] } : item)); },
+    }).catch((caught: unknown) => { if (!current.signal.aborted) setError(`${String(caught)}。请重新读取对话确认运行状态。`); })
+      .finally(() => { if (!current.signal.aborted) setBusy(false); });
   }
   async function saveDraft(kind: "plan" | "report") {
     const answer = saveAnswer;
@@ -674,6 +723,10 @@ export function NdtConversation({
   };
   return (
     <section className={styles.conversation} aria-label={modes[mode]}>
+      {approvals?.approvals.some((item) => item.state === "pending") && <ApprovalDialog
+        approval={approvals.approvals.find((item) => item.state === "pending")!}
+        count={approvals.approvals.filter((item) => item.state === "pending").length}
+        onDecision={decideApproval} />}
       <dialog
         ref={saveDialog}
         className={styles.dialog}
@@ -816,7 +869,7 @@ export function NdtConversation({
                   aria-label={modes[key]}
                   aria-pressed={mode === key}
                   onClick={() =>
-                    router.push(
+                    window.history.pushState(null, "",
                       href("/workspace/ndt", {
                         mode: key,
                         session: createId(),

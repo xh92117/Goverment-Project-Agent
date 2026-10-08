@@ -1,7 +1,7 @@
 ---
 name: ndt-data-validation
 description: 用于弹性波检测软件的数据核验、单份或批量分析与结果复核；按所选软件加载专用 SOP，其他检测方法使用各自技能。
-allowed-tools: [ndt_action]
+allowed-tools: [ndt_action, web_search, web_fetch, research_progress]
 ---
 
 # 弹性波检测软件分析

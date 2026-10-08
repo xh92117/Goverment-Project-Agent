@@ -168,11 +168,11 @@ class LocalSandbox(Sandbox):
             Container path if mapping exists, otherwise original path
         """
         normalized_path = path.replace("\\", "/")
-        path_str = str(Path(normalized_path).resolve())
+        path_str = Path(normalized_path).resolve().as_posix()
 
         # Try each mapping (longest local path first for more specific matches)
         for mapping in sorted(self.path_mappings, key=lambda m: len(m.local_path), reverse=True):
-            local_path_resolved = str(Path(mapping.local_path).resolve())
+            local_path_resolved = Path(mapping.local_path).resolve().as_posix()
             if path_str == local_path_resolved or path_str.startswith(local_path_resolved + "/"):
                 # Replace the local path prefix with container path
                 relative = path_str[len(local_path_resolved) :].lstrip("/")
@@ -180,7 +180,7 @@ class LocalSandbox(Sandbox):
                 return resolved
 
         # No mapping found, return original path
-        return path_str
+        return str(Path(normalized_path).resolve())
 
     def _reverse_resolve_paths_in_output(self, output: str) -> str:
         """
@@ -205,7 +205,7 @@ class LocalSandbox(Sandbox):
         result = output
         for mapping in sorted_mappings:
             # Escape the local path for use in regex
-            escaped_local = re.escape(str(Path(mapping.local_path).resolve()))
+            escaped_local = r"[/\\]".join(re.escape(part) for part in Path(mapping.local_path).resolve().as_posix().split("/"))
             # Match the local path followed by optional path components with either separator
             pattern = re.compile(escaped_local + r"(?:[/\\][^\s\"';&|<>()]*)?")
 
@@ -217,7 +217,7 @@ class LocalSandbox(Sandbox):
 
         return result
 
-    def _resolve_paths_in_command(self, command: str) -> str:
+    def _resolve_paths_in_command(self, command: str, *, posix_paths: bool = False) -> str:
         """
         Resolve container paths to local paths in a command string.
 
@@ -245,7 +245,8 @@ class LocalSandbox(Sandbox):
 
         def replace_match(match: re.Match) -> str:
             matched_path = match.group(0)
-            return self._resolve_path(matched_path)
+            resolved = self._resolve_path(matched_path)
+            return resolved.replace("\\", "/") if posix_paths else resolved
 
         return pattern.sub(replace_match, command)
 
@@ -310,8 +311,10 @@ class LocalSandbox(Sandbox):
 
     def execute_command(self, command: str) -> str:
         # Resolve container paths in command before execution
-        resolved_command = self._resolve_paths_in_command(command)
         shell = self._get_shell()
+        resolved_command = self._resolve_paths_in_command(
+            command, posix_paths=os.name == "nt" and not self._is_powershell(shell) and not self._is_cmd_shell(shell)
+        )
 
         if os.name == "nt":
             env = None

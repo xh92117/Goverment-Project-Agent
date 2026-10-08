@@ -87,6 +87,7 @@ class RunRecord:
     created_at: str = ""
     updated_at: str = ""
     task: asyncio.Task | None = field(default=None, repr=False)
+    resume_cursor: str | None = field(default=None, repr=False)
     abort_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     abort_action: str = "interrupt"
     error: str | None = None
@@ -452,6 +453,28 @@ class RunManager:
         await self._persist_status(record, status, error=error)
         logger.info("Run %s -> %s", run_id, status.value)
 
+    async def claim_resume(self, record: RunRecord) -> bool:
+        """Claim one continuation of the same logical run, including after restart."""
+        async with self._lock:
+            current = self._runs.get(record.run_id, record)
+            if current.status != RunStatus.waiting_approval or (current.task is not None and not current.task.done()):
+                return False
+            current.store_only = False
+            current.abort_event = asyncio.Event()
+            current.status = RunStatus.pending
+            current.error = None
+            self._runs[current.run_id] = current
+            if not await self._persist_status(current, RunStatus.pending):
+                current.status = RunStatus.waiting_approval
+                raise RuntimeError("Continuation claim could not be persisted")
+            return True
+
+    async def adopt_waiting(self, record: RunRecord) -> None:
+        async with self._lock:
+            if record.status == RunStatus.waiting_approval:
+                record.store_only = False
+                self._runs.setdefault(record.run_id, record)
+
     async def _persist_model_name(self, run_id: str, model_name: str | None) -> None:
         """Best-effort persist model_name update to the backing store."""
         if self._store is None:
@@ -497,7 +520,7 @@ class RunManager:
                 return False
             if record.status == RunStatus.interrupted:
                 return True  # idempotent — already cancelled on this worker
-            if record.status not in (RunStatus.pending, RunStatus.running):
+            if record.status not in (RunStatus.pending, RunStatus.running, RunStatus.waiting_approval):
                 return False
             record.abort_action = action
             already_requested = record.abort_event.is_set()
@@ -541,6 +564,13 @@ class RunManager:
             if multitask_strategy not in _supported_strategies:
                 raise UnsupportedStrategyError(f"Multitask strategy '{multitask_strategy}' is not yet supported. Supported strategies: {', '.join(_supported_strategies)}")
 
+            # A waiting run must never be replaced by ordinary chat, even with
+            # multitask_strategy=interrupt. Store lookup covers Gateway restart.
+            stored = await self._store.list_by_thread(thread_id, user_id=user_id, limit=100) if self._store else []
+            if any(r.thread_id == thread_id and r.status == RunStatus.waiting_approval for r in self._runs.values()) or any(
+                row.get("status") == RunStatus.waiting_approval.value for row in stored
+                if row.get("run_id") not in self._runs):
+                raise ConflictError("当前对话等待授权，请先处理授权申请。")
             inflight = [r for r in self._runs.values() if r.thread_id == thread_id and (user_id is None or r.user_id == user_id) and (r.status in (RunStatus.pending, RunStatus.running) or (r.task is not None and not r.task.done()))]
 
             if multitask_strategy == "reject" and inflight:

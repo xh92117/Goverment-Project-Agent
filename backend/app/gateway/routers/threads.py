@@ -64,7 +64,7 @@ class ThreadResponse(BaseModel):
     """Response model for a single thread."""
 
     thread_id: str = Field(description="Unique thread identifier")
-    status: str = Field(default="idle", description="Thread status: idle, busy, interrupted, error")
+    status: str = Field(default="idle", description="Thread status: idle, busy, waiting_approval, interrupted, error")
     created_at: str = Field(default="", description="ISO timestamp")
     updated_at: str = Field(default="", description="ISO timestamp")
     metadata: dict[str, Any] = Field(default_factory=dict, description="Thread metadata")
@@ -231,8 +231,9 @@ async def delete_thread_data(thread_id: str, request: Request) -> ThreadDeleteRe
     if manager is not None:
         runs = await manager.list_by_thread(thread_id, user_id=get_effective_user_id())
         for run in runs:
-            if run.status in {"pending", "running"} or (run.task is not None and not run.task.done()):
-                await manager.cancel(run.run_id)
+            if run.status in {"pending", "running", "waiting_approval"} or (run.task is not None and not run.task.done()):
+                from app.gateway.approval_service import cancel_execution
+                await cancel_execution(run, request, action="interrupt")
 
     # Keep ownership metadata intact if event cleanup fails, so retry remains safe.
     await get_run_event_store(request).delete_by_thread(thread_id)
@@ -448,6 +449,8 @@ async def get_thread(thread_id: str, request: Request) -> ThreadResponse:
         raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
 
     status = _derive_thread_status(checkpoint_tuple) if checkpoint_tuple is not None else record.get("status", "idle")
+    if record.get("status") in {"waiting_approval", "interrupted"}:
+        status = record["status"]
     checkpoint = getattr(checkpoint_tuple, "checkpoint", {}) or {} if checkpoint_tuple is not None else {}
     channel_values = checkpoint.get("channel_values", {})
 

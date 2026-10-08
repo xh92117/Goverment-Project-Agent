@@ -65,6 +65,14 @@ class MemoryStreamBridge(StreamBridge):
 
     # -- StreamBridge API ------------------------------------------------------
 
+    async def begin_segment(self, run_id: str) -> str | None:
+        stream = self._get_or_create_stream(run_id)
+        async with stream.condition:
+            cursor = stream.events[-1].id if stream.events else None
+            stream.ended = False
+            stream.condition.notify_all()
+            return cursor
+
     async def publish(self, run_id: str, event: str, data: Any) -> None:
         stream = self._get_or_create_stream(run_id)
         entry = StreamEvent(id=self._next_id(run_id), event=event, data=data)
@@ -123,8 +131,13 @@ class MemoryStreamBridge(StreamBridge):
             yield entry
 
     async def cleanup(self, run_id: str, *, delay: float = 0) -> None:
+        target = self._streams.get(run_id)
+        last_id = target.events[-1].id if target and target.events else None
         if delay > 0:
             await asyncio.sleep(delay)
+        if target is not self._streams.get(run_id) or (target is not None and (
+            not target.ended or (target.events[-1].id if target.events else None) != last_id)):
+            return
         self._streams.pop(run_id, None)
         self._counters.pop(run_id, None)
 

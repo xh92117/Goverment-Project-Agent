@@ -232,6 +232,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         else:
             logger.info("Built-in local auth disabled; skipping admin bootstrap and orphan owner migration")
 
+        if config.enable_local_auth:
+            from app.gateway.approval_service import recover_decided_approvals
+            await recover_decided_approvals(app)
+
         # Start IM channel service if any channels are configured
         try:
             from app.channels.service import start_channel_service

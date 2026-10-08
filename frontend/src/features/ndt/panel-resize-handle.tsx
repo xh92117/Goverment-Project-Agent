@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef } from "react";
+
 import styles from "./agentic.module.css";
 
 export function PanelResizeHandle({ side, width, onResize }: {

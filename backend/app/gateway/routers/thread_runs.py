@@ -83,6 +83,7 @@ class RunResponse(BaseModel):
     subagent_tokens: int = 0
     middleware_tokens: int = 0
     message_count: int = 0
+    pending_approval: bool = False
 
 
 class ThreadTokenUsageModelBreakdown(BaseModel):
@@ -137,6 +138,7 @@ def _record_to_response(record: RunRecord) -> RunResponse:
         subagent_tokens=record.subagent_tokens,
         middleware_tokens=record.middleware_tokens,
         message_count=record.message_count,
+        pending_approval=record.status == RunStatus.waiting_approval,
     )
 
 
@@ -252,7 +254,8 @@ async def cancel_run(
     if record is None or record.thread_id != thread_id:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
 
-    cancelled = await run_mgr.cancel(run_id, action=action)
+    from app.gateway.approval_service import cancel_execution
+    cancelled = await cancel_execution(record, request, action=action)
     if not cancelled:
         raise HTTPException(status_code=409, detail=_cancel_conflict_detail(run_id, record))
 
@@ -321,7 +324,8 @@ async def stream_existing_run(
 
     # Cancel if an action was requested (stop-button / interrupt flow)
     if action is not None:
-        cancelled = await run_mgr.cancel(run_id, action=action)
+        from app.gateway.approval_service import cancel_execution
+        cancelled = await cancel_execution(record, request, action=action)
         if not cancelled:
             raise HTTPException(status_code=409, detail=_cancel_conflict_detail(run_id, record))
         if wait and record.task is not None:
@@ -417,3 +421,53 @@ async def thread_token_usage(
     else:
         agg = await run_store.aggregate_tokens_by_thread(thread_id)
     return ThreadTokenUsageResponse(thread_id=thread_id, **agg)
+class ApprovalDecisionRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    option_id: Literal["once", "phase", "adjust", "stop"]
+    revision: int = Field(ge=1)
+    idempotency_key: str = Field(min_length=16, max_length=128)
+    instruction: str = Field(default="", max_length=4000)
+
+
+async def _approval_record(thread_id, run_id, request):
+    record = await get_run_manager(request).get(run_id, user_id=await get_current_user(request))
+    if record is None or record.thread_id != thread_id or record.assistant_id != "ndt":
+        raise HTTPException(404, "授权运行不存在。")
+    return record
+
+
+@router.get("/{thread_id}/runs/{run_id}/approvals")
+@require_permission("runs", "read", owner_check=True, require_existing=True)
+async def list_approvals(thread_id: str, run_id: str, request: Request):
+    from app.gateway.approval_service import scoped_store
+    from app.ndt.approvals import public_approval
+    record = await _approval_record(thread_id, run_id, request)
+    rows = await (await scoped_store(record)).list()
+    return {"run_id": run_id, "status": record.status.value,
+            "approvals": [public_approval(row) for row in rows]}
+
+
+@router.post("/{thread_id}/runs/{run_id}/approvals/{approval_id}/decision")
+@require_permission("runs", "create", owner_check=True, require_existing=True)
+async def decide_approval(thread_id: str, run_id: str, approval_id: str, body: ApprovalDecisionRequest, request: Request):
+    from app.gateway.approval_service import resume_authorized, scoped_store, validate_pending_proposal
+    from app.gateway.deps import get_run_context
+    from app.ndt.approval_store import ApprovalConflict
+    from app.ndt.approvals import public_approval
+    record = await _approval_record(thread_id, run_id, request)
+    store = await scoped_store(record)
+    try:
+        if record.status in {RunStatus.error, RunStatus.interrupted, RunStatus.success, RunStatus.timeout}:
+            previous = await store.get(approval_id)
+            if previous["state"] != "decided" or previous["decision"] != {
+                "option_id": body.option_id, "idempotency_key": body.idempotency_key, "instruction": body.instruction.strip()}:
+                raise ApprovalConflict("该运行已结束，不能继续授权。")
+        if body.option_id != "stop":
+            await validate_pending_proposal(record, store, approval_id, get_run_context(request))
+        row = await store.decide(approval_id, **body.model_dump())
+    except KeyError as exc:
+        raise HTTPException(404, "授权申请不存在。") from exc
+    except ApprovalConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    continuation = await resume_authorized(record, request, store)
+    return {"approval": public_approval(row), **continuation}

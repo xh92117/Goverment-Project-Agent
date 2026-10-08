@@ -23,9 +23,9 @@ import { useEffect, useMemo, useState } from "react";
 
 import { WorkspaceAccount } from "@/features/auth/workspace-account";
 import { deleteThread, patchThread, searchThreads } from "@/features/chat/api";
-import { createDeclarationThread } from "@/legacy/declaration/chat-api";
 import type { ThreadRecord } from "@/features/chat/api";
 import { UNTITLED_DIRECT_THREAD_TITLE, UNTITLED_PROJECT_THREAD_TITLE } from "@/features/chat/thread-title";
+import { createDeclarationThread } from "@/legacy/declaration/chat-api";
 import { createProject, deleteProject, listProjects, patchProject } from "@/legacy/declaration/projects/api";
 import type { ProjectRecord } from "@/legacy/declaration/projects/api";
 import {

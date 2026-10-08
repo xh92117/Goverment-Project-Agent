@@ -1,7 +1,7 @@
 ---
 name: ndt-report-writing
 description: 将已确认项目事实、标准证据和现有检测结果编排为可追溯的报告草稿，处理草稿保存与版本更新。
-allowed-tools: [ndt_action]
+allowed-tools: [ndt_action, web_search, web_fetch, research_progress]
 ---
 
 # 报告草稿

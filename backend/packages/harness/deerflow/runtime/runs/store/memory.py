@@ -55,7 +55,9 @@ class MemoryRunStore(RunStore):
         return run
 
     async def list_by_thread(self, thread_id, *, user_id=None, limit=100):
-        results = [r for r in self._runs.values() if r["thread_id"] == thread_id and (user_id is None or r.get("user_id") == user_id)]
+        # Windows clocks may assign the same timestamp to consecutive inserts.
+        # Stable sorting then preserves newest insertion first for ties.
+        results = [r for r in reversed(self._runs.values()) if r["thread_id"] == thread_id and (user_id is None or r.get("user_id") == user_id)]
         results.sort(key=lambda r: r["created_at"], reverse=True)
         return results[:limit]
 

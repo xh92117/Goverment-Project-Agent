@@ -31,6 +31,28 @@ export interface RunRecord {
   status: string;
   total_tokens?: number;
   message_count?: number;
+  pending_approval?: boolean;
+}
+
+export interface ExecutionApproval {
+  approval_id: string;
+  phase_id: string;
+  revision: number;
+  state: "pending" | "decided" | "stale" | "cancelled";
+  reason: string;
+  summary: string;
+  operation: string;
+  resources: string[];
+  tools?: string[];
+  preview: string;
+  budget?: { phase_model_calls?: number; phase_tool_calls?: number; seconds_remaining?: number };
+  options: Array<{ id: "once" | "phase" | "adjust" | "stop"; label: string; description: string }>;
+}
+
+export interface RunApprovals {
+  run_id: string;
+  status?: string;
+  approvals: ExecutionApproval[];
 }
 
 export type StreamActionStatus = "running" | "waiting" | "completed" | "unconfirmed" | "error";
@@ -454,7 +476,7 @@ function extractToolResultFromRecord(
     let status: StreamActionStatus = "unconfirmed";
     if (state === "running") status = "running";
     else if (state === "succeeded") status = "completed";
-    else if (state === "waiting_parameters") status = "waiting";
+    else if (state === "waiting_parameters" || state === "waiting_approval") status = "waiting";
     else if (["blocked", "failed", "interrupted"].includes(state ?? ""))
       status = "error";
     else if (record.status === "error" || nested?.status === "error")
@@ -607,6 +629,8 @@ export async function streamRun({
   onRunId,
   onAction,
   agentId,
+  resume,
+  onApprovals,
 }: {
   threadId: string;
   content: string;
@@ -617,10 +641,12 @@ export async function streamRun({
   onRunId?: (runId: string) => void;
   onAction?: (action: StreamAction) => void;
   agentId: string;
+  resume?: { runId: string; cursor?: string | null };
+  onApprovals?: (value: RunApprovals) => void;
 }) {
   const response = await apiFetch(
-    `/api/threads/${encodeURIComponent(threadId)}/runs/stream`,
-    {
+    resume ? `/api/threads/${encodeURIComponent(threadId)}/runs/${encodeURIComponent(resume.runId)}/stream` : `/api/threads/${encodeURIComponent(threadId)}/runs/stream`,
+    resume ? { signal, headers: resume.cursor ? { "Last-Event-ID": resume.cursor } : {} } : {
       method: "POST",
       signal,
       headers: { "Content-Type": "application/json" },
@@ -640,7 +666,7 @@ export async function streamRun({
   }
 
   const location = response.headers.get("Content-Location");
-  const runId = location?.split("/").filter(Boolean).at(-1);
+  const runId = resume?.runId ?? location?.split("/").filter(Boolean).at(-1);
   if (runId) onRunId?.(runId);
 
   const reader = response.body.getReader();
@@ -680,6 +706,7 @@ export async function streamRun({
 
       try {
         const parsed = JSON.parse(raw) as unknown;
+        if (eventType === "approval") onApprovals?.(parsed as RunApprovals);
         extractStreamActions(parsed, eventType).forEach(emitAction);
         if (eventType === "error") {
           runError = extractStreamError(parsed) ?? "运行失败";

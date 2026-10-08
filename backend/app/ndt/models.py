@@ -669,6 +669,60 @@ class NdtExecutionPlanRow(NdtBase):
     )
 
 
+class NdtExecutionSnapshotRow(NdtBase):
+    """Private resumable runtime state; never project material or user supplied."""
+
+    __tablename__ = "ndt_execution_snapshots"
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    thread_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="running")
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    config_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    runtime_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    __table_args__ = (Index("ix_ndt_execution_snapshot_scope", "owner_user_id", "thread_id", "state"),)
+
+
+class NdtApprovalRow(NdtBase):
+    """An immutable proposal with one atomic user decision and bounded grant."""
+
+    __tablename__ = "ndt_execution_approvals"
+    approval_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    thread_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    phase_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    proposal_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    decision_json: Mapped[dict | None] = mapped_column(JSON)
+    grant_json: Mapped[dict | None] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    __table_args__ = (Index("ix_ndt_execution_approval_scope", "owner_user_id", "thread_id", "run_id", "state"),)
+
+
+class NdtToolExecutionRow(NdtBase):
+    """Stable invocation receipts prevent replaying completed or uncertain effects."""
+
+    __tablename__ = "ndt_tool_executions"
+    call_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    thread_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    phase_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    tool_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    arguments_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    response_json: Mapped[dict | None] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    __table_args__ = (Index("ix_ndt_tool_execution_scope", "owner_user_id", "thread_id", "run_id", "phase_id"),)
+
+
 class NdtActionRow(NdtBase):
     """Operational trace only: no messages, source text or hidden reasoning."""
 
@@ -727,6 +781,9 @@ __all__ = [
     "NdtDeliverableVersionRow",
     "NdtEvidenceRefRow",
     "NdtExecutionPlanRow",
+    "NdtExecutionSnapshotRow",
+    "NdtApprovalRow",
+    "NdtToolExecutionRow",
     "NdtIdempotencyRecordRow",
     "NdtProjectProfileRow",
     "NdtPublishedAnalysisResultRow",

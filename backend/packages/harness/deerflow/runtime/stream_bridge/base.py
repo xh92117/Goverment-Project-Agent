@@ -37,6 +37,10 @@ END_SENTINEL = StreamEvent(id="", event="__end__", data=None)
 class StreamBridge(abc.ABC):
     """Abstract base for stream bridges."""
 
+    async def begin_segment(self, run_id: str) -> str | None:
+        """Reopen a paused stream; return a cursor preceding new events."""
+        return None
+
     @abc.abstractmethod
     async def publish(self, run_id: str, event: str, data: Any) -> None:
         """Enqueue a single event for *run_id* (producer side)."""

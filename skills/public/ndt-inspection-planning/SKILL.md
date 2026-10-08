@@ -1,7 +1,7 @@
 ---
 name: ndt-inspection-planning
 description: 根据项目条件、标准证据和可用设备编写无损检测方案候选稿，明确测点、现场流程、质量控制及待确认条件。
-allowed-tools: [ndt_action]
+allowed-tools: [ndt_action, web_search, web_fetch, research_progress]
 ---
 
 # 检测方案

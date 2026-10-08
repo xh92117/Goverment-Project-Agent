@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 
 import { cancelRun, streamRun } from "@/features/chat/api";
-import { withGovernmentProjectRuntimeContext } from "@/legacy/declaration/chat-api";
 import type { StreamAction } from "@/features/chat/api";
 import type { LocalMessage } from "@/features/chat/message-utils";
+import { withGovernmentProjectRuntimeContext } from "@/legacy/declaration/chat-api";
 
 export type ActiveThreadRunStatus =
   | "running"

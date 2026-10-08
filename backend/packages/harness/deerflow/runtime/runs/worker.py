@@ -127,6 +127,7 @@ class RunContext:
     run_events_config: Any | None = field(default=None)
     thread_store: Any | None = field(default=None)
     app_config: AppConfig | None = field(default=None)
+    execution_controller: Any | None = field(default=None)
 
 
 def _install_runtime_context(config: dict, runtime_context: dict[str, Any]) -> None:
@@ -168,7 +169,7 @@ async def run_agent(
     *,
     ctx: RunContext,
     agent_factory: Any,
-    graph_input: dict,
+    graph_input: Any,
     config: dict,
     stream_modes: list[str] | None = None,
     stream_subgraphs: bool = False,
@@ -217,6 +218,7 @@ async def run_agent(
                 event_store=event_store,
                 track_token_usage=getattr(run_events_config, "track_token_usage", True),
                 progress_reporter=lambda snapshot: run_manager.update_run_progress(run_id, **snapshot),
+                initial_state=ctx.execution_controller.journal_state if ctx.execution_controller is not None else None,
             )
             user_message = _extract_human_message(graph_input)
             if user_message is not None:
@@ -262,6 +264,10 @@ async def run_agent(
         # manually here because we drive the graph through ``agent.astream(config=...)``
         # without passing the official ``context=`` parameter.
         runtime_ctx = _build_runtime_context(thread_id, run_id, config.get("context"), ctx.app_config)
+        if ctx.execution_controller is not None:
+            await ctx.execution_controller.start_segment(bridge)
+            runtime_ctx["__ndt_approval_runtime"] = ctx.execution_controller
+            config.setdefault("context", {})["__ndt_approval_runtime"] = ctx.execution_controller
         # Expose the run-scoped journal under a sentinel key so middleware can
         # write audit events (e.g. SafetyFinishReasonMiddleware recording
         # suppressed tool calls). Double-underscore prefix marks it as a
@@ -318,6 +324,9 @@ async def run_agent(
             agent.checkpointer = checkpointer
         if store is not None:
             agent.store = store
+
+        if ctx.execution_controller is not None:
+            graph_input = await ctx.execution_controller.prepare_input(agent, runnable_config, graph_input)
 
         # 5. Set interrupt nodes
         if interrupt_before:
@@ -388,6 +397,12 @@ async def run_agent(
                 sse_event = _lg_mode_to_sse_event(mode)
                 await bridge.publish(run_id, sse_event, serialize(chunk, mode=mode))
 
+        waiting_approval = False
+        if ctx.execution_controller is not None:
+            if journal is not None:
+                ctx.execution_controller.journal_state = journal.resume_state()
+            waiting_approval = await ctx.execution_controller.finish_segment()
+
         # 8. Final status
         if record.abort_event.is_set():
             action = record.abort_action
@@ -407,6 +422,9 @@ async def run_agent(
                     logger.warning("Failed to rollback checkpoint for run %s", run_id, exc_info=True)
             else:
                 await run_manager.set_status(run_id, RunStatus.interrupted)
+        elif waiting_approval:
+            await run_manager.set_status(run_id, RunStatus.waiting_approval)
+            await ctx.execution_controller.notify()
         elif llm_error_fallback_message or (journal is not None and journal.had_llm_error_fallback):
             error_msg = llm_error_fallback_message
             if error_msg is None and journal is not None:
@@ -450,6 +468,14 @@ async def run_agent(
         )
 
     finally:
+        if ctx.execution_controller is not None:
+            try:
+                if journal is not None:
+                    ctx.execution_controller.journal_state = journal.resume_state()
+                await ctx.execution_controller.settle(record.status.value)
+            except Exception:
+                logger.exception("Failed to persist execution snapshot for %s", run_id)
+                await run_manager.set_status(run_id, RunStatus.error, error="Execution snapshot persistence failed")
         # Flush any buffered journal events and persist completion data
         if journal is not None:
             try:
@@ -706,7 +732,7 @@ def _extract_human_message(graph_input: dict) -> HumanMessage | None:
     """
     from langchain_core.messages import BaseMessage, HumanMessage
 
-    messages = graph_input.get("messages")
+    messages = graph_input.get("messages") if isinstance(graph_input, dict) else None
     if not messages:
         return None
     last = messages[-1] if isinstance(messages, list) else messages

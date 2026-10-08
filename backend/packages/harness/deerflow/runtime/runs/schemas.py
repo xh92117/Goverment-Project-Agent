@@ -12,6 +12,7 @@ class RunStatus(StrEnum):
     error = "error"
     timeout = "timeout"
     interrupted = "interrupted"
+    waiting_approval = "waiting_approval"
 
 
 class DisconnectMode(StrEnum):

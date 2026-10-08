@@ -1,7 +1,7 @@
 # NDT Agent: canonical local application template.
 # Copy to config.yaml; do not overwrite an existing configured installation.
 # No credentials or paid provider are enabled by this template.
-config_version: 18
+config_version: 19
 log_level: info
 
 # Configure a tool-calling model in Settings, or replace models: [] with:
@@ -19,15 +19,17 @@ models: []
 tools:
   - name: web_search
     group: web
-    use: deerflow.community.agent_reach.tools:web_search_tool
-    # Each call uses one enabled provider; the researcher may change engines.
-    # Baidu AI Search is first when BAIDU_SEARCH_API_KEY is set; otherwise Exa is first.
-    providers: [baidu, exa, bing_cn]
+    use: deerflow.community.ddg_search.tools:web_search_tool
+    # DDGS manages provider selection and result ranking.
+    backend: auto
+    region: cn-zh
+    max_results: 5
     timeout: 30
-    trust_env: true
   - name: web_fetch
     group: web
-    use: deerflow.community.agent_reach.tools:web_fetch_tool
+    use: deerflow.community.jina_ai.tools:web_fetch_tool
+    # Jina HTML -> Readability article -> Markdown. Optional JINA_API_KEY.
+    max_chars: 12000
     timeout: 30
     trust_env: true
 tool_groups:
@@ -53,6 +55,12 @@ subagents:
   max_process_concurrent_subagents: 4
   max_turns: 64
   timeout_seconds: 300
+  # Human decisions renew bounded phases; they never reset request ceilings.
+  approvals:
+    enabled: true
+    graph_recursion_limit: 512
+    max_model_calls_per_phase: 64
+    max_tool_calls_per_phase: 32
   # Per-request research ceilings, shared by renewed batches and parallel experts.
   research:
     max_searches: 40
@@ -64,17 +72,17 @@ subagents:
   # Experts inherit the main model. Each entry may override model/budgets.
   agents:
     ndt-standards-expert:
-      skills: [agent-reach, ndt-standards-review]
+      skills: [web-research, ndt-standards-review]
     ndt-policy-expert:
-      skills: [agent-reach, ndt-policy-research]
+      skills: [web-research, ndt-policy-research]
     ndt-plan-engineer:
-      skills: [ndt-inspection-planning]
+      skills: [web-research, ndt-inspection-planning]
     ndt-data-analyst:
-      skills: [ndt-data-validation]
+      skills: [web-research, ndt-data-validation]
     ndt-report-writer:
-      skills: [ndt-report-writing]
+      skills: [web-research, ndt-report-writing]
     ndt-quality-reviewer:
-      skills: [ndt-quality-review]
+      skills: [web-research, ndt-quality-review]
 
 memory:
   enabled: true

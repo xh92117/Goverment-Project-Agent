@@ -13,10 +13,7 @@ EXPERT_SKILLS = {
     "ndt-quality-reviewer": "ndt-quality-review",
 }
 
-EXPERT_AUXILIARY_SKILLS = {
-    "ndt-standards-expert": ("agent-reach",),
-    "ndt-policy-expert": ("agent-reach",),
-}
+EXPERT_AUXILIARY_SKILLS = {name: ("web-research",) for name in EXPERT_SKILLS}
 
 
 def expert_skill_names(name):
@@ -25,9 +22,14 @@ def expert_skill_names(name):
 
 def migrate_search_skills(skills):
     """Read old server overrides without requiring a destructive config rewrite."""
-    return sorted({"agent-reach" if skill == "ndt-multi-search" else skill for skill in skills})
+    return sorted({"web-research" if skill in {"ndt-multi-search", "agent-reach", "deerflow-web"} else skill for skill in skills})
 
 COMMON_POLICY = """区分已核验证据、用户提供的信息、假设和待确认项，并注明来源与适用条件。
+任务范围以用户原请求为准：只执行回答或完成原请求所必需的工作及核验，不把相关背景、附加建议或其他有用事项扩成任务目标。
+来源偏好不自动变成必答条件：用户未指定官方或指定站点时，已读且可核验的可靠来源足以支持原问题，就不因另一来源打不开而继续查询；来源局限在答案中如实说明。
+原请求已有足够可靠的答案或交付且必要核验完成时立即停止，不为用完额度、丰富内容或重复确认继续搜索、抓取、委派或其他操作。
+额外内容不得先行执行，也不得列为必答目标或缺口；确有价值时只在完成原回答后，末尾最多用一个简短问题询问是否继续，无需机械追加提问。
+用户明确要求全面、系统研究或多项交付时，按其明确范围完整完成；不能以简洁或尽早结束为由删减必答内容、必要核验或证据复核。
 工程检测结果只能引用已验证的分析服务结果，不用模型或自行编程替代权威检测计算；项目尺寸、设备信息等保留实际来源，标准限值须有条款证据。
 标准要求通过获准的 search/evidence 核验版本、适用范围、许可和不可变引用；普通资料不冒充标准证据。无检索能力或无证据时明确待核验。
 记忆中的人工确认背景可辅助理解任务，数据版本、检测结果、标准状态及批准状态仍须通过对应服务重验。

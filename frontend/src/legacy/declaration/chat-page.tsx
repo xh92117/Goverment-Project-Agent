@@ -19,16 +19,9 @@ import {
 import { useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
-import {
-  startThreadRun,
-  stopThreadRun,
-  useActiveThreadRun,
-} from "@/legacy/declaration/active-thread-run";
 import { downloadThreadArtifact, exportConversationDocx, getThreadMessages, listThreadArtifacts, patchThread, uploadFile } from "@/features/chat/api";
-import { createDeclarationThread } from "@/legacy/declaration/chat-api";
 import type { ThreadArtifact } from "@/features/chat/api";
 import { continuationRunContext } from "@/features/chat/continue-run";
-import { ExecutionModeToggle } from "@/legacy/declaration/execution-mode-toggle";
 import { normalizeMessages } from "@/features/chat/message-utils";
 import type { LocalMessage } from "@/features/chat/message-utils";
 import { MessageList } from "@/features/chat/message-view";
@@ -36,13 +29,20 @@ import {
   summarizeThreadTitle,
   UNTITLED_DIRECT_THREAD_TITLE,
 } from "@/features/chat/thread-title";
-import { useExecutionMode } from "@/legacy/declaration/use-execution-mode";
 import {
   DEFAULT_WORD_FORMAT,
   WORD_FONT_OPTIONS,
 } from "@/features/exports/word-format";
 import type { WordFormatOptions } from "@/features/exports/word-format";
 import { loadModels } from "@/features/settings/api";
+import {
+  startThreadRun,
+  stopThreadRun,
+  useActiveThreadRun,
+} from "@/legacy/declaration/active-thread-run";
+import { createDeclarationThread } from "@/legacy/declaration/chat-api";
+import { ExecutionModeToggle } from "@/legacy/declaration/execution-mode-toggle";
+import { useExecutionMode } from "@/legacy/declaration/use-execution-mode";
 import { formatDateTime } from "@/shared/lib/format";
 import { createId } from "@/shared/lib/ids";
 

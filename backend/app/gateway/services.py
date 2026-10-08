@@ -457,6 +457,8 @@ async def start_run(
         thread_metadata.update(source="ndt-workbench", project_id=_runtime_container_value(config, "project_id"), ndt_mode=_runtime_container_value(config, "ndt_mode") or "qa")
 
     graph_input = normalize_input(body.input)
+    if assistant_id == "ndt" and getattr(body, "command", None):
+        raise HTTPException(400, "NDT 恢复必须通过阶段授权接口。")
     disconnect = DisconnectMode.cancel if body.on_disconnect == "cancel" else DisconnectMode.continue_
 
     body_context = getattr(body, "context", None) or {}
@@ -511,6 +513,14 @@ async def start_run(
         logger.warning("Failed to upsert thread_meta for %s (non-fatal)", sanitize_log_param(thread_id))
 
     stream_modes = normalize_stream_modes(body.stream_mode)
+
+    if assistant_id == "ndt" and run_ctx.app_config.subagents.approvals.enabled:
+        from app.gateway.approval_service import prepare_controller
+        try:
+            run_ctx = await prepare_controller(record, config, run_ctx)
+        except Exception:
+            await run_mgr.set_status(record.run_id, RunStatus.error, error="Execution approval initialization failed")
+            raise
 
     task = asyncio.create_task(
         run_agent(

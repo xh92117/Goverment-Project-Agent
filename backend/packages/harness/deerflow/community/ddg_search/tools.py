@@ -15,6 +15,8 @@ DEFAULT_BACKEND = "auto"
 DEFAULT_REGION = "wt-wt"
 DEFAULT_SAFESEARCH = "moderate"
 DEFAULT_WIKIPEDIA_REGION = "us-en"
+DEFAULT_MAX_RESULTS = 5
+DEFAULT_TIMEOUT = 30
 
 WIKIPEDIA_BACKENDS = {"auto", "all", "wikipedia"}
 WIKIPEDIA_LANGUAGE_ALIASES = {
@@ -23,6 +25,16 @@ WIKIPEDIA_LANGUAGE_ALIASES = {
     "tzh": "zh",
     "wt": "en",
 }
+
+
+def _bounded_int(value: object, default: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return default
+    try:
+        number = int(value)
+    except ValueError:
+        return default
+    return min(number, maximum) if number > 0 else default
 
 
 def _normalize_backend(backend: str | list[str] | tuple[str, ...] | None) -> str:
@@ -90,6 +102,7 @@ def _search_text(
     region: str | None = DEFAULT_REGION,
     safesearch: str | None = DEFAULT_SAFESEARCH,
     backend: str | list[str] | tuple[str, ...] | None = DEFAULT_BACKEND,
+    timeout: int = DEFAULT_TIMEOUT,
 ) -> list[dict]:
     """
     Execute text search using DuckDuckGo.
@@ -100,34 +113,26 @@ def _search_text(
         region: Search region
         safesearch: Safe search level
         backend: DDGS backend(s), e.g. "auto", "duckduckgo", or "duckduckgo,brave"
+        timeout: Request timeout in seconds
 
     Returns:
         List of search results
     """
-    try:
-        from ddgs import DDGS
-    except ImportError:
-        logger.error("ddgs library not installed. Run: pip install ddgs")
-        return []
+    from ddgs import DDGS
 
-    ddgs = DDGS(timeout=30)
-
-    try:
-        backend = _normalize_backend(backend)
-        safesearch = _normalize_setting(safesearch, DEFAULT_SAFESEARCH)
-        effective_region = _resolve_ddgs_region(query, region, backend)
-        results = ddgs.text(
-            query,
-            region=effective_region,
-            safesearch=safesearch,
-            max_results=max_results,
-            backend=backend,
-        )
-        return list(results) if results else []
-
-    except Exception as e:
-        logger.error(f"Failed to search web: {e}")
-        return []
+    max_results = _bounded_int(max_results, DEFAULT_MAX_RESULTS, 20)
+    ddgs = DDGS(timeout=_bounded_int(timeout, DEFAULT_TIMEOUT, 120))
+    backend = _normalize_backend(backend)
+    safesearch = _normalize_setting(safesearch, DEFAULT_SAFESEARCH)
+    effective_region = _resolve_ddgs_region(query, region, backend)
+    results = ddgs.text(
+        query,
+        region=effective_region,
+        safesearch=safesearch,
+        max_results=max_results,
+        backend=backend,
+    )
+    return list(results)[:max_results] if results else []
 
 
 @tool("web_search", parse_docstring=True)
@@ -139,12 +144,13 @@ def web_search_tool(
 
     Args:
         query: Search keywords describing what you want to find. Be specific for better results.
-        max_results: Maximum number of results to return. Default is 5.
+        max_results: Maximum number of results to return, from 1 to 20. Default is 5.
     """
     config = get_app_config().get_tool_config("web_search")
     region = DEFAULT_REGION
     safesearch = DEFAULT_SAFESEARCH
     backend = DEFAULT_BACKEND
+    timeout = DEFAULT_TIMEOUT
 
     if config is not None:
         # Override tool call defaults from config if set.
@@ -152,17 +158,23 @@ def web_search_tool(
         region = config.model_extra.get("region", region)
         safesearch = config.model_extra.get("safesearch", safesearch)
         backend = config.model_extra.get("backend", backend)
+        timeout = config.model_extra.get("timeout", timeout)
 
-    results = _search_text(
-        query=query,
-        max_results=max_results,
-        region=region,
-        safesearch=safesearch,
-        backend=backend,
-    )
+    try:
+        results = _search_text(
+            query=query,
+            max_results=_bounded_int(max_results, DEFAULT_MAX_RESULTS, 20),
+            region=region,
+            safesearch=safesearch,
+            backend=backend,
+            timeout=_bounded_int(timeout, DEFAULT_TIMEOUT, 120),
+        )
+    except Exception as exc:
+        logger.warning("DDGS search failed (%s)", type(exc).__name__)
+        return json.dumps({"status": "error", "code": "search_failed", "error": "Web search provider failed; retry the query later.", "query": query}, ensure_ascii=False)
 
     if not results:
-        return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
+        return json.dumps({"status": "no_results", "query": query, "total_results": 0, "results": []}, ensure_ascii=False)
 
     normalized_results = [
         {

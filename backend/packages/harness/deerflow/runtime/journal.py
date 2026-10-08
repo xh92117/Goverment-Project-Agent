@@ -28,6 +28,7 @@ from uuid import UUID
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, ToolMessage
+from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 
 if TYPE_CHECKING:
@@ -49,6 +50,7 @@ class RunJournal(BaseCallbackHandler):
         flush_threshold: int = 20,
         progress_reporter: Callable[[dict], Awaitable[None]] | None = None,
         progress_flush_interval: float = 5.0,
+        initial_state: dict | None = None,
     ):
         super().__init__()
         self.run_id = run_id
@@ -98,6 +100,23 @@ class RunJournal(BaseCallbackHandler):
         # LLM request/response tracking
         self._llm_call_index = 0
         self._seen_llm_starts: set[str] = set()  # langchain run_ids that fired on_chat_model_start
+
+        if initial_state:
+            fields = {"total_input_tokens": "_total_input_tokens", "total_output_tokens": "_total_output_tokens",
+                      "total_tokens": "_total_tokens", "llm_call_count": "_llm_call_count",
+                      "lead_agent_tokens": "_lead_agent_tokens", "subagent_tokens": "_subagent_tokens",
+                      "middleware_tokens": "_middleware_tokens", "message_count": "_msg_count",
+                      "last_ai_message": "_last_ai_msg", "first_human_message": "_first_human_msg"}
+            for key, attribute in fields.items():
+                if key in initial_state:
+                    setattr(self, attribute, initial_state[key])
+            self._counted_external_source_ids.update(initial_state.get("external_source_ids", []))
+            self._llm_call_index = int(initial_state.get("llm_call_index", self._llm_call_count))
+            self._human_input_recorded = self._first_human_msg is not None
+
+    def resume_state(self) -> dict:
+        return {**self.get_completion_data(), "external_source_ids": sorted(self._counted_external_source_ids),
+                "llm_call_index": self._llm_call_index}
 
     # -- Lifecycle callbacks --
 
@@ -168,10 +187,17 @@ class RunJournal(BaseCallbackHandler):
             )
 
     def on_chain_end(self, outputs: Any, *, run_id: UUID, **kwargs: Any) -> None:
-        self._put(event_type="run.end", category="outputs", content=outputs, metadata={"status": "success"})
+        waiting = isinstance(outputs, Mapping) and bool(outputs.get("__interrupt__"))
+        self._put(event_type="run.pause" if waiting else "run.end", category="trace" if waiting else "outputs",
+                  content=outputs, metadata={"status": "waiting_approval" if waiting else "success"})
         self._flush_sync()
 
     def on_chain_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
+        if isinstance(error, GraphBubbleUp):
+            self._put(event_type="run.pause", category="trace", content=type(error).__name__,
+                      metadata={"status": "waiting_approval"})
+            self._flush_sync()
+            return
         self._put(
             event_type="run.error",
             category="error",

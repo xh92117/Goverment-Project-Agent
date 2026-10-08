@@ -87,6 +87,16 @@ class ResearchBudgetConfig(BaseModel):
     timeout_seconds: int = Field(default=900, ge=1, le=7200)
 
 
+class ExecutionApprovalConfig(BaseModel):
+    """Phase authorization is enforced by an application-owned controller."""
+
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = True
+    graph_recursion_limit: int = Field(default=512, ge=64, le=4096)
+    max_model_calls_per_phase: int = Field(default=64, ge=1, le=2000)
+    max_tool_calls_per_phase: int = Field(default=32, ge=1, le=500)
+
+
 class SubagentsAppConfig(BaseModel):
     """Configuration for the subagent system."""
 
@@ -136,6 +146,7 @@ class SubagentsAppConfig(BaseModel):
         description="User-defined subagent types keyed by agent name",
     )
     research: ResearchBudgetConfig = Field(default_factory=ResearchBudgetConfig)
+    approvals: ExecutionApprovalConfig = Field(default_factory=ExecutionApprovalConfig)
 
     @field_validator("tool_call_limits")
     @classmethod

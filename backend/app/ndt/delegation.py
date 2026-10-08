@@ -135,7 +135,11 @@ class DelegationTrace:
             "output_refs": {key: copy.deepcopy(value) for key, value in references.items() if key in _OUTPUT_REFERENCE_KEYS},
         }
         with self._lock:
-            self._actions.append(entry)
+            previous = next((index for index, action in enumerate(self._actions) if action["action_id"] == action_id), None)
+            if previous is None:
+                self._actions.append(entry)
+            else:
+                self._actions[previous] = entry
 
     def snapshot(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -199,7 +203,9 @@ def build_delegation_receipt(
         for record in usage_records
     )
 
-    if execution_status != "completed":
+    if execution_status == "waiting_approval":
+        verification_status = "waiting_approval"
+    elif execution_status != "completed":
         verification_status = "execution_failed"
     elif any(action["state"] in {"blocked", "failed", "interrupted"} for action in actions):
         verification_status = "action_failed"

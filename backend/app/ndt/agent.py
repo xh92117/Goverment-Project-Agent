@@ -92,12 +92,17 @@ _FORMAL_DRAFT = re.compile(
     r"(?:编写|撰写|起草|拟定|草拟|写|生成)\s*(?:一[份段封篇个])?"
     r"[^，,。；;?？]{0,40}(?:正式)?(?:通知|公告|报告|方案|公文|邮件|信函|函件)"
 )
+_EXPLICIT_LOOKUP = re.compile(r"^\s*(?:(?:请你|请|麻烦|帮我|能否|可以)\s*){0,2}(?:查询|查找|查一下|搜索|检索|联网查)")
 _DRAFT_OPERATIONS = frozenset({"delegate", "delegate_temporary", "plan"})
 _DELEGATION_UNAVAILABLE = "正式文稿尚未取得有效的子智能体交付，本次不能直接生成正文。请稍后重试或启用子智能体。"
+_LOOKUP_UNAVAILABLE = "本次未取得可核验的查询结果，无法给出可靠结论。请稍后重试或启用子智能体。"
 
 
 class FormalDraftDelegationMiddleware(AgentMiddleware):
-    """Require a real delegation before delivering an explicitly requested formal draft."""
+    """Require a real delegation for formal drafts and explicit lookup requests."""
+
+    def __init__(self, research_run=None):
+        self.research_run = research_run
 
     async def awrap_model_call(self, request, handler):
         user_index = next(
@@ -105,7 +110,12 @@ class FormalDraftDelegationMiddleware(AgentMiddleware):
              if isinstance(request.messages[index], HumanMessage) and not request.messages[index].name),
             None,
         )
-        if user_index is None or not _FORMAL_DRAFT.search(request.messages[user_index].text):
+        if user_index is None:
+            return await handler(request)
+        user_text = request.messages[user_index].text
+        formal_draft = bool(_FORMAL_DRAFT.search(user_text))
+        explicit_lookup = bool(_EXPLICIT_LOOKUP.search(user_text)) and not formal_draft
+        if not formal_draft and not explicit_lookup:
             return await handler(request)
 
         turn = request.messages[user_index + 1:]
@@ -120,6 +130,16 @@ class FormalDraftDelegationMiddleware(AgentMiddleware):
             and call["args"]["action"].get("operation") in _DRAFT_OPERATIONS
         }
         delivered = False
+        # An executor safety stop must not discard independently reviewed
+        # evidence. This exception is only for lookups, never formal documents.
+        if explicit_lookup and delegated_calls and self.research_run is not None:
+            with self.research_run.lock:
+                tasks = list(self.research_run.tasks.values())
+                delivered = bool(tasks) and all(
+                    task.report and task.report.get("outcome") in {"complete", "ready_for_review"}
+                    and task.review and task.review.get("status") == "model_reviewed"
+                    and set(task.goals) <= {item["goal_id"] for item in task.review["decisions"] if item["verdict"] == "supported"}
+                    for task in tasks)
         for message in turn:
             if not isinstance(message, ToolMessage) or message.name != "ndt_action" or message.tool_call_id not in delegated_calls:
                 continue
@@ -143,24 +163,34 @@ class FormalDraftDelegationMiddleware(AgentMiddleware):
             # The model response is validated below before any draft text can stream.
             request = request.override(model_settings={**request.model_settings, "stream": False})
         action_available = any(getattr(tool, "name", None) == "ndt_action" for tool in request.tools)
+        clarification_allowed = explicit_lookup and any(getattr(tool, "name", None) == "ask_clarification" for tool in request.tools)
         if not delegated_calls and action_available:
             request = request.override(
-                tools=[tool for tool in request.tools if getattr(tool, "name", None) == "ndt_action"],
-                tool_choice="ndt_action",
+                tools=[tool for tool in request.tools if getattr(tool, "name", None) == "ndt_action"
+                       or (clarification_allowed and getattr(tool, "name", None) == "ask_clarification")],
+                tool_choice="required" if clarification_allowed else "ndt_action",
                 messages=[*request.messages, HumanMessage(
-                    content="本轮请求是正式文稿交付。先调用 ndt_action 委派起草（复杂任务可用 plan），不要自行输出正文；未知业务信息留待确认。",
-                    name="formal_draft_route",
+                    content=("本轮请求是正式文稿交付。先调用 ndt_action 委派起草（复杂任务可用 plan），不要自行输出正文；未知业务信息留待确认。"
+                             if formal_draft else
+                             "本轮用户明确要求查询。必要信息缺失时先用 ask_clarification 询问；信息充分时调用 ndt_action 委派能使用相应工具的专家；task 只包含原问题及必要核验。不要直接声称没有实时来源，不提前执行扩展搜索。"),
+                    name="formal_draft_route" if formal_draft else "explicit_lookup_route",
                 )],
             )
         response = await handler(request)
         message = response.result[-1] if response.result else None
         if not isinstance(message, AIMessage) or delivered:
             return response
+        # Pending plan evidence must be reviewed before the plan can complete.
+        review_allowed = bool(delegated_calls) and request.tool_choice == "research_review" and any(
+            getattr(tool, "name", None) == "research_review" for tool in request.tools
+        )
         valid_call = bool(message.tool_calls) and all(
-            call.get("name") == "ndt_action"
-            and isinstance(call.get("args"), dict)
-            and isinstance(call["args"].get("action"), dict)
-            and call["args"]["action"].get("operation") in _DRAFT_OPERATIONS
+            (call.get("name") == "research_review" and review_allowed)
+            or (call.get("name") == "ask_clarification" and clarification_allowed)
+            or (call.get("name") == "ndt_action"
+                and isinstance(call.get("args"), dict)
+                and isinstance(call["args"].get("action"), dict)
+                and call["args"]["action"].get("operation") in _DRAFT_OPERATIONS)
             for call in message.tool_calls
         )
         if valid_call:
@@ -168,7 +198,7 @@ class FormalDraftDelegationMiddleware(AgentMiddleware):
                 return ModelResponse(result=[message.model_copy(update={"content": ""})], structured_response=response.structured_response)
             return response
         safe = AIMessage(
-            content=_DELEGATION_UNAVAILABLE,
+            content=_DELEGATION_UNAVAILABLE if formal_draft else _LOOKUP_UNAVAILABLE,
             id=message.id,
             usage_metadata=message.usage_metadata,
             response_metadata=message.response_metadata,
@@ -214,6 +244,8 @@ def make_ndt_agent(config, *, app_config=None):
     prompt += f"\n当前工作模式：{modes[mode]}。以用户当前请求为准。"
     prompt += (
         "\n面向用户的回答使用中文，只呈现结果、必要依据和待确认事项。调用专家或工具前的内部计划留在工具调用过程，不写进回答。"
+        "委派 task、research_goals 和计划节点只覆盖用户原请求的必答内容及必要核验，不因可以顺手完成就加入扩展项目，也不要用‘若来源提供则补充’将其他指标写入委派；简单查询按原问题直接核对，够答即收束。"
+        "原任务完成后直接交付；额外服务或内容只可在答案末尾提出一个可选问题，获得用户确认后另行执行。"
         "委派返回后先检查 delegation_receipt：execution_status 只表示执行器状态；以 actions 中的服务动作结果判断实际执行，unverified_text 或 lead_review_required 必须复核后才能用于后续写入。"
         "复杂任务优先一次调用 plan(nodes=...) 提交依赖图：把纯文本、外部工具和 NDT 业务动作拆成可独立验收的节点，给出最弱但安全的 acceptance；不要再重复委派计划已完成的节点。"
         "submit 成功只表示分析已排队；报告依赖分析结果时，必须先设 analysis_succeeded 节点，可让 result(wait_seconds=60) 限时等待，以已接受的 result_id 和 output_sha256 为完成条件；超时则按计划修订号接续。"
@@ -227,7 +259,19 @@ def make_ndt_agent(config, *, app_config=None):
     delegation_enabled = app_config.subagents.enabled and cfg.get("subagent_enabled", True)
     # The Gateway constructs a fresh graph for every run, never a process-wide ledger.
     research_run = ResearchRun(app_config.subagents.research)
+    from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime
+    approval_runtime = cfg.get("__ndt_approval_runtime")
+    if not isinstance(approval_runtime, ApprovalRuntime):
+        approval_runtime = None
+    if approval_runtime is not None:
+        saved_research = approval_runtime.state.get("research")
+        if saved_research:
+            research_run = ResearchRun.restore(app_config.subagents.research, saved_research)
+        approval_runtime.research = research_run
+        research_run.resume_clock()
     research_options = {"research_run": research_run, "execution_mode": cfg.get("execution_mode", "standard")}
+    if approval_runtime is not None:
+        research_options["approval_runtime"] = approval_runtime
     integrations = external_tools(app_config) if delegation_enabled else []
     if delegation_enabled:
         prompt += "\n" + RESEARCH_POLICY
@@ -255,8 +299,10 @@ def make_ndt_agent(config, *, app_config=None):
             "需要文件工具时委派临时子智能体；按可用工具选择隔离沙箱文件工具或受限会话文本文件工具。文件成果必须由工具实际写入并返回路径，告知用户可在会话文件区下载。"
         )
         standalone_middlewares = [UploadsMiddleware(delegate_only=True), DanglingToolCallMiddleware(), TokenUsageMiddleware()]
+        if approval_runtime is not None:
+            standalone_middlewares.insert(0, ApprovalMiddleware(approval_runtime))
         standalone_middlewares.append(ResearchMiddleware(research_run, lead=True))
-        standalone_middlewares.append(FormalDraftDelegationMiddleware())
+        standalone_middlewares.append(FormalDraftDelegationMiddleware(research_run))
         if app_config.loop_detection.enabled:
             standalone_middlewares.append(LoopDetectionMiddleware.from_config(app_config.loop_detection))
         standalone_middlewares.append(ClarificationMiddleware())
@@ -287,8 +333,10 @@ def make_ndt_agent(config, *, app_config=None):
         )
     memory_scope = {"user_id": owner, "project_id": project_id, "thread_id": thread_id, "agent_name": "ndt"}
     middlewares = [NdtScopeMiddleware(tools), DanglingToolCallMiddleware(), TokenUsageMiddleware()]
+    if approval_runtime is not None:
+        middlewares.insert(0, ApprovalMiddleware(approval_runtime))
     middlewares.append(ResearchMiddleware(research_run, lead=True))
-    middlewares.append(FormalDraftDelegationMiddleware())
+    middlewares.append(FormalDraftDelegationMiddleware(research_run))
     middlewares.append(DynamicContextMiddleware(agent_name="ndt", app_config=app_config, memory_scope=memory_scope))
     if app_config.memory.enabled:
         middlewares.append(MemoryMiddleware(agent_name="ndt", memory_config=app_config.memory, memory_scope=memory_scope))

@@ -49,9 +49,12 @@ postgres = [
 ]
 pymupdf = ["pymupdf4llm>=0.0.17"]
 search = [
+    "beautifulsoup4>=4.12.3",
     "ddgs>=9.10.0",
     "exa-py>=1.0.0",
     "firecrawl-py>=1.15.0",
+    "html5lib>=1.1",
+    "markdownify>=1.2.2",
     "readabilipy>=0.3.0",
     "tavily-python>=0.7.17",
 ]

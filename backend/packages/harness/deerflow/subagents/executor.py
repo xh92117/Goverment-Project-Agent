@@ -19,6 +19,7 @@ from langchain.agents import create_agent
 from langchain.tools import BaseTool
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
+from langgraph.errors import GraphRecursionError
 
 from deerflow.agents.thread_state import SandboxState, ThreadDataState, ThreadState
 from deerflow.config import get_app_config
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-_SUCCESS_TOOL_STATUSES = {"completed", "done", "ok", "success", "succeeded"}
+_SUCCESS_TOOL_STATUSES = {"completed", "done", "ok", "success", "succeeded", "recorded"}
 
 
 def _tool_result_succeeded(message: ToolMessage) -> bool:
@@ -82,6 +83,7 @@ class SubagentStatus(Enum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     TIMED_OUT = "timed_out"
+    WAITING_APPROVAL = "waiting_approval"
 
     @property
     def is_terminal(self) -> bool:
@@ -90,6 +92,7 @@ class SubagentStatus(Enum):
             type(self).FAILED,
             type(self).CANCELLED,
             type(self).TIMED_OUT,
+            type(self).WAITING_APPROVAL,
         }
 
 
@@ -369,6 +372,7 @@ class SubagentExecutor:
         trace_id: str | None = None,
         runtime_context: dict[str, Any] | None = None,
         extra_middlewares: list[Any] | None = None,
+        execution_controller: Any | None = None,
     ):
         """Initialize the executor.
 
@@ -400,6 +404,7 @@ class SubagentExecutor:
         self.thread_id = thread_id
         self.runtime_context = dict(runtime_context or {})
         self.extra_middlewares = list(extra_middlewares or [])
+        self.execution_controller = execution_controller
         # Generate trace_id if not provided (for top-level calls)
         self.trace_id = trace_id or str(uuid.uuid4())[:8]
 
@@ -417,7 +422,7 @@ class SubagentExecutor:
         subagents_config = getattr(app_config, "subagents", None)
         return int(getattr(subagents_config, "max_process_concurrent_subagents", 4))
 
-    def _create_agent(self, tools: list[BaseTool] | None = None, *, deferred_setup: "DeferredToolSetup | None" = None):
+    def _create_agent(self, tools: list[BaseTool] | None = None, *, deferred_setup: "DeferredToolSetup | None" = None, checkpointer=None):
         """Create the agent instance.
 
         ``deferred_setup`` (assembled in ``_build_initial_state``) carries the
@@ -443,6 +448,7 @@ class SubagentExecutor:
             middleware=middlewares,
             system_prompt=None,
             state_schema=ThreadState,
+            checkpointer=checkpointer,
         )
 
     async def _load_skills(self) -> list[Skill]:
@@ -581,6 +587,14 @@ class SubagentExecutor:
         return state, final_tools, deferred_setup
 
     async def _aexecute(self, task: str, result_holder: SubagentResult | None = None) -> SubagentResult:
+        if self.execution_controller is not None:
+            # Each isolated worker loop owns its saver connection. Application
+            # controllers are optional; Harness never imports application code.
+            async with self.execution_controller.checkpoint_context() as saver:
+                return await self._aexecute_inner(task, result_holder, checkpointer=saver)
+        return await self._aexecute_inner(task, result_holder)
+
+    async def _aexecute_inner(self, task: str, result_holder: SubagentResult | None = None, *, checkpointer=None) -> SubagentResult:
         """Execute a task asynchronously.
 
         Args:
@@ -612,7 +626,8 @@ class SubagentExecutor:
         collector: SubagentTokenCollector | None = None
         try:
             state, final_tools, deferred_setup = await self._build_initial_state(task)
-            agent = self._create_agent(final_tools, deferred_setup=deferred_setup)
+            agent = self._create_agent(final_tools, deferred_setup=deferred_setup,
+                                       **({"checkpointer": checkpointer} if checkpointer is not None else {}))
 
             # Token collector for subagent LLM calls
             collector_caller = f"subagent:{self.config.name}"
@@ -628,6 +643,10 @@ class SubagentExecutor:
             if self.thread_id:
                 run_config["configurable"] = {"thread_id": self.thread_id}
                 context["thread_id"] = self.thread_id
+            if self.execution_controller is not None:
+                run_config["configurable"] = self.execution_controller.checkpoint_config()
+                run_config["recursion_limit"] = self.execution_controller.graph_recursion_limit
+                state = await self.execution_controller.graph_input(agent, run_config, state)
             if self.app_config is not None:
                 context["app_config"] = self.app_config
 
@@ -691,6 +710,10 @@ class SubagentExecutor:
 
             logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} completed async execution")
             token_usage_records = collector.snapshot_records()
+            if self.execution_controller is not None and await self.execution_controller.saved(agent, run_config):
+                result.try_set_terminal(SubagentStatus.WAITING_APPROVAL, result="等待用户选择后继续执行。",
+                                        token_usage_records=token_usage_records)
+                return result
             final_result: str | None = None
 
             if final_state is None:
@@ -774,6 +797,14 @@ class SubagentExecutor:
                 token_usage_records=token_usage_records,
             )
 
+        except GraphRecursionError as exc:
+            if self.execution_controller is None:
+                result.try_set_terminal(SubagentStatus.FAILED, error=str(exc),
+                                        token_usage_records=collector.snapshot_records() if collector is not None else None)
+            else:
+                await self.execution_controller.hit_graph_limit()
+                result.try_set_terminal(SubagentStatus.WAITING_APPROVAL, result="已保存进度，等待阶段授权。",
+                                        token_usage_records=collector.snapshot_records() if collector is not None else None)
         except asyncio.CancelledError:
             result.try_set_terminal(SubagentStatus.CANCELLED, error="Cancelled by user")
             raise

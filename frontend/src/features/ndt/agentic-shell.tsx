@@ -18,8 +18,8 @@ import {
   UserRound,
   X,
 } from "lucide-react";
-import Link from "next/link";
 import dynamic from "next/dynamic";
+import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
   createContext,
@@ -40,9 +40,9 @@ import { useThemeMode } from "@/shared/theme/use-theme";
 
 import type { NdtProject } from "./api";
 import { useNdtQuery, useNdtScope } from "./hooks";
-
-import { ResourceActions } from "./resource-actions";
 import { PanelResizeHandle } from "./panel-resize-handle";
+import { ResourceActions } from "./resource-actions";
+
 import styles from "./agentic.module.css";
 
 const WorkspaceShell = dynamic(() =>
@@ -151,7 +151,9 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
     });
     if (scope) query.set("project", scope);
     const destination = `/workspace/ndt?${query}`;
-    router.push(destination);
+    if (pathname === "/workspace/ndt")
+      window.history.pushState(null, "", destination);
+    else router.push(destination);
   }
   function newChat() {
     chooseChat(projectId);
@@ -331,7 +333,9 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
                           owner={user.id}
                           onDeleted={() => {
                             if (projectId === item.project_id) {
-                              router.replace("/workspace/ndt");
+                              if (pathname === "/workspace/ndt")
+                                window.history.replaceState(null, "", "/workspace/ndt");
+                              else router.replace("/workspace/ndt");
                             }
                           }}
                         />

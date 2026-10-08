@@ -1,5 +1,5 @@
-import { apiJson, jsonBody } from "@/shared/api/client";
 import type { ThreadRecord } from "@/features/chat/api";
+import { apiJson, jsonBody } from "@/shared/api/client";
 
 export const GOVERNMENT_PROJECT_ASSISTANT_ID = "government-project-declaration";
 
