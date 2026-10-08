@@ -2,11 +2,14 @@
 
 import os
 import stat
+from types import SimpleNamespace
 
 from langchain.tools import tool
 
 from deerflow.config.paths import get_paths
 from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.sandbox.file_operation_lock import get_file_operation_lock
+from deerflow.sandbox.file_versions import FileVersionConflict, check_approved_file_version, file_version_error, local_file_version
 from deerflow.tools.types import Runtime
 from deerflow.uploads.manager import normalize_filename, open_upload_file_no_symlink
 
@@ -66,9 +69,13 @@ def _write_text(owner: str, thread_id: str, task_id: str, filename: str, content
     outputs.mkdir(parents=True, exist_ok=True)
     if outputs.is_symlink() or not outputs.resolve().is_relative_to(paths.thread_dir(thread_id, user_id=owner).resolve()):
         raise PermissionError("Unsafe conversation output directory")
-    path, stream = open_upload_file_no_symlink(outputs, f"{task_id}-{name}")
-    with stream:
-        stream.write(content.encode("utf-8"))
+    path = outputs / f"{task_id}-{name}"
+    resource = SimpleNamespace(id="conversation", file_version=local_file_version)
+    with get_file_operation_lock(resource, str(path)):
+        check_approved_file_version(resource, str(path))
+        path, stream = open_upload_file_no_symlink(outputs, path.name)
+        with stream:
+            stream.write(content.encode("utf-8"))
     return f"/mnt/user-data/outputs/{path.name}"
 
 
@@ -94,4 +101,7 @@ def write_conversation_file(runtime: Runtime, filename: str, content: str) -> st
         content: Complete UTF-8 text content, up to 100 KiB.
     """
     owner, thread_id = _scope(runtime)
-    return _write_text(owner, thread_id, runtime.context["ndt_task_id"], filename, content)
+    try:
+        return _write_text(owner, thread_id, runtime.context["ndt_task_id"], filename, content)
+    except FileVersionConflict:
+        return file_version_error()

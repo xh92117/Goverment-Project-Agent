@@ -1,3 +1,4 @@
+import hashlib
 from abc import ABC, abstractmethod
 
 from deerflow.sandbox.search import GrepMatch
@@ -57,6 +58,13 @@ class Sandbox(ABC):
                 have a single exception type to handle.
         """
         pass
+
+    def file_version(self, path: str) -> str:
+        """Providers may override this with a native revision or bounded hash."""
+        try:
+            return hashlib.sha256(self.download_file(path)).hexdigest()
+        except FileNotFoundError:
+            return "absent"
 
     @abstractmethod
     def list_dir(self, path: str, max_depth=2) -> list[str]:

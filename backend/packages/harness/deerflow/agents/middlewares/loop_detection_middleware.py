@@ -303,6 +303,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         self._pending_warnings: dict[tuple[str, str], list[str]] = defaultdict(list)
         self._pending_warning_touch_order: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._max_pending_warning_keys = max(1, self.max_tracked_threads * 2)
+        self.execution_controller = None
 
     @classmethod
     def from_config(cls, config: LoopDetectionConfig) -> LoopDetectionMiddleware:
@@ -682,6 +683,27 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
     @override
     async def aafter_model(self, state: AgentState, runtime: Runtime) -> dict | None:
+        if self.execution_controller is not None:
+            # A durable marker survives rebuilding this middleware after restart.
+            choice = await self.execution_controller.loop_checkpoint()
+            if choice is None:
+                warning, hard_stop = self._track_and_check(state, runtime)
+                if not hard_stop:
+                    if warning:
+                        self._queue_pending_warning(runtime, warning)
+                    return None
+                choice = await self.execution_controller.loop_checkpoint(warning)
+            if choice != "stop":
+                thread_id = self._get_thread_id(runtime)
+                with self._lock:
+                    self._history.pop(thread_id, None)
+                    self._warned.pop(thread_id, None)
+                    self._tool_freq.pop(thread_id, None)
+                    self._tool_freq_warned.pop(thread_id, None)
+                self._clear_current_run_pending_warnings(runtime)
+                return None
+            last_msg = state["messages"][-1]
+            return {"messages": [last_msg.model_copy(update=self._build_hard_stop_update(last_msg, "已按用户选择停止，已保留阶段结果。"))]}
         return self._apply(state, runtime)
 
     @override

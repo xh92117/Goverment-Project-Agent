@@ -36,7 +36,7 @@ def isolated_execution_enabled(app_config):
 def temporary_tools(app_config, integrations=(), *, conversation_files=False):
     """Server-owned capability catalog; a generated role cannot expand it."""
     forbidden = {
-        "ndt_action", "research_progress", "research_review", "ask_clarification", "task",
+        "ndt_action", "research_progress", "research_review", "stage_progress", "ask_clarification", "task",
         "delegate", "delegate_temporary", "setup_agent", "update_agent", "skill_manage",
         "read_conversation_file", "write_conversation_file", *SANDBOX_TOOL_NAMES,
     }
@@ -180,6 +180,8 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
             ))
         elif original.name == "web_fetch":
             async def fetch(_tool=original, **kwargs):
+                refresh = kwargs.pop("refresh", False)
+                reader_args = {key: value for key, value in kwargs.items() if key != "url"}
                 url = kwargs.get("url")
                 if not isinstance(url, str) or not _valid_http_url(url):
                     if audit is not None:
@@ -191,8 +193,11 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                         audit["fetches"].append({"domain": domain, "status": "blocked", "reason": "url_not_from_current_search"})
                     return "Fetch blocked: use an exact public URL from this task, its search results, or a readable fetched page."
                 if research:
-                    for source in research.task.evidence.values():
-                        if source["url"] == url:
+                    for source in reversed(list(research.task.evidence.values())):
+                        fetched_at = source.get("fetched_at")
+                        ttl = research.run.config.fetch_cache_ttl_seconds
+                        fresh = isinstance(fetched_at, (int, float)) and ttl > 0 and 0 <= time.time() - fetched_at <= ttl
+                        if source["url"] == url and not refresh and fresh and source.get("reader_args", {}) == reader_args:
                             if research.report or research.closed:
                                 return json.dumps({"status": "blocked", "reason": "checkpoint_submitted"})
                             audit["fetches"].append({"url": url, "domain": domain, "status": "ok", "cached_in_research": True,
@@ -241,7 +246,7 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                 if research:
                     evidence_id = None
                     if readable:
-                        evidence_id = research.source(url, content[:60000], truncated=diagnostics.get("truncated", False))
+                        evidence_id = research.source(url, content[:60000], truncated=diagnostics.get("truncated", False), reader_args=reader_args)
                     elif status in {"ok", "completed"}:
                         status = "unreadable"
                     result = json.dumps({**diagnostics, "status": status, "url": url, "content": content[:60000] if isinstance(content, str) else "", "evidence_id": evidence_id,
@@ -255,10 +260,18 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                 logger.info("NDT web fetch status=%s domain=%s", status, domain)
                 return result
 
+            from pydantic import BaseModel, Field, create_model
+            fetch_schema = original.args_schema
+            if isinstance(fetch_schema, type) and issubclass(fetch_schema, BaseModel):
+                fetch_schema = create_model("FreshWebFetch", __base__=fetch_schema,
+                    refresh=(bool, Field(default=False, description="Fetch again and charge the request budget; use to verify changing or time-sensitive information.")))
+            elif isinstance(fetch_schema, dict):
+                fetch_schema = {**fetch_schema, "properties": {**fetch_schema.get("properties", {}),
+                    "refresh": {"type": "boolean", "default": False, "description": "Fetch again to verify time-sensitive information."}}}
             scoped.append(StructuredTool(
                 name=original.name,
                 description=original.description + " Fetch exact public URLs from the assignment, this task's web_search results, or its successfully read web_fetch pages.",
-                args_schema=original.args_schema,
+                args_schema=fetch_schema,
                 coroutine=fetch,
             ))
         else:

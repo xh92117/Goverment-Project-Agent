@@ -475,7 +475,7 @@ class ResearchBatch:
         with self.run.lock:
             self.inflight -= 1
 
-    def source(self, url, content, *, truncated=False):
+    def source(self, url, content, *, truncated=False, reader_args=None):
         if not _valid_http_url(url) or not content.strip():
             return None
         digest = hashlib.sha256(content.encode()).hexdigest()
@@ -483,7 +483,8 @@ class ResearchBatch:
         with self.run.lock:
             duplicate = next((item["evidence_id"] for item in self.task.evidence.values() if item["content_hash"] == digest and item["evidence_id"] != key), None)
             self.task.evidence[key] = {"evidence_id": key, "url": url, "content": content, "content_hash": digest,
-                                       "duplicate_of": duplicate, "truncated": truncated}
+                                       "duplicate_of": duplicate, "truncated": truncated,
+                                       "reader_args": dict(reader_args or {}), "fetched_at": time.time()}
         return key
 
     def progress_tool(self):

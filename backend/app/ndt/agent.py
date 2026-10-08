@@ -304,7 +304,9 @@ def make_ndt_agent(config, *, app_config=None):
         standalone_middlewares.append(ResearchMiddleware(research_run, lead=True))
         standalone_middlewares.append(FormalDraftDelegationMiddleware(research_run))
         if app_config.loop_detection.enabled:
-            standalone_middlewares.append(LoopDetectionMiddleware.from_config(app_config.loop_detection))
+            loop_guard = LoopDetectionMiddleware.from_config(app_config.loop_detection)
+            loop_guard.execution_controller = approval_runtime
+            standalone_middlewares.append(loop_guard)
         standalone_middlewares.append(ClarificationMiddleware())
         return create_agent(
             model=create_chat_model(
@@ -345,7 +347,9 @@ def make_ndt_agent(config, *, app_config=None):
         summarization.summary_prompt += "\n保留项目 ID、任务目标、委派结果的成果 ID/版本、证据引用的 generation/clause_id/hash 和未决事项；不把草稿当正式结论。原始资料及子智能体工作过程不进入摘要；需要再次读取成果时交给对应子智能体。"
         middlewares.append(summarization)
     if app_config.loop_detection.enabled:
-        middlewares.append(LoopDetectionMiddleware.from_config(app_config.loop_detection))
+        loop_guard = LoopDetectionMiddleware.from_config(app_config.loop_detection)
+        loop_guard.execution_controller = approval_runtime
+        middlewares.append(loop_guard)
     middlewares.append(ClarificationMiddleware())
     if delegation_enabled:
         prompts = load_expert_prompts(root / "configs/ndt.experts.yaml")

@@ -375,7 +375,7 @@ def _assessment(node: Any, action_result: dict[str, Any]) -> tuple[str, bool, st
     if node.acceptance == "delivery":
         if successful_operations:
             return "failed", False, "undeclared_ndt_actions:" + ",".join(sorted(successful_operations)), []
-        external_tools = tool_names - {"ndt_action", "research_progress"}
+        external_tools = tool_names - {"ndt_action", "research_progress", "stage_progress"}
         if external_tools:
             return "failed", False, "undeclared_external_tools:" + ",".join(sorted(external_tools)), []
     if node.acceptance in {"ndt_action_verified", "analysis_succeeded"}:
@@ -462,13 +462,15 @@ async def _run_node(
     for local_attempt in range(1, node.max_attempts + 1):
         attempt = attempt_offset + local_attempt
         try:
-            from app.ndt.approvals import current_tool_execution_id, digest, plan_node_identity
+            from app.ndt.approvals import current_tool_execution_id, digest, plan_node_acceptance, plan_node_identity
             node_identity = plan_node_identity.set(f"{node.node_id}:{attempt}")
+            acceptance_token = plan_node_acceptance.set({"required_tools": node.required_tools, "required_operations": node.required_operations})
             call_identity = current_tool_execution_id.set(digest([current_tool_execution_id.get(), node.node_id, attempt]))
             try:
                 action_result = await execute_action(_delegation_action(node, task, research_id=research_id))
             finally:
                 plan_node_identity.reset(node_identity)
+                plan_node_acceptance.reset(acceptance_token)
                 current_tool_execution_id.reset(call_identity)
         except asyncio.CancelledError:
             raise

@@ -17,6 +17,7 @@ from deerflow.sandbox.exceptions import (
     SandboxRuntimeError,
 )
 from deerflow.sandbox.file_operation_lock import get_file_operation_lock
+from deerflow.sandbox.file_versions import FileVersionConflict, check_approved_file_version, file_version_error
 from deerflow.sandbox.limits import effective_write_file_max_bytes
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import get_sandbox_provider
@@ -1228,6 +1229,19 @@ async def _run_sync_tool_after_async_sandbox_init(
     return await asyncio.to_thread(func, runtime, *args)
 
 
+async def file_approval_binding(runtime: Runtime, path: str) -> dict:
+    """Use the same path validation and resolution as the writer."""
+    sandbox = await ensure_sandbox_initialized_async(runtime)
+    resolved = path
+    if is_local_sandbox(runtime):
+        data = get_thread_data(runtime)
+        validate_local_tool_path(path, data)
+        if not _is_custom_mount_path(path):
+            resolved = _resolve_and_validate_user_data_path(path, data)
+    version = await asyncio.to_thread(sandbox.file_version, resolved)
+    return {"resource_version": version, "file_guard": {"sandbox_id": sandbox.id, "path": resolved}}
+
+
 def ensure_thread_directories_exist(runtime: Runtime | None) -> None:
     """Ensure thread data directories (workspace, uploads, outputs) exist.
 
@@ -1747,8 +1761,11 @@ def write_file_tool(
                 path = _resolve_and_validate_user_data_path(path, thread_data)
             # Custom mount paths are resolved by LocalSandbox._resolve_path()
         with get_file_operation_lock(sandbox, path):
+            check_approved_file_version(sandbox, path)
             sandbox.write_file(path, content, append)
         return "OK"
+    except FileVersionConflict:
+        return file_version_error()
     except SandboxError as e:
         return _format_write_file_error(requested_path, e, runtime)
     except PermissionError:
@@ -1810,6 +1827,7 @@ def str_replace_tool(
                 path = _resolve_and_validate_user_data_path(path, thread_data)
             # Custom mount paths are resolved by LocalSandbox._resolve_path()
         with get_file_operation_lock(sandbox, path):
+            check_approved_file_version(sandbox, path)
             content = sandbox.read_file(path)
             if not content:
                 return "OK"
@@ -1821,6 +1839,8 @@ def str_replace_tool(
                 content = content.replace(old_str, new_str, 1)
             sandbox.write_file(path, content)
         return "OK"
+    except FileVersionConflict:
+        return file_version_error()
     except SandboxError as e:
         return f"Error: {e}"
     except FileNotFoundError:

@@ -85,6 +85,7 @@ class ResearchBudgetConfig(BaseModel):
         description="Stop starting model calls once reported request-level usage reaches this threshold; None disables this cutoff.",
     )
     timeout_seconds: int = Field(default=900, ge=1, le=7200)
+    fetch_cache_ttl_seconds: int = Field(default=300, ge=0, le=86400, description="Maximum age of reused webpage bodies; 0 disables cache reuse. Refresh always charges the original fetch budget.")
 
 
 class ExecutionApprovalConfig(BaseModel):

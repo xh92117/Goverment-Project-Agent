@@ -5,24 +5,31 @@ import copy
 import hashlib
 import json
 import threading
+import time
 from contextvars import ContextVar
+from types import SimpleNamespace
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import interrupt
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.ndt.approval_store import ApprovalConflict
 from app.ndt.roles import READ_ONLY_OPERATIONS
 from deerflow.runtime.user_context import require_current_user
+from deerflow.sandbox.file_versions import approved_file_versions
+from deerflow.tools.results import normalize_tool_result, tool_result_succeeded
 
 # A plan node keeps its identity across a pause, independently of sibling tasks.
 plan_node_identity = ContextVar("ndt_plan_node_identity", default="")
+plan_node_acceptance = ContextVar("ndt_plan_node_acceptance", default=None)
 current_tool_execution_id = ContextVar("ndt_tool_execution_id", default="")
 current_approval_runtime = ContextVar("ndt_approval_runtime", default=None)
 _READ_TOOLS = {"web_search", "web_fetch", "read_conversation_file", "read_file", "ls", "glob", "grep", "tool_search"}
-_CONTROL_TOOLS = {"research_progress", "research_review", "ask_clarification"}
+_CONTROL_TOOLS = {"research_progress", "research_review", "stage_progress", "ask_clarification"}
 _CONTROL_OPERATIONS = {"delegate", "delegate_temporary", "plan"}
 _PHASE_WRITES = {"draft_create", "draft_update", "submit", "analysis_cancel", "analysis_retry", "wait_parameters", "resume"}
 _LABELS = {"web_search": "搜索公开资料", "web_fetch": "读取网页", "submit": "提交数据分析",
@@ -37,6 +44,15 @@ _REASONS = {"major_operation": "下一步会提交分析或修改保存的数据
             "scope_expansion": "下一步涉及本阶段之外的工具范围，需要你确认。",
             "unknown_result": "上次操作的执行结果尚未确认，不能直接重复执行。",
             "resource_changed": "原操作所需的资源已不可用，请调整方案或停止交付。"}
+_REASONS["resource_version_changed"] = "文件版本已变化，原操作未执行，请重新确认当前版本。"
+_REASONS["phase_time"] = "本阶段执行时间已到，已保存进度，请选择下一步。"
+
+
+class StageProgress(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    outcome: Literal["complete", "partial", "blocked"]
+    summary: str = Field(min_length=1, max_length=4000)
+    remaining: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(max_length=16)
 
 
 def digest(value):
@@ -226,13 +242,13 @@ class ApprovalRuntime:
             interrupt({"approval_id": row["approval_id"]})
         return current["decision"]["option_id"], current
 
-    async def resolve(self, row):
+    async def resolve(self, row, *, return_row=False):
         choice, current = await self.wait(row)
         if choice == "stop":
             with self.state_lock:
                 self.state["stopped"] = True
             await self.persist()
-            return "stop"
+            return ("stop", current) if return_row else "stop"
         if choice == "adjust":
             instruction = current["decision"]["instruction"]
             info = self.state["lead"] if current["phase_id"] == "lead" else self.state["children"][current["phase_id"]]
@@ -250,13 +266,37 @@ class ApprovalRuntime:
                 budget=budget)
             choice, replacement = await self.wait(replacement)
             if choice in {"adjust", "stop"}:
-                return await self.resolve(replacement)
+                return await self.resolve(replacement, return_row=return_row)
             current = replacement
             with self.state_lock:
                 info = self.state["lead"] if current["phase_id"] == "lead" else self.state["children"][current["phase_id"]]
                 info["instruction"] = instruction
                 info["adjusted_invocation"] = row["proposal"].get("invocation_id", "")
-        return choice
+        return (choice, current) if return_row else choice
+
+    async def apply_stage(self, approved, choice, child):
+        """Persist the lease and its application marker together, once per decision."""
+        async with self.lock:
+            with self.state_lock:
+                info = self.state["lead"] if child is None else child.info
+                applied = info.setdefault("applied_stage_approvals", [])
+                if approved["approval_id"] in applied:
+                    return
+                info.update(model_calls=0, stage_tool_calls=0, successful_calls=0,
+                            stage=info["stage"] + 1, lease_calls=1 if choice == "once" else None,
+                            allowed_tools=list(info["tools"]))
+                applied.append(approved["approval_id"])
+                info.pop("stage_report", None)
+                info.pop("report_requested", None)
+                if child:
+                    child.reset_execution_window()
+                if child and child.batch and (child.batch.handoff_only or child.batch.closed or child.batch.report):
+                    child.batch.renew()
+                saved = copy.deepcopy(self.state)
+            if self.research is not None:
+                saved["research"] = self.research.export_state()
+            await self.store.save(config=self.config, runtime=saved,
+                                  state="waiting_approval" if self.pending() else "running")
 
     async def child(self, *, key, assignment, tools, operations=None, read_tools=()):
         self.check_identity()
@@ -278,6 +318,9 @@ class ApprovalRuntime:
         await self.persist()
         return ChildExecution(self, existing, operations=operations)
 
+    async def loop_checkpoint(self, warning=None):
+        return await ApprovalMiddleware(self).loop_checkpoint(warning)
+
 
 class ChildExecution:
     """Adapter passed to Harness; it contains no parent/sibling conversation."""
@@ -285,8 +328,22 @@ class ChildExecution:
     def __init__(self, runtime, info, *, operations=None):
         self.runtime, self.info, self.operations = runtime, info, operations
         self.batch = None
+        self.trace = None
         self.graph = None
         self.restoring = info["status"] == "waiting_approval"
+        self.window_seconds = None
+        self.deadline = None
+
+    def configure_execution_window(self, seconds):
+        self.window_seconds = seconds
+        self.reset_execution_window()
+
+    def reset_execution_window(self):
+        if self.window_seconds is not None:
+            self.deadline = time.monotonic() + self.window_seconds - min(30, self.window_seconds / 5)
+
+    async def loop_checkpoint(self, warning=None):
+        return await ApprovalMiddleware(self.runtime, child=self).loop_checkpoint(warning)
 
     @property
     def phase_id(self):
@@ -310,11 +367,20 @@ class ChildExecution:
         return await checkpoint_resume_input(graph, config)
 
     async def hit_graph_limit(self):
+        await self.hit_execution_limit("graph_checkpoint")
+
+    async def hit_execution_timeout(self):
+        await self.hit_execution_limit("phase_time")
+
+    async def hit_execution_limit(self, reason):
         with self.runtime.state_lock:
             self.info["status"], self.info["resume_mode"] = "waiting_approval", "continue"
+            self.info["resume_reason"] = reason
             if self.batch is not None:
                 self.info["batch"] = self.batch.export_state()
-        await ApprovalMiddleware(self.runtime, child=self)._stage_proposal("graph_checkpoint")
+        row = await ApprovalMiddleware(self.runtime, child=self)._stage_proposal(reason, trigger="execution_limit")
+        with self.runtime.state_lock:
+            self.info["resume_approval_id"] = row["approval_id"]
         await self.runtime.persist()
 
     async def saved(self, graph, config):
@@ -328,7 +394,7 @@ class ChildExecution:
         await self.runtime.persist()
         return waiting
 
-    async def binding(self, call):
+    async def binding(self, call, *, runtime=None):
         operation = operation_of(call)
         args = call.get("args") or {}
         if call["name"] == "ndt_action" and self.operations is not None:
@@ -340,6 +406,17 @@ class ChildExecution:
         else:
             resources = {key: value for key, value in args.items() if key in {"path", "file_path", "filename", "url"}}
             bound = {"resources": resources, "display": [str(value) for value in resources.values()]}
+            if call["name"] in {"write_file", "str_replace"} and args.get("path"):
+                from deerflow.config.paths import get_paths
+                from deerflow.sandbox.tools import file_approval_binding
+                if runtime is None:
+                    paths, store = get_paths(), self.runtime.store
+                    runtime = SimpleNamespace(state={"thread_data": {
+                        "workspace_path": str(paths.sandbox_work_dir(store.thread_id, user_id=store.owner)),
+                        "uploads_path": str(paths.sandbox_uploads_dir(store.thread_id, user_id=store.owner)),
+                        "outputs_path": str(paths.sandbox_outputs_dir(store.thread_id, user_id=store.owner))}},
+                        context={"thread_id": store.thread_id, "user_id": store.owner}, config={})
+                bound.update(await file_approval_binding(runtime, args["path"]))
             if call["name"] == "write_conversation_file":
                 from app.ndt.conversation_files import _filename
                 from deerflow.config.paths import get_paths
@@ -353,6 +430,7 @@ class ChildExecution:
                     bound["resource_version"] = hashlib.sha256(path.read_bytes()).hexdigest()
                 else:
                     bound["resource_version"] = "absent"
+                bound["file_guard"] = {"sandbox_id": "conversation", "path": str(path)}
         return {"owner": self.runtime.store.owner, "thread_id": self.runtime.store.thread_id,
                 "project_id": self.runtime.store.project_id, "phase_id": self.phase_id,
                 "stage": self.info["stage"],
@@ -365,11 +443,35 @@ class ApprovalMiddleware(AgentMiddleware):
     def __init__(self, runtime, *, child=None):
         self.control, self.child = runtime, child
         self.first_step = None
+        if child is not None and child.info.get("require_stage_report"):
+            from langchain_core.tools import StructuredTool
+
+            async def stage_progress(outcome: Literal["complete", "partial", "blocked"], summary: str, remaining: list[str]):
+                """Report actual stage delivery. complete requires no remaining original-task obligations; declarations still require lead review."""
+                gaps = list(dict.fromkeys([*remaining, *self._acceptance_gaps()]))
+                report = {"outcome": "partial" if outcome == "complete" and gaps else outcome,
+                          "summary": summary[:4000], "remaining": gaps[:16]}
+                with runtime.state_lock:
+                    child.info["stage_report"] = report
+                await runtime.persist()
+                return json.dumps({"status": "recorded", **report}, ensure_ascii=False)
+
+            self.tools = [StructuredTool.from_function(coroutine=stage_progress, args_schema=StageProgress)]
 
     def phase_info(self):
         return self.child.info if self.child else self.control.state.setdefault("lead", {
             "phase_id": "lead", "stage": 1, "model_calls": 0, "stage_tool_calls": 0,
             "tools": ["ndt_action", "research_review", "ask_clarification"]})
+
+    def _acceptance_gaps(self):
+        if self.child is None:
+            return []
+        child = self.child
+        missing = set(child.info.get("acceptance", {}).get("required_tools", [])) - set(child.info.get("successful_tools", []))
+        actions = child.trace.snapshot() if child.trace is not None else child.info.get("trace", [])
+        missing_ops = set(child.info.get("acceptance", {}).get("required_operations", [])) - {
+            action["operation"] for action in actions if action["state"] == "succeeded"}
+        return [*("工具未成功：" + name for name in sorted(missing)), *("操作未成功：" + name for name in sorted(missing_ops))]
 
     @hook_config(can_jump_to=["end"])
     async def abefore_model(self, state, runtime):
@@ -379,6 +481,8 @@ class ApprovalMiddleware(AgentMiddleware):
                     additional_kwargs={"research_delivery_gated": True, "approval_stopped": True})], "jump_to": "end"}
         if self.control.pending():
             interrupt({"approval_ids": [row["approval_id"] for row in self.control.pending()]})
+        if self.child and self.child.info.get("stage_report"):
+            return {"messages": [AIMessage(content=self.child.info["stage_report"]["summary"])], "jump_to": "end"}
         if not (self.child and self.child.batch and self.child.batch.report and
                 self.child.batch.report.get("outcome") == "ready_for_review"):
             info = self.phase_info()
@@ -389,7 +493,7 @@ class ApprovalMiddleware(AgentMiddleware):
             if self.first_step is None:
                 self.first_step = step
             step -= self.first_step
-            reason = "phase_budget" if info["model_calls"] >= limit or info.get("lease_calls") == 0 else (
+            reason = "phase_time" if self.child and self.child.deadline is not None and time.monotonic() >= self.child.deadline else "phase_budget" if info["model_calls"] >= limit or info.get("lease_calls") == 0 else (
                 "graph_checkpoint" if step >= config.get("recursion_limit", 512) - 16 else None)
             if reason:
                 choice = await self._stage_request(reason)
@@ -401,6 +505,9 @@ class ApprovalMiddleware(AgentMiddleware):
         return None
 
     async def awrap_model_call(self, request, handler):
+        if self.child and self.child.info.get("report_requested") and not self.child.info.get("stage_report"):
+            report_tool = next(tool for tool in request.tools if getattr(tool, "name", None) == "stage_progress")
+            request = request.override(tools=[report_tool], tool_choice={"type": "function", "function": {"name": "stage_progress"}})
         with self.control.state_lock:
             self.phase_info()["model_calls"] += 1
         # Reserve before calling the provider, so a process loss cannot reset
@@ -434,34 +541,58 @@ class ApprovalMiddleware(AgentMiddleware):
 
     async def _stage_request(self, reason):
         row = await self._stage_proposal(reason)
-        choice = await self.control.resolve(row)
-        info = self.phase_info()
+        choice, approved = await self.control.resolve(row, return_row=True)
         if choice != "stop":
-            with self.control.state_lock:
-                info["model_calls"] = 0
-                info["stage_tool_calls"] = 0
-                info["successful_calls"] = 0
-                info["stage"] += 1
-                info["lease_calls"] = 1 if choice == "once" else None
-                info["allowed_tools"] = list(info["tools"])
-            if self.child and self.child.batch and self.child.batch.handoff_only:
-                self.child.batch.renew()
-            await self.control.persist()
+            await self.control.on_owner_loop(self.control.apply_stage, approved, choice, self.child)
         return choice
 
-    async def _stage_proposal(self, reason):
+    async def loop_checkpoint(self, warning=None):
         info = self.phase_info()
+        row_id = info.get("loop_approval_id")
+        if row_id is None:
+            # create() and the snapshot are separate durable writes. Recover
+            # a request committed just before its runtime marker was saved.
+            row_id = next((row["approval_id"] for row in reversed(self.control.approvals)
+                if row["phase_id"] == info["phase_id"] and row["state"] in {"pending", "decided"}
+                and row["proposal"]["arguments"].get("trigger") == "loop_detection"
+                and row["proposal"]["binding"]["stage"] == info["stage"]), None)
+        if row_id is None and warning is None:
+            return None
+        if row_id is None:
+            row = await self._stage_proposal("no_result", trigger="loop_detection")
+            with self.control.state_lock:
+                info["loop_approval_id"] = row["approval_id"]
+            await self.control.persist()
+        else:
+            row = await self.control.on_owner_loop(self.control.store.get, row_id)
+            with self.control.state_lock:
+                info["loop_approval_id"] = row_id
+        choice, approved = await self.control.resolve(row, return_row=True)
+        if choice != "stop":
+            await self.control.on_owner_loop(self.control.apply_stage, approved, choice, self.child)
+        with self.control.state_lock:
+            info.pop("loop_approval_id", None)
+        await self.control.persist()
+        return choice
+
+    async def _stage_proposal(self, reason, *, trigger=None):
+        info = self.phase_info()
+        stage = info["stage"]
         binding = {"owner": self.control.store.owner, "thread_id": self.control.store.thread_id,
-                   "project_id": self.control.store.project_id, "phase_id": info["phase_id"], "stage": info["stage"],
+                   "project_id": self.control.store.project_id, "phase_id": info["phase_id"], "stage": stage,
                    "operation": "stage_continue", "tools": info["tools"], "display": ["本对话", "项目 " + self.control.store.project_id if self.control.store.project_id else "独立对话"]}
         binding["policy_hash"] = policy_digest(self.control.app_config)
         summary = (self.child.batch.report or {}).get("summary", "") if self.child and self.child.batch else ""
-        summary = summary or info.get("assignment", "原任务的协调与交付")
+        report = info.get("stage_report") or {}
+        summary = summary or report.get("summary") or info.get("assignment", "原任务的协调与交付")
+        gaps = list(dict.fromkeys([*report.get("remaining", []), *self._acceptance_gaps()]))
+        if gaps:
+            summary += "\n未完成：" + "；".join(gaps)
         budget = self.control.research.snapshot() if self.control.research is not None else {}
         budget["phase_model_calls"] = self.control.app_config.subagents.approvals.max_model_calls_per_phase
         budget["phase_tool_calls"] = self.control.app_config.subagents.approvals.max_tool_calls_per_phase
         return await self.control.request(info["phase_id"], reason=reason, operation="stage_continue",
-            arguments={"stage": info["stage"], "reason": reason}, binding=binding, summary=summary,
+            arguments={"stage": stage, "reason": reason, **({"trigger": trigger} if trigger else {})}, binding=binding, summary=summary,
             budget=budget)
 
     async def awrap_tool_call(self, request, handler):
@@ -481,12 +612,18 @@ class ApprovalMiddleware(AgentMiddleware):
         if self.child is not None and call["name"] == "ndt_action" and self.child.operations is not None:
             await self.child.operations.revalidate_evidence()
         if receipt is not None and receipt["state"] == "completed":
-            return ToolMessage.model_validate(receipt["response"])
+            message = ToolMessage.model_validate(receipt["response"])
+            self._record_success(call_id, call, message)
+            await self.control.persist()
+            return message
         read_only = call["name"] in _READ_TOOLS | _CONTROL_TOOLS or (
             call["name"] == "ndt_action" and operation in READ_ONLY_OPERATIONS | _CONTROL_OPERATIONS)
         if self.child is not None and call["name"] in self.child.info.get("read_tools", []):
             read_only = True
         if operation not in _CONTROL_TOOLS:
+            if self.child and self.child.deadline is not None and time.monotonic() >= self.child.deadline:
+                if await self._stage_request("phase_time") == "stop":
+                    return ToolMessage(content="用户已停止执行。", tool_call_id=call["id"], name=call["name"], status="error")
             phase_info = self.phase_info()
             if (phase_info.get("lease_calls") == 0 or phase_info["stage_tool_calls"] >=
                     self.control.app_config.subagents.approvals.max_tool_calls_per_phase):
@@ -495,7 +632,7 @@ class ApprovalMiddleware(AgentMiddleware):
             if call["name"] != "tool_search" and call["name"] not in phase_info.get("allowed_tools", phase_info["tools"]):
                 await self._stage_request("scope_expansion")
         if self.child is not None and not read_only:
-            binding = await self.child.binding(call)
+            binding = await self.child.binding(call, runtime=request.runtime)
             recovered = None
             if receipt and receipt["state"] in {"started", "unknown"} and self.child.operations is not None and call["name"] == "ndt_action":
                 recovered = await self.child.operations.reconcile_approval_call(call["args"]["action"], call_id, runtime=request.runtime)
@@ -503,6 +640,8 @@ class ApprovalMiddleware(AgentMiddleware):
                 message = ToolMessage(content=json.dumps(recovered, ensure_ascii=False), tool_call_id=call["id"], name=call["name"])
                 await self.control.on_owner_loop(self.control.store.record_call, call_id, phase_id=phase_id,
                     tool_name=call["name"], arguments_hash=argument_hash, state="completed", response=message.model_dump(mode="json"))
+                self._record_success(call_id, call, message)
+                await self.control.persist()
                 return message
             uncertain = bool(receipt and receipt["state"] in {"started", "unknown"})
             granted = None if uncertain else next((row for row in reversed(self.control.approvals)
@@ -551,6 +690,10 @@ class ApprovalMiddleware(AgentMiddleware):
             tool_name=call["name"], arguments_hash=argument_hash, state="started")
         token = current_tool_execution_id.set(call_id)
         runtime_token = current_approval_runtime.set(self.control)
+        file_token = None
+        if self.child is not None and not read_only and binding.get("file_guard"):
+            guard = binding["file_guard"]
+            file_token = approved_file_versions.set({(guard["sandbox_id"], guard["path"]): binding["resource_version"]})
         try:
             result = await handler(request)
         except GraphBubbleUp:
@@ -566,15 +709,22 @@ class ApprovalMiddleware(AgentMiddleware):
                                    tool_call_id=call["id"], name=call["name"], status="error")
             raise
         finally:
+            if file_token is not None:
+                approved_file_versions.reset(file_token)
             current_tool_execution_id.reset(token)
             current_approval_runtime.reset(runtime_token)
         if isinstance(result, ToolMessage):
+            result = normalize_tool_result(result)
             waiting = False
             uncertain_effect = not read_only and result.status == "error"
+            version_changed = False
             try:
                 observed = json.loads(result.content) if isinstance(result.content, str) else {}
                 if isinstance(observed, dict) and call["name"] == "ndt_action":
                     uncertain_effect = not read_only and observed.get("error_code") in {"tool_failed", "tool_timeout", "agent_interrupted"}
+                elif isinstance(observed, dict) and observed.get("effect_status") == "not_started":
+                    uncertain_effect = False
+                    version_changed = observed.get("error_code") == "resource_version_changed"
             except (ValueError, TypeError):
                 pass
             if self.child is None:
@@ -584,28 +734,35 @@ class ApprovalMiddleware(AgentMiddleware):
                 except (ValueError, TypeError):
                     pass
             await self.control.on_owner_loop(self.control.store.record_call, call_id, phase_id=phase_id,
-                tool_name=call["name"], arguments_hash=argument_hash, state="waiting" if waiting else "unknown" if uncertain_effect else "completed",
+                tool_name=call["name"], arguments_hash=argument_hash, state="waiting" if waiting else "unknown" if uncertain_effect else "failed" if version_changed else "completed",
                 response=None if waiting else result.model_dump(mode="json"))
+            if version_changed and self.child is not None:
+                row = await self.control.request(phase_id, reason="resource_version_changed", operation=operation,
+                    arguments=call.get("args") or {}, binding=await self.child.binding(call, runtime=request.runtime), invocation_id=call_id)
+                choice = await self.control.resolve(row)
+                if choice == "stop" or self.child.info.get("adjusted_invocation") == call_id:
+                    return result
+                return await self.awrap_tool_call(request, handler)
             if uncertain_effect and self.child is not None:
                 await self._unknown_effect(call, call_id, operation)
-            if self.child is not None and operation not in _CONTROL_TOOLS:
-                with self.control.state_lock:
-                    successful = result.status != "error" and bool(result.content)
-                    try:
-                        payload = json.loads(result.content) if isinstance(result.content, str) else result.content
-                        if isinstance(payload, dict):
-                            successful = successful and payload.get("state", payload.get("status")) not in {"failed", "error", "blocked", "denied", "waiting_approval"}
-                            if "results" in payload:
-                                successful = successful and bool(payload["results"])
-                        elif payload in (None, [], ""):
-                            successful = False
-                    except (TypeError, ValueError):
-                        pass
-                    self.child.info["successful_calls"] += int(successful)
+            self._record_success(call_id, call, result)
         await self.control.persist()
         if self.child is None and self.control.pending():
             interrupt({"approval_ids": [row["approval_id"] for row in self.control.pending()]})
         return result
+
+    def _record_success(self, call_id, call, result):
+        if self.child is None or operation_of(call) in _CONTROL_TOOLS or not tool_result_succeeded(result):
+            return
+        with self.control.state_lock:
+            applied = self.child.info.setdefault("successful_call_ids", [])
+            if call_id in applied:
+                return
+            applied.append(call_id)
+            self.child.info["successful_calls"] += 1
+            names = self.child.info.setdefault("successful_tools", [])
+            if call["name"] not in names:
+                names.append(call["name"])
 
     async def _unknown_effect(self, call, call_id, operation):
         row = await self.control.request(self.child.phase_id, reason="unknown_result", operation=operation,
@@ -622,7 +779,15 @@ class ApprovalMiddleware(AgentMiddleware):
                ("deerflow_error_fallback", "safety_termination", "refusal")) for message in messages[-1:]):
             return None
         batch = self.child.batch
+        report = self.child.info.get("stage_report")
+        if self.child.info.get("require_stage_report") and report is None and not self.child.info.get("report_requested"):
+            with self.control.state_lock:
+                self.child.info["report_requested"] = True
+            await self.control.persist()
+            return {"messages": [HumanMessage(content="请调用 stage_progress，按原任务说明实际完成情况、已保存成果和剩余缺口。读取成功不能代替交付完成。", name="stage_delivery")], "jump_to": "model"}
         unfinished = batch is not None and (not batch.report or batch.report.get("outcome") not in {"complete", "ready_for_review"})
+        unfinished = unfinished or (self.child.info.get("require_stage_report") and (not report or report["outcome"] != "complete"))
+        unfinished = unfinished or bool(self._acceptance_gaps())
         unsuccessful = self.child.info["stage_tool_calls"] > 0 and self.child.info["successful_calls"] == 0
         if not unfinished and not unsuccessful:
             return None

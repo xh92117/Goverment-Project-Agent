@@ -16,6 +16,7 @@ from deerflow.subagents.status_contract import (
     extract_subagent_status,
     make_subagent_additional_kwargs,
 )
+from deerflow.tools.results import normalize_tool_result
 
 if TYPE_CHECKING:
     from deerflow.tools.builtins.tool_search import DeferredToolSetup
@@ -91,7 +92,7 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         if not isinstance(result, ToolMessage):
             return result
         tool_name = str(request.tool_call.get("name") or "")
-        return _stamp_task_subagent_status(result, tool_name=tool_name)
+        return _stamp_task_subagent_status(normalize_tool_result(result), tool_name=tool_name)
 
     @override
     def wrap_tool_call(

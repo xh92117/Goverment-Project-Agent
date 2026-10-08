@@ -1,6 +1,7 @@
 import base64
 import errno
 import logging
+import re
 import shlex
 import threading
 import uuid
@@ -221,6 +222,19 @@ class AioSandbox(Sandbox):
             except Exception as e:
                 logger.error(f"Failed to list directory in sandbox: {e}")
                 return []
+
+    def file_version(self, path: str) -> str:
+        quoted = shlex.quote(path)
+        command = (f"if [ -L {quoted} ]; then printf unsafe; "
+                   f"elif [ -f {quoted} ]; then sha256sum -- {quoted}; "
+                   f"elif [ ! -e {quoted} ]; then printf absent; else printf unsafe; fi")
+        value = self.execute_command(command).strip()
+        if value == "absent":
+            return value
+        match = re.fullmatch(r"([a-f0-9]{64})\s+.+", value)
+        if match is None:
+            raise OSError("Cannot verify sandbox file version")
+        return match[1]
 
     def write_file(self, path: str, content: str, append: bool = False) -> None:
         """Write content to a file in the sandbox.

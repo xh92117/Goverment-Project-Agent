@@ -2,7 +2,6 @@
 
 import asyncio
 import atexit
-import json
 import logging
 import threading
 import uuid
@@ -30,6 +29,7 @@ from deerflow.skills.tool_policy import filter_tools_by_skill_allowed_tools
 from deerflow.skills.types import Skill
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
 from deerflow.subagents.token_collector import SubagentTokenCollector
+from deerflow.tools.results import tool_result_succeeded as _tool_result_succeeded
 
 if TYPE_CHECKING:
     # Imported lazily at runtime inside _build_initial_state: importing
@@ -39,33 +39,6 @@ if TYPE_CHECKING:
     from deerflow.tools.builtins.tool_search import DeferredToolSetup
 
 logger = logging.getLogger(__name__)
-
-
-_SUCCESS_TOOL_STATUSES = {"completed", "done", "ok", "success", "succeeded", "recorded"}
-
-
-def _tool_result_succeeded(message: ToolMessage) -> bool:
-    """Classify transport and structured tool errors without retaining tool output."""
-    if message.status == "error":
-        return False
-    content = message.content
-    if isinstance(content, list):
-        content = "\n".join(block if isinstance(block, str) else str(block.get("text", "")) for block in content)
-    if not isinstance(content, str):
-        return False
-    if content.lstrip().startswith(("Error:", "Fetch blocked:", "Fetch request failed:", "Invalid URL:")):
-        return False
-    try:
-        payload = json.loads(content)
-    except (TypeError, ValueError):
-        return True
-    if isinstance(payload, dict):
-        if payload.get("isError") is True or payload.get("is_error") is True or payload.get("success") is False or payload.get("ok") is False or payload.get("error"):
-            return False
-        for key in ("status", "state"):
-            if key in payload and str(payload[key]).lower() not in _SUCCESS_TOOL_STATUSES:
-                return False
-    return True
 
 
 _previous_shutdown_isolated_subagent_loop = globals().get("_shutdown_isolated_subagent_loop")
@@ -125,6 +98,7 @@ class SubagentResult:
     model_call_stats: dict[str, int] | None = None
     usage_reported: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    cancel_reason: str | None = field(default=None, repr=False)
     execution_finished: threading.Event = field(default_factory=threading.Event, repr=False)
     _execution_task: asyncio.Task | None = field(default=None, init=False, repr=False)
     _state_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
@@ -134,8 +108,10 @@ class SubagentResult:
         if self.ai_messages is None:
             self.ai_messages = []
 
-    def request_cancel(self) -> None:
+    def request_cancel(self, *, reason="user") -> None:
         with self._state_lock:
+            if self.cancel_reason != "user":
+                self.cancel_reason = reason
             if self.cancel_event.is_set():
                 return
             self.cancel_event.set()
@@ -405,6 +381,7 @@ class SubagentExecutor:
         self.runtime_context = dict(runtime_context or {})
         self.extra_middlewares = list(extra_middlewares or [])
         self.execution_controller = execution_controller
+        self._execution_timed_out = False
         # Generate trace_id if not provided (for top-level calls)
         self.trace_id = trace_id or str(uuid.uuid4())[:8]
 
@@ -439,12 +416,20 @@ class SubagentExecutor:
         # Reuse shared middleware composition with lead agent.
         middlewares = build_subagent_runtime_middlewares(app_config=app_config, model_name=self.model_name, lazy_init=True, deferred_setup=deferred_setup)
         middlewares.extend(self.extra_middlewares)
+        if self.execution_controller is not None:
+            from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
+            for middleware in middlewares:
+                if isinstance(middleware, LoopDetectionMiddleware):
+                    middleware.execution_controller = self.execution_controller
 
         # system_prompt is included in initial state messages (see _build_initial_state)
         # to avoid multiple SystemMessages which some LLM APIs don't support.
         return create_agent(
             model=model,
-            tools=tools if tools is not None else self.tools,
+            # Include middleware control tools explicitly as well: the current
+            # agent factory otherwise omits the tools route for text-only workers.
+            tools=list({tool.name: tool for tool in [*(tools if tools is not None else self.tools),
+                       *(tool for middleware in middlewares for tool in getattr(middleware, "tools", []))]}.values()),
             middleware=middlewares,
             system_prompt=None,
             state_schema=ThreadState,
@@ -588,6 +573,7 @@ class SubagentExecutor:
 
     async def _aexecute(self, task: str, result_holder: SubagentResult | None = None) -> SubagentResult:
         if self.execution_controller is not None:
+            self.execution_controller.configure_execution_window(self.config.timeout_seconds)
             # Each isolated worker loop owns its saver connection. Application
             # controllers are optional; Harness never imports application code.
             async with self.execution_controller.checkpoint_context() as saver:
@@ -806,6 +792,10 @@ class SubagentExecutor:
                 result.try_set_terminal(SubagentStatus.WAITING_APPROVAL, result="已保存进度，等待阶段授权。",
                                         token_usage_records=collector.snapshot_records() if collector is not None else None)
         except asyncio.CancelledError:
+            if self.execution_controller is not None and self._execution_timed_out and result.cancel_reason == "timeout":
+                await self.execution_controller.hit_execution_timeout()
+                result.try_set_terminal(SubagentStatus.WAITING_APPROVAL, result="已保存进度，等待阶段授权。")
+                return result
             result.try_set_terminal(SubagentStatus.CANCELLED, error="Cancelled by user")
             raise
         except Exception as e:
@@ -976,11 +966,14 @@ class SubagentExecutor:
                 except FuturesTimeoutError:
                     logger.error(f"[trace={self.trace_id}] Subagent {self.config.name} execution timed out after {self.config.timeout_seconds}s")
                     # Signal cooperative cancellation and cancel the future
-                    result_holder.try_set_terminal(
-                        SubagentStatus.TIMED_OUT,
-                        error=f"Execution timed out after {self.config.timeout_seconds} seconds",
-                    )
-                    result_holder.request_cancel()
+                    if self.execution_controller is not None and not result_holder.cancel_event.is_set():
+                        self._execution_timed_out = True
+                    else:
+                        result_holder.try_set_terminal(
+                            SubagentStatus.TIMED_OUT,
+                            error=f"Execution timed out after {self.config.timeout_seconds} seconds",
+                        )
+                    result_holder.request_cancel(reason="timeout" if self._execution_timed_out else "user")
                     # Keep the process slot until async tools have unwound.
                     execution_future.result()
             except Exception as e:
