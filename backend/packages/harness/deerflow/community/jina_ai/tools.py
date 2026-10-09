@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from urllib.parse import urlparse
 
 from langchain.tools import tool
@@ -95,6 +96,16 @@ async def web_fetch_tool(url: str, max_chars: int | None = None) -> str:
             default_max_chars = configured_max_chars
     limit = min(max(1, _coerce_timeout(max_chars, default_max_chars)), configured_max_chars)
     timeout = max(1, min(timeout, 120))
+    parsed = urlparse(url)
+    if parsed.hostname == "www.weather.com.cn" and re.fullmatch(r"/weather(?:1d)?/\d{9}\.shtml", parsed.path):
+        # These public city forecasts are readable HTML; no reader proxy is needed.
+        try:
+            content = await asyncio.to_thread(_fetch_direct_text, url, max_chars=limit,
+                                            tool_name="web_fetch", allowed_domains=["weather.com.cn"])
+            if content.strip() and not content.startswith("Error:"):
+                return content + "\n\n[Reader notice: source=official_weather_direct.]"
+        except Exception as exc:
+            logger.warning("Official weather direct reading failed (%s)", type(exc).__name__)
     html_content = await jina_client.crawl(url, return_format="html", timeout=timeout, proxy=proxy, trust_env=trust_env)
     if isinstance(html_content, str) and html_content.startswith("Error:"):
         return await _catalog_fallback(url, limit, html_content)

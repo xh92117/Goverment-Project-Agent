@@ -467,8 +467,9 @@ def _fetch_readable_text(url: str, *, max_chars: int, tool_name: str) -> str:
     return text
 
 
-def _fetch_direct_text(url: str, *, max_chars: int, tool_name: str) -> str:
-    if not _is_official_domain(_domain(url), _DEFAULT_OFFICIAL_DOMAINS):
+def _fetch_direct_text(url: str, *, max_chars: int, tool_name: str, allowed_domains: list[str] | None = None) -> str:
+    domains = _DEFAULT_OFFICIAL_DOMAINS if allowed_domains is None else allowed_domains
+    if not _is_official_domain(_domain(url), domains):
         raise PermissionError("direct fallback is limited to configured official domains")
     headers = {"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36")}
     with httpx.Client(
@@ -480,7 +481,7 @@ def _fetch_direct_text(url: str, *, max_chars: int, tool_name: str) -> str:
     ) as client:
         current_url = url
         for _ in range(5):
-            if not _valid_http_url(current_url) or not _is_official_domain(_domain(current_url), _DEFAULT_OFFICIAL_DOMAINS):
+            if not _valid_http_url(current_url) or not _is_official_domain(_domain(current_url), domains):
                 raise PermissionError("direct redirect target is not an approved official URL")
             response = client.get(current_url)
             if response.is_redirect:

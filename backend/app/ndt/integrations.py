@@ -237,6 +237,7 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                 except (TypeError, ValueError):
                     if isinstance(result, str) and result.startswith(("Fetch request failed:", "Error:", "Invalid URL:")):
                         status = "failed"
+                        diagnostics["error"] = result[:500]
                     elif isinstance(result, str):
                         content = result
                 if isinstance(content, str):
@@ -259,6 +260,8 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                 if audit is not None:
                     entry = {"url": url, "domain": domain, "status": status, "truncated": diagnostics.get("truncated", False),
                              "elapsed_ms": int((time.monotonic() - started) * 1000)}
+                    if diagnostics.get("error"):
+                        entry["reported_error"] = str(diagnostics["error"])[:500]
                     audit["fetches"].append(entry)
                     if research:
                         research.task.fetches.append(dict(entry))

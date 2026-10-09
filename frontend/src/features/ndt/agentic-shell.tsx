@@ -40,6 +40,7 @@ import { createId } from "@/shared/lib/ids";
 import { useThemeMode } from "@/shared/theme/use-theme";
 
 import type { NdtProject } from "./api";
+import { NotificationPermissionButton } from "./approval-notifications";
 import { useNdtQuery, useNdtScope } from "./hooks";
 import { PanelResizeHandle } from "./panel-resize-handle";
 import { ResourceActions } from "./resource-actions";
@@ -364,6 +365,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
               )}
             </div>
             <nav className={styles.sidebarFooter} aria-label="账号与设置">
+              <NotificationPermissionButton className={styles.navItem} />
               <Link
                 href={href("/workspace/settings")}
                 className={styles.navItem}

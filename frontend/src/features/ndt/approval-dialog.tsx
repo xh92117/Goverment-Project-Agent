@@ -6,6 +6,8 @@ import { useEffect, useRef, useState } from "react";
 import type { ExecutionApproval } from "@/features/chat/api";
 import { createId } from "@/shared/lib/ids";
 
+import { useApprovalNotification } from "./approval-notifications";
+
 import styles from "./agentic.module.css";
 
 export function ApprovalDialog({
@@ -29,6 +31,9 @@ export function ApprovalDialog({
   const retry = useRef<{ input: string; key: string } | null>(null);
   const active = useRef(approval.approval_id);
   active.current = approval.approval_id;
+  useApprovalNotification(approval, () => {
+    if (dialog.current && !dialog.current.open) dialog.current.showModal();
+  });
   useEffect(() => {
     setOption("");
     setInstruction("");
@@ -99,32 +104,15 @@ export function ApprovalDialog({
           </header>
           <p>{approval.reason}</p>
           {approval.summary && (
-            <div>
-              <strong>已有结果</strong>
+            <details>
+              <summary>查看任务进展</summary>
               <p>{approval.summary}</p>
-            </div>
+            </details>
           )}
           <div>
             <strong>待执行操作</strong>
             <p>{approval.operation}</p>
           </div>
-          {!!approval.tools?.length && (
-            <p>
-              工具范围：
-              {approval.tools
-                .map(
-                  (name) =>
-                    ({
-                      web_search: "公开搜索",
-                      web_fetch: "网页读取",
-                      ndt_action: "项目与专家工具",
-                      research_review: "证据复核",
-                      ask_clarification: "澄清问题",
-                    })[name] ?? name,
-                )
-                .join("、")}
-            </p>
-          )}
           {!!approval.resources.length && (
             <div>
               <strong>资源范围</strong>
@@ -140,16 +128,6 @@ export function ApprovalDialog({
               <summary>查看操作内容</summary>
               <pre className={styles.approvalPreview}>{approval.preview}</pre>
             </details>
-          )}
-          {approval.budget && (
-            <p>
-              本阶段最多 {approval.budget.phase_tool_calls ?? 0} 次工具调用
-              {approval.budget.phase_model_calls !== undefined &&
-                `、${approval.budget.phase_model_calls} 次模型调用`}
-              。
-              {approval.budget.seconds_remaining !== undefined &&
-                `请求剩余执行时间 ${approval.budget.seconds_remaining} 秒。`}
-            </p>
           )}
           <fieldset className={styles.approvalOptions} disabled={submitting}>
             <legend>选择执行方式</legend>
