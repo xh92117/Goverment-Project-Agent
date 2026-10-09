@@ -27,6 +27,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
 } from "react";
 
@@ -226,7 +227,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
         </header>
         <div className={styles.body}>
           <aside
-            style={collapsed ? undefined : { width: sidebarWidth, flexBasis: sidebarWidth }}
+            style={collapsed ? undefined : { "--sidebar-width": `${sidebarWidth}px` } as CSSProperties}
             className={`${styles.sidebar} ${collapsed ? styles.collapsed : ""}`}
           >
             <div className={styles.collapseRow}>

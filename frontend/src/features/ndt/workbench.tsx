@@ -2,7 +2,7 @@
 
 import { ChevronLeft, ChevronRight, FileText } from "lucide-react";
 import { useSearchParams } from "next/navigation";
-import { useState } from "react";
+import { useState, type CSSProperties } from "react";
 
 import { ProjectRequired, useNdtWorkspace } from "./agentic-shell";
 import { NdtConversation } from "./conversation";
@@ -45,7 +45,7 @@ export function NdtWorkbench() {
       {project &&
         params.get("thread") &&
         (panelOpen ? (
-          <aside className={styles.artifacts} aria-label="产物面板" style={{width: panelWidth, flexBasis: panelWidth}}>
+          <aside className={styles.artifacts} aria-label="产物面板" style={{ "--artifact-width": `${panelWidth}px` } as CSSProperties}>
             <PanelResizeHandle side="right" width={panelWidth} onResize={setPanelWidth} />
             <header className={styles.artifactHeader}>
               <FileText size={17} />

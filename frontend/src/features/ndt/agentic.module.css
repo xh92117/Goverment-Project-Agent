@@ -102,8 +102,10 @@
 }
 .sidebar {
   position: relative;
-  width: 256px;
-  flex: 0 0 256px;
+  width: var(--sidebar-width, 256px);
+  flex: 0 0 auto;
+  min-width: 64px;
+  max-width: 30%;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -114,6 +116,7 @@
 .collapsed {
   width: 64px;
   flex-basis: 64px;
+  max-width: none;
 }
 .collapseRow {
   height: 40px;
@@ -281,8 +284,11 @@
   color: var(--c-muted);
 }
 .workbench {
+  position: relative;
+  container: ndt-workbench / inline-size;
   flex: 1;
   display: flex;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
 }
@@ -309,6 +315,7 @@
   white-space: nowrap;
   text-overflow: ellipsis;
   flex: 1;
+  min-width: 0;
 }
 .modeTag {
   color: var(--c-primary);
@@ -327,19 +334,23 @@
 }
 .chatBody :global(.messages) {
   padding: 0;
-  max-width: 960px;
-  margin: 0 auto;
+  width: 100%;
+  max-width: none;
+  margin: 0;
   overflow: visible;
   height: auto;
 }
 .chatBody :global(.msg) {
+  width: 100%;
   max-width: 100%;
+  padding: 0;
 }
 .chatBody :global(.answer-box) {
   background: var(--c-surface);
   border-color: var(--c-border);
 }
 .chatBody :global(.msg.user .msg-content) {
+  max-width: 100%;
   background: var(--c-primary-50);
   color: var(--c-ink);
   border-color: var(--c-primary-100);
@@ -375,7 +386,7 @@
 }
 .composer {
   width: 100%;
-  max-width: 900px;
+  max-width: none;
   margin: 0 auto;
   border: 1px solid var(--c-border-2);
   border-radius: 12px;
@@ -532,9 +543,9 @@
 .dialog :focus-visible { outline: 2px solid var(--c-primary); outline-offset: 3px; }
 .artifacts {
   position: relative;
-  flex: 0 0 380px;
-  width: 380px;
-  max-width: calc(100% - 320px);
+  flex: 0 0 auto;
+  width: var(--artifact-width, 380px);
+  max-width: 40%;
   border-left: 1px solid var(--c-border);
   background: var(--c-bg-2);
   display: flex;
@@ -593,6 +604,15 @@
 .artifactCollapsed span {
   writing-mode: vertical-rl;
   letter-spacing: 3px;
+}
+@container ndt-workbench (max-width: 720px) {
+  .artifacts {
+    position: absolute;
+    inset: 0 0 0 auto;
+    z-index: 40;
+    width: min(var(--artifact-width, 380px), calc(100% - 36px));
+    max-width: none;
+  }
 }
 .page {
   flex: 1;
