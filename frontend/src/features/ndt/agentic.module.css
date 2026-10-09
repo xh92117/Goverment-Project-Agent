@@ -448,6 +448,7 @@
 .contextProgress[data-level="danger"] { --context-fill: var(--c-danger); }
 .contextProgress[data-level="unknown"] { --context-fill: var(--c-border-2); }
 .composerToolbar select {
+  margin-left: auto;
   min-width: 0;
   max-width: 240px;
   border: 0;
@@ -458,7 +459,6 @@
   color: var(--c-ink-2);
 }
 .send {
-  margin-left: auto;
   width: 34px;
   height: 34px;
   display: flex;
