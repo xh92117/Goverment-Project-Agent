@@ -355,6 +355,9 @@
   color: var(--c-ink);
   border-color: var(--c-primary-100);
 }
+.chatBody :global(.msg.user .msg-avatar) {
+  display: none;
+}
 .chatBody :global(.user-message-actions button:disabled) {
   display: none;
 }
@@ -440,6 +443,54 @@
   font-variant-numeric: tabular-nums;
 }
 .contextProgressMethod { margin-left: 6px; }
+.contextControls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.compressionToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.compressionToggle input {
+  appearance: none;
+  width: 28px;
+  height: 16px;
+  border-radius: 8px;
+  background: var(--c-muted);
+  padding: 2px;
+  flex-shrink: 0;
+  cursor: inherit;
+}
+.compressionToggle input::before {
+  content: "";
+  display: block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--c-surface);
+}
+.compressionToggle input:checked {
+  background: var(--c-primary);
+}
+.compressionToggle input:checked::before {
+  transform: translateX(12px);
+}
+.compressionToggle input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.contextWarning {
+  margin-top: 16px;
+  padding: 12px;
+  background: var(--c-surface-2);
+  color: var(--c-ink);
+  border: 1px solid var(--c-warning);
+  border-radius: 6px;
+}
 .contextProgress progress {
   display: block;
   appearance: none;

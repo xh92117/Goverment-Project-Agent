@@ -124,10 +124,10 @@ def user_memory_config(config: MemoryConfig, user_id: str) -> MemoryConfig:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return config.model_copy(deep=True)
-    enabled = data.get("enabled")
+    enabled = data.get("enabled", config.enabled)
     if not isinstance(enabled, bool):
         raise ValueError("Invalid memory preference")
-    injection = data.get("injection_enabled", enabled)
+    injection = data.get("injection_enabled", enabled if "enabled" in data else config.injection_enabled)
     if not isinstance(injection, bool):
         raise ValueError("Invalid memory read preference")
     engineering = MemoryEngineeringConfig.model_validate({**config.engineering.model_dump(), **data.get("engineering", {})})
@@ -163,7 +163,7 @@ def set_user_memory_preferences(user_id: str, updates: dict, *, engineering_base
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        data = {"enabled": True}
+        data = {}
     updates = dict(updates)
     if "engineering" in updates:
         flags = {**data.get("engineering", {}), **updates["engineering"]}

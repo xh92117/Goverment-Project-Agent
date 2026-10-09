@@ -226,6 +226,7 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
     if factory is None:
         raise RuntimeError("NDT persistence unavailable")
     from deerflow.config.memory_config import user_memory_config
+    from deerflow.config.summarization_config import user_summarization_config
 
     app_config = (app_config or get_app_config()).model_copy(deep=True)
     # The lead has no read_file capability. Keep structured delegation/plan
@@ -234,6 +235,7 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
         update={"exempt_tools": list(dict.fromkeys([*app_config.tool_output.exempt_tools, "ndt_action", "memory_search", "memory_get"]))}
     )
     app_config.memory = user_memory_config(app_config.memory, owner)
+    app_config.summarization = user_summarization_config(app_config.summarization, owner)
     agent_config = load_agent_config("ndt", user_id=owner)
     model_name = _resolve_model_name(cfg.get("model_name") or cfg.get("model") or agent_config.model, app_config=app_config)
     root = project_root()

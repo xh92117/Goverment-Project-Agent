@@ -27,6 +27,7 @@ def validate_ndt_assets(app_config, *, validate_skills=True):
 
 def effective_ndt_config(owner, app_config):
     from deerflow.config.memory_config import user_memory_config
+    from deerflow.config.summarization_config import user_summarization_config
 
     memory = user_memory_config(app_config.memory, owner)
     agent = load_agent_config("ndt", user_id=owner)
@@ -62,7 +63,7 @@ def effective_ndt_config(owner, app_config):
             }
             for skill in available.values()
         ],
-        "summarization_enabled": app_config.summarization.enabled,
+        "summarization_enabled": user_summarization_config(app_config.summarization, owner).enabled,
         "capabilities": {
             "tools": ["ndt_action", "ask_clarification"],
             "main_operations": sorted(ORCHESTRATOR_OPERATIONS if app_config.subagents.enabled else {"plan"}),

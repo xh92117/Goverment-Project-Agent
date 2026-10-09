@@ -11,6 +11,7 @@ from app.ndt.memory.models import MemoryArchiveRow, MemoryScopeRow, MemoryTaskRo
 from app.ndt.memory.service import MemoryError, MemoryService, archive_payload, digest
 from deerflow.config.app_config import get_app_config
 from deerflow.config.memory_config import MemoryEngineeringConfig, set_user_memory_preferences, user_memory_config
+from deerflow.config.summarization_config import user_summarization_config
 from deerflow.persistence.engine import get_session_factory
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
 from deerflow.runtime.user_context import require_current_user
@@ -46,6 +47,23 @@ class ContextPreview(StrictModel):
     mode: Literal["general", "qa", "plan", "analysis", "report"] = "general"
     model_name: str = Field(default="", max_length=255)
     draft: str = Field(default="", max_length=1_000_000)
+
+
+class CompressionPreference(StrictModel):
+    enabled: bool
+
+
+@router.get("/compression")
+async def get_compression():
+    owner = str(require_current_user().id)
+    return {"enabled": user_summarization_config(get_app_config().summarization, owner).enabled}
+
+
+@router.patch("/compression")
+async def patch_compression(body: CompressionPreference):
+    owner = str(require_current_user().id)
+    set_user_memory_preferences(owner, {"summarization_enabled": body.enabled})
+    return {"enabled": user_summarization_config(get_app_config().summarization, owner).enabled}
 
 
 @router.post("/context")
@@ -88,7 +106,7 @@ async def preview_context(body: ContextPreview, request: Request):
         messages.append(HumanMessage(body.draft))
     budget = context_budget(model, user_memory_config(config.memory, owner).engineering, messages, SystemMessage(prompt), tools)
     return {**budget, "phase": "preview", "includes_draft": bool(body.draft),
-        "summarization_enabled": config.summarization.enabled}
+        "summarization_enabled": user_summarization_config(config.summarization, owner).enabled}
 
 
 def config_response(owner):

@@ -81,6 +81,23 @@ def get_summarization_config() -> SummarizationConfig:
     return _summarization_config
 
 
+def user_summarization_config(config: SummarizationConfig, user_id: str) -> SummarizationConfig:
+    """NDT compression is on by default; personal overrides survive restarts."""
+    import json
+
+    from deerflow.config.paths import get_paths
+
+    path = get_paths().user_dir(user_id) / "memory-preferences.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        data = {}
+    enabled = data.get("summarization_enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("Invalid summarization preference")
+    return config.model_copy(update={"enabled": enabled})
+
+
 def set_summarization_config(config: SummarizationConfig) -> None:
     """Set the summarization configuration."""
     global _summarization_config

@@ -1,6 +1,6 @@
 "use client";
 
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUp,
   BookOpen,
@@ -68,6 +68,7 @@ export function NdtConversation({
   const { user, href, newChat } = useNdtWorkspace();
   const params = useSearchParams();
   const client = useQueryClient();
+  const compressionSaving = useIsMutating({ mutationKey: ["ndt", user.id, "compression"] }) > 0;
   const models = useQuery({ queryKey: ["models"], queryFn: loadModels });
   const [model, setModel] = useState("");
   const [thread, setThread] = useState(initialThread);
@@ -77,6 +78,7 @@ export function NdtConversation({
   const [input, setInput] = useState("");
   const [contextBudget, setContextBudget] = useState<ContextBudget | null>(null);
   const [contextOutputBytes, setContextOutputBytes] = useState(0);
+  const [contextPressure, setContextPressure] = useState(false);
   const attachments = useConversationUploads(user.id, project);
   const [standaloneFiles, setStandaloneFiles] = useState<File[]>([]);
   const artifacts = useQuery({
@@ -141,6 +143,7 @@ export function NdtConversation({
     setMessages([]);
     setContextBudget(null);
     setContextOutputBytes(0);
+    setContextPressure(false);
     history.current = [];
     historyRuns.current = [];
     setHasEarlier(false);
@@ -329,6 +332,7 @@ export function NdtConversation({
       !content ||
       attachments.uploading ||
       attachments.uploads.some((item) => !item.dataset) ||
+      compressionSaving ||
       busy ||
       loading ||
       loadingEarlier ||
@@ -690,7 +694,7 @@ export function NdtConversation({
           aria-label="选择模型"
           value={model}
           onChange={(e) => setModel(e.target.value)}
-          disabled={busy || !!remoteRun || models.isPending}
+          disabled={busy || !!remoteRun || models.isPending || compressionSaving}
         >
           <option value="">NDT 默认模型</option>
           {models.data?.models.map((item) => (
@@ -717,6 +721,7 @@ export function NdtConversation({
             disabled={
               attachments.uploading ||
               attachments.uploads.some((item) => !item.dataset) ||
+              compressionSaving ||
               busy ||
               !!remoteRun ||
               loading ||
@@ -729,9 +734,9 @@ export function NdtConversation({
           </button>
         )}
       </div>
-      <ContextProgress key={`${user.id}:${project}:${mode}:${thread}:${model}`} thread={thread} project={project} mode={mode}
+      <ContextProgress key={`${user.id}:${project}:${mode}:${thread}:${model}`} owner={user.id} thread={thread} project={project} mode={mode}
         model={model} draft={input} enabled={threadValid && !loading} active={busy || !!remoteRun}
-        live={contextBudget} outputBytes={contextOutputBytes} />
+        live={contextBudget} outputBytes={contextOutputBytes} onPressureChange={setContextPressure} />
     </form>
   );
   const icons = {
@@ -843,6 +848,7 @@ export function NdtConversation({
                 !loading &&
                 !loadingEarlier &&
                 !busy &&
+                !compressionSaving &&
                 !remoteRun &&
                 (!thread || runChecked)
                   ? (prompt) => void send(prompt)
@@ -869,6 +875,11 @@ export function NdtConversation({
                   : undefined
               }
             />
+            {contextPressure && (
+              <p className={styles.contextWarning} role="status">
+                上下文已达到输入预算的80%，自动压缩已关闭。请开启自动压缩后继续对话。
+              </p>
+            )}
           </div>
           <div className={styles.composerArea}>{composer}</div>
         </>

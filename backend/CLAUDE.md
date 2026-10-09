@@ -131,3 +131,5 @@ DeepSeek 模型工厂在调用方关闭 thinking 且没有专用关闭配置时�
 删除按所属项目/独立范围及实际来源选择 scope，不推进无关 scope 的 epoch。后台就绪领取、日预算和归档窗口在 SQL 层筛选；固定清单与来源全文不可为预算截断，相关记忆只是可移除的可选输入。被人工拒绝或待复核的梦境窗口不得自动重复建任务；需要显式重试原清单。并发仅跨范围，范围内仍租约串行。
 
 预算修正约束：`input_payload` 优先复用供应商纯序列化器，计入确实回放的协议字段，不计入检查点消息 ID、usage_metadata 或 response_metadata。关闭记忆时仍绑定 `bind_input_budget` 并使用 `ContextBudgetMiddleware`；启用 NDT 摘要后完整旧历史通过有界批次输入摘要，不因旧 trim 默认值裁掉原文。预览与主请求报告 `summarization_enabled`，空闲预览不调用摘要。摘要关闭的超限请求保留历史并明确提示，不能悄悄发送超预算材料或自动改写用户配置。
+
+压缩开关更新：user_summarization_config 在NDT账号未保存偏好时默认开启，复制摘要配置后覆盖enabled，不变更共享配置或原阈值。新接口只接受严格布尔enabled，归属从require_current_user读取，不能从请求指定；只保存压缩偏好不推进记忆epoch或创建后台任务。memory-preferences.json 可仅含压缩偏好，缺少记忆开关时继承服务器记忆配置，不能因切换压缩而隐式开启记忆。预览、配置检查和两个主智能体分支必须报告并执行一致状态。
