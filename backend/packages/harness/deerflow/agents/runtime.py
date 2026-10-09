@@ -54,7 +54,9 @@ def _create_summarization_middleware(
 
     # Prepare trigger parameter
     trigger = None
-    if config.trigger is not None:
+    # NDT binds its complete lead-model input budget after construction. Avoid
+    # resolving a legacy fraction against a different/unknown summary model.
+    if config.trigger is not None and not preserve_current_turn:
         if isinstance(config.trigger, list):
             trigger = [t.to_tuple() for t in config.trigger]
         else:

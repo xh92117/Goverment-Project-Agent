@@ -99,20 +99,17 @@ memory:
     active_capacity: 100
     dormant_after_tasks: 20
     promote_after_tasks: 3
-    # Conservative byte-level input bound; configure within the model's capacity.
-    max_input_tokens: 64000
+    # 272k working window, with 5% safety headroom and a separate output reserve.
+    # A smaller model profile still caps the usable input.
+    max_input_tokens: 272000
     reserve_output_tokens: 8192
-    safety_margin_tokens: 2048
+    safety_margin_tokens: 13600
     background_calls_per_day: 20
     background_concurrency: 2
 summarization:
   enabled: true
-  # Any threshold triggers compression of completed turns. The current turn stays intact.
-  trigger:
-    - type: tokens
-      value: 32000
-    - type: messages
-      value: 50
+  # NDT uses 80% of its complete input budget, not a message-only threshold.
+  trigger: null
   keep:
     type: messages
     value: 20

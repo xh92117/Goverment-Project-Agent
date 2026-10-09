@@ -62,10 +62,12 @@ def bind_input_budget(summarization, model, config, prompt, tools, *, injection_
     if summarization is None:
         return
     system = SystemMessage(prompt)
-    def over_budget(messages):
+    def under_input_pressure(messages):
         budget = context_budget(model, config, messages, system, tools)
-        return budget["used_tokens"] > budget["input_limit"] - injection_allowance
-    summarization.input_budget_check = over_budget
+        # Use the same 80% pressure boundary as the composer, including rules,
+        # tools and any memory that may be injected after the summary hook.
+        return budget["used_tokens"] + injection_allowance >= budget["input_limit"] * 0.8
+    summarization.input_budget_check = under_input_pressure
 
 
 def emit_context_budget(budget):
