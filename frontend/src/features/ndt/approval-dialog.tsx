@@ -4,6 +4,7 @@ import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import type { ExecutionApproval } from "@/features/chat/api";
+import { createId } from "@/shared/lib/ids";
 
 import styles from "./agentic.module.css";
 
@@ -48,11 +49,11 @@ export function ApprovalDialog({
       option,
       value,
     ]);
-    if (retry.current?.input !== input)
-      retry.current = { input, key: crypto.randomUUID() };
     setSubmitting(true);
     setError("");
     try {
+      if (retry.current?.input !== input)
+        retry.current = { input, key: createId() };
       await onDecision(option, value, retry.current.key);
       if (active.current === approval.approval_id) dialog.current?.close();
     } catch (caught) {

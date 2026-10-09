@@ -32,7 +32,7 @@ import {
   type RunApprovals,
   type ContextBudget,
 } from "@/features/chat/api";
-import { type LocalMessage } from "@/features/chat/message-utils";
+import { normalizeMessages, type LocalMessage } from "@/features/chat/message-utils";
 import { MessageList } from "@/features/chat/message-view";
 import { loadModels } from "@/features/settings/api";
 import { apiJson, jsonBody } from "@/shared/api/client";
@@ -207,6 +207,71 @@ export function NdtConversation({
     if (!thread || busy || !threadValid) return;
     const current = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
+    let reconnect: AbortController | null = null;
+    let joinedRun = "";
+    let joinedStatus = "";
+    let settlingPolls = 0;
+    let live: LocalMessage | null = null;
+    function renderLive() {
+      if (current.signal.aborted || !live) return;
+      const saved = history.current.filter((item) =>
+        item.run_id !== joinedRun || normalizeMessages([item])[0]?.role === "user",
+      );
+      setMessages([...normalizeNdtMessages(saved, historyRuns.current), { ...live }]);
+    }
+    function joinRun(run: RunRecord) {
+      if (joinedRun === run.run_id &&
+        (joinedStatus === "waiting_approval") === (run.status === "waiting_approval")) return;
+      reconnect?.abort();
+      const connection = new AbortController();
+      reconnect = connection;
+      joinedRun = run.run_id;
+      joinedStatus = run.status;
+      const saved = normalizeNdtMessages(history.current.filter((item) => item.run_id === run.run_id));
+      live = {
+        id: `running-${run.run_id}`, role: "assistant",
+        content: saved.filter((item) => item.role === "assistant").at(-1)?.content ?? "",
+        actions: saved.flatMap((item) => item.actions ?? []),
+      };
+      renderLive();
+      if (run.status === "waiting_approval") return;
+      let replayedText = false;
+      const seenTools = new Set<string>();
+      void streamRun({
+        threadId: thread, agentId: "ndt", content: "",
+        signal: connection.signal, resume: { runId: run.run_id },
+        onText: (chunk) => {
+          if (current.signal.aborted || connection.signal.aborted || !live) return;
+          setError("");
+          setContextOutputBytes((value) => value + new TextEncoder().encode(chunk).length);
+          live = { ...live, content: (replayedText ? live.content : "") + chunk };
+          replayedText = true;
+          renderLive();
+        },
+        onAction: (action) => {
+          if (current.signal.aborted || connection.signal.aborted || !live) return;
+          const startsTool = action.kind === "tool" && action.status === "running" && !seenTools.has(action.id);
+          if (startsTool) seenTools.add(action.id);
+          live = { ...live, content: startsTool ? "" : live.content,
+            actions: [...(live.actions ?? []).filter((old) => old.id !== action.id), action] };
+          if (startsTool) replayedText = true;
+          renderLive();
+        },
+        onApprovals: (value) => {
+          if (!current.signal.aborted && !connection.signal.aborted) setApprovals(value);
+        },
+        onContextBudget: (budget) => {
+          if (!current.signal.aborted && !connection.signal.aborted) {
+            setContextBudget(budget); setContextOutputBytes(0);
+          }
+        },
+      }).catch((caught: unknown) => {
+        if (!current.signal.aborted && !connection.signal.aborted) {
+          joinedRun = "";
+          setError(`${String(caught)}。正在重新连接原运行。`);
+        }
+      });
+    }
     setRunChecked(false);
     async function poll() {
       try {
@@ -245,7 +310,7 @@ export function NdtConversation({
         if (active?.status === "waiting_approval") {
           const pending = await apiJson<RunApprovals>(`/api/threads/${encodeURIComponent(thread)}/runs/${encodeURIComponent(active.run_id)}/approvals`, { signal: current.signal });
           if (!current.signal.aborted) setApprovals(pending);
-        } else if (!active) setApprovals(null);
+        } else setApprovals(null);
         let after = history.current.at(-1)?.seq;
         let historyUpdated = false;
         while (!current.signal.aborted) {
@@ -272,20 +337,43 @@ export function NdtConversation({
         }
         // A terminal status can close old steps without new messages. Preserve
         // the live response until this run's messages have reached history.
-        if (!current.signal.aborted && (historyUpdated || newlyEndedVisibleRun))
-          setMessages(
-            normalizeNdtMessages(history.current, historyRuns.current),
-          );
+        const settling = !active && live !== null && !historyUpdated && settlingPolls < 3;
+        if (active) {
+          settlingPolls = 0;
+          joinRun(active);
+          if (live && historyUpdated) {
+            const savedActions = normalizeNdtMessages(history.current.filter((item) => item.run_id === active.run_id))
+              .flatMap((item) => item.actions ?? []);
+            const actions = new Map((live.actions ?? []).map((action) => [action.id, action]));
+            for (const action of savedActions)
+              if (!actions.has(action.id) || action.status !== "running") actions.set(action.id, action);
+            live = { ...live, actions: [...actions.values()] };
+          }
+          renderLive();
+        } else if (settling) {
+          // Run status can become terminal just before the journal is flushed.
+          reconnect?.abort();
+          settlingPolls += 1;
+        } else if (!current.signal.aborted && (historyUpdated || newlyEndedVisibleRun)) {
+          reconnect?.abort();
+          joinedRun = "";
+          live = null;
+          setMessages(normalizeNdtMessages(history.current, historyRuns.current));
+        }
         setRunChecked(true);
-        if (!current.signal.aborted && active)
+        if (!current.signal.aborted && (active || settling))
           timer = setTimeout(() => void poll(), 3000);
       } catch (caught) {
-        if (!current.signal.aborted) setError(String(caught));
+        if (!current.signal.aborted) {
+          setError(`${String(caught)}。正在重新读取运行状态。`);
+          timer = setTimeout(() => void poll(), 3000);
+        }
       }
     }
     void poll();
     return () => {
       current.abort();
+      reconnect?.abort();
       clearTimeout(timer);
     };
   }, [thread, busy, reload, threadValid]);
