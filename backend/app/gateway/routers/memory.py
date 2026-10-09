@@ -352,13 +352,14 @@ async def get_memory_config_endpoint() -> MemoryConfigResponse:
 )
 async def update_memory_config_endpoint(request: Request, body: MemoryConfigUpdateRequest) -> MemoryConfigResponse:
     """Update editable memory configuration fields and reload runtime config."""
-    from deerflow.config.memory_config import set_user_memory_enabled, user_memory_config
+    from app.gateway.routers.memory_engineering import Preferences, patch_config
+    from deerflow.config.memory_config import user_memory_config
     updates = body.model_dump(exclude_unset=True, exclude_none=True)
     if set(updates) - {"enabled", "injection_enabled"}:
         raise HTTPException(422, "Only your personal memory switch can be changed here.")
     enabled = updates.get("enabled", updates.get("injection_enabled"))
     if enabled is not None:
-        set_user_memory_enabled(get_effective_user_id(), enabled)
+        await patch_config(Preferences(enabled=enabled, injection_enabled=enabled))
     return _memory_config_response(user_memory_config(get_memory_config(), get_effective_user_id()))
 
 

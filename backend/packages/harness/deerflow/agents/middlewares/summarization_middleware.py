@@ -16,6 +16,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
 
 from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
+from deerflow.agents.middlewares.safety_termination_detectors import _get_metadata_value, default_detectors
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
 
 logger = logging.getLogger(__name__)
@@ -105,6 +106,11 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
         skills_container_path: str | None = None,
         skill_file_read_tool_names: Collection[str] | None = None,
         before_summarization: list[BeforeSummarizationHook] | None = None,
+        archive_before_summarization: Any | None = None,
+        summary_input_bytes_limit: int | None = None,
+        input_budget_check: Any | None = None,
+        summary_input_counter: Any | None = None,
+        preserve_current_turn: bool = False,
         preserve_recent_skill_count: int = 5,
         preserve_recent_skill_tokens: int = 25_000,
         preserve_recent_skill_tokens_per_skill: int = 5_000,
@@ -114,6 +120,11 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
         self._skills_container_path = skills_container_path or "/mnt/skills"
         self._skill_file_read_tool_names = frozenset(skill_file_read_tool_names or {"read_file", "read", "view", "cat"})
         self._before_summarization_hooks = before_summarization or []
+        self._archive_before_summarization = archive_before_summarization
+        self._summary_input_bytes_limit = summary_input_bytes_limit
+        self.input_budget_check = input_budget_check
+        self._summary_input_counter = summary_input_counter
+        self._preserve_current_turn = preserve_current_turn
         self._preserve_recent_skill_count = max(0, preserve_recent_skill_count)
         self._preserve_recent_skill_tokens = max(0, preserve_recent_skill_tokens)
         self._preserve_recent_skill_tokens_per_skill = max(0, preserve_recent_skill_tokens_per_skill)
@@ -150,15 +161,12 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
             return "No previous conversation history."
         prompt = self._build_summary_prompt(messages_to_summarize)
         if prompt is None:
-            return "Previous conversation was too long to summarize."
-        try:
-            response = self._summary_model.invoke(
-                prompt,
-                config={"metadata": {"lc_source": "summarization"}},
-            )
-            return response.text.strip()
-        except Exception as e:
-            return f"Error generating summary: {e!s}"
+            raise ValueError("No conversation history remains after summary input trimming")
+        response = self._summary_model.invoke(
+            prompt,
+            config={"metadata": {"lc_source": "summarization"}},
+        )
+        return self._validated_summary_text(response)
 
     async def _asummarize_with(self, messages_to_summarize: list[AnyMessage]) -> str:
         """Async counterpart of :meth:`_summarize_with` using the nostream model."""
@@ -166,15 +174,22 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
             return "No previous conversation history."
         prompt = self._build_summary_prompt(messages_to_summarize)
         if prompt is None:
-            return "Previous conversation was too long to summarize."
-        try:
-            response = await self._summary_model.ainvoke(
-                prompt,
-                config={"metadata": {"lc_source": "summarization"}},
-            )
-            return response.text.strip()
-        except Exception as e:
-            return f"Error generating summary: {e!s}"
+            raise ValueError("No conversation history remains after summary input trimming")
+        response = await self._summary_model.ainvoke(
+            prompt,
+            config={"metadata": {"lc_source": "summarization"}},
+        )
+        return self._validated_summary_text(response)
+
+    @staticmethod
+    def _validated_summary_text(response: AIMessage) -> str:
+        reasons = (_get_metadata_value(response, "finish_reason"), _get_metadata_value(response, "stop_reason"))
+        if any(reason and reason.lower() in {"length", "max_tokens", "error", "incomplete", "tool_calls"} for reason in reasons) or any(detector.detect(response) is not None for detector in default_detectors()):
+            raise ValueError("Summary model stopped before producing a complete summary")
+        summary = response.text.strip()
+        if not summary:
+            raise ValueError("Summary model returned an empty summary")
+        return summary
 
     def _build_summary_prompt(self, messages_to_summarize: list[AnyMessage]) -> str | None:
         """Build the summary prompt, returning ``None`` when trimming leaves nothing."""
@@ -184,7 +199,11 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
         # Format messages to avoid token inflation from metadata when str() is called on
         # message objects.
         formatted_messages = get_buffer_string(trimmed_messages)
-        return self.summary_prompt.format(messages=formatted_messages).rstrip()
+        prompt = self.summary_prompt.format(messages=formatted_messages).rstrip()
+        size = self._summary_input_counter(prompt) if self._summary_input_counter else len(prompt.encode("utf-8"))
+        if self._summary_input_bytes_limit is not None and size > self._summary_input_bytes_limit:
+            raise ValueError("Summary input exceeds the configured safe capacity")
+        return prompt
 
     def before_model(self, state: AgentState, runtime: Runtime) -> dict | None:
         return self._maybe_summarize(state, runtime)
@@ -192,7 +211,23 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
     async def abefore_model(self, state: AgentState, runtime: Runtime) -> dict | None:
         return await self._amaybe_summarize(state, runtime)
 
+    @override
+    def _determine_cutoff_index(self, messages: list[AnyMessage]) -> int:
+        cutoff_index = super()._determine_cutoff_index(messages)
+        if self._preserve_current_turn:
+            for index in range(len(messages) - 1, -1, -1):
+                message = messages[index]
+                if isinstance(message, HumanMessage) and not message.name and not message.additional_kwargs.get("hide_from_ui") and not is_dynamic_context_reminder(message):
+                    # Keep the request and its original delegation receipts together.
+                    return min(cutoff_index, index)
+        return cutoff_index
+
+    def _has_history_to_summarize(self, messages: list[AnyMessage]) -> bool:
+        return bool(messages) and (not self._preserve_current_turn or any(not message.name and not message.additional_kwargs.get("hide_from_ui") for message in messages))
+
     def _maybe_summarize(self, state: AgentState, runtime: Runtime) -> dict | None:
+        if self._archive_before_summarization is not None:
+            raise RuntimeError("Reliable archive compaction requires async execution")
         messages = state["messages"]
         self._ensure_message_ids(messages)
 
@@ -206,6 +241,8 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
 
         messages_to_summarize, preserved_messages = self._partition_with_skill_rescue(messages, cutoff_index)
         messages_to_summarize, preserved_messages = self._preserve_dynamic_context_reminders(messages_to_summarize, preserved_messages)
+        if not self._has_history_to_summarize(messages_to_summarize):
+            return None
         self._fire_hooks(messages_to_summarize, preserved_messages, runtime)
         summary = self._create_summary(messages_to_summarize)
         new_messages = self._build_new_messages(summary)
@@ -219,21 +256,69 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
         }
 
     async def _amaybe_summarize(self, state: AgentState, runtime: Runtime) -> dict | None:
+        working, result = state, None
+        # ponytail: at most three complete, archived chunks per model step.
+        # Huge single turns still pause; never truncate them to make a call fit.
+        for _ in range(3):
+            update = await self._asummarize_once(working, runtime)
+            if update is None:
+                break
+            result = update
+            working = {**state, "messages": update["messages"][1:]}
+            if not self.input_budget_check or not self.input_budget_check(working["messages"]):
+                break
+        return result
+
+    async def _asummarize_once(self, state: AgentState, runtime: Runtime) -> dict | None:
         messages = state["messages"]
         self._ensure_message_ids(messages)
 
         total_tokens = self.token_counter(messages)
-        if not self._should_summarize(messages, total_tokens):
+        emergency = bool(self.input_budget_check and self.input_budget_check(messages))
+        if not emergency and not self._should_summarize(messages, total_tokens):
             return None
 
         cutoff_index = self._determine_cutoff_index(messages)
+        if emergency and self._preserve_current_turn:
+            # Reuse the ordinary archive/summary path, but let input pressure
+            # override keep=20. The entire current user turn remains untouched.
+            current = next((i for i in range(len(messages)-1, -1, -1)
+                if isinstance(messages[i], HumanMessage) and not messages[i].name
+                and not messages[i].additional_kwargs.get("hide_from_ui")
+                and not is_dynamic_context_reminder(messages[i])), 0)
+            cutoff_index = self._find_safe_cutoff_point(messages, current)
         if cutoff_index <= 0:
             return None
 
         messages_to_summarize, preserved_messages = self._partition_with_skill_rescue(messages, cutoff_index)
         messages_to_summarize, preserved_messages = self._preserve_dynamic_context_reminders(messages_to_summarize, preserved_messages)
+        if emergency and self._summary_input_bytes_limit is not None:
+            while True:
+                try:
+                    self._build_summary_prompt(messages_to_summarize)
+                    break
+                except ValueError:
+                    smaller = self._find_safe_cutoff_point(messages, cutoff_index // 2)
+                    if smaller <= 0 or smaller >= cutoff_index:
+                        return None
+                    cutoff_index = smaller
+                    messages_to_summarize, preserved_messages = self._partition_with_skill_rescue(messages, cutoff_index)
+                    messages_to_summarize, preserved_messages = self._preserve_dynamic_context_reminders(messages_to_summarize, preserved_messages)
+        if not self._has_history_to_summarize(messages_to_summarize):
+            return None
+        if self._archive_before_summarization is not None:
+            event = SummarizationEvent(tuple(messages_to_summarize), tuple(preserved_messages),
+                _resolve_thread_id(runtime), _resolve_agent_name(runtime), runtime)
+            if not await self._archive_before_summarization(event):
+                return None
         self._fire_hooks(messages_to_summarize, preserved_messages, runtime)
-        summary = await self._acreate_summary(messages_to_summarize)
+        try:
+            summary = await self._acreate_summary(messages_to_summarize)
+        except Exception:
+            if self._archive_before_summarization is None:
+                raise
+            logger.exception("Summary failed; reliable archive retained and working history unchanged")
+            return None
         new_messages = self._build_new_messages(summary)
 
         return {

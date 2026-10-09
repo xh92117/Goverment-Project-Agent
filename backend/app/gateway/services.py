@@ -94,7 +94,7 @@ def normalize_input(raw_input: dict[str, Any] | None) -> dict[str, Any]:
     """
     if raw_input is None:
         return {}
-    if "ndt_invalidated_actions" in raw_input:
+    if any(key in raw_input for key in ("ndt_invalidated_actions", "ndt_context_budget", "ndt_memory_epoch", "ndt_memory_refs")):
         raise HTTPException(status_code=400, detail="NDT evidence context is server-controlled")
     messages = raw_input.get("messages")
     if messages and isinstance(messages, list):

@@ -4,6 +4,7 @@ import logging
 
 from langchain_core.runnables import RunnableConfig
 
+from deerflow.agents.context_budget import available_input, count_input
 from deerflow.agents.memory.summarization_hook import memory_flush_hook
 from deerflow.agents.middlewares.summarization_middleware import AgentBaseSummarizationMiddleware, BeforeSummarizationHook
 from deerflow.config.app_config import AppConfig, get_app_config
@@ -36,7 +37,14 @@ def _resolve_model_name(requested_model_name: str | None = None, *, app_config: 
     return default_model_name
 
 
-def _create_summarization_middleware(*, app_config: AppConfig | None = None, memory_enabled: bool = True, memory_scope: dict | None = None) -> AgentBaseSummarizationMiddleware | None:
+def _create_summarization_middleware(
+    *,
+    app_config: AppConfig | None = None,
+    memory_enabled: bool = True,
+    memory_scope: dict | None = None,
+    preserve_current_turn: bool = False,
+    archive_before_summarization=None,
+) -> AgentBaseSummarizationMiddleware | None:
     """Create and configure the summarization middleware from config."""
     resolved_app_config = app_config or get_app_config()
     config = resolved_app_config.summarization
@@ -67,6 +75,10 @@ def _create_summarization_middleware(*, app_config: AppConfig | None = None, mem
         model = create_chat_model(name=config.model_name, thinking_enabled=False, app_config=resolved_app_config, attach_tracing=False)
     else:
         model = create_chat_model(thinking_enabled=False, app_config=resolved_app_config, attach_tracing=False)
+    summary_input_bytes_limit = None
+    if archive_before_summarization:
+        memory_limits = resolved_app_config.memory.engineering
+        summary_input_bytes_limit = available_input(model, memory_limits)
     model = model.with_config(tags=["middleware:summarize"])
 
     # Prepare kwargs
@@ -74,10 +86,8 @@ def _create_summarization_middleware(*, app_config: AppConfig | None = None, mem
         "model": model,
         "trigger": trigger,
         "keep": keep,
+        "trim_tokens_to_summarize": config.trim_tokens_to_summarize,
     }
-
-    if config.trim_tokens_to_summarize is not None:
-        kwargs["trim_tokens_to_summarize"] = config.trim_tokens_to_summarize
 
     if config.summary_prompt is not None:
         kwargs["summary_prompt"] = config.summary_prompt
@@ -98,6 +108,10 @@ def _create_summarization_middleware(*, app_config: AppConfig | None = None, mem
         skills_container_path=skills_container_path,
         skill_file_read_tool_names=config.skill_file_read_tool_names,
         before_summarization=hooks,
+        archive_before_summarization=archive_before_summarization,
+        summary_input_bytes_limit=summary_input_bytes_limit,
+        summary_input_counter=lambda text: count_input(text, model)[0],
+        preserve_current_turn=preserve_current_turn,
         preserve_recent_skill_count=config.preserve_recent_skill_count,
         preserve_recent_skill_tokens=config.preserve_recent_skill_tokens,
         preserve_recent_skill_tokens_per_skill=config.preserve_recent_skill_tokens_per_skill,

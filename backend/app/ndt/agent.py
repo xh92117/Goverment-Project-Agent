@@ -16,6 +16,8 @@ from app.ndt.conversation_inputs import ConversationInputs, validate_inputs
 from app.ndt.datasets import DatasetService
 from app.ndt.experts import load_expert_prompts, make_delegate, standalone_delegate_tool
 from app.ndt.integrations import external_tools, temporary_tools
+from app.ndt.memory.middleware import MEMORY_POLICY, MemoryContextMiddleware
+from app.ndt.memory.service import MemoryService
 from app.ndt.planning import PlanStore
 from app.ndt.repositories import NdtRepository
 from app.ndt.research import RESEARCH_POLICY, ResearchMiddleware, ResearchRun
@@ -166,9 +168,9 @@ class FormalDraftDelegationMiddleware(AgentMiddleware):
         clarification_allowed = explicit_lookup and any(getattr(tool, "name", None) == "ask_clarification" for tool in request.tools)
         if not delegated_calls and action_available:
             request = request.override(
-                tools=[tool for tool in request.tools if getattr(tool, "name", None) == "ndt_action"
+                tools=[tool for tool in request.tools if getattr(tool, "name", None) in {"ndt_action", "memory_search", "memory_get"}
                        or (clarification_allowed and getattr(tool, "name", None) == "ask_clarification")],
-                tool_choice="required" if clarification_allowed else "ndt_action",
+                tool_choice="required" if clarification_allowed or any(getattr(tool, "name", None) == "memory_search" for tool in request.tools) else "ndt_action",
                 messages=[*request.messages, HumanMessage(
                     content=("本轮请求是正式文稿交付。先调用 ndt_action 委派起草（复杂任务可用 plan），不要自行输出正文；未知业务信息留待确认。"
                              if formal_draft else
@@ -186,6 +188,7 @@ class FormalDraftDelegationMiddleware(AgentMiddleware):
         )
         valid_call = bool(message.tool_calls) and all(
             (call.get("name") == "research_review" and review_allowed)
+            or call.get("name") in {"memory_search", "memory_get"}
             or (call.get("name") == "ask_clarification" and clarification_allowed)
             or (call.get("name") == "ndt_action"
                 and isinstance(call.get("args"), dict)
@@ -207,7 +210,7 @@ class FormalDraftDelegationMiddleware(AgentMiddleware):
         return ModelResponse(result=[safe], structured_response=response.structured_response)
 
 
-def make_ndt_agent(config, *, app_config=None):
+def make_ndt_agent(config, *, app_config=None, context_only=False):
     cfg = _get_runtime_config(config)
     for key in ("subagent_enabled", "thinking_enabled"):
         if key in cfg and not isinstance(cfg[key], bool):
@@ -227,7 +230,7 @@ def make_ndt_agent(config, *, app_config=None):
     # The lead has no read_file capability. Keep structured delegation/plan
     # results in context instead of externalizing them to an unreadable path.
     app_config.tool_output = app_config.tool_output.model_copy(
-        update={"exempt_tools": list(dict.fromkeys([*app_config.tool_output.exempt_tools, "ndt_action"]))}
+        update={"exempt_tools": list(dict.fromkeys([*app_config.tool_output.exempt_tools, "ndt_action", "memory_search", "memory_get"]))}
     )
     app_config.memory = user_memory_config(app_config.memory, owner)
     agent_config = load_agent_config("ndt", user_id=owner)
@@ -270,6 +273,13 @@ def make_ndt_agent(config, *, app_config=None):
         approval_runtime.research = research_run
         research_run.persist_budget = approval_runtime.persist
         research_run.resume_clock()
+    memory_context = None
+    from deerflow.config.memory_config import memory_engineering_adopted
+    if app_config.memory.engineering.archive_enabled or memory_engineering_adopted(owner):
+        memory_service = MemoryService(factory, owner=owner, project_id=project_id, thread_id=thread_id, config=app_config.memory)
+        memory_context = MemoryContextMiddleware(memory_service, controller=approval_runtime)
+        prompt += "\n" + MEMORY_POLICY
+    recall_tools = memory_context.tools if memory_context and app_config.memory.engineering.recall_enabled else []
     research_options = {"research_run": research_run, "execution_mode": cfg.get("execution_mode", "standard")}
     if approval_runtime is not None:
         research_options["approval_runtime"] = approval_runtime
@@ -286,9 +296,11 @@ def make_ndt_agent(config, *, app_config=None):
         prompt += "\n本轮全部子智能体已关闭。仍可直接回答无需工具、项目资料、外部事实核验或专业判断的简短常识问题；其他任务仅可确认需求、澄清和记录计划，说明需启用委派才能执行，不得由主智能体代替子智能体完成。"
     if project_id == "":
         # Standalone workers have fresh contexts and no project tools or memory.
-        standalone_tools = [ask_clarification_tool]
+        standalone_tools = [ask_clarification_tool, *recall_tools]
         if delegation_enabled:
-            delegate = make_delegate(None, prompts={}, app_config=app_config, model_name=model_name, middleware=NdtScopeMiddleware, integrations=integrations, owner=owner, thread_id=thread_id, **research_options)
+            delegate = make_delegate(None, prompts={}, app_config=app_config, model_name=model_name,
+                middleware=NdtScopeMiddleware, integrations=integrations, owner=owner, thread_id=thread_id,
+                memory_context=memory_context, **research_options)
             standalone_tools.insert(
                 0,
                 standalone_delegate_tool(delegate, plan_store=PlanStore(factory, owner=owner, thread_id=thread_id, project_id="")),
@@ -300,23 +312,33 @@ def make_ndt_agent(config, *, app_config=None):
             "需要文件工具时委派临时子智能体；按可用工具选择隔离沙箱文件工具或受限会话文本文件工具。文件成果必须由工具实际写入并返回路径，告知用户可在会话文件区下载。"
         )
         standalone_middlewares = [UploadsMiddleware(delegate_only=True), DanglingToolCallMiddleware(), TokenUsageMiddleware()]
+        if memory_context:
+            standalone_middlewares.append(memory_context)
         if approval_runtime is not None:
             standalone_middlewares.insert(0, ApprovalMiddleware(approval_runtime))
         standalone_middlewares.append(ResearchMiddleware(research_run, lead=True))
         standalone_middlewares.append(FormalDraftDelegationMiddleware(research_run))
+        summarization = _create_summarization_middleware(app_config=app_config, memory_enabled=False, preserve_current_turn=True,
+            archive_before_summarization=memory_context.archive_before_compaction if memory_context else None)
+        if summarization is not None:
+            summarization.summary_prompt += "\n保留用户目标、约束、委派交付、来源及未决事项；不把未复核内容当成已核实事实。"
+            standalone_middlewares.append(summarization)
         if app_config.loop_detection.enabled:
             loop_guard = LoopDetectionMiddleware.from_config(app_config.loop_detection)
             loop_guard.execution_controller = approval_runtime
             standalone_middlewares.append(loop_guard)
         standalone_middlewares.append(ClarificationMiddleware())
+        lead_model = create_chat_model(
+            name=model_name,
+            thinking_enabled=bool(cfg.get("thinking_enabled", True) and app_config.get_model_config(model_name).supports_thinking),
+            reasoning_effort=cfg.get("reasoning_effort"), app_config=app_config, attach_tracing=False,
+        )
+        if memory_context:
+            memory_context.bind_budget(lead_model, prompt, standalone_tools, summarization)
+        if context_only:
+            return lead_model, prompt, standalone_tools
         return create_agent(
-            model=create_chat_model(
-                name=model_name,
-                thinking_enabled=bool(cfg.get("thinking_enabled", True) and app_config.get_model_config(model_name).supports_thinking),
-                reasoning_effort=cfg.get("reasoning_effort"),
-                app_config=app_config,
-                attach_tracing=False,
-            ),
+            model=lead_model,
             tools=standalone_tools,
             middleware=standalone_middlewares,
             system_prompt=prompt,
@@ -340,10 +362,14 @@ def make_ndt_agent(config, *, app_config=None):
         middlewares.insert(0, ApprovalMiddleware(approval_runtime))
     middlewares.append(ResearchMiddleware(research_run, lead=True))
     middlewares.append(FormalDraftDelegationMiddleware(research_run))
-    middlewares.append(DynamicContextMiddleware(agent_name="ndt", app_config=app_config, memory_scope=memory_scope))
-    if app_config.memory.enabled:
+    date_config = app_config.model_copy(update={"memory": app_config.memory.model_copy(update={"injection_enabled": False})}) if memory_context else app_config
+    middlewares.append(DynamicContextMiddleware(agent_name="ndt", app_config=date_config, memory_scope=memory_scope))
+    if memory_context:
+        middlewares.append(memory_context)
+    elif app_config.memory.enabled:
         middlewares.append(MemoryMiddleware(agent_name="ndt", memory_config=app_config.memory, memory_scope=memory_scope))
-    summarization = _create_summarization_middleware(app_config=app_config, memory_scope=memory_scope)
+    summarization = _create_summarization_middleware(app_config=app_config, memory_scope=memory_scope, preserve_current_turn=True,
+        memory_enabled=memory_context is None, archive_before_summarization=memory_context.archive_before_compaction if memory_context else None)
     if summarization is not None:
         summarization.summary_prompt += "\n保留项目 ID、任务目标、委派结果的成果 ID/版本、证据引用的 generation/clause_id/hash 和未决事项；不把草稿当正式结论。原始资料及子智能体工作过程不进入摘要；需要再次读取成果时交给对应子智能体。"
         middlewares.append(summarization)
@@ -356,14 +382,21 @@ def make_ndt_agent(config, *, app_config=None):
         prompts = load_expert_prompts(root / "configs/ndt.experts.yaml")
         child_tools = NdtTools(datasets, factory, thread_id=thread_id, project_id=project_id, conversation_inputs=attachments)
         child_tools.invalidated_actions = tools.invalidated_actions
-        tools.delegate = make_delegate(child_tools, prompts=prompts, app_config=app_config, model_name=model_name, middleware=NdtScopeMiddleware, integrations=integrations, **research_options)
+        tools.delegate = make_delegate(child_tools, prompts=prompts, app_config=app_config, model_name=model_name, middleware=NdtScopeMiddleware, integrations=integrations, memory_context=memory_context, **research_options)
         prompt += "\n可用专家：\n" + "\n".join(f"{name}: {description}" for name, description in prompts.items())
     prompt += "\n当前为项目对话。项目资料读取和业务操作由子智能体执行；主智能体仅接收交付结果、必要引用与待确认项。"
+    lead_model = create_chat_model(
+        name=model_name, thinking_enabled=bool(cfg.get("thinking_enabled", True) and app_config.get_model_config(model_name).supports_thinking),
+        reasoning_effort=cfg.get("reasoning_effort"), app_config=app_config, attach_tracing=False,
+    )
+    lead_tools = [tools.tool(allowed_operations=ORCHESTRATOR_OPERATIONS if delegation_enabled else {"plan"}), ask_clarification_tool, *recall_tools]
+    if memory_context:
+        memory_context.bind_budget(lead_model, prompt, lead_tools, summarization)
+    if context_only:
+        return lead_model, prompt, lead_tools
     return create_agent(
-        model=create_chat_model(
-            name=model_name, thinking_enabled=bool(cfg.get("thinking_enabled", True) and app_config.get_model_config(model_name).supports_thinking), reasoning_effort=cfg.get("reasoning_effort"), app_config=app_config, attach_tracing=False
-        ),
-        tools=[tools.tool(allowed_operations=ORCHESTRATOR_OPERATIONS if delegation_enabled else {"plan"}), ask_clarification_tool],
+        model=lead_model,
+        tools=lead_tools,
         middleware=middlewares,
         system_prompt=prompt,
         state_schema=NdtState,

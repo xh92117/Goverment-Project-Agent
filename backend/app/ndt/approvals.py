@@ -29,7 +29,7 @@ plan_node_identity = ContextVar("ndt_plan_node_identity", default="")
 plan_node_acceptance = ContextVar("ndt_plan_node_acceptance", default=None)
 current_tool_execution_id = ContextVar("ndt_tool_execution_id", default="")
 current_approval_runtime = ContextVar("ndt_approval_runtime", default=None)
-_READ_TOOLS = {"web_search", "web_fetch", "read_conversation_file", "read_file", "ls", "glob", "grep", "tool_search"}
+_READ_TOOLS = {"web_search", "web_fetch", "read_conversation_file", "read_file", "ls", "glob", "grep", "tool_search", "memory_search", "memory_get"}
 _CONTROL_TOOLS = {"research_progress", "research_review", "stage_progress", "ask_clarification"}
 _CONTROL_OPERATIONS = {"delegate", "delegate_temporary", "plan"}
 _PHASE_WRITES = {"draft_create", "draft_update", "submit", "analysis_cancel", "analysis_retry", "wait_parameters", "resume"}
@@ -490,7 +490,7 @@ class ApprovalMiddleware(AgentMiddleware):
     def phase_info(self):
         return self.child.info if self.child else self.control.state.setdefault("lead", {
             "phase_id": "lead", "stage": 1, "model_calls": 0, "stage_tool_calls": 0,
-            "tools": ["ndt_action", "research_review", "ask_clarification"]})
+            "tools": ["ndt_action", "research_review", "ask_clarification", "memory_search", "memory_get"]})
 
     def _acceptance_gaps(self):
         if self.child is None:

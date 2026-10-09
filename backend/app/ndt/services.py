@@ -95,6 +95,9 @@ class NdtProjectService:
 
     async def delete_resource(self, kind: str, resource_id: str, expected_version: int) -> None:
         if await self._deleted(kind, resource_id):
+            if kind == "project":
+                from app.ndt.memory.service import delete_memory_resources
+                await delete_memory_resources(self._repository._sf, owner=self._owner_user_id, kind="project", resource_id=resource_id)
             return
         resource = await (self.get_project(resource_id) if kind == "project" else self.get_deliverable(resource_id))
         if resource.version != expected_version:
@@ -107,6 +110,9 @@ class NdtProjectService:
                 await session.rollback()
                 if await session.get(NdtDeletedResourceRow, (self._owner_user_id, kind, resource_id)) is None:
                     raise
+        if kind == "project":
+            from app.ndt.memory.service import delete_memory_resources
+            await delete_memory_resources(self._repository._sf, owner=self._owner_user_id, kind="project", resource_id=resource_id)
 
     async def list_projects(self) -> list[NdtProjectResponse]:
         responses: list[NdtProjectResponse] = []

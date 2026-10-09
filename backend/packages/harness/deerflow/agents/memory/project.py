@@ -81,7 +81,7 @@ class ProjectMemoryStorage:
     ) -> dict[str, Any]:
         path = self.file_path(project_id, user_id=user_id)
         with self._lock:
-            if not path.exists():
+            if path.with_name("memory.deleted").exists() or not path.exists():
                 return create_empty_project_memory(project_id, applicant_id)
             try:
                 payload = json.loads(path.read_text(encoding="utf-8"))
@@ -116,6 +116,8 @@ class ProjectMemoryStorage:
 
         with self._lock:
             try:
+                if path.with_name("memory.deleted").exists():
+                    return False
                 path.parent.mkdir(parents=True, exist_ok=True)
                 temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
                 temporary.write_text(json.dumps(normalized, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -123,6 +125,22 @@ class ProjectMemoryStorage:
                 return True
             except OSError:
                 return False
+
+    def quarantine(self, project_id: str, *, user_id: str) -> None:
+        """Prevent legacy workers and restored JSON from reviving deleted sources.
+
+        Old JSON has no per-thread provenance, so deletion conservatively removes
+        that project's legacy collection and its local migration backups.
+        """
+        path = self.file_path(project_id, user_id=user_id).resolve()
+        with self._lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.with_name("memory.deleted").touch(exist_ok=True)
+            targets = [path, *path.parent.glob("memory.pre-engineering.*.json")]
+            for target in targets:
+                if target.resolve().parent != path.parent:
+                    raise ValueError("Legacy memory cleanup escaped its project directory")
+                target.unlink(missing_ok=True)
 
 
 def _normalize_fact_list(value: object, *, status: str) -> list[dict[str, Any]]:

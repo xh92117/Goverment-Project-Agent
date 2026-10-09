@@ -36,7 +36,7 @@ def isolated_execution_enabled(app_config):
 def temporary_tools(app_config, integrations=(), *, conversation_files=False):
     """Server-owned capability catalog; a generated role cannot expand it."""
     forbidden = {
-        "ndt_action", "research_progress", "research_review", "stage_progress", "ask_clarification", "task",
+        "ndt_action", "research_progress", "research_review", "stage_progress", "ask_clarification", "task", "memory_search", "memory_get",
         "delegate", "delegate_temporary", "setup_agent", "update_agent", "skill_manage",
         "read_conversation_file", "write_conversation_file", *SANDBOX_TOOL_NAMES,
     }

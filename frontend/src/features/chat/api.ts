@@ -34,6 +34,15 @@ export interface RunRecord {
   pending_approval?: boolean;
 }
 
+export interface ContextBudget {
+  used_tokens: number;
+  input_limit: number;
+  count_method: "model_estimate" | "byte_upper_bound";
+  reserved_output_tokens: number;
+  safety_margin_tokens: number;
+  model_name?: string | null;
+}
+
 export interface ExecutionApproval {
   approval_id: string;
   phase_id: string;
@@ -631,6 +640,7 @@ export async function streamRun({
   agentId,
   resume,
   onApprovals,
+  onContextBudget,
 }: {
   threadId: string;
   content: string;
@@ -643,6 +653,7 @@ export async function streamRun({
   agentId: string;
   resume?: { runId: string; cursor?: string | null };
   onApprovals?: (value: RunApprovals) => void;
+  onContextBudget?: (value: ContextBudget) => void;
 }) {
   const response = await apiFetch(
     resume ? `/api/threads/${encodeURIComponent(threadId)}/runs/${encodeURIComponent(resume.runId)}/stream` : `/api/threads/${encodeURIComponent(threadId)}/runs/stream`,
@@ -706,6 +717,15 @@ export async function streamRun({
 
       try {
         const parsed = JSON.parse(raw) as unknown;
+        const custom = asRecord(parsed);
+        if (eventType === "custom" && custom?.type === "context_budget") {
+          const budget = asRecord(custom.budget);
+          if (budget && typeof budget.used_tokens === "number" && Number.isFinite(budget.used_tokens)
+            && budget.used_tokens >= 0 && typeof budget.input_limit === "number" && Number.isFinite(budget.input_limit)
+            && budget.input_limit >= 0 && ["model_estimate", "byte_upper_bound"].includes(String(budget.count_method)))
+            onContextBudget?.(budget as unknown as ContextBudget);
+          continue;
+        }
         if (eventType === "approval") onApprovals?.(parsed as RunApprovals);
         extractStreamActions(parsed, eventType).forEach(emitAction);
         if (eventType === "error") {

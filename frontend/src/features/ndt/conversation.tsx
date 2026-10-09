@@ -29,6 +29,7 @@ import {
   type StreamAction,
   type ThreadRecord,
   type RunApprovals,
+  type ContextBudget,
 } from "@/features/chat/api";
 import { type LocalMessage } from "@/features/chat/message-utils";
 import { MessageList } from "@/features/chat/message-view";
@@ -38,6 +39,7 @@ import { createId } from "@/shared/lib/ids";
 
 import { useNdtWorkspace } from "./agentic-shell";
 import { ApprovalDialog } from "./approval-dialog";
+import { ContextProgress } from "./context-progress";
 import {
   attachmentReferences,
   groupConversationFiles,
@@ -73,6 +75,8 @@ export function NdtConversation({
   const [title, setTitle] = useState(modes[mode] as string);
   const [messages, setMessages] = useState<LocalMessage[]>([]);
   const [input, setInput] = useState("");
+  const [contextBudget, setContextBudget] = useState<ContextBudget | null>(null);
+  const [contextOutputBytes, setContextOutputBytes] = useState(0);
   const attachments = useConversationUploads(user.id, project);
   const [standaloneFiles, setStandaloneFiles] = useState<File[]>([]);
   const artifacts = useQuery({
@@ -135,6 +139,8 @@ export function NdtConversation({
     setThreadValid(!initialThread);
     setTitle(modes[mode]);
     setMessages([]);
+    setContextBudget(null);
+    setContextOutputBytes(0);
     history.current = [];
     historyRuns.current = [];
     setHasEarlier(false);
@@ -332,6 +338,8 @@ export function NdtConversation({
     )
       return;
     setBusy(true);
+    setContextBudget(null);
+    setContextOutputBytes(0);
     setError("");
     setNotice("");
     setRunId("");
@@ -415,7 +423,8 @@ export function NdtConversation({
           }
         },
         onText: (chunk) => {
-          if (!signal.aborted)
+          if (!signal.aborted) {
+            setContextOutputBytes((current) => current + new TextEncoder().encode(chunk).length);
             setMessages((items) =>
               items.map((item) =>
                 item.id === answerId
@@ -423,6 +432,10 @@ export function NdtConversation({
                   : item,
               ),
             );
+          }
+        },
+        onContextBudget: (budget) => {
+          if (!signal.aborted) { setContextBudget(budget); setContextOutputBytes(0); }
         },
         onAction: (action: StreamAction) => {
           if (!signal.aborted) {
@@ -500,7 +513,11 @@ export function NdtConversation({
     void streamRun({ threadId: thread, agentId: "ndt", content: "", signal: current.signal,
       resume: { runId: approvals.run_id, cursor: result.cursor },
       onApprovals: (value) => { if (!current.signal.aborted) setApprovals(value); },
-      onText: (chunk) => { if (!current.signal.aborted) setMessages((items) => items.map((item) => item.id === answerId ? { ...item, content: item.content + chunk } : item)); },
+      onText: (chunk) => { if (!current.signal.aborted) {
+        setContextOutputBytes((value) => value + new TextEncoder().encode(chunk).length);
+        setMessages((items) => items.map((item) => item.id === answerId ? { ...item, content: item.content + chunk } : item));
+      } },
+      onContextBudget: (budget) => { if (!current.signal.aborted) { setContextBudget(budget); setContextOutputBytes(0); } },
       onAction: (action) => { if (!current.signal.aborted) setMessages((items) => items.map((item) => item.id === answerId ? { ...item, actions: [...(item.actions ?? []).filter((old) => old.id !== action.id), action] } : item)); },
     }).catch((caught: unknown) => { if (!current.signal.aborted) setError(`${String(caught)}。请重新读取对话确认运行状态。`); })
       .finally(() => { if (!current.signal.aborted) setBusy(false); });
@@ -712,6 +729,9 @@ export function NdtConversation({
           </button>
         )}
       </div>
+      <ContextProgress key={`${user.id}:${project}:${mode}:${thread}:${model}`} thread={thread} project={project} mode={mode}
+        model={model} draft={input} enabled={threadValid && !loading} active={busy || !!remoteRun}
+        live={contextBudget} outputBytes={contextOutputBytes} />
     </form>
   );
   const icons = {

@@ -87,8 +87,37 @@ subagents:
 memory:
   enabled: true
   injection_enabled: true
+  engineering:
+    archive_enabled: true
+    recall_enabled: true
+    lifecycle_enabled: true
+    extraction_enabled: false
+    # Enable after reviewing the scoped, incremental candidate workflow.
+    distillation_enabled: false
+    # Initial rollout records retrieval without automatic injection.
+    shadow_recall: true
+    active_capacity: 100
+    dormant_after_tasks: 20
+    promote_after_tasks: 3
+    # Conservative byte-level input bound; configure within the model's capacity.
+    max_input_tokens: 64000
+    reserve_output_tokens: 8192
+    safety_margin_tokens: 2048
+    background_calls_per_day: 20
+    background_concurrency: 2
 summarization:
-  enabled: false
+  enabled: true
+  # Any threshold triggers compression of completed turns. The current turn stays intact.
+  trigger:
+    - type: tokens
+      value: 32000
+    - type: messages
+      value: 50
+  keep:
+    type: messages
+    value: 20
+  # Let the summarizer see all older history instead of only its last 4,000 tokens.
+  trim_tokens_to_summarize: null
 title:
   enabled: false
 

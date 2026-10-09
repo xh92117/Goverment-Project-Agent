@@ -1,5 +1,6 @@
 """Memory update queue with debounce mechanism."""
 
+import copy
 import logging
 import threading
 import time
@@ -139,14 +140,14 @@ class MemoryUpdateQueue:
     ) -> None:
         queue_key = self._queue_key(thread_id, user_id, agent_name, project_id)
         existing_context = next(
-            (context for context in self._queue if self._queue_key(context.thread_id, context.user_id, context.agent_name, context.project_id) == queue_key),
+            (context for context in self._queue if self._queue_key(context.thread_id, context.user_id, context.agent_name, context.project_id) == queue_key and context.messages == messages),
             None,
         )
         merged_correction_detected = correction_detected or (existing_context.correction_detected if existing_context is not None else False)
         merged_reinforcement_detected = reinforcement_detected or (existing_context.reinforcement_detected if existing_context is not None else False)
         context = ConversationContext(
             thread_id=thread_id,
-            messages=messages,
+            messages=copy.deepcopy(messages),
             agent_name=agent_name,
             user_id=user_id,
             project_id=project_id,
@@ -155,7 +156,7 @@ class MemoryUpdateQueue:
             reinforcement_detected=merged_reinforcement_detected,
         )
 
-        self._queue = [context for context in self._queue if self._queue_key(context.thread_id, context.user_id, context.agent_name, context.project_id) != queue_key]
+        self._queue = [context for context in self._queue if context is not existing_context]
         self._queue.append(context)
 
     def _reset_timer(self) -> None:

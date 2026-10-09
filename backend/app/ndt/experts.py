@@ -92,7 +92,7 @@ def expert_configs(prompts, app_config, *, validate_skills=True):
     return configs
 
 
-def make_delegate(operations, *, prompts, app_config, model_name, middleware, integrations=(), owner=None, thread_id=None, research_run=None, execution_mode="standard", approval_runtime=None):
+def make_delegate(operations, *, prompts, app_config, model_name, middleware, integrations=(), owner=None, thread_id=None, research_run=None, execution_mode="standard", approval_runtime=None, memory_context=None):
     # ponytail: one run's specialists share the existing process scheduler; no second queue.
     slots = asyncio.Semaphore(app_config.subagents.max_concurrent_subagents)
     delegation_registry = DelegationRegistry()
@@ -117,7 +117,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
             "memory": app_config.memory.model_copy(update={"enabled": False, "injection_enabled": False}),
             "tool_output": app_config.tool_output.model_copy(
                 update={
-                    "exempt_tools": list(dict.fromkeys([*app_config.tool_output.exempt_tools, "ndt_action", *WEB_TOOL_NAMES])),
+                    "exempt_tools": list(dict.fromkeys([*app_config.tool_output.exempt_tools, "ndt_action", "memory_search", "memory_get", *WEB_TOOL_NAMES])),
                 }
             ),
         }
@@ -200,6 +200,18 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
             if (research_id or research_goals) and not web_enabled:
                 raise PermissionError("Research continuation and goals require authorized web tools")
             config = replace(config, max_turns=max(config.max_turns, mode_budget.subagent_min_turns or 1), timeout_seconds=max(config.timeout_seconds, mode_budget.subagent_min_timeout_seconds or 1))
+            child_context = None
+            if memory_context and app_config.memory.engineering.recall_enabled:
+                from app.ndt.memory.middleware import MEMORY_POLICY, MemoryContextMiddleware
+                from app.ndt.memory.service import MemoryService
+                child_memory = MemoryService(memory_context.service.sf, owner=owner,
+                    project_id=memory_context.service.policy.project_id, thread_id=thread_id,
+                    config=app_config.memory, actor=expert if expert != "temporary" else "temporary:" + str(role or "worker")[:100])
+                child_context = MemoryContextMiddleware(child_memory, parent=memory_context,
+                    owner_loop=memory_context.owner_loop, lead=False)
+                selected_tools.extend(child_context.tools)
+                config = replace(config, system_prompt=config.system_prompt + "\n" + MEMORY_POLICY,
+                    tools=list(dict.fromkeys([*(config.tools or []), "memory_search", "memory_get"])))
             child = None
             resumed_stage = None
             if approval_runtime is not None:
@@ -273,7 +285,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                     config = replace(config, tools=[*(config.tools or []), "research_progress"])
                     selected_tools.append(batch.progress_tool())
                 selected_tools = search_scoped_web_tools(selected_tools, task=scope_task, audit=web_audit if web_enabled else None, research=batch)
-                extra_middlewares = []
+                extra_middlewares = [child_context] if child_context else []
                 if resumed_stage is not None:
                     choice, approved = resumed_stage
                     if choice != "stop":

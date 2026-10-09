@@ -254,9 +254,20 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         native_worker = NativeAnalysisWorker(native_factory, get_paths()) if native_factory is not None and not external_native_worker else None
         if native_worker:
             await native_worker.start()
+        from app.ndt.memory.worker import MemoryWorker
+        memory_worker = MemoryWorker(native_factory, startup_config) if native_factory is not None else None
+        if memory_worker:
+            await memory_worker.start()
         try:
             yield
         finally:
+            if memory_worker:
+                try:
+                    await asyncio.wait_for(memory_worker.close(), timeout=_SHUTDOWN_HOOK_TIMEOUT_SECONDS)
+                except TimeoutError:
+                    logger.warning("Memory worker shutdown timed out; leases will expire for recovery")
+                except Exception:
+                    logger.exception("Memory worker shutdown failed; durable jobs retained")
             if native_worker:
                 await native_worker.close()
 
@@ -412,6 +423,8 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
 
     # Memory API is mounted at /api/memory
     app.include_router(memory.router)
+    from app.gateway.routers import memory_engineering
+    app.include_router(memory_engineering.router)
 
     # Knowledge API is mounted at /api/knowledge
     app.include_router(knowledge.router)

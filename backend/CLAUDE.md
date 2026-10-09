@@ -115,3 +115,17 @@ Docker 构建将源码 SDK 发行目录复制到 `/app/instrument-sdks`，须保
 对话附件通过既有 datasets/raw 或 datasets/pair 接口落入账号和项目存储，运行 context.ndt_dataset_attachments 仅接收最多 100 个唯一数据 ID、版本、原件与配套文件摘要。Gateway 在模型启动前核验项目归属和当前版本，主/子智能体运行前再核验；preflight/submit 限于本轮附件，参数取持久化版本，不能遗漏后静默退回原参数。附件约束仅作用于本轮，报告续问通过 analyses/status/result 读取既有项目结果并使用 draft_create 保存，不重新计算。dataset 摘要提供已保存 parameters，不提供原始文件正文。
 
 DeepSeek 模型工厂在调用方关闭 thinking 且没有专用关闭配置时显式发送 thinking.type=disabled，避免供应商默认开启模式与应用设置不一致，导致委派完成后汇总回复报错；显式 when_thinking_disabled 配置优先。
+
+## 上下文与记忆约束（2026-10-09）
+
+应用层 `app/ndt/memory` 拥有 scope、task、archive、outbox/inbox、job、version、event、deletion 与 index；Harness 只提供通用配置、预算计数和异步归档回调，不反向导入应用。迁移 ndt-memory-v2 新增 job_batch/attempt 并一次性回填旧清单与预留，必须保持 expand-only。
+
+压缩前原文/outbox 提交为强门禁，不能变成吞异常的最佳努力 hook。许可可见文本脱敏保存，隐藏推理与受控工具正文不复制。memory.v1 不接受模型传入账号/项目/线程 scope；每次读取、注入和后台提交重新检查权限、来源和删除。模型输入全量计算，当前轮与回执不得截断；容量不足保留检查点并暂停。
+
+逻辑任务持久化且只递增一次；专家继承父任务，不额外递增。自动注入不唤醒；显式读取且成功发送后每任务/条目只记录一次。候选不得确认工程事实，不整体覆盖；固定 manifest、租约 generation、scope epoch、expected revision 和原文引文全部通过后同事务提交变更/收据。供应商内置重试关闭，队列尝试预留与调用计费分开，缺失费用标未知。
+
+读写与六个工程开关独立配置，账号设置不修改公共 YAML。采用标记阻止停用后重启旧更新器。删除撤销后台与旧上下文，清理派生和投影并保守隔离无法区分线程来源的旧 JSON；不得删除隔离标记以恢复旧备份。外部备份删除水位未知不得发布。详细状态及验收入口见 docs/ndt/memory-context-engineering-implementation-20261009.md。
+
+上下文预估与硬门禁复用 `deerflow.agents.context_budget`；未知分词不能假用 GPT 分词并宣称精确。压缩前检查完整系统/工具/历史预算，压力下每步最多三次已归档的完整历史块，允许覆盖 keep 数量，保留当前请求、工具调用/回执配对、动态规则与技能保护。压缩失败不替换该块。`/api/memory/engineering/context` 只返回计数，无任务/供应商调用/记忆读取审计副作用；客户端不能写 ndt_context_budget/ndt_memory_epoch/ndt_memory_refs。主运行发 context_budget custom 事件，专家不混入主上下文占用。
+
+删除按所属项目/独立范围及实际来源选择 scope，不推进无关 scope 的 epoch。后台就绪领取、日预算和归档窗口在 SQL 层筛选；固定清单与来源全文不可为预算截断，相关记忆只是可移除的可选输入。被人工拒绝或待复核的梦境窗口不得自动重复建任务；需要显式重试原清单。并发仅跨范围，范围内仍租约串行。

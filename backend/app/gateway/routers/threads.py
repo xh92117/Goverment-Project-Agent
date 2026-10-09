@@ -145,7 +145,7 @@ class ThreadStateUpdateRequest(BaseModel):
     @field_validator("values")
     @classmethod
     def protect_evidence_context(cls, value):
-        if value and "ndt_invalidated_actions" in value:
+        if value and any(key in value for key in ("ndt_invalidated_actions", "ndt_context_budget", "ndt_memory_epoch", "ndt_memory_refs")):
             raise ValueError("NDT evidence context is server-controlled")
         return value
 
@@ -236,6 +236,11 @@ async def delete_thread_data(thread_id: str, request: Request) -> ThreadDeleteRe
                 await cancel_execution(run, request, action="interrupt")
 
     # Keep ownership metadata intact if event cleanup fails, so retry remains safe.
+    from app.ndt.memory.service import delete_memory_resources
+    from deerflow.persistence.engine import get_session_factory
+    factory = get_session_factory()
+    if factory is not None:
+        await delete_memory_resources(factory, owner=get_effective_user_id(), kind="thread", resource_id=thread_id)
     await get_run_event_store(request).delete_by_thread(thread_id)
 
     # Clean local filesystem

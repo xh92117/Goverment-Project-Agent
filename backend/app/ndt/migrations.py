@@ -13,9 +13,10 @@ from sqlalchemy import ForeignKeyConstraint, Index, UniqueConstraint, inspect, s
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from app.ndt.memory import models as memory_models  # noqa: F401 — register application tables
 from app.ndt.models import NdtBase, NdtSchemaRevisionRow
 
-SCHEMA_REVISION = "ndt-phase-12-approvals"
+SCHEMA_REVISION = "ndt-memory-v2"
 _POSTGRES_MIGRATION_LOCK = 1_316_736_561
 
 
@@ -126,6 +127,23 @@ async def _upgrade_locked(connection: AsyncConnection) -> NdtSchemaUpgradeResult
     await connection.run_sync(_validate_existing_tables)
     applied = await connection.scalar(select(NdtSchemaRevisionRow.revision).where(NdtSchemaRevisionRow.revision == SCHEMA_REVISION))
     if applied is None:
+        # One-time, bounded backfill preserves existing manifests and today's
+        # call budget. Never scan historic JSON attempts during worker polling.
+        jobs = memory_models.MemoryJobRow.__table__
+        offset = 0
+        while True:
+            rows = (await connection.execute(select(jobs).order_by(jobs.c.job_id).offset(offset).limit(100))).mappings().all()
+            if not rows:
+                break
+            for row in rows:
+                for ref in row["manifest"].get("batches", []):
+                    await connection.execute(memory_models.MemoryJobBatchRow.__table__.insert().values(
+                        job_id=row["job_id"], batch_id=ref["batch_id"], scope_id=row["scope_id"], content_hash=ref["content_hash"]))
+                for attempt in row["usage"]:
+                    await connection.execute(memory_models.MemoryAttemptRow.__table__.insert().values(
+                        job_id=row["job_id"], generation=attempt["generation"], scope_id=row["scope_id"],
+                        started_at=attempt["started_at"], reserved=attempt.get("status") != "not_started"))
+            offset += len(rows)
         await connection.execute(NdtSchemaRevisionRow.__table__.insert().values(revision=SCHEMA_REVISION))
     return NdtSchemaUpgradeResult(
         dry_run=False,

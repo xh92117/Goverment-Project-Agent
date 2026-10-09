@@ -44,6 +44,7 @@ import type {
   PdfParserConfigUpdate,
   RuntimePathConfigUpdate,
 } from "@/features/settings/api";
+import { MemoryEngineering } from "@/features/settings/memory-engineering";
 import { modelProviderOptions } from "@/features/settings/model-providers";
 import { apiJson } from "@/shared/api/client";
 
@@ -256,6 +257,7 @@ export function SettingsPage() {
       }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["memory-config"] });
+      await queryClient.invalidateQueries({ queryKey: ["memory-engineering"] });
       await queryClient.invalidateQueries({ queryKey: ["ndt-configuration"] });
     },
   });
@@ -853,6 +855,7 @@ export function SettingsPage() {
               {saveMemory.error && (
                 <p role="alert">{saveMemory.error.message}</p>
               )}
+              <MemoryEngineering />
               <div className="sc-title small">通用智能体记忆（NDT 不读取）</div>
               <p>{memory.data?.facts?.length ?? 0} 条事实</p>
               <input
