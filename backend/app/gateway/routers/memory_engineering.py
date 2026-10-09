@@ -87,7 +87,8 @@ async def preview_context(body: ContextPreview, request: Request):
     if body.draft:
         messages.append(HumanMessage(body.draft))
     budget = context_budget(model, user_memory_config(config.memory, owner).engineering, messages, SystemMessage(prompt), tools)
-    return {**budget, "phase": "preview", "includes_draft": bool(body.draft)}
+    return {**budget, "phase": "preview", "includes_draft": bool(body.draft),
+        "summarization_enabled": config.summarization.enabled}
 
 
 def config_response(owner):

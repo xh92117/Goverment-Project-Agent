@@ -1,7 +1,9 @@
-"""Shared input accounting. Counts never call a model or inspect hidden reasoning."""
+"""Count provider-bound input without model calls or exporting message contents."""
 
 import json
 
+from langchain.agents.middleware import AgentMiddleware
+from langchain_core.messages import SystemMessage, convert_to_openai_messages
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 
@@ -35,16 +37,57 @@ def count_input(value, model):
     return len(text.encode("utf-8")), "byte_upper_bound"
 
 
-def input_payload(messages, system=None, tools=()):
-    return {"system": system.model_dump(mode="json") if system else None,
-        "messages": [message.model_dump(mode="json") for message in messages],
-        "tools": [convert_to_openai_tool(tool) for tool in tools]}
+def input_payload(messages, system=None, tools=(), *, model=None):
+    messages = [*([system] if system else []), *messages]
+    definitions = [convert_to_openai_tool(tool) for tool in tools]
+    # Reuse the installed provider's pure serializer, including protocol fields
+    # it actually replays. Checkpoint IDs, usage and audit metadata are not input.
+    serializer = getattr(model, "_get_request_payload", None)
+    if callable(serializer):
+        payload = serializer(messages, **({"tools": definitions} if definitions else {}))
+        return {key: payload[key] for key in ("messages", "input", "instructions", "tools") if key in payload}
+    return {"messages": convert_to_openai_messages(messages), "tools": definitions}
 
 
 def context_budget(model, config, messages, system=None, tools=()):
-    payload = input_payload(messages, system, tools)
+    payload = input_payload(messages, system, tools, model=model)
     used, method = count_input(payload, model)
     return {"used_tokens": used, "input_limit": available_input(model, config),
         "count_method": method,
         "model_name": getattr(model, "model_name", None) or getattr(model, "model", None),
         "reserved_output_tokens": config.reserve_output_tokens, "safety_margin_tokens": config.safety_margin_tokens}
+
+
+def bind_input_budget(summarization, model, config, prompt, tools, *, injection_allowance=0):
+    if summarization is None:
+        return
+    system = SystemMessage(prompt)
+    def over_budget(messages):
+        budget = context_budget(model, config, messages, system, tools)
+        return budget["used_tokens"] > budget["input_limit"] - injection_allowance
+    summarization.input_budget_check = over_budget
+
+
+def emit_context_budget(budget):
+    from langgraph.config import get_stream_writer
+    try:
+        get_stream_writer()({"type": "context_budget", "budget": budget})
+    except RuntimeError:
+        pass  # Direct offline middleware calls have no stream runtime.
+
+
+class ContextBudgetMiddleware(AgentMiddleware):
+    """Keep NDT's request budget active even when scoped memory is disabled."""
+
+    def __init__(self, config, *, summarization_enabled):
+        self.config = config
+        self.summarization_enabled = summarization_enabled
+
+    async def awrap_model_call(self, request, handler):
+        budget = context_budget(request.model, self.config, request.messages, request.system_message, request.tools)
+        budget["summarization_enabled"] = self.summarization_enabled
+        emit_context_budget(budget)
+        if budget["used_tokens"] > budget["input_limit"]:
+            reason = "自动压缩未开启，请先启用自动摘要" if not self.summarization_enabled else "完整当前轮或必要规则仍超过预算，请缩小请求或在新会话中接续"
+            raise RuntimeError(f"当前输入的预算估算超过上限，已保留历史并暂停；{reason}。")
+        return await handler(request)

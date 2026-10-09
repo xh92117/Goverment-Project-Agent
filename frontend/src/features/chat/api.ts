@@ -41,6 +41,7 @@ export interface ContextBudget {
   reserved_output_tokens: number;
   safety_margin_tokens: number;
   model_name?: string | null;
+  summarization_enabled?: boolean;
 }
 
 export interface ExecutionApproval {

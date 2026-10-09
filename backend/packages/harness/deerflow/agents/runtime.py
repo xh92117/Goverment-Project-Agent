@@ -76,7 +76,7 @@ def _create_summarization_middleware(
     else:
         model = create_chat_model(thinking_enabled=False, app_config=resolved_app_config, attach_tracing=False)
     summary_input_bytes_limit = None
-    if archive_before_summarization:
+    if archive_before_summarization or preserve_current_turn:
         memory_limits = resolved_app_config.memory.engineering
         summary_input_bytes_limit = available_input(model, memory_limits)
     model = model.with_config(tags=["middleware:summarize"])
@@ -86,7 +86,7 @@ def _create_summarization_middleware(
         "model": model,
         "trigger": trigger,
         "keep": keep,
-        "trim_tokens_to_summarize": config.trim_tokens_to_summarize,
+        "trim_tokens_to_summarize": None if preserve_current_turn else config.trim_tokens_to_summarize,
     }
 
     if config.summary_prompt is not None:

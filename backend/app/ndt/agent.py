@@ -24,6 +24,7 @@ from app.ndt.research import RESEARCH_POLICY, ResearchMiddleware, ResearchRun
 from app.ndt.roles import COMMON_POLICY, ORCHESTRATOR_OPERATIONS
 from app.ndt.services import NdtProjectService
 from app.ndt.tools import EvidenceContextInvalid, NdtTools
+from deerflow.agents.context_budget import ContextBudgetMiddleware, bind_input_budget
 from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
 from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
 from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
@@ -335,6 +336,9 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
         )
         if memory_context:
             memory_context.bind_budget(lead_model, prompt, standalone_tools, summarization)
+        else:
+            bind_input_budget(summarization, lead_model, app_config.memory.engineering, prompt, standalone_tools)
+            standalone_middlewares.append(ContextBudgetMiddleware(app_config.memory.engineering, summarization_enabled=summarization is not None))
         if context_only:
             return lead_model, prompt, standalone_tools
         return create_agent(
@@ -392,6 +396,9 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
     lead_tools = [tools.tool(allowed_operations=ORCHESTRATOR_OPERATIONS if delegation_enabled else {"plan"}), ask_clarification_tool, *recall_tools]
     if memory_context:
         memory_context.bind_budget(lead_model, prompt, lead_tools, summarization)
+    else:
+        bind_input_budget(summarization, lead_model, app_config.memory.engineering, prompt, lead_tools)
+        middlewares.append(ContextBudgetMiddleware(app_config.memory.engineering, summarization_enabled=summarization is not None))
     if context_only:
         return lead_model, prompt, lead_tools
     return create_agent(

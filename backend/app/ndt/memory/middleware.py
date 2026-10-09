@@ -13,7 +13,7 @@ from pydantic import create_model
 
 from app.ndt.memory.contracts import GetRequest, SearchRequest
 from app.ndt.memory.service import MemoryError, archive_payload, canonical, digest
-from deerflow.agents.context_budget import context_budget
+from deerflow.agents.context_budget import bind_input_budget, context_budget, emit_context_budget
 from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
 from deerflow.runtime.user_context import require_current_user
 
@@ -49,6 +49,7 @@ class MemoryContextMiddleware(AgentMiddleware):
         self.context_epoch = None
         self.context_refs = []
         self.budget = None
+        self.summarization_enabled = False
         self.tools = self._tools()
 
     async def on_loop(self, method, *args, **kwargs):
@@ -151,15 +152,10 @@ class MemoryContextMiddleware(AgentMiddleware):
         return result or None
 
     def bind_budget(self, model, prompt, tools, summarization):
-        if summarization is not None:
-            from langchain_core.messages import SystemMessage
-            system = SystemMessage(prompt)
-            def over_budget(messages):
-                budget = context_budget(model, self.service.config.engineering, messages, system, tools)
-                # Automatic recall is optional and removed before the hard
-                # guard. Reserve its allowance so compaction can happen early.
-                return budget["used_tokens"] > budget["input_limit"] - self.service.config.max_injection_tokens
-            summarization.input_budget_check = over_budget
+        self.summarization_enabled = summarization is not None
+        # Recall is optional. Reserve its allowance before the hard request guard.
+        bind_input_budget(summarization, model, self.service.config.engineering, prompt, tools,
+            injection_allowance=self.service.config.max_injection_tokens)
 
     async def archive_before_compaction(self, event):
         if not self.archive_required:
@@ -227,12 +223,9 @@ class MemoryContextMiddleware(AgentMiddleware):
             budget = context_budget(request.model, config, messages, request.system_message, request.tools)
             upper_bound = budget["used_tokens"]
         if self.lead:
+            budget["summarization_enabled"] = self.summarization_enabled
             self.budget = budget
-            from langgraph.config import get_stream_writer
-            try:
-                get_stream_writer()({"type": "context_budget", "budget": budget})
-            except RuntimeError:
-                pass  # Direct offline middleware calls have no stream runtime.
+            emit_context_budget(budget)
         if upper_bound > available:
             if self.lead:
                 from types import SimpleNamespace
