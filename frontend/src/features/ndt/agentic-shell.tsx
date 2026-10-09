@@ -333,8 +333,9 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
                           kind="project"
                           owner={user.id}
                           onDeleted={() => {
-                            if (projectId === item.project_id) {
-                              if (pathname === "/workspace/ndt")
+                            const current = new URL(window.location.href);
+                            if (current.searchParams.get("project") === item.project_id) {
+                              if (current.pathname === "/workspace/ndt")
                                 window.history.replaceState(null, "", "/workspace/ndt");
                               else router.replace("/workspace/ndt");
                             }
@@ -571,10 +572,12 @@ function SidebarThreads({
               kind="thread"
               owner={owner}
               onDeleted={() => {
-                if (params.get("thread") === item.thread_id)
-                  router.replace(
-                    `/workspace/ndt${projectId ? `?project=${encodeURIComponent(projectId)}` : ""}`,
-                  );
+                const current = new URL(window.location.href);
+                if (current.searchParams.get("thread") !== item.thread_id) return;
+                const destination = `/workspace/ndt${projectId ? `?project=${encodeURIComponent(projectId)}` : ""}`;
+                if (current.pathname === "/workspace/ndt")
+                  window.history.replaceState(null, "", destination);
+                else router.replace(destination);
               }}
             />
           </div>

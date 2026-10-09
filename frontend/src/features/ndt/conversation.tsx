@@ -35,7 +35,7 @@ import {
 import { normalizeMessages, type LocalMessage } from "@/features/chat/message-utils";
 import { MessageList } from "@/features/chat/message-view";
 import { loadModels } from "@/features/settings/api";
-import { apiJson, jsonBody } from "@/shared/api/client";
+import { ApiError, apiJson, jsonBody } from "@/shared/api/client";
 import { createId } from "@/shared/lib/ids";
 
 import { useNdtWorkspace } from "./agentic-shell";
@@ -56,6 +56,17 @@ import { modes } from "./workbench";
 import type { NdtMode } from "./workbench";
 
 import styles from "./agentic.module.css";
+
+function leaveMissingThread(caught: unknown, threadId: string, signal: AbortSignal) {
+  if (!(caught instanceof ApiError) || caught.status !== 404 || caught.message !== `Thread ${threadId} not found`) return false;
+  const current = new URL(window.location.href);
+  if (!signal.aborted && current.pathname === "/workspace/ndt" && current.searchParams.get("thread") === threadId) {
+    current.searchParams.delete("thread");
+    current.searchParams.delete("session");
+    window.history.replaceState(null, "", current.pathname + current.search);
+  }
+  return true;
+}
 
 export function NdtConversation({
   project,
@@ -196,6 +207,7 @@ export function NdtConversation({
           setMessages(normalizeNdtMessages(data, historyRuns.current));
         })
         .catch((caught: unknown) => {
+          if (leaveMissingThread(caught, initialThread, current.signal)) return;
           if (!current.signal.aborted) setError(String(caught));
         })
         .finally(() => {
@@ -364,6 +376,7 @@ export function NdtConversation({
         if (!current.signal.aborted && (active || settling))
           timer = setTimeout(() => void poll(), 3000);
       } catch (caught) {
+        if (leaveMissingThread(caught, thread, current.signal)) return;
         if (!current.signal.aborted) {
           setError(`${String(caught)}。正在重新读取运行状态。`);
           timer = setTimeout(() => void poll(), 3000);

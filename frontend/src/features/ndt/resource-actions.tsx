@@ -65,7 +65,6 @@ export function ResourceActions({
         });
       requestKey.current = null;
       dialog.current?.close();
-      await client.invalidateQueries({ queryKey: ["ndt", owner] });
       if (action === "delete") onDeleted?.();
       else if (kind === "thread")
         window.dispatchEvent(
@@ -73,6 +72,7 @@ export function ResourceActions({
             detail: { id: path.split("/").at(-1), title: name.trim() },
           }),
         );
+      await client.invalidateQueries({ queryKey: ["ndt", owner] });
     } catch (e) {
       setError(String(e));
     } finally {
