@@ -16,6 +16,7 @@ import {
   MessageSquare,
   X,
 } from "lucide-react";
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
@@ -797,14 +798,14 @@ export function NdtConversation({
         <header className={styles.conversationHeader}>
           <span className={styles.modeTag}>{modes[mode]}</span>
           <h1>{title}</h1>
-          <button
+          <Link
+            href="/workspace/ndt"
             className={styles.iconButton}
             aria-label="返回工作台首页"
             title="返回工作台首页"
-            onClick={newChat}
           >
             <House size={17} />
-          </button>
+          </Link>
           <button
             className={styles.iconButton}
             aria-label="另起对话"

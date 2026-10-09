@@ -355,7 +355,7 @@
   color: var(--c-ink);
   border-color: var(--c-primary-100);
 }
-.chatBody :global(.msg.user .msg-avatar) {
+.chatBody :global(.msg-avatar) {
   display: none;
 }
 .chatBody :global(.user-message-actions button:disabled) {
