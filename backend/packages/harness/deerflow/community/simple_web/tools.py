@@ -6,10 +6,12 @@ can enable basic web access without installing search-provider extras.
 
 from __future__ import annotations
 
+import asyncio
 import html
 import ipaddress
 import json
 import re
+import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -19,6 +21,7 @@ from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 import httpx
 from langchain.tools import tool
 
+from deerflow.community.response_limits import ACCEPT_ENCODING, ResponseTooLarge, read_response_text
 from deerflow.config import get_app_config
 
 _JINA_READER_PREFIX = "https://r.jina.ai/"
@@ -129,9 +132,11 @@ def _clean_text(value: str) -> str:
 
 def _valid_http_url(url: str) -> bool:
     try:
+        if not isinstance(url, str) or "\\" in url or any(ord(char) < 32 or ord(char) == 127 for char in url):
+            return False
         parsed = urlparse(url)
         host = (parsed.hostname or "").rstrip(".").lower()
-        if parsed.scheme not in {"http", "https"} or not host or parsed.username or parsed.password or parsed.port not in {None, 80, 443}:
+        if parsed.scheme not in {"http", "https"} or not host or parsed.username is not None or parsed.password is not None or parsed.port not in {None, 80, 443}:
             return False
         if "." not in host or host.replace(".", "").isdigit() or host.endswith((".localhost", ".local", ".internal")):
             return False
@@ -145,6 +150,49 @@ def _valid_http_url(url: str) -> bool:
         return not (sensitive & {key.lower() for key in parse_qs(parsed.query)})
     except ValueError:
         return False
+
+
+def _public_url_addresses(url: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Check every resolved address; direct transports also pin one of them."""
+    if not _valid_http_url(url):
+        raise PermissionError("target is not a public HTTP(S) URL")
+    parsed = urlparse(url)
+    addresses = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    ips = [ipaddress.ip_address(address[4][0]) for address in addresses]
+    if not ips or any(not ip.is_global for ip in ips):
+        raise PermissionError("target resolves to a non-public address")
+    return ips
+
+
+async def _run_blocking_to_completion(function, *args, **kwargs):
+    """Hold request capacity until its blocking worker actually exits."""
+    pending = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        # Cancelling an await cannot stop DNS or a synchronous HTTP worker.
+        # Repeated cancellation must not release its reservation early either.
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not pending.cancelled():
+            pending.exception()
+        raise
+
+
+def _validate_reader_url(url: str) -> str:
+    parsed = urlparse(url)
+    if not _valid_http_url(url) or parsed.scheme != "https" or parsed.hostname != "r.jina.ai" or parsed.port not in {None, 443}:
+        raise PermissionError("reader redirect is outside the configured provider")
+    # Jina fetches this nested URL on its own network. This preflight cannot pin
+    # the provider's DNS, but rejects targets resolving privately on this host.
+    target = parsed.path[1:] + ("?" + parsed.query if parsed.query else "") + ("#" + parsed.fragment if parsed.fragment else "")
+    _public_url_addresses(target)
+    return target
 
 
 def _extract_redirect_target(url: str) -> str | None:
@@ -448,53 +496,92 @@ def _trust_env(tool_name: str) -> bool:
     config = get_app_config().get_tool_config(tool_name)
     if config is None:
         return False
-    return bool(config.model_extra.get("trust_env", False))
+    return _coerce_bool(config.model_extra.get("trust_env"), False)
 
 
 def _fetch_readable_text(url: str, *, max_chars: int, tool_name: str) -> str:
     reader_url = _JINA_READER_PREFIX + url
+    config = get_app_config().get_tool_config(tool_name)
+    proxy = config.model_extra.get("proxy") if config is not None else None
+    proxy_kwargs = {"proxy": proxy.strip()} if isinstance(proxy, str) and proxy.strip() else {}
     with httpx.Client(
         timeout=_timeout(tool_name),
-        follow_redirects=True,
+        follow_redirects=False,
+        headers={"Accept-Encoding": ACCEPT_ENCODING},
         trust_env=_trust_env(tool_name),
         http2=False,
+        **proxy_kwargs,
     ) as client:
-        response = client.get(reader_url)
-        response.raise_for_status()
-    text = response.text.strip()
+        for _ in range(21):
+            target_url = _validate_reader_url(reader_url)
+            with client.stream("GET", reader_url) as response:
+                if response.is_redirect:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise RuntimeError("redirect response has no location")
+                    if not urlparse(location).scheme and not location.startswith("/"):
+                        # Joining a relative path onto the reader URL collapses
+                        # the nested "https://". Resolve against its source first.
+                        reader_url = _JINA_READER_PREFIX + urljoin(target_url, location)
+                    else:
+                        reader_url = urljoin(reader_url, location)
+                    continue
+                response.raise_for_status()
+                text = read_response_text(response).strip()
+                break
+        else:
+            raise RuntimeError("too many redirects")
     if len(text) > max_chars:
         return text[:max_chars].rstrip() + "\n\n[truncated]"
     return text
 
 
-def _fetch_direct_text(url: str, *, max_chars: int, tool_name: str, allowed_domains: list[str] | None = None) -> str:
+class _PublicDirectTransport(httpx.HTTPTransport):
+    """Pin each direct request to a validated public address, preserving TLS SNI."""
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        ips = _public_url_addresses(str(request.url))
+        # Prefer IPv4 on deployments without a working public IPv6 route.
+        address = min(ips, key=lambda ip: ip.version)
+        pinned = httpx.Request(request.method, request.url.copy_with(host=str(address)),
+                               headers=request.headers, stream=request.stream,
+                               extensions={**request.extensions, "sni_hostname": host})
+        return super().handle_request(pinned)
+
+
+def _fetch_direct_text(url: str, *, max_chars: int, tool_name: str, allowed_domains: list[str] | None = None, public: bool = False) -> str:
     domains = _DEFAULT_OFFICIAL_DOMAINS if allowed_domains is None else allowed_domains
     if not _is_official_domain(_domain(url), domains):
         raise PermissionError("direct fallback is limited to configured official domains")
-    headers = {"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36")}
+    headers = {"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"),
+               "Accept-Encoding": ACCEPT_ENCODING}
     with httpx.Client(
         timeout=_timeout(tool_name),
         follow_redirects=False,
         headers=headers,
-        trust_env=_trust_env(tool_name),
+        # Every direct fallback uses its validated socket, including official URLs.
+        trust_env=False,
+        transport=_PublicDirectTransport(limits=httpx.Limits(max_keepalive_connections=0)),
         http2=False,
     ) as client:
         current_url = url
         for _ in range(5):
             if not _valid_http_url(current_url) or not _is_official_domain(_domain(current_url), domains):
                 raise PermissionError("direct redirect target is not an approved official URL")
-            response = client.get(current_url)
-            if response.is_redirect:
-                location = response.headers.get("location")
-                if not location:
-                    raise RuntimeError("redirect response has no location")
-                current_url = urljoin(current_url, location)
-                continue
-            response.raise_for_status()
-            break
+            with client.stream("GET", current_url) as response:
+                if response.is_redirect:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise RuntimeError("redirect response has no location")
+                    current_url = urljoin(current_url, location)
+                    continue
+                response.raise_for_status()
+                body = read_response_text(response, require_text=public)
+                break
         else:
             raise RuntimeError("too many redirects")
-    text = _clean_text(response.text)
+    text = _clean_text(body)
     if len(text) > max_chars:
         return text[:max_chars].rstrip() + "\n\n[truncated]"
     return text
@@ -810,6 +897,8 @@ def web_fetch_tool(url: str, max_chars: int = 12000) -> str:
     max_chars = max(500, min(max_chars, 60000))
     try:
         return _fetch_readable_text(url, max_chars=max_chars, tool_name="web_fetch")
+    except ResponseTooLarge:
+        raise
     except Exception as reader_exc:
         try:
             return _fetch_direct_text(url, max_chars=max_chars, tool_name="web_fetch")

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import sqlite3
 from datetime import UTC, datetime
 from uuid import NAMESPACE_URL, uuid5
@@ -19,6 +18,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.gateway.project_store import ProjectResponse, ProjectStore
 from app.ndt.deliverables import candidate_markdown
+from app.ndt.json_utils import canonical_json_hash
 from app.ndt.models import NdtDeletedResourceRow, NdtDeliverableRow, NdtDeliverableVersionRow, NdtEvidenceRefRow, NdtProjectProfileRow, NdtPublishedAnalysisResultRow
 from app.ndt.repositories import NdtIdempotencyConflict, NdtRepository, NdtRepositoryError
 from app.ndt.schemas import (
@@ -51,8 +51,7 @@ def _iso(value: datetime) -> str:
 
 
 def _request_hash(payload: dict) -> str:
-    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return canonical_json_hash(payload)
 
 
 def published_result_response(row: NdtPublishedAnalysisResultRow) -> NdtPublishedAnalysisResultResponse:

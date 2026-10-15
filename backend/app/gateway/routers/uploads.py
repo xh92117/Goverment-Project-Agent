@@ -2,7 +2,7 @@
 
 import logging
 import os
-import stat
+import traceback
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
@@ -24,8 +24,10 @@ from deerflow.uploads.manager import (
     list_files_in_dir,
     normalize_filename,
     open_upload_file_no_symlink,
+    set_upload_permissions,
     upload_artifact_url,
     upload_virtual_path,
+    validate_thread_id,
 )
 from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS, convert_file_to_markdown
 
@@ -80,41 +82,14 @@ class UploadLimits(BaseModel):
     max_total_size: int
 
 
-def _make_file_sandbox_writable(file_path: os.PathLike[str] | str) -> None:
-    """Ensure uploaded files remain writable when mounted into non-local sandboxes.
-
-    In AIO sandbox mode, the gateway writes the authoritative host-side file
-    first, then the sandbox runtime may rewrite the same mounted path. Granting
-    world-writable access here prevents permission mismatches between the
-    gateway user and the sandbox runtime user.
-    """
-    file_stat = os.lstat(file_path)
-    if stat.S_ISLNK(file_stat.st_mode):
-        logger.warning("Skipping sandbox chmod for symlinked upload path: %s", file_path)
-        return
-
-    writable_mode = stat.S_IMODE(file_stat.st_mode) | stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH | stat.S_IRGRP | stat.S_IROTH
-    chmod_kwargs = {"follow_symlinks": False} if os.chmod in os.supports_follow_symlinks else {}
-    os.chmod(file_path, writable_mode, **chmod_kwargs)
+def _make_file_sandbox_writable(file_path: os.PathLike[str] | str, *, group_id: int | None = None) -> None:
+    """Allow only the owner and explicitly configured sandbox group to write."""
+    set_upload_permissions(file_path, group_id=group_id)
 
 
-def _make_file_sandbox_readable(file_path: os.PathLike[str] | str) -> None:
-    """Ensure uploaded files are readable by the sandbox process.
-
-    For Docker sandboxes (AIO), the gateway writes files as root with 0o600
-    permissions, then bind-mounts the host directory into the container. The
-    sandbox process inside the container runs as a non-root user and cannot
-    read those files without group/other read bits. This function adds
-    ``S_IRGRP | S_IROTH`` so the sandbox can read the uploaded content.
-    """
-    file_stat = os.lstat(file_path)
-    if stat.S_ISLNK(file_stat.st_mode):
-        logger.warning("Skipping sandbox chmod for symlinked upload path: %s", file_path)
-        return
-
-    readable_mode = stat.S_IMODE(file_stat.st_mode) | stat.S_IRGRP | stat.S_IROTH
-    chmod_kwargs = {"follow_symlinks": False} if os.chmod in os.supports_follow_symlinks else {}
-    os.chmod(file_path, readable_mode, **chmod_kwargs)
+def _make_file_sandbox_readable(file_path: os.PathLike[str] | str, *, group_id: int | None = None) -> None:
+    """Allow the explicit sandbox group to read without granting other access."""
+    set_upload_permissions(file_path, group_id=group_id, writable=False)
 
 
 def _uses_thread_data_mounts(sandbox_provider: SandboxProvider) -> bool:
@@ -159,8 +134,20 @@ def _cleanup_uploaded_paths(paths: list[os.PathLike[str] | str]) -> None:
             os.unlink(path)
         except FileNotFoundError:
             pass
-        except Exception:
-            logger.warning("Failed to clean up upload path after rejected request: %s", path, exc_info=True)
+        except Exception as exc:
+            _log_upload_failure("cleanup", exc)
+
+
+def _log_upload_failure(operation: str, exc: Exception) -> None:
+    """Keep diagnostic locations without exception text or request/file values."""
+    locations = ", ".join(f"{frame.name}:{frame.lineno}" for frame in traceback.extract_tb(exc.__traceback__))
+    logger.error("Upload operation failed (operation=%s, error_type=%s, locations=%s)", operation, type(exc).__name__, locations)
+
+
+def _upload_failure(operation: str, exc: Exception) -> HTTPException:
+    _log_upload_failure(operation, exc)
+    messages = {"upload": "Failed to upload files.", "delete": "Failed to delete file.", "list": "Failed to list uploaded files."}
+    return HTTPException(status_code=500, detail={"code": f"{operation.upper()}_FAILED", "message": messages[operation]})
 
 
 async def _write_upload_file_with_limits(
@@ -184,11 +171,11 @@ async def _write_upload_file_with_limits(
                 raise HTTPException(status_code=413, detail="Total upload size too large")
             fh.write(chunk)
     except Exception:
-        fh.close()
         try:
-            os.unlink(file_path)
-        except FileNotFoundError:
-            pass
+            fh.close()
+        except Exception as exc:
+            _log_upload_failure("close", exc)
+        _cleanup_uploaded_paths([file_path])
         raise
     else:
         fh.close()
@@ -219,6 +206,25 @@ async def upload_files(
     config: AppConfig = Depends(get_config),
 ) -> UploadResponse:
     """Upload multiple files to a thread's uploads directory."""
+    written_paths: list[os.PathLike[str] | str] = []
+    try:
+        return await _upload_files(thread_id, files, config, written_paths)
+    except HTTPException as exc:
+        _cleanup_uploaded_paths(written_paths)
+        if exc.status_code < 500:
+            raise
+        raise _upload_failure("upload", exc) from None
+    except Exception as exc:
+        _cleanup_uploaded_paths(written_paths)
+        raise _upload_failure("upload", exc) from None
+
+
+async def _upload_files(
+    thread_id: str,
+    files: list[UploadFile],
+    config: AppConfig,
+    written_paths: list[os.PathLike[str] | str],
+) -> UploadResponse:
     if not files:
         raise HTTPException(status_code=400, detail="No files provided")
 
@@ -226,13 +232,10 @@ async def upload_files(
     if len(files) > limits.max_files:
         raise HTTPException(status_code=413, detail=f"Too many files: maximum is {limits.max_files}")
 
-    try:
-        uploads_dir = ensure_uploads_dir(thread_id)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    _validate_upload_thread_id(thread_id)
+    uploads_dir = ensure_uploads_dir(thread_id)
     sandbox_uploads = get_paths().sandbox_uploads_dir(thread_id, user_id=get_effective_user_id())
     uploaded_files = []
-    written_paths = []
     sandbox_sync_targets = []
     skipped_files = []
     total_size = 0
@@ -243,6 +246,8 @@ async def upload_files(
 
     sandbox_provider = get_sandbox_provider()
     sync_to_sandbox = not _uses_thread_data_mounts(sandbox_provider)
+    upload_group_id = sandbox_provider.upload_file_group_id
+    sandbox_provider.prepare_uploads_directory(uploads_dir)
     sandbox = None
     if sync_to_sandbox:
         sandbox_id = sandbox_provider.acquire(thread_id)
@@ -307,31 +312,21 @@ async def upload_files(
 
             uploaded_files.append(file_info)
 
-        except HTTPException as e:
-            _cleanup_uploaded_paths(written_paths)
-            raise e
-        except UnsafeUploadPathError as e:
-            logger.warning("Skipping upload with unsafe destination %s: %s", file.filename, e)
+        except UnsafeUploadPathError:
+            logger.warning("Skipping upload with unsafe destination")
             skipped_files.append(safe_filename)
             continue
-        except Exception as e:
-            logger.error(f"Failed to upload {file.filename}: {e}")
-            _cleanup_uploaded_paths(written_paths)
-            raise HTTPException(status_code=500, detail=f"Failed to upload {file.filename}: {str(e)}")
 
-    # Uploaded files are created with 0o600 permissions (owner read/write only).
-    # In Docker sandbox deployments the gateway writes as root but the sandbox
-    # process runs as a non-root user (typically UID 1000).  Without group/other
-    # read bits the sandbox cannot access the files — whether the uploads
-    # directory is bind-mounted into the container or synced via
-    # sandbox.update_file.  Always add group/other read bits so every sandbox
-    # configuration can read the uploaded content.
+    # Local/RPC access needs only owner permissions. AIO bind mounts retain the
+    # existing rewrite capability through an explicit dedicated group.
     for file_path in written_paths:
-        _make_file_sandbox_readable(file_path)
+        if upload_group_id is None:
+            _make_file_sandbox_readable(file_path)
+        else:
+            _make_file_sandbox_writable(file_path, group_id=upload_group_id)
 
     if sync_to_sandbox:
         for file_path, virtual_path in sandbox_sync_targets:
-            _make_file_sandbox_writable(file_path)
             sandbox.update_file(virtual_path, file_path.read_bytes())
 
     message = f"Successfully uploaded {len(uploaded_files)} file(s)"
@@ -362,9 +357,16 @@ async def get_upload_limits(
 async def list_uploaded_files(thread_id: str, request: Request) -> UploadListResponse:
     """List all files in a thread's uploads directory."""
     try:
-        uploads_dir = get_uploads_dir(thread_id)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        return _list_uploaded_files(thread_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _upload_failure("list", exc) from None
+
+
+def _list_uploaded_files(thread_id: str) -> UploadListResponse:
+    _validate_upload_thread_id(thread_id)
+    uploads_dir = get_uploads_dir(thread_id)
     result = list_files_in_dir(uploads_dir)
     enrich_file_listing(result, thread_id)
 
@@ -381,15 +383,26 @@ async def list_uploaded_files(thread_id: str, request: Request) -> UploadListRes
 async def delete_uploaded_file(thread_id: str, filename: str, request: Request) -> dict:
     """Delete a file from a thread's uploads directory."""
     try:
-        uploads_dir = get_uploads_dir(thread_id)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        return _delete_uploaded_file(thread_id, filename)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _upload_failure("delete", exc) from None
+
+
+def _delete_uploaded_file(thread_id: str, filename: str) -> dict:
+    _validate_upload_thread_id(thread_id)
+    uploads_dir = get_uploads_dir(thread_id)
     try:
         return delete_file_safe(uploads_dir, filename, convertible_extensions=CONVERTIBLE_EXTENSIONS)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"File not found: {filename}")
     except PathTraversalError:
         raise HTTPException(status_code=400, detail="Invalid path")
-    except Exception as e:
-        logger.error(f"Failed to delete {filename}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to delete {filename}: {str(e)}")
+
+
+def _validate_upload_thread_id(thread_id: str) -> None:
+    try:
+        validate_thread_id(thread_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid thread ID") from None

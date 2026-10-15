@@ -107,6 +107,7 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
         skill_file_read_tool_names: Collection[str] | None = None,
         before_summarization: list[BeforeSummarizationHook] | None = None,
         archive_before_summarization: Any | None = None,
+        async_model_call: Any | None = None,
         summary_input_bytes_limit: int | None = None,
         input_budget_check: Any | None = None,
         summary_input_counter: Any | None = None,
@@ -121,6 +122,7 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
         self._skill_file_read_tool_names = frozenset(skill_file_read_tool_names or {"read_file", "read", "view", "cat"})
         self._before_summarization_hooks = before_summarization or []
         self._archive_before_summarization = archive_before_summarization
+        self._async_model_call = async_model_call
         self._summary_input_bytes_limit = summary_input_bytes_limit
         self.input_budget_check = input_budget_check
         self._summary_input_counter = summary_input_counter
@@ -159,6 +161,8 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
         """
         if not messages_to_summarize:
             return "No previous conversation history."
+        if self._async_model_call is not None:
+            raise RuntimeError("Budgeted summarization requires async execution; history retained")
         prompt = self._build_summary_prompt(messages_to_summarize)
         if prompt is None:
             raise ValueError("No conversation history remains after summary input trimming")
@@ -175,10 +179,11 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
         prompt = self._build_summary_prompt(messages_to_summarize)
         if prompt is None:
             raise ValueError("No conversation history remains after summary input trimming")
-        response = await self._summary_model.ainvoke(
-            prompt,
-            config={"metadata": {"lc_source": "summarization"}},
-        )
+        config = {"metadata": {"lc_source": "summarization"}}
+        if self._async_model_call is not None:
+            response = await self._async_model_call(self._summary_model, prompt, config=config)
+        else:
+            response = await self._summary_model.ainvoke(prompt, config=config)
         return self._validated_summary_text(response)
 
     @staticmethod
@@ -243,6 +248,8 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
         messages_to_summarize, preserved_messages = self._preserve_dynamic_context_reminders(messages_to_summarize, preserved_messages)
         if not self._has_history_to_summarize(messages_to_summarize):
             return None
+        if self._async_model_call is not None:
+            raise RuntimeError("Budgeted summarization requires async execution; history retained")
         self._fire_hooks(messages_to_summarize, preserved_messages, runtime)
         summary = self._create_summary(messages_to_summarize)
         new_messages = self._build_new_messages(summary)

@@ -42,13 +42,13 @@ export async function loginLocal(username: string, password: string) {
 }
 
 export function registerLocal(input: { email: string; password: string }) {
-  return apiJson<User>("/api/v1/auth/register", {
+  return apiJson<{ message: string }>("/api/v1/auth/register", {
     method: "POST",
     body: jsonBody(input),
   });
 }
 
-export function initializeAdmin(input: { email: string; password: string }) {
+export function initializeAdmin(input: { email: string; password: string; bootstrap_token: string }) {
   return apiJson<User>("/api/v1/auth/initialize", {
     method: "POST",
     body: jsonBody(input),

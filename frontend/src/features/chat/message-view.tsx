@@ -9,7 +9,7 @@ import {
   TriangleAlertIcon,
   WrenchIcon,
 } from "lucide-react";
-import { useEffect, useState, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useState, type RefObject } from "react";
 
 import type { StreamAction } from "@/features/chat/api";
 import { MarkdownRenderer } from "@/features/chat/markdown-renderer";
@@ -211,9 +211,21 @@ function AssistantMessage({
   onRegenerate?: (prompt: string, assistantIds: string[]) => void;
   onCopied?: () => void;
 }) {
-  const visibleContent =
-    prepareContent?.(message.content, userPrompt) ?? message.content;
-  const assistant = prepareAssistantContent(stripEmoji(visibleContent));
+  const visibleContent = useMemo(
+    () => prepareContent?.(message.content, userPrompt) ?? message.content,
+    [message.content, userPrompt, prepareContent],
+  );
+  const assistant = useMemo(
+    () => prepareAssistantContent(stripEmoji(visibleContent)),
+    [visibleContent],
+  );
+  const markdown = useMemo(() => (
+    <MarkdownRenderer
+      content={assistant.content}
+      isStreaming={isStreaming}
+      onCopied={onCopied}
+    />
+  ), [assistant.content, isStreaming, onCopied]);
   const canRegenerate = Boolean(userPrompt && onRegenerate);
   const actionPanel = message.actions?.length ? (
     <StreamActionList actions={message.actions} isStreaming={isStreaming} />
@@ -256,11 +268,7 @@ function AssistantMessage({
           {isStreaming ? actionPanel : null}
           <div className="msg-content">
             {assistant.content ? (
-              <MarkdownRenderer
-                content={assistant.content}
-                isStreaming={isStreaming}
-                onCopied={onCopied}
-              />
+              markdown
             ) : (
               <span className="stream-placeholder">
                 {isStreaming
@@ -300,10 +308,10 @@ export function MessageList({
   const [copyToastVisible, setCopyToastVisible] = useState(false);
   const [copyToastTick, setCopyToastTick] = useState(0);
 
-  function showCopiedToast() {
+  const showCopiedToast = useCallback(() => {
     setCopyToastVisible(true);
     setCopyToastTick((tick) => tick + 1);
-  }
+  }, []);
 
   useEffect(() => {
     if (!copyToastVisible) return undefined;

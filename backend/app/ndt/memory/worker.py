@@ -106,7 +106,26 @@ class MemoryWorker:
             prompt = PROCESSOR_PROMPT + "\nJob: " + claim["kind"] + "\n" + canonical(claim["input"])
             config = service.preferences().engineering
             model_config = self.app_config.get_model_config(self.app_config.memory.model_name or self.app_config.models[0].name)
-            bounded_model = model_config.model_copy(update={"max_tokens": config.reserve_output_tokens, "max_retries": 0})
+            bounded_model = model_config.model_copy()
+            limits = {"max_tokens": config.reserve_output_tokens, "max_retries": 0}
+            disabled_settings = bounded_model.when_thinking_disabled
+            if disabled_settings is not None:
+                disabled_settings = {**disabled_settings, **limits}
+                if "max_completion_tokens" in disabled_settings:
+                    disabled_settings["max_completion_tokens"] = config.reserve_output_tokens
+            if "max_completion_tokens" in (bounded_model.model_extra or {}):
+                limits["max_completion_tokens"] = config.reserve_output_tokens
+            # Providers merge body overrides and may mutate model_kwargs during construction.
+            for settings in (bounded_model.model_extra or {}, disabled_settings or {}):
+                for key in ("model_kwargs", "extra_body"):
+                    nested = settings.get(key)
+                    if isinstance(nested, dict):
+                        nested = dict(nested)
+                        settings[key] = nested
+                        for name, value in {**limits, "max_completion_tokens": config.reserve_output_tokens}.items():
+                            if name in nested:
+                                nested[name] = value
+            bounded_model = bounded_model.model_copy(update={**limits, "when_thinking_disabled": disabled_settings})
             bounded_app = self.app_config.model_copy(update={"models": [bounded_model]})
             model = create_chat_model(name=bounded_model.name, thinking_enabled=False,
                 app_config=bounded_app, attach_tracing=False)

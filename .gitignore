@@ -70,6 +70,7 @@ web/
 # Deployment artifacts
 backend/Dockerfile.langgraph
 config.yaml.bak
+config-releases/
 .playwright-mcp
 /frontend/test-results/
 /frontend/playwright-report/
@@ -82,7 +83,7 @@ config.yaml.bak
 # Machine-bound SDK licenses stay local; SDK distributions live with source.
 /instrument-sdks/**/*.lic
 
-# Local-only tests, fixtures, acceptance scripts and evidence (not distributed)
+# Local-only tests, live acceptance and generated evidence; offline assets below are versioned.
 /backend/tests/
 /frontend/tests/
 **/__tests__/
@@ -146,3 +147,75 @@ htmlcov/
 # Local editor and code-graph metadata are not part of the server snapshot.
 /.code-review-graphignore
 /*.code-workspace
+
+# Reproducible offline tests and their audited dependency closure.
+!/backend/tests/
+/backend/tests/**
+!/backend/tests/**/
+!/backend/tests/**/*.py
+!/backend/tests/fixtures/replay/write_read_file.ultra.json
+!/backend/tests/fixtures/replay/write_read_file.ultra.events.json
+!/backend/tests/fixtures/ndt/research_retry_truncation.json
+!/backend/tests/evals/knowledge_retrieval_cases.yaml
+!/backend/tests/evals/ndt_planning_cases.yaml
+!/backend/tests/evals/ndt_retrieval_cases.yaml
+!/backend/tests/evals/ndt_web_research_cases.yaml
+!/backend/tests/evals/search_cases.yaml
+/backend/tests/**/__pycache__/
+/backend/tests/test_client_live.py
+/backend/tests/test_create_deerflow_agent_live.py
+/backend/tests/test_deferred_tool_promotion_real_llm.py
+/backend/tests/test_ndt_native_analysis.py
+/backend/tests/evals/evaluate_ndt_semantic_replay.py
+/backend/tests/evals/ndt_web_query_trials.yaml
+/backend/tests/_render_ndt_architecture.py
+
+!/frontend/tests/
+/frontend/tests/**
+!/frontend/tests/unit/
+!/frontend/tests/unit/*.test.ts
+!/frontend/tests/unit/*.test.tsx
+!/frontend/vitest.config.ts
+
+!/scripts/tests/
+/scripts/tests/**
+!/scripts/tests/test_server_compose.sh
+!/scripts/ci_backend_light.py
+!/scripts/ci_frontend.py
+!/scripts/ndt_baseline.py
+!/scripts/sandbox_memory_profile.py
+!/scripts/evaluate_search_quality.py
+!/scripts/ndt_stage3_smoke.py
+!/scripts/ndt_stage4_smoke.py
+!/scripts/ndt_stage6_smoke.py
+!/scripts/ndt_stage7_smoke.py
+!/scripts/ndt_stage8_smoke.py
+!/backend/scripts/record_gateway.py
+!/backend/scripts/run_replay_gateway.py
+!/configs/ndt-baseline.example.yaml
+
+# Public schemas/config examples referenced by offline tests.
+!/docs/
+/docs/**
+!/docs/ndt/
+!/docs/ndt/memory-tool-contract-v1.schema.json
+!/docs/reference/
+!/docs/reference/harness/
+!/docs/reference/harness/configs/
+!/docs/reference/harness/configs/tools.example.yaml
+
+# Shared public protocol fixture loaded by distributed backend tests.
+!/contracts/
+/contracts/**
+!/contracts/subagent_status_contract.json
+
+# Portable offline acceptance instructions and empty templates only.
+!/docs/ndt/acceptance-2026-10-15/
+/docs/ndt/acceptance-2026-10-15/**
+!/docs/ndt/acceptance-2026-10-15/README.md
+!/docs/ndt/acceptance-2026-10-15/manifest.json
+!/docs/ndt/acceptance-2026-10-15/memory-labels.example.json
+!/docs/ndt/acceptance-2026-10-15/model-run-plan.template.json
+!/docs/ndt/acceptance-2026-10-15/planning-reviews.example.json
+!/docs/ndt/acceptance-2026-10-15/research-reviews.example.json
+!/docs/ndt/acceptance-2026-10-15/sdk-inputs.template.json

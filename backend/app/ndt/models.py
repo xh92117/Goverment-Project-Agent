@@ -685,6 +685,18 @@ class NdtExecutionSnapshotRow(NdtBase):
     __table_args__ = (Index("ix_ndt_execution_snapshot_scope", "owner_user_id", "thread_id", "state"),)
 
 
+class NdtResearchContentRow(NdtBase):
+    """Immutable private source bodies; runtime snapshots retain scoped hashes."""
+
+    __tablename__ = "ndt_research_contents"
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    content_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    thread_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 class NdtApprovalRow(NdtBase):
     """An immutable proposal with one atomic user decision and bounded grant."""
 
@@ -782,6 +794,7 @@ __all__ = [
     "NdtEvidenceRefRow",
     "NdtExecutionPlanRow",
     "NdtExecutionSnapshotRow",
+    "NdtResearchContentRow",
     "NdtApprovalRow",
     "NdtToolExecutionRow",
     "NdtIdempotencyRecordRow",

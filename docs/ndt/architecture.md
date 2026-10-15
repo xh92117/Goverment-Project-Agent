@@ -2,10 +2,12 @@
 
 当前智能体编排以 [orchestration 契约](../../contracts/ndt/orchestration.md) 和 [HTML 架构说明](agent-architecture.html) 为准。以下为阶段 0 的历史 ADR，不代表当前提示词或工具装配。
 
+现行路径与部署说明（2026-10-08）：仓库根为 `D:/program flies/智能体开发/NDT AGENT`；领域服务位于 `backend/app/ndt`，HTTP 与运行入口位于 `backend/app/gateway`，共用框架位于 `backend/packages/harness/deerflow`。当前服务器固定一个 Gateway worker，并使用独立 Linux 分析 worker；运行控制和实时流仍归属单 Gateway 进程，不支持对同一运行数据库启动多个 Gateway 实例。下方旧路由和部署数量保留阶段 0 的历史背景，不作为当前能力声明。
+
 依据：执行计划 v2.1.0；源码基线 `c2887342d352474a5a8c2009e04501692bb20d0b`。
 状态：接受架构边界；真实 native 接口可行性未验证。此文不是后续阶段已实施的声明。
 
-## 真实模块与调用关系
+## 阶段 0 的模块与调用关系
 
 ```mermaid
 flowchart LR
@@ -34,7 +36,7 @@ flowchart LR
 | 知识 | `knowledge/storage.py::search_knowledge_index_entries_combined` | 当前用户 private + public；管理员公共库权限不扩张为私有库读取权 |
 | 数据库 | `persistence/engine.py`，`config/database_config.py` | 复用 SQLAlchemy/SQLite WAL；单机不默认新增 Redis/Celery/Postgres |
 | 任务 | 现有聊天 Run 与知识 build executor 具有各自生命周期 | NDT AnalysisRequest 是单一持久事实来源，不能直接把聊天 Run 当分析任务 |
-| 部署 | `docker/docker-compose.server.yaml` 默认 Gateway 4 workers | 内存锁不足以实现多进程认领；阶段 5/6 用数据库条件更新与 attempt 约束 |
+| 部署 | 阶段 0 基线的 Gateway 为 4 workers；当前 `docker/docker-compose.server.yaml` 固定 1 个 Gateway worker | 当前聊天运行控制与实时流依赖单进程归属；分析任务的数据库条件更新与 attempt 约束不代表 Gateway 已支持多实例 |
 | 参考 UI | 仓库外 `../NDT Agentic UI/NDT Agentic UI/ndt-agent-ui/` | 仅页面组织/交互；已核实 mock 认证、Math.random 信号、浏览器 FFT，均不是生产实现来源 |
 
 代码图 status 在本阶段开始时验证为 740 文件、10,957 节点、94,598 边，与基线 commit 一致；图的社区结果用于定位上述边界，再查源码核实。图中测试产生的大量耦合边不是缺陷证明。最终刷新统计见阶段报告；缓存保持 Git 忽略。

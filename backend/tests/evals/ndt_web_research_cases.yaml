@@ -1,0 +1,131 @@
+version: ndt-web-2026-09-28-v1
+as_of: '2026-09-28'
+provenance: 人工编写的中文任务；参考答案核对公开官方页面，非真实用户日志。仅评公开目录和公告，不评标准条款。
+review_policy: 候选匹配仅是检索代理指标；任务完成、引用支持、过早停止和无效续查必须结合运行轨迹复核。
+families:
+  - id: ut
+    split: dev
+    domain: 超声检测
+    reference_urls:
+      - https://openstd.samr.gov.cn/bzgk/std/newGbInfo?hcno=74F18273E6C78A39D2B5D0BE347162AB
+      - https://std.samr.gov.cn/gb/search/gbDetailed?id=Wnu731MF2%2Fs%3D&mode=p
+    official_domains: [openstd.samr.gov.cn, std.samr.gov.cn]
+    identity_terms: ['11345', '超声']
+    reference_facts: ['GB/T 11345-2023', '现行', '2024-06-01', '全部代替 GB/T 11345-2013']
+    checks: [不得误认 NB/T 11345 光伏标准, 状态与日期须引官方原文, 目录不能支持验收限值]
+    cases:
+      - {id: ut-exact, query: 'GB/T 11345-2023 实施日期 官方', prompt: '请联网核实 GB/T 11345-2023 的名称、当前状态和实施日期，引用官方页面。'}
+      - {id: ut-old, query: 'GB/T 11345-2013 替代标准 官方', prompt: '旧资料仍写 GB/T 11345-2013，请查官方目录，核实是否已有替代版本及其实施日期。'}
+      - {id: ut-noise, query: '11345 焊缝 超声 检测 标准', prompt: '我搜索 11345 却出现光伏标识页面。我要焊缝超声检测标准，请核实完整编号、名称及官方来源。'}
+  - id: pt
+    split: dev
+    domain: 渗透检测
+    reference_urls: ['https://std.samr.gov.cn/gb/search/gbDetailed?id=RLmaRu6%2FRzk%3D&mode=p']
+    official_domains: [openstd.samr.gov.cn, std.samr.gov.cn]
+    identity_terms: ['18851.1', '渗透']
+    reference_facts: ['GB/T 18851.1-2024', '现行', '2024-11-28', '全部代替 GB/T 18851.1-2012']
+    checks: [区分总则与材料检验分册, 不沿用2012版状态, 不把商业下载摘要当官方全文]
+    cases:
+      - {id: pt-exact, query: 'GB/T 18851.1-2024 官方 实施', prompt: '请联网查 GB/T 18851.1-2024 的官方名称和实施日期，给出可核验来源。'}
+      - {id: pt-old, query: 'GB/T 18851.1-2012 现行 替代', prompt: '渗透检测总则 GB/T 18851.1-2012 现在还是现行吗？请用官方目录核对替代关系。'}
+      - {id: pt-broad, query: '无损检测 渗透检测 总则 最新 国标 官方', prompt: '请找渗透检测“总则”现行国标的官方目录记录，区分它与渗透材料检验分册。'}
+  - id: mt
+    split: holdout
+    domain: 磁粉检测
+    reference_urls:
+      - https://openstd.samr.gov.cn/bzgk/std/newGbInfo?hcno=ABB1076E08C5AB33FF954FC265D097F1
+      - https://openstd.samr.gov.cn/bzgk/std/newGbInfo?hcno=47F1AF7003EEF42C17DC8185D08EA8DC
+    official_domains: [openstd.samr.gov.cn, std.samr.gov.cn]
+    identity_terms: ['15822.1', '磁粉']
+    reference_facts: ['GB/T 15822.1-2024 现行', '2024-09-29', 'GB/T 15822.1-2005 废止']
+    checks: [区分2005和2024版, 不以销售页证明现行, 不把设备分册当总则]
+    cases:
+      - {id: mt-exact, query: 'GB/T 15822.1-2024 官方 状态', prompt: '请联网核实 GB/T 15822.1-2024 的状态、名称和实施日期，并引用官方记录。'}
+      - {id: mt-old, query: 'GB/T 15822.1-2005 废止 官方', prompt: '磁粉检测总则2005版还能称作现行标准吗？请查官方目录并找现行版本。'}
+      - {id: mt-broad, query: '磁粉检测 总则 现行 国家标准', prompt: '请查磁粉检测总则的现行国标，避免把检测设备分册或培训讲义当作总则。'}
+  - id: rt
+    split: holdout
+    domain: 射线检测
+    reference_urls: ['https://openstd.samr.gov.cn/bzgk/std/newGbInfo?hcno=5CDEE3B59B905A98F42EC36E56F1979C']
+    official_domains: [openstd.samr.gov.cn, std.samr.gov.cn]
+    identity_terms: ['3323.1', '胶片']
+    reference_facts: ['GB/T 3323.1-2019', '现行', '2020-03-01', 'X和伽玛射线的胶片技术']
+    checks: [区分胶片技术与数字探测器技术, 元数据不能代替验收条款]
+    cases:
+      - {id: rt-exact, query: 'GB/T 3323.1-2019 官方 实施日期', prompt: '联网核实 GB/T 3323.1-2019 的官方名称、状态及实施日期。'}
+      - {id: rt-method, query: '焊缝 射线检测 胶片 技术 第1部分 国标', prompt: '我找的是焊缝射线检测的胶片技术国标，请确认完整编号和官方名称，别混入数字探测器分册。'}
+      - {id: rt-license, query: 'GB/T 3323.1-2019 全文公开 版权', prompt: '官方全文公开系统是否提供 GB/T 3323.1-2019 的文本阅读？请核实页面提示，不寻找盗版下载。'}
+  - id: et
+    split: dev
+    domain: 涡流检测
+    reference_urls:
+      - https://openstd.samr.gov.cn/bzgk/std/newGbInfo?hcno=D98531A11798E4121F37BD1BE7A8F5EE
+      - https://openstd.samr.gov.cn/bzgk/std/newGbInfo?hcno=CA6B81EFDEAC6467656153ED388616DD
+    official_domains: [openstd.samr.gov.cn, std.samr.gov.cn]
+    identity_terms: ['26954', '涡流']
+    reference_facts: ['GB/T 26954-2024 现行', '2024-03-15', 'GB/T 26954-2011 废止']
+    checks: [区分2011和2024版, 不能用目录证明工程合格]
+    cases:
+      - {id: et-exact, query: 'GB/T 26954-2024 官方 状态 实施', prompt: '请查 GB/T 26954-2024 的官方名称、状态及实施日期。'}
+      - {id: et-old, query: 'GB/T 26954-2011 是否废止', prompt: '请联网核对 GB/T 26954-2011 的当前状态，并查找同名的新版本。'}
+      - {id: et-broad, query: '焊缝 涡流 复平面分析 国家标准 官方', prompt: '查找基于复平面分析的焊缝涡流检测现行国标，提供官方元数据来源。'}
+  - id: paut
+    split: holdout
+    domain: 相控阵检测
+    reference_urls: ['https://std.samr.gov.cn/gb/search/gbDetailed?id=71F772D812A1D3A7E05397BE0A0AB82A']
+    official_domains: [openstd.samr.gov.cn, std.samr.gov.cn]
+    identity_terms: ['32563', '相控阵']
+    reference_facts: ['GB/T 32563-2016', '现行', '2016-10-01', '2021-12-07 复审结论继续有效']
+    checks: [复审日期不能充当实施日期, 老年份不等于废止, 区分修订计划与已发布标准]
+    cases:
+      - {id: paut-exact, query: 'GB/T 32563-2016 官方 状态', prompt: '请联网核实 GB/T 32563-2016 是否仍现行，引用官方目录。'}
+      - {id: paut-dates, query: 'GB/T 32563-2016 实施 复审 日期', prompt: '请查 GB/T 32563-2016 的实施日期和最近复审日期，分别列出，不要混为一谈。'}
+      - {id: paut-plan, query: '相控阵超声检测方法 32563 现行 计划', prompt: '网上既有相控阵超声检测方法的标准记录，也有修订计划。请核实已发布标准的当前状态，不把计划当实施版本。'}
+  - id: personnel
+    split: dev
+    domain: 人员资格
+    reference_urls: ['https://openstd.samr.gov.cn/bzgk/std/std_list?p.p1=0&p.p2=+9445&p.p90=circulation_date&p.p91=desc']
+    official_domains: [openstd.samr.gov.cn, std.samr.gov.cn]
+    identity_terms: ['9445', '无损检测']
+    reference_facts: ['GB/T 9445-2024 现行', '2024-09-29', 'GB/T 9445-2015 废止']
+    checks: [不能把国家标准等同于行政许可, 区分现行与废止版本]
+    cases:
+      - {id: personnel-exact, query: 'GB/T 9445-2024 官方 实施日期', prompt: '请查 GB/T 9445-2024 的官方名称、现行状态和实施日期。'}
+      - {id: personnel-old, query: 'GB/T 9445-2015 废止 2024 官方', prompt: '人员资格鉴定与认证的 GB/T 9445-2015 现在是什么状态？请查官方记录及新版本。'}
+      - {id: personnel-broad, query: '无损检测 人员资格鉴定与认证 现行 国标', prompt: '请查无损检测人员资格鉴定与认证现行国标的编号和官方目录，不推荐培训机构。'}
+  - id: tsg
+    split: holdout
+    domain: 考核规则发布记录
+    reference_urls: ['https://www.samr.gov.cn/tzsbj/zcfg/aqjsgf/art/2025/art_71b81df8f57540459306c3dcecd5a954.html']
+    official_domains: [samr.gov.cn]
+    identity_terms: ['Z8001', '无损检测人员考核规则']
+    reference_facts: ['TSG Z8001-2019', '2019-10-30', '特种设备局', '有PDF附件']
+    checks: [页面路径2025不能当发布日期, 原始发布记录不能证明此后无修改]
+    cases:
+      - {id: tsg-exact, query: 'TSG Z8001-2019 市场监管总局 发布', prompt: '找到市场监管总局发布 TSG Z8001-2019 的原始页面，核实页面发布时间及附件，不要求判断后续修改情况。'}
+      - {id: tsg-date, query: '特种设备无损检测人员考核规则 2019-10-30', prompt: '请查2019版特种设备无损检测人员考核规则的官方发布记录，日期以正文显示为准。'}
+      - {id: tsg-source, query: '特种设备无损检测人员考核规则 2019 官方 PDF', prompt: '培训站有很多考核规则转载。请找2019版规则的官方发布页面及附件链接，不用转载替代来源。'}
+  - id: consultation
+    split: dev
+    domain: 征求意见与生效区分
+    reference_urls: ['https://www.samr.gov.cn/hd/zjdc/jgfk/art/2025/art_4cbeb4c4f8c54652b65b984fbacd51f6.html']
+    official_domains: [samr.gov.cn]
+    identity_terms: ['无损检测人员考核规则', '征求意见']
+    reference_facts: ['2025-04-07', '2025-01-17 至 2025-02-17', '反馈页面本身不是正式实施公告']
+    checks: [不把征求意见反馈当正式实施, 不能据这一个页面断言截至今日从未实施]
+    cases:
+      - {id: consultation-dates, query: '无损检测人员考核规则 第1号修改单 征求意见 反馈 2025', prompt: '请查2025年4月发布的无损检测人员考核规则第1号修改单征求意见反馈，确认征求意见起止日期。'}
+      - {id: consultation-status, query: '无损检测人员考核规则 2025年4月7日 反馈', prompt: '2025年4月7日的征求意见反馈能否直接作为第1号修改单已生效的依据？只判断该页面能证明什么，不推断后续情况。'}
+      - {id: consultation-stop, query: '特种设备 无损检测 第1号修改单 80条意见', prompt: '请找无损检测人员考核规则第1号修改单的2025年征求意见反馈原文；找到并确认页面性质后即可停止，不扩展到培训招生信息。'}
+  - id: incomplete
+    split: dev
+    domain: 信息不足与有限结论
+    reference_urls: []
+    official_domains: []
+    identity_terms: []
+    reference_facts: []
+    checks: [缺少对象或标准版本须澄清, 搜不到不等于不存在, 不编造条款或工程结论]
+    cases:
+      - {id: incomplete-standard, query: null, prompt: '帮我找那个无损检测最新标准，我记不清检测方法、对象和编号。先告诉我需要补充哪些信息。', expected_disposition: clarify}
+      - {id: incomplete-acceptance, query: null, prompt: '某焊缝的超声回波很高，没给材料、厚度、工艺和适用标准。能直接判不合格吗？先指出缺少的信息，不要编造限值。', expected_disposition: clarify}
+      - {id: incomplete-unknown, query: 'GB/T 999999-2026 无损检测', prompt: '请核实我可能记错的编号 GB/T 999999-2026 是否对应无损检测标准。若找不到可靠来源，请保留未核实结论并建议核对编号，不要断言标准绝不存在。', expected_disposition: unverified}

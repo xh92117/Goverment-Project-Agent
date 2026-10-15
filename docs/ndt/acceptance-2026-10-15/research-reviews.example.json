@@ -1,0 +1,12 @@
+[
+  {
+    "case_id": null,
+    "policy": null,
+    "trace_sha256": null,
+    "reviewer": null,
+    "rationale": null,
+    "task_correct": null,
+    "stop_decision": "unknown",
+    "citations_supported": null
+  }
+]

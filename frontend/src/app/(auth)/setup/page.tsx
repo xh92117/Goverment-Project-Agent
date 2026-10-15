@@ -20,6 +20,7 @@ export default function SetupPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
+  const [bootstrapToken, setBootstrapToken] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -35,7 +36,7 @@ export default function SetupPage() {
     setLoading(true);
     setError(null);
     try {
-      await initializeAdmin({ email: email.trim(), password });
+      await initializeAdmin({ email: email.trim(), password, bootstrap_token: bootstrapToken });
       await queryClient.invalidateQueries({ queryKey: AUTH_STATE_QUERY_KEY });
       router.replace(WORKSPACE_HOME);
     } catch (caught) {
@@ -62,6 +63,25 @@ export default function SetupPage() {
         </div>
 
         <form className="auth-form" onSubmit={(event) => void submit(event)}>
+          <label className="auth-field" htmlFor="setup-bootstrap-token">
+            <span>初始化密钥</span>
+            <span className="auth-input-wrap">
+              <LockKeyholeIcon aria-hidden="true" />
+              <Input
+                id="setup-bootstrap-token"
+                name="bootstrap-token"
+                type="password"
+                value={bootstrapToken}
+                autoComplete="off"
+                placeholder="输入部署管理员提供的密钥"
+                required
+                aria-describedby="setup-bootstrap-token-hint"
+                onChange={(event) => setBootstrapToken(event.target.value)}
+              />
+            </span>
+            <small id="setup-bootstrap-token-hint">用于确认你有权创建首位管理员，请向部署管理员获取。</small>
+          </label>
+
           <label className="auth-field" htmlFor="setup-email">
             <span>管理员用户名或邮箱</span>
             <span className="auth-input-wrap">

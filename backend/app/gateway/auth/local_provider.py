@@ -37,14 +37,8 @@ class LocalAuthProvider(AuthProvider):
             return None
 
         user = await self._repo.get_user_by_email(email)
-        if user is None:
-            return None
-
-        if user.password_hash is None:
-            # OAuth user without local password
-            return None
-
-        if not await verify_password_async(password, user.password_hash):
+        password_matches = await verify_password_async(password, user.password_hash if user is not None else None)
+        if user is None or not password_matches:
             return None
 
         if needs_rehash(user.password_hash):

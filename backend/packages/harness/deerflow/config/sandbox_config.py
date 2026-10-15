@@ -1,4 +1,6 @@
-from pydantic import BaseModel, ConfigDict, Field
+import os
+
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 
 class VolumeMountConfig(BaseModel):
@@ -63,6 +65,11 @@ class SandboxConfig(BaseModel):
         default_factory=dict,
         description="Environment variables to inject into the sandbox container. Values starting with $ will be resolved from host environment variables.",
     )
+    upload_gid: StrictInt | None = Field(
+        default=None,
+        gt=0,
+        description="Dedicated POSIX group for local AIO bind-mounted uploads. Required for that mode; Gateway must be able to chgrp and sandbox file workers must retain this supplementary group.",
+    )
 
     bash_output_max_chars: int = Field(
         default=20000,
@@ -81,3 +88,11 @@ class SandboxConfig(BaseModel):
     )
 
     model_config = ConfigDict(extra="allow")
+
+    @model_validator(mode="after")
+    def validate_server_container_backend(self):
+        if (os.getenv("AGENT_BASE_ALLOW_LOCAL_CONTAINER_SANDBOX", "true").lower() == "false"
+                and self.use.endswith(":AioSandboxProvider")
+                and not (self.model_extra or {}).get("provisioner_url")):
+            raise ValueError("This deployment does not expose the host Docker socket; configure sandbox.provisioner_url for AioSandboxProvider")
+        return self

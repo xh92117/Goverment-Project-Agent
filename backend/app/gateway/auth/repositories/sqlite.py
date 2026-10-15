@@ -19,7 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.gateway.auth.models import User
-from app.gateway.auth.repositories.base import CredentialsChangedError, UserNotFoundError, UserRepository
+from app.gateway.auth.repositories.base import CredentialsChangedError, DuplicateAccountError, UserNotFoundError, UserRepository
 from deerflow.persistence.user.model import AdminBootstrapRow, UserRow
 
 
@@ -64,7 +64,7 @@ class SQLiteUserRepository(UserRepository):
     # ── CRUD ──────────────────────────────────────────────────────────
 
     async def create_user(self, user: User) -> User:
-        """Insert a new user. Raises ``ValueError`` on duplicate email."""
+        """Insert a new user; distinguish duplicate accounts from other failures."""
         row = self._user_to_row(user)
         async with self._sf() as session:
             session.add(row)
@@ -72,7 +72,10 @@ class SQLiteUserRepository(UserRepository):
                 await session.commit()
             except IntegrityError as exc:
                 await session.rollback()
-                raise ValueError(f"Email already registered: {user.email}") from exc
+                existing = await session.scalar(select(UserRow.id).where(UserRow.email == user.email).limit(1))
+                if existing is not None:
+                    raise DuplicateAccountError("Account already exists") from exc
+                raise
         return user
 
     async def create_first_admin(self, user: User) -> User:

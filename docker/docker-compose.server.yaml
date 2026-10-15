@@ -15,8 +15,10 @@ services:
       sh -c "cp /etc/nginx/nginx.conf.template /etc/nginx/nginx.conf
       && nginx -g 'daemon off;'"
     depends_on:
-      - frontend
-      - gateway
+      frontend:
+        condition: service_healthy
+      gateway:
+        condition: service_healthy
     networks:
       - ndt-agent
     restart: unless-stopped
@@ -33,12 +35,28 @@ services:
     container_name: ndt-agent-frontend
     environment:
       - BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET:-}
+      - AGENT_BASE_INTERNAL_AUTH_TOKEN=
+      - DEER_FLOW_INTERNAL_AUTH_TOKEN=
       - AGENT_BASE_INTERNAL_GATEWAY_BASE_URL=http://gateway:8001
       - AGENT_BASE_TRUSTED_ORIGINS=${AGENT_BASE_TRUSTED_ORIGINS:-${DEER_FLOW_TRUSTED_ORIGINS:-http://localhost:2026,http://localhost:3000}}
     env_file:
       - ../frontend/.env
     networks:
       - ndt-agent
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          require('node:http').get('http://127.0.0.1:3000/login',
+          response => process.exit(response.statusCode === 200 ? 0 : 1))
+          .on('error', () => process.exit(1));
+          setTimeout(() => process.exit(1), 5000);
+      interval: 10s
+      timeout: 6s
+      start_period: 60s
+      retries: 6
     restart: unless-stopped
 
   gateway:
@@ -64,15 +82,15 @@ services:
       # Admin settings APIs persist model/parser selections to config.yaml.
       - ${AGENT_BASE_CONFIG_PATH:-../config.yaml}:/app/backend/config.yaml
       - ${AGENT_BASE_EXTENSIONS_CONFIG_PATH:-../extensions_config.json}:/app/backend/extensions_config.json
-      # Persist admin-edited storage paths to the deployment .env on the host.
-      - ../.env:/app/backend/.env
+      # Deployment controls/secrets are sealed; editable API keys use a separate file.
+      - ../.env:/app/backend/.env:ro
+      - ${AGENT_BASE_SETTINGS_ENV_HOST_PATH:?Use scripts/server-compose.sh or set an existing settings.env file}:/app/backend/settings.env
       - ../skills:/app/skills:ro
       # Machine-bound vendor license stays outside the image and source history.
       - ${NDT_TELEGRAPHPOLE_LINUX_LICENSE_PATH:?Set the Linux TelegraphPole license path}:/app/instrument-sdks/telegraphpole/linux/TelegraphPole.lic:ro
       - ${AGENT_BASE_HOME:-/srv/agent-base/data}:/app/backend/.agent-base
       # Keep public knowledge outside /app, which is the protected source tree.
       - ${AGENT_BASE_KNOWLEDGE_ROOT:-/srv/agent-base/public-knowledge}:/srv/agent-base/public-knowledge
-      - ${AGENT_BASE_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
       - type: bind
         source: ${HOME:?HOME must be set}/.claude
         target: /root/.claude
@@ -92,14 +110,20 @@ services:
       - AGENT_BASE_HOME=/app/backend/.agent-base
       - AGENT_BASE_CONFIG_PATH=/app/backend/config.yaml
       - AGENT_BASE_EXTENSIONS_CONFIG_PATH=/app/backend/extensions_config.json
+      - AGENT_BASE_SETTINGS_ENV_PATH=/app/backend/settings.env
+      - AGENT_BASE_DEPLOYMENT_ENV_PATH=/app/backend/.env
+      # Local filesystem mode is supported; AIO must use the remote provisioner.
+      - AGENT_BASE_ALLOW_LOCAL_CONTAINER_SANDBOX=false
       - AGENT_BASE_SKILLS_PATH=/app/skills
       - AGENT_BASE_KNOWLEDGE_ROOT=/srv/agent-base/public-knowledge
       - NDT_SOFTWARE_RUNTIME_ROOT=/app/instrument-sdks
       - NDT_NATIVE_WORKER_EXTERNAL=true
       - AGENT_BASE_CHANNELS_LANGGRAPH_URL=${AGENT_BASE_CHANNELS_LANGGRAPH_URL:-${DEER_FLOW_CHANNELS_LANGGRAPH_URL:-http://gateway:8001/api}}
       - AGENT_BASE_CHANNELS_GATEWAY_URL=${AGENT_BASE_CHANNELS_GATEWAY_URL:-${DEER_FLOW_CHANNELS_GATEWAY_URL:-http://gateway:8001}}
-      - AGENT_BASE_INTERNAL_AUTH_TOKEN=${AGENT_BASE_INTERNAL_AUTH_TOKEN:-}
-      - PROVISIONER_AUTH_TOKEN=${PROVISIONER_AUTH_TOKEN:-}
+      - AGENT_BASE_INTERNAL_AUTH_TOKEN=${AGENT_BASE_INTERNAL_AUTH_TOKEN:?Use scripts/server-compose.sh or set a stable internal service token}
+      - AGENT_BASE_REQUIRE_INTERNAL_AUTH=true
+      - PROVISIONER_AUTH_TOKEN=${PROVISIONER_AUTH_TOKEN:?Use scripts/server-compose.sh or set the shared provisioner token}
+      - ADMIN_BOOTSTRAP_TOKEN=${ADMIN_BOOTSTRAP_TOKEN:?Use scripts/server-compose.sh or set the administrator bootstrap token}
       - GATEWAY_ENABLE_LOCAL_AUTH=${GATEWAY_ENABLE_LOCAL_AUTH:-true}
       - AGENT_BASE_STRICT_USER_CONTEXT=${AGENT_BASE_STRICT_USER_CONTEXT:-true}
       - AGENT_BASE_HOST_BASE_DIR=${AGENT_BASE_HOME:-/srv/agent-base/data}
@@ -113,6 +137,22 @@ services:
       - "host.docker.internal:host-gateway"
     networks:
       - ndt-agent
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - /app/backend/.venv/bin/python
+        - -c
+        - >-
+          import http.client, sys;
+          connection = http.client.HTTPConnection('127.0.0.1', 8001, timeout=5);
+          connection.request('GET', '/health');
+          sys.exit(0 if connection.getresponse().status == 200 else 1)
+      interval: 10s
+      timeout: 6s
+      start_period: 60s
+      retries: 6
     restart: unless-stopped
 
   worker:
@@ -127,6 +167,7 @@ services:
       - ${AGENT_BASE_CONFIG_PATH:-../config.yaml}:/app/backend/config.yaml:ro
       - ${AGENT_BASE_EXTENSIONS_CONFIG_PATH:-../extensions_config.json}:/app/backend/extensions_config.json:ro
       - ../.env:/app/backend/.env:ro
+      - ${AGENT_BASE_SETTINGS_ENV_HOST_PATH:?Use scripts/server-compose.sh or set an existing settings.env file}:/app/backend/settings.env:ro
       - ${NDT_TELEGRAPHPOLE_LINUX_LICENSE_PATH:?Set the Linux TelegraphPole license path}:/app/instrument-sdks/telegraphpole/linux/TelegraphPole.lic:ro
       - ${AGENT_BASE_HOME:-/srv/agent-base/data}:/app/backend/.agent-base
     environment:
@@ -134,18 +175,24 @@ services:
       - AGENT_BASE_HOME=/app/backend/.agent-base
       - AGENT_BASE_CONFIG_PATH=/app/backend/config.yaml
       - AGENT_BASE_EXTENSIONS_CONFIG_PATH=/app/backend/extensions_config.json
+      - AGENT_BASE_SETTINGS_ENV_PATH=/app/backend/settings.env
+      - AGENT_BASE_DEPLOYMENT_ENV_PATH=/app/backend/.env
+      - AGENT_BASE_ALLOW_LOCAL_CONTAINER_SANDBOX=false
       - NDT_SOFTWARE_RUNTIME_ROOT=/app/instrument-sdks
       - GATEWAY_ENABLE_LOCAL_AUTH=${GATEWAY_ENABLE_LOCAL_AUTH:-true}
       - AGENT_BASE_STRICT_USER_CONTEXT=${AGENT_BASE_STRICT_USER_CONTEXT:-true}
     env_file:
       - ../.env
     depends_on:
-      - gateway
+      gateway:
+        condition: service_healthy
     networks:
       - ndt-agent
     restart: unless-stopped
 
   provisioner:
+    # Local deployments do not start Kubernetes provisioning by default.
+    profiles: [provisioner]
     build:
       context: ./provisioner
       dockerfile: Dockerfile
@@ -158,11 +205,15 @@ services:
       - ~/.kube/config:/root/.kube/config:ro
     environment:
       - K8S_NAMESPACE=agent-base
-      - PROVISIONER_AUTH_TOKEN=${PROVISIONER_AUTH_TOKEN:-}
+      - PROVISIONER_AUTH_TOKEN=${PROVISIONER_AUTH_TOKEN:?Use scripts/server-compose.sh or set the shared provisioner token}
       - SANDBOX_IMAGE=enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest
       - SKILLS_HOST_PATH=${AGENT_BASE_REPO_ROOT:?Use scripts/server-compose.sh or set the absolute repository root}/skills
       - THREADS_HOST_PATH=${AGENT_BASE_HOME:-/srv/agent-base/data}/threads
       - USERS_HOST_PATH=${AGENT_BASE_HOME:-/srv/agent-base/data}/users
+      # Production sandbox storage must not follow writable hostPath symlinks.
+      - PROVISIONER_ALLOW_HOST_PATH=false
+      - SKILLS_PVC_NAME=${SKILLS_PVC_NAME:-}
+      - USERDATA_PVC_NAME=${USERDATA_PVC_NAME:-}
       - KUBECONFIG_PATH=/root/.kube/config
       - NODE_HOST=host.docker.internal
       - K8S_API_SERVER=https://host.docker.internal:26443

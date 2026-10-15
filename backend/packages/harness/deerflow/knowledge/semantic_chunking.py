@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from deerflow.config import get_app_config
 from deerflow.config.knowledge_retrieval_config import KnowledgeChunkingConfig
+from deerflow.knowledge.model_response import response_text as _response_text
 from deerflow.knowledge.ndt_materials import SECTION_RULES
 from deerflow.models import create_chat_model
 
@@ -140,20 +141,6 @@ class _PlannerPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     plans: list[_SectionPayload] = Field(default_factory=list)
-
-
-def _response_text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict) and isinstance(block.get("text"), str):
-                parts.append(block["text"])
-        return "\n".join(parts)
-    return str(content or "")
 
 
 def _parse_response(content: Any) -> _PlannerPayload:

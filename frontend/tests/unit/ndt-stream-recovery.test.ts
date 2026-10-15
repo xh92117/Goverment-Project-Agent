@@ -1,0 +1,409 @@
+import type { DependencyList, ReactElement, ReactNode } from "react";
+import type * as ReactModule from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { ChatMessage, RunRecord, StreamAction, streamRun } from "@/features/chat/api";
+import type * as ChatModule from "@/features/chat/api";
+import { NdtConversation } from "@/features/ndt/conversation";
+import type * as ClientModule from "@/shared/api/client";
+
+const mocks = vi.hoisted(() => ({
+  useState: vi.fn(), useRef: vi.fn(), useEffect: vi.fn(),
+  apiJson: vi.fn(), streamRun: vi.fn(), clear: vi.fn(), invalidate: vi.fn(),
+  MessageList: () => null, ApprovalDialog: () => null,
+}));
+vi.mock("react", async (original) => ({ ...await original<typeof ReactModule>(),
+  useState: mocks.useState, useRef: mocks.useRef, useEffect: mocks.useEffect,
+}));
+vi.mock("@tanstack/react-query", () => ({
+  useIsMutating: () => 0,
+  useQuery: () => ({ data: undefined, isPending: false }),
+  useQueryClient: () => ({ invalidateQueries: mocks.invalidate }),
+}));
+vi.mock("next/navigation", () => ({ useSearchParams: () => new URLSearchParams() }));
+vi.mock("next/link", () => ({ default: () => null }));
+vi.mock("@/features/ndt/agentic-shell", () => ({
+  useNdtWorkspace: () => ({ user: { id: "owner" }, href: () => "/workspace/ndt", newChat: vi.fn() }),
+}));
+vi.mock("@/features/ndt/conversation-attachments", () => ({
+  useConversationUploads: () => ({ uploads: [], clear: mocks.clear, uploading: false }),
+}));
+vi.mock("@/features/chat/message-view", () => ({ MessageList: mocks.MessageList }));
+vi.mock("@/features/ndt/approval-dialog", () => ({ ApprovalDialog: mocks.ApprovalDialog }));
+vi.mock("@/features/ndt/context-progress", () => ({ ContextProgress: () => null }));
+vi.mock("@/features/ndt/workbench", () => ({ modes: { analysis: "检测分析", general: "独立对话", plan: "检测方案" } }));
+vi.mock("@/features/settings/api", () => ({ loadModels: vi.fn() }));
+vi.mock("@/features/chat/api", async (original) => ({
+  ...await original<typeof ChatModule>(), streamRun: mocks.streamRun,
+}));
+vi.mock("@/shared/api/client", async (original) => ({
+  ...await original<typeof ClientModule>(), apiJson: mocks.apiJson,
+}));
+
+type Effect = { deps: DependencyList | undefined; cleanup?: () => void };
+/** Executes the actual component's hooks and callbacks; no browser layout is simulated. */
+class ConversationDriver {
+  slots: unknown[] = [];
+  index = 0;
+  dirty = true;
+  pending: Array<() => void> = [];
+  tree: ReactNode;
+  props: Parameters<typeof NdtConversation>[0] = { project: "project", mode: "analysis", initialThread: "thread" };
+
+  constructor() {
+    mocks.useState.mockImplementation((initial: unknown) => {
+      const index = this.index++;
+      if (!(index in this.slots)) this.slots[index] = initial;
+      return [this.slots[index], (next: unknown) => {
+        const value = typeof next === "function" ? next(this.slots[index]) : next;
+        if (!Object.is(value, this.slots[index])) { this.slots[index] = value; this.dirty = true; }
+      }];
+    });
+    mocks.useRef.mockImplementation((initial: unknown) => {
+      const index = this.index++;
+      if (!(index in this.slots)) this.slots[index] = { current: initial };
+      return this.slots[index];
+    });
+    mocks.useEffect.mockImplementation((callback: () => (() => void) | undefined, deps?: DependencyList) => {
+      const index = this.index++;
+      const previous = this.slots[index] as Effect | undefined;
+      if (deps && previous?.deps?.length === deps.length &&
+        deps.every((value, i) => Object.is(value, previous.deps![i]))) return;
+      const effect: Effect = { deps };
+      this.slots[index] = effect;
+      this.pending.push(() => { previous?.cleanup?.(); effect.cleanup = callback(); });
+    });
+  }
+  render() {
+    let renders = 0;
+    while (this.dirty) {
+      if (++renders > 20) throw new Error("Component did not settle");
+      this.renderOnce();
+    }
+  }
+  renderOnce() {
+    this.dirty = false; this.index = 0;
+    this.tree = NdtConversation(this.props);
+    this.pending.splice(0).forEach((effect) => effect());
+  }
+  find(match: (element: ReactElement<Record<string, unknown>>) => boolean) {
+    let found: ReactElement<Record<string, unknown>> | undefined;
+    function visit(node: ReactNode) {
+      if (Array.isArray(node)) { node.forEach(visit); return; }
+      if (!node || typeof node !== "object" || !("props" in node)) return;
+      const element = node as ReactElement<Record<string, unknown>>;
+      if (match(element)) found = element;
+      visit(element.props.children as ReactNode);
+    }
+    visit(this.tree);
+    if (!found) throw new Error("Expected component element was not rendered");
+    return found.props;
+  }
+  get messages() {
+    return this.find((element) => element.type === mocks.MessageList).messages as Array<{ content: string; actions?: StreamAction[] }>;
+  }
+  get outputBytes() {
+    return this.find((element) => "outputBytes" in element.props).outputBytes;
+  }
+  dispose() {
+    for (const slot of this.slots) (slot as Effect | undefined)?.cleanup?.();
+    this.pending = [];
+  }
+}
+
+type StreamOptions = Parameters<typeof streamRun>[0];
+type Connection = { options: StreamOptions; close: () => void; fail: (error: Error) => void };
+let driver: ConversationDriver;
+let connections: Connection[];
+let runs: RunRecord[];
+let journal: ChatMessage[];
+let failPoll = false;
+const pendingApproval = { approval_id: "approval", revision: 1, state: "pending" };
+async function settle() {
+  for (let i = 0; i < 12; i++) { await Promise.resolve(); driver.render(); }
+}
+async function advance(ms: number) {
+  await vi.advanceTimersByTimeAsync(ms);
+  await settle();
+}
+const active = (id = "run", status = "running"): RunRecord => ({ run_id: id, thread_id: "thread", status });
+const currentConnection = () => connections.at(-1)!;
+const progress = (connection: Connection, seq: number, text = "") => {
+  if (text) connection.options.onText(text);
+  connection.options.onEventId?.(`1000-${seq}`);
+};
+
+beforeEach(async () => {
+  vi.clearAllMocks();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  vi.setSystemTime(0);
+  vi.stubGlobal("requestAnimationFrame", () => 1);
+  vi.stubGlobal("cancelAnimationFrame", vi.fn());
+  vi.stubGlobal("window", Object.assign(new EventTarget(), {
+    location: { href: "http://localhost/workspace/ndt?thread=thread" },
+    history: { replaceState: vi.fn(), pushState: vi.fn() },
+  }));
+  connections = []; runs = [active()]; journal = []; failPoll = false;
+  mocks.apiJson.mockImplementation(async (path: string) => {
+    if (path.endsWith("/runs")) {
+      if (failPoll) throw new Error("status unavailable");
+      return [...runs];
+    }
+    if (path.includes("/messages?")) {
+      const after = new URL(path, "http://localhost").searchParams.get("after_seq");
+      return journal.filter((item) => after === null || (item.seq ?? 0) > Number(after));
+    }
+    if (path.endsWith("/approvals")) return { run_id: "run", approvals: [pendingApproval] };
+    return { thread_id: "thread", metadata: { project_id: "project", source: "ndt-workbench", ndt_mode: "analysis" } };
+  });
+  mocks.streamRun.mockImplementation((options: StreamOptions) => new Promise<void>((close, fail) => {
+    connections.push({ options, close, fail });
+  }));
+  driver = new ConversationDriver();
+  driver.render();
+  await settle();
+});
+afterEach(async () => {
+  driver.dispose();
+  connections.forEach((connection) => connection.close());
+  await Promise.resolve(); await Promise.resolve();
+  vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers();
+});
+
+describe("NDT original-run stream recovery", () => {
+  it("flushes clean EOF and rejoins the same GET run without duplicating replayed text", async () => {
+    const first = currentConnection();
+    progress(first, 0, "检测检测 \n");
+    first.close(); await settle();
+    expect(driver.messages.at(-1)?.content).toBe("检测检测 \n");
+    expect(driver.outputBytes).toBe(new TextEncoder().encode("检测检测 \n").length);
+    await advance(2999); expect(connections).toHaveLength(1);
+    await advance(1); expect(connections).toHaveLength(2);
+    expect(driver.messages.at(-1)?.content).toBe("检测检测 \n");
+    expect(driver.outputBytes).toBe(new TextEncoder().encode("检测检测 \n").length);
+    progress(currentConnection(), 0, "检测检测 \n");
+    progress(currentConnection(), 1, "尾块");
+    await advance(100);
+    expect(driver.messages.at(-1)?.content).toBe("检测检测 \n尾块");
+    expect(driver.outputBytes).toBe(new TextEncoder().encode("检测检测 \n尾块").length);
+    for (const connection of connections) {
+      expect(connection.options.resume).toEqual({ runId: "run" });
+      expect(connection.options.content).toBe("");
+      expect(connection.options.agentId).toBe("ndt");
+    }
+    expect(mocks.apiJson.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+  });
+  it("preserves the displayed answer across further empty EOF connections", async () => {
+    progress(currentConnection(), 0, "尚未持久化的正文");
+    currentConnection().close(); await settle(); await advance(3000);
+    expect(driver.messages.at(-1)?.content).toBe("尚未持久化的正文");
+    currentConnection().close(); await settle(); await advance(6000);
+    expect(connections).toHaveLength(3);
+    expect(driver.messages.at(-1)?.content).toBe("尚未持久化的正文");
+  });
+  it("backs off clean empty closures to 30 seconds while continuing status polls", async () => {
+    for (const delay of [3000, 6000, 12000, 24000, 30000, 30000]) {
+      const count = connections.length;
+      currentConnection().close(); await settle();
+      await advance(delay - 1); expect(connections).toHaveLength(count);
+      await advance(1); expect(connections).toHaveLength(count + 1);
+    }
+    expect(mocks.apiJson.mock.calls.filter(([path]) => path.endsWith("/runs")).length).toBeGreaterThan(7);
+  });
+  it("resets stream backoff only for a new sequence, excluding replay, heartbeat and invalid IDs", async () => {
+    progress(currentConnection(), 4, "正文");
+    currentConnection().close(); await settle(); await advance(3000);
+    progress(currentConnection(), 4, "正文");
+    currentConnection().options.onEventId?.("");
+    currentConnection().options.onEventId?.("invalid");
+    currentConnection().options.onEventId?.("1000-9007199254740992");
+    currentConnection().close(); await settle();
+    await advance(5999); expect(connections).toHaveLength(2);
+    await advance(1); expect(connections).toHaveLength(3);
+    progress(currentConnection(), 4, "正文");
+    progress(currentConnection(), 5, "尾块");
+    currentConnection().close(); await settle();
+    await advance(2999); expect(connections).toHaveLength(3);
+    await advance(1); expect(connections).toHaveLength(4);
+  });
+  it("flushes a failed connection and retries reads with the original run identity", async () => {
+    currentConnection().options.onText("网络中断前的尾块");
+    currentConnection().fail(new Error("stream disconnected")); await settle();
+    expect(driver.messages.at(-1)?.content).toBe("网络中断前的尾块");
+    await advance(3000);
+    expect(connections).toHaveLength(2);
+    expect(currentConnection().options.resume?.runId).toBe("run");
+  });
+  it("backs off failed status reads independently and resets after a successful poll", async () => {
+    const countPolls = () => mocks.apiJson.mock.calls.filter(([path]) => path.endsWith("/runs")).length;
+    failPoll = true;
+    await advance(3000);
+    for (const delay of [3000, 6000, 12000, 24000, 30000]) {
+      const count = countPolls();
+      await advance(delay - 1); expect(countPolls()).toBe(count);
+      await advance(1); expect(countPolls()).toBe(count + 1);
+    }
+    expect(connections).toHaveLength(1);
+    failPoll = false;
+    await advance(30000);
+    const count = countPolls();
+    await advance(2999); expect(countPolls()).toBe(count);
+    await advance(1); expect(countPolls()).toBe(count + 1);
+  });
+  it("holds approval pause and immediately joins the same run when it resumes", async () => {
+    const first = currentConnection();
+    runs = [active("run", "waiting_approval")];
+    await advance(3000);
+    expect(first.options.signal?.aborted).toBe(true);
+    first.close(); await settle(); await advance(9000);
+    expect(connections).toHaveLength(1);
+    expect(driver.find((element) => element.type === mocks.ApprovalDialog).approval).toEqual(pendingApproval);
+    runs = [active("run")]; await advance(3000);
+    expect(connections).toHaveLength(2);
+    expect(currentConnection().options.resume).toEqual({ runId: "run" });
+  });
+  it("keeps the approval decision cursor and falls back to the original run after EOF", async () => {
+    runs = [active("run", "waiting_approval")]; await advance(3000);
+    const original = mocks.apiJson.getMockImplementation()!;
+    let decided = false;
+    mocks.apiJson.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path.endsWith("/decision")) { decided = true; return { status: "running", cursor: "1000-6" }; }
+      if (decided && path.endsWith("/approvals")) return { run_id: "run", approvals: [] };
+      return original(path, init);
+    });
+    const onDecision = driver.find((element) => element.type === mocks.ApprovalDialog).onDecision as
+      (option: string, instruction: string, key: string) => Promise<void>;
+    await onDecision("continue", "", "decision-key"); await settle();
+    expect(currentConnection().options.resume).toEqual({ runId: "run", cursor: "1000-6" });
+    runs = [active("run")]; currentConnection().close(); await settle();
+    expect(currentConnection().options.resume).toEqual({ runId: "run" });
+    expect(connections.every((connection) => connection.options.resume?.runId === "run")).toBe(true);
+    expect(mocks.apiJson.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+  it("recovers initial-send EOF through a GET without repeating the send", async () => {
+    runs = [active("run", "success")];
+    journal = [{ id: "old", seq: 1, type: "ai", content: "上一回答", run_id: "run" }];
+    await advance(3000); currentConnection().close(); await settle();
+    const onChange = driver.find((element) => element.props["aria-label"] === "发送给 NDT 助手").onChange as
+      (event: { target: { value: string } }) => void;
+    onChange({ target: { value: "新问题" } }); await settle();
+    const onSubmit = driver.find((element) => element.type === "form" && !!element.props.className).onSubmit as
+      (event: { preventDefault: () => void }) => void;
+    onSubmit({ preventDefault: vi.fn() }); await settle();
+    const initial = currentConnection();
+    expect(initial.options.resume).toBeUndefined();
+    expect(initial.options.content).toBe("新问题");
+    initial.options.onRunId?.("new-run");
+    runs = [active("new-run")]; initial.close(); await settle();
+    expect(currentConnection().options.resume).toEqual({ runId: "new-run" });
+    expect(connections.filter((connection) => !connection.options.resume)).toHaveLength(1);
+  });
+  it("stops reconnecting after terminal status and reconciles the persisted final answer", async () => {
+    const first = currentConnection();
+    progress(first, 0, "尾块");
+    runs = [active("run", "success")];
+    journal = [{ id: "answer", seq: 1, type: "ai", content: "尾块及来源", run_id: "run" }];
+    await advance(3000);
+    expect(first.options.signal?.aborted).toBe(true);
+    expect(driver.messages.map((item) => item.content)).toEqual(["尾块及来源"]);
+    first.close(); await settle(); await advance(60000);
+    expect(connections).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("does not let an old run's late callbacks or finally displace the new connection", async () => {
+    const first = currentConnection();
+    runs = [active("next-run")]; await advance(3000);
+    const second = currentConnection();
+    expect(second.options.resume?.runId).toBe("next-run");
+    progress(second, 0, "新运行"); await advance(100);
+    progress(first, 10, "旧运行迟到"); first.fail(new Error("old connection failed")); await settle();
+    await advance(6000);
+    expect(connections).toHaveLength(2);
+    expect(driver.messages.at(-1)?.content).toBe("新运行");
+    expect(second.options.signal?.aborted).toBe(false);
+  });
+  it.each(["project", "mode"] as const)(
+    "aborts the old recovery stream on a same-thread %s change even when validity updates batch",
+    async (scope) => {
+      const first = currentConnection();
+      progress(first, 0, "旧范围未绘制内容");
+      const original = mocks.apiJson.getMockImplementation()!;
+      mocks.apiJson.mockImplementation(async (path: string, init?: RequestInit) => {
+        if (path === "/api/threads/thread") return { thread_id: "thread", metadata: {
+          project_id: driver.props.project, source: "ndt-workbench", ndt_mode: driver.props.mode,
+        } };
+        return original(path, init);
+      });
+      driver.props = { ...driver.props, ...(scope === "project" ? { project: "other-project" } : { mode: "plan" }) };
+      // Commit the scope change once, then finish fast reads before another render.
+      // The false -> true validation updates therefore never commit separately.
+      driver.renderOnce();
+      expect(first.options.signal?.aborted).toBe(true);
+      for (let i = 0; i < 12; i++) await Promise.resolve();
+      driver.render(); await settle();
+      const next = currentConnection();
+      expect(next).not.toBe(first);
+      expect(driver.find((element) => "outputBytes" in element.props).enabled).toBe(true);
+      progress(next, 0, "新范围正文"); await advance(100);
+      progress(first, 1, "旧范围迟到正文"); first.close(); await settle();
+      expect(driver.messages.at(-1)?.content).toBe("新范围正文");
+      expect(next.options.signal?.aborted).toBe(false);
+      expect(connections).toHaveLength(2);
+    },
+  );
+  it("drops queued and late old-scope output and clears retry timers on unmount", async () => {
+    const first = currentConnection();
+    progress(first, 0, "尚未绘制");
+    driver.dispose();
+    expect(first.options.signal?.aborted).toBe(true);
+    const messages = driver.messages;
+    progress(first, 1, "迟到"); first.close(); await Promise.resolve(); await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(driver.messages).toBe(messages);
+    expect(connections).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("SSE event progress callback", () => {
+  it("reports IDs after accepted text and budget frames but not heartbeat or malformed payloads", async () => {
+    const real = await vi.importActual<typeof ChatModule>("@/features/chat/api");
+    const budget = { used_tokens: 1, input_limit: 100, count_method: "model_estimate" };
+    const frames = [
+      ": heartbeat\n\n",
+      "id: 1000-0\nevent: messages\ndata: broken\n\n",
+      `id: 1000-1\nevent: messages\ndata: ${JSON.stringify([{ type: "ai", id: "answer", content: "正文" }, {}])}\n\n`,
+      `id: 1000-2\nevent: custom\ndata: ${JSON.stringify({ type: "context_budget", budget })}\n\n`,
+      `id: 1000-3\nevent: custom\ndata: ${JSON.stringify({ type: "context_budget", budget: { used_tokens: -1 } })}\n\n`,
+      "id: 1000-4\nevent: end\ndata: null\n\n",
+    ];
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(frames.join(""))));
+    const received: string[] = [];
+    await real.streamRun({ threadId: "thread", content: "", agentId: "ndt", resume: { runId: "run" },
+      onText: (text) => received.push(text), onContextBudget: () => received.push("budget"),
+      onEventId: (id) => received.push(id),
+    });
+    expect(received).toEqual(["正文", "1000-1", "budget", "1000-2"]);
+  });
+  it("preserves full replay source suffixes and the explicitly supplied approval cursor", async () => {
+    const real = await vi.importActual<typeof ChatModule>("@/features/chat/api");
+    const text = "已确认。", suffix = "\n\n来源：[标准](https://example.com/standard)";
+    const events = [
+      `id: 1000-0\nevent: messages\ndata: ${JSON.stringify([{ type: "ai", id: "answer", content: text }, {}])}\n\n`,
+      `id: 1000-1\nevent: updates\ndata: ${JSON.stringify({ after_agent: { messages: [{ type: "ai", id: "answer", content: text + suffix, additional_kwargs: { research_sources_appended: true } }] } })}\n\n`,
+    ].join("");
+    const fetch = vi.fn().mockImplementation(async () => new Response(events));
+    vi.stubGlobal("fetch", fetch);
+    for (const cursor of [undefined, undefined, "999-6"]) {
+      const output: string[] = [];
+      await real.streamRun({ threadId: "thread", content: "", agentId: "ndt", resume: { runId: "run", cursor },
+        onText: (chunk) => output.push(chunk), onEventId: vi.fn(),
+      });
+      expect(output.join("")).toBe(text + suffix);
+      const [url, request] = fetch.mock.calls.at(-1)!;
+      expect(url).toBe("/api/threads/thread/runs/run/stream");
+      expect(request.method).toBeUndefined();
+      expect(new Headers(request.headers).get("Last-Event-ID")).toBe(cursor ?? null);
+    }
+  });
+});

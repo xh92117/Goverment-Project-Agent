@@ -19,6 +19,7 @@ from app.gateway.deps import get_config
 from app.gateway.env_file import env_path_for_config, read_env_file, write_env_values
 from deerflow.config.app_config import AppConfig, reload_app_config
 from deerflow.config.runtime_paths import runtime_home
+from deerflow.config.settings_env import SETTINGS_ENV_PATH, is_settings_env_key
 from deerflow.models import create_chat_model
 
 router = APIRouter(prefix="/api", tags=["models"])
@@ -358,6 +359,9 @@ def _select_api_key_env_name(
     preferred: str | None = None,
 ) -> str:
     candidate = preferred
+    if os.environ.get(SETTINGS_ENV_PATH) and candidate and not is_settings_env_key(candidate):
+        candidate = None
+        preferred = None
     if candidate is None:
         provider = _infer_model_provider(model)
         candidate = _PROVIDER_API_KEY_ENV.get(provider or "") or _model_specific_api_key_env(model)

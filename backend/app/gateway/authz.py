@@ -189,12 +189,12 @@ def require_auth[**P, T](func: Callable[P, T]) -> Callable[P, T]:
         if getattr(request, "_deerflow_test_bypass_auth", False):
             return await func(*args, **kwargs)
 
-        if not _local_auth_enabled():
+        if not _local_auth_enabled() and getattr(getattr(request.state, "user", None), "internal_caller", None) is None:
             request.state.auth = AuthContext(user=None, permissions=_ALL_PERMISSIONS)
             return await func(*args, **kwargs)
 
         # Authenticate and set context
-        auth_context = await _authenticate(request)
+        auth_context = getattr(request.state, "auth", None) or await _authenticate(request)
         request.state.auth = auth_context
 
         if not auth_context.is_authenticated:
@@ -262,7 +262,7 @@ def require_permission(
             if getattr(request, "_deerflow_test_bypass_auth", False):
                 return await func(*args, **kwargs)
 
-            if not _local_auth_enabled():
+            if not _local_auth_enabled() and getattr(getattr(request.state, "user", None), "internal_caller", None) is None:
                 request.state.auth = AuthContext(user=None, permissions=_ALL_PERMISSIONS)
                 return await func(*args, **kwargs)
 

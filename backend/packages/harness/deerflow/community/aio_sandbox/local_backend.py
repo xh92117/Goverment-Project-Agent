@@ -202,6 +202,7 @@ class LocalContainerBackend(SandboxBackend):
         container_prefix: str,
         config_mounts: list,
         environment: dict[str, str],
+        upload_gid: int | None = None,
     ):
         """Initialize the local container backend.
 
@@ -217,6 +218,7 @@ class LocalContainerBackend(SandboxBackend):
         self._container_prefix = container_prefix
         self._config_mounts = config_mounts
         self._environment = environment
+        self._upload_gid = upload_gid
         self._runtime = self._detect_runtime()
 
     @property
@@ -354,6 +356,9 @@ class LocalContainerBackend(SandboxBackend):
         if not self._is_container_running(container_name):
             return None
 
+        if self._upload_gid is not None:
+            self.require_upload_group(container_name)
+
         port = self._get_container_port(container_name)
         if port is None:
             return None
@@ -368,6 +373,27 @@ class LocalContainerBackend(SandboxBackend):
             sandbox_url=sandbox_url,
             container_name=container_name,
         )
+
+    def require_upload_group(self, container_name: str | None) -> None:
+        """Refuse reuse without the configured Docker supplementary group.
+
+        HostConfig is a container launch contract, not proof that an image's
+        file worker retains supplementary groups after switching identities.
+        """
+        if type(self._upload_gid) is not int or self._upload_gid <= 0 or not container_name:
+            raise PermissionError("Local AIO uploads require sandbox.upload_gid")
+        if self._runtime != "docker":
+            raise PermissionError("Secure mounted uploads require Docker supplementary-group support")
+        result = subprocess.run(
+            [self._runtime, "inspect", "-f", "{{json .HostConfig.GroupAdd}}", container_name],
+            capture_output=True, text=True, timeout=10,
+        )
+        try:
+            configured_groups = json.loads(result.stdout)
+        except (ValueError, TypeError):
+            configured_groups = None
+        if result.returncode != 0 or not isinstance(configured_groups, list) or str(self._upload_gid) not in configured_groups:
+            raise PermissionError("Existing sandbox lacks the configured upload group; stop it when idle and recreate it")
 
     def list_running(self) -> list[SandboxInfo]:
         """Enumerate all running containers matching the configured prefix.
@@ -514,6 +540,13 @@ class LocalContainerBackend(SandboxBackend):
             RuntimeError: If container fails to start.
         """
         cmd = [self._runtime, "run"]
+
+        if self._upload_gid is not None:
+            if type(self._upload_gid) is not int or self._upload_gid <= 0:
+                raise ValueError("sandbox.upload_gid must be a positive integer")
+            if self._runtime != "docker":
+                raise PermissionError("Secure mounted uploads require Docker supplementary-group support")
+            cmd.extend(["--group-add", str(self._upload_gid)])
 
         # Docker-specific security options
         if self._runtime == "docker":

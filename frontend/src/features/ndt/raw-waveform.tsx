@@ -1,12 +1,31 @@
 "use client";
 
-import { useQueries } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useQueries, type UseQueryResult } from "@tanstack/react-query";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import { getRawPreview, type Dataset } from "./datasets-api";
+import { getRawPreview, type Dataset, type RawDatasetPreview } from "./datasets-api";
+import {
+  frameSampleUpdater,
+  waveformPath,
+  waveformScale,
+  type WaveformPoint,
+} from "./raw-waveform-geometry";
 import { ndtKey } from "./workbench-api";
 
 import styles from "./software-workbench.module.css";
+
+const EMPTY_POINTS: WaveformPoint[] = [];
+
+function combinePreviews(results: UseQueryResult<RawDatasetPreview>[]) {
+  const previews = results.map(({ data, isPending, error, refetch }) => ({
+    points: data?.points ?? EMPTY_POINTS,
+    isPending,
+    error,
+    refetch,
+  }));
+  // useQueries structurally shares pointSets across unrelated result changes.
+  return { previews, pointSets: previews.map((preview) => preview.points) };
+}
 
 export function RawWaveform({
   owner,
@@ -32,7 +51,7 @@ export function RawWaveform({
     return () => observer.disconnect();
   }, []);
   const channels = dataset.software_metadata?.channels ?? 0;
-  const previews = useQueries({
+  const { previews, pointSets } = useQueries({
     queries: Array.from({ length: channels }, (_, channel) => ({
       queryKey: [
         ...ndtKey(owner, project),
@@ -47,20 +66,27 @@ export function RawWaveform({
       gcTime: 0,
       retry: false,
     })),
+    combine: combinePreviews,
   });
-  const allPoints = previews.flatMap((preview) => preview.data?.points ?? []);
-  const low = allPoints.length
-    ? Math.min(...allPoints.map((point) => point.value))
-    : 0;
-  const high = allPoints.length
-    ? Math.max(...allPoints.map((point) => point.value))
-    : 0;
-  const pad = (high - low) * 0.08 || Math.max(Math.abs(low) * 0.08, 0.001);
-  const min = low - pad,
-    max = high + pad;
+  const { min, max } = useMemo(() => waveformScale(pointSets), [pointSets]);
   const total = dataset.software_metadata?.points_per_record ?? 8192;
+  const paths = useMemo(
+    () => pointSets.map((points) => waveformPath(points, width, total, min, max)),
+    [pointSets, width, total, min, max],
+  );
+  const pointerSample = useMemo(() => frameSampleUpdater(setSample), [setSample]);
+  useLayoutEffect(() => () => pointerSample.cancel(), [
+    pointerSample,
+    owner,
+    project,
+    dataset.dataset_id,
+    dataset.version,
+    record,
+    channels,
+    total,
+  ]);
   const plotWidth = Math.max(1, width - 100);
-  const x = (index: number) => 74 + (index / (total - 1)) * plotWidth;
+  const x = (index: number) => 74 + (index / Math.max(1, total - 1)) * plotWidth;
   const y = (value: number) => 224 - ((value - min) / (max - min)) * 196;
   const format = (value: number) =>
     value !== 0 && (Math.abs(value) < 0.001 || Math.abs(value) >= 10000)
@@ -81,7 +107,10 @@ export function RawWaveform({
           <select
             aria-label="记录"
             value={record}
-            onChange={(event) => setRecord(Number(event.target.value))}
+            onChange={(event) => {
+              pointerSample.cancel();
+              setRecord(Number(event.target.value));
+            }}
           >
             {Array.from(
               { length: dataset.software_metadata?.records ?? 0 },
@@ -100,12 +129,15 @@ export function RawWaveform({
             min={0}
             max={total - 1}
             value={sample}
-            onChange={(event) => setSample(Number(event.target.value))}
+            onChange={(event) => {
+              pointerSample.cancel();
+              setSample(Number(event.target.value));
+            }}
           />
         </label>
       </div>
       {previews.map((preview, channel) => {
-        const points = preview.data?.points ?? [];
+        const points = preview.points;
         const inspected = points.reduce<
           { sample: number; value: number } | undefined
         >(
@@ -116,12 +148,6 @@ export function RawWaveform({
               : best,
           undefined,
         );
-        const path = points
-          .map(
-            (point, i) =>
-              `${i ? "L" : "M"}${x(point.sample).toFixed(2)},${y(point.value).toFixed(2)}`,
-          )
-          .join(" ");
         return (
           <div
             className={styles.channelWaveform}
@@ -157,7 +183,7 @@ export function RawWaveform({
                 aria-label={`${dataset.filename} 第 ${record + 1} 条记录，通道 ${channel + 1} 原始波形`}
                 onPointerMove={(event) => {
                   const bounds = event.currentTarget.getBoundingClientRect();
-                  setSample(
+                  pointerSample.queue(
                     Math.max(
                       0,
                       Math.min(
@@ -194,7 +220,7 @@ export function RawWaveform({
                     </g>
                   );
                 })}
-                <path d={path} className={styles.plotLine} />
+                <path d={paths[channel]} className={styles.plotLine} />
                 {[0, Math.floor((total - 1) / 2), total - 1].map((index) => (
                   <text key={index} x={x(index)} y="246" textAnchor="middle">
                     {index}

@@ -17,12 +17,12 @@ from sqlalchemy.exc import IntegrityError
 
 from app.ndt.analysis import AnalysisAdmissionError, AnalysisCancelRequest, AnalysisService, AnalysisSubmitRequest
 from app.ndt.conversation_inputs import ConversationInputs, attached_input
-from app.ndt.delegation import DelegationExecutionError, trace_from_runtime
+from app.ndt.delegation import DelegationExecutionError, DelegationState, trace_from_runtime
 from app.ndt.integrations import WebLookupUnavailable
 from app.ndt.kb.retrieval import read_evidence, search_standards
 from app.ndt.kb.schemas import EvidenceRead, EvidenceRef, StandardsSearch
 from app.ndt.models import NdtActionRow, NdtAgentThreadRow
-from app.ndt.planning import PlanConflictError, PlanNotFoundError, PlanStore, execute_persisted_plan, plan_summary, plan_view
+from app.ndt.planning import PlanConflictError, PlanNotFoundError, PlanStore, execute_persisted_plan, plan_summary
 from app.ndt.research import ResearchGoalsChanged
 from app.ndt.roles import EXPERT_OPERATIONS, READ_ONLY_OPERATIONS, ExpertName
 from app.ndt.schemas import NdtAnalysisPublishRequest, NdtDeliverableCreateRequest, NdtDeliverablePatchRequest
@@ -32,6 +32,21 @@ from deerflow.runtime.user_context import require_current_user
 
 TOOL_VERSION = "ndt-tools-v3"
 logger = logging.getLogger(__name__)
+
+
+async def recover_running_actions(session_factory) -> int:
+    """Startup-only recovery; abandoned effects must be verified before retry."""
+    async with session_factory() as session:
+        rows = (await session.scalars(select(NdtActionRow).where(NdtActionRow.state == "running"))).all()
+        changed = 0
+        for row in rows:
+            result = await session.execute(update(NdtActionRow).where(
+                NdtActionRow.action_id == row.action_id, NdtActionRow.state == "running",
+            ).values(state="interrupted", error_code="gateway_restarted",
+                     references={**row.references, "effect_status": "unknown"}))
+            changed += result.rowcount or 0
+        await session.commit()
+        return changed
 
 
 def _evidence_key(reference):
@@ -244,6 +259,9 @@ class PlanInput(StrictInput):
     include_completed: bool = False
     inspect_plan_id: str | None = Field(default=None, min_length=32, max_length=32, pattern=r"^[0-9a-f]{32}$")
     inspect_node_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")
+    inspect_offset: int = Field(default=0, ge=0)
+    inspect_max_chars: int = Field(default=4000, ge=1, le=4000)
+    inspect_answer_sha256: str | None = Field(default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
     resume_plan_id: str | None = Field(default=None, min_length=32, max_length=32, pattern=r"^[0-9a-f]{32}$")
     expected_revision: int | None = Field(default=None, ge=1)
     retry_nodes: list[Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")]] | None = Field(
@@ -258,6 +276,10 @@ class PlanInput(StrictInput):
             raise ValueError("Provide legacy steps, executable nodes, list_saved, inspect_plan_id, or resume_plan_id")
         if self.inspect_node_id is not None and self.inspect_plan_id is None:
             raise ValueError("inspect_node_id requires inspect_plan_id")
+        if self.inspect_node_id is None and (self.inspect_offset or self.inspect_max_chars != 4000 or self.inspect_answer_sha256 is not None):
+            raise ValueError("Delivery page options require inspect_node_id")
+        if self.inspect_offset and (self.inspect_answer_sha256 is None or self.expected_revision is None):
+            raise ValueError("Continuation pages require inspect_answer_sha256 and expected_revision")
         if not self.list_saved and (self.list_limit != 20 or self.list_offset != 0 or self.include_completed):
             raise ValueError("Plan list options require list_saved")
         if self.resume_plan_id is not None:
@@ -268,7 +290,7 @@ class PlanInput(StrictInput):
             if len(self.reviewed_nodes) != len({review.node_id for review in self.reviewed_nodes}):
                 raise ValueError("Plan reviewed_nodes must be unique")
             return self
-        if self.expected_revision is not None or self.retry_nodes is not None or self.reviewed_nodes or self.resume_instruction is not None:
+        if (self.expected_revision is not None and self.inspect_plan_id is None) or self.retry_nodes is not None or self.reviewed_nodes or self.resume_instruction is not None:
             raise ValueError("Plan resume fields require resume_plan_id")
         if not self.nodes:
             return self
@@ -325,7 +347,10 @@ class DelegateInput(ResearchDelegateInput):
 class TemporaryDelegateInput(ResearchDelegateInput):
     operation: Literal["delegate_temporary"]
     role: str = Field(min_length=1, max_length=200, description="Role derived from this user's task, not a fixed expert name")
-    task: str = Field(min_length=1, max_length=12000, description="Original requested goal, necessary inputs or resource IDs, deliverable and acceptance checks; do not add optional extensions or copy the whole conversation")
+    task: str = Field(min_length=1, max_length=12000, description=(
+        "Original goal, necessary inputs, minimum sufficient deliverable and stopping condition decided by the lead; "
+        "expand only for required dependencies or material risks, never optional extensions or the whole conversation"
+    ))
     tools: list[str] = Field(
         default_factory=list, max_length=16,
         description="Required names from the current temporary-worker catalog. Empty starts a text-only task; with research_id it reuses that task's authorized tools within the same scope and role.",
@@ -399,6 +424,7 @@ def action_tool_description(allowed_operations):
     if "delegate_temporary" in operations:
         parts.append(
             "For work outside the fixed experts, derive role, task and minimal tools from the user's needs and current worker catalog. "
+            "The lead chooses depth from required outcomes, dependencies and material risks. Include the minimum sufficient answer and stopping condition in task; simple requests normally need one bounded delegation, not a multi-node plan. "
             "Every distinct assignment creates a fresh context; an identical assignment in the same run may reuse its verified executor result."
         )
     if operations & {"delegate", "delegate_temporary"}:
@@ -409,12 +435,14 @@ def action_tool_description(allowed_operations):
             "Continue valuable unfinished work using the same research_id and permissions. All batches share the request budget. "
             "ready_for_review requires checking citation meaning; partial is not completion. "
             "Stop when the original request is answered with sufficient verified evidence; extra work may only be offered in one optional question at the end, never executed first. "
+            "Tool failure does not make the request complex. Continue only for a gap or conflict affecting the basic answer and a feasible new strategy; otherwise deliver verified results and the actual blocker. "
             "Complete the full scope when the user explicitly requests comprehensive research. Do not abandon required gaps solely because one batch was unproductive."
         )
     if "plan" in operations:
         parts.append(
             "Use plan(list_saved=true) to find unfinished plans in the current project or standalone conversation. "
-            "Use plan(inspect_plan_id=...) for status and nodes; inspect_node_id reads one complete saved node for lead review. "
+            "Use plan(inspect_plan_id=...) for status and nodes; inspect_node_id reads an immutable delivery page of at most 4000 characters. "
+            "Read through delivery_page.next_offset=null before review; each continuation requires inspect_offset, inspect_answer_sha256 and the latest expected_revision. "
             "For a multi-step request, submit executable nodes instead of legacy steps. Give every node a stable node_id, explicit dependencies, one worker, a bounded task and the weakest safe acceptance rule. "
             "Independent ready nodes run concurrently; longer dependency chains start first. The service passes bounded accepted upstream output to dependants, "
             "retries failed verification up to max_attempts, and blocks dependants after failure or required lead review. "
@@ -496,7 +524,7 @@ class NdtTools:
         self.conversation_inputs = conversation_inputs
         self.delegate = None
         self.invalidated_actions: set[str] = set()
-        self._delegation_state = {"revision": 0}
+        self._delegation_state = DelegationState()
         self.standard_search_calls = 0
         self.standard_evidence_count = 0
         self.standard_generations: dict[str, str | None] = {}
@@ -612,12 +640,66 @@ class NdtTools:
                 NdtActionRow.state == "succeeded"))
             if row is None:
                 return None
+            if row.references.get("action_arguments_sha256") != digest(action.model_dump(mode="json")):
+                return None
             trace = trace_from_runtime(runtime)
             if trace is not None:
                 trace.record(action_id=row.action_id, operation=row.operation, state=row.state,
                              error_code=row.error_code, references=dict(row.references), elapsed_ms=row.elapsed_ms or 0)
-            return {"action_id": row.action_id, "state": "succeeded", "error_code": None,
-                    "data": {"recovered_execution": True, "references": dict(row.references)}}
+            return self._replay_output(row)
+
+    @staticmethod
+    def _replay_output(row, *, conflict=None):
+        # Only an audit projection is durable here; it is not a reconstructed
+        # draft, model delivery or proof that an interrupted effect completed.
+        mutating = row.operation not in READ_ONLY_OPERATIONS | {"delegate", "delegate_temporary", "plan", "wait_parameters"}
+        unknown = row.state in {"running", "interrupted"} or row.references.get("effect_status") == "unknown" or (
+            mutating and row.error_code in {"tool_timeout", "tool_failed", "agent_interrupted"})
+        references = dict(row.references)
+        if unknown or conflict:
+            references["effect_status"] = "unknown"
+        output = {"action_id": row.action_id, "state": "blocked" if conflict or row.state == "running" else row.state,
+                  "error_code": conflict or ("action_in_progress" if row.state == "running" else row.error_code),
+                  "data": {"recovered_execution": True, "audit_only": True,
+                           "recorded_state": row.state, "references": references, "elapsed_ms": row.elapsed_ms}}
+        if unknown or conflict:
+            output["effect_status"] = "unknown"
+        return output
+
+    async def _claim_action(self, action, action_id, arguments_hash):
+        async with self.sf() as session:
+            existing = await session.get(NdtActionRow, action_id)
+            if existing is None:
+                session.add(NdtActionRow(action_id=action_id, owner_user_id=self.owner, project_id=self.project_id,
+                    thread_id=self.thread_id, operation=action.operation, tool_version=TOOL_VERSION, state="running",
+                    references={"action_arguments_sha256": arguments_hash}))
+                try:
+                    await session.commit()
+                    return None
+                except IntegrityError:
+                    await session.rollback()
+                    existing = await session.get(NdtActionRow, action_id)
+                    if existing is None:
+                        raise
+            if (existing.owner_user_id, existing.project_id, existing.thread_id, existing.operation) != (self.owner, self.project_id, self.thread_id, action.operation):
+                raise PermissionError("Action replay scope mismatch")
+            saved_hash = existing.references.get("action_arguments_sha256")
+            if saved_hash is not None and saved_hash != arguments_hash:
+                return self._replay_output(existing, conflict="action_replay_conflict")
+            if existing.state != "waiting_approval":
+                if saved_hash is None and action.operation not in READ_ONLY_OPERATIONS | {"delegate", "delegate_temporary", "plan", "wait_parameters"}:
+                    return self._replay_output(existing, conflict="action_replay_unverified")
+                return self._replay_output(existing)
+            if saved_hash is None:
+                return self._replay_output(existing, conflict="action_replay_unverified")
+            claimed = await session.execute(update(NdtActionRow).where(
+                NdtActionRow.action_id == action_id, NdtActionRow.state == "waiting_approval",
+            ).values(state="running", error_code=None))
+            await session.commit()
+            if claimed.rowcount:
+                return None
+            await session.refresh(existing)
+            return self._replay_output(existing)
 
     async def execute(self, action, *, allowed_operations=None, runtime=None):
         from app.ndt.approvals import current_tool_execution_id, digest
@@ -627,16 +709,22 @@ class NdtTools:
         call_id = current_tool_execution_id.get()
         action_id = digest([call_id, "ndt_action"]) if call_id else uuid4().hex
         started = time.monotonic()
-        async with self.sf() as session:
-            existing = await session.get(NdtActionRow, action_id)
-            if existing is None:
-                session.add(NdtActionRow(action_id=action_id, owner_user_id=self.owner, project_id=self.project_id, thread_id=self.thread_id, operation=action.operation, tool_version=TOOL_VERSION, state="running"))
-            elif (existing.owner_user_id, existing.project_id, existing.thread_id, existing.operation) != (self.owner, self.project_id, self.thread_id, action.operation):
-                raise PermissionError("Action replay scope mismatch")
-            else:
-                existing.state = "running"
-            await session.commit()
-        references = {}
+        arguments_hash = digest(action.model_dump(mode="json"))
+        replay = await self._claim_action(action, action_id, arguments_hash)
+        if replay is not None:
+            if allowed_operations is not None and action.operation not in allowed_operations:
+                raise PermissionError("Operation is not available to this NDT expert")
+            trace = trace_from_runtime(runtime)
+            if trace is not None and (replay["state"] != "succeeded" or
+                    replay["data"]["references"].get("action_arguments_sha256") == arguments_hash):
+                trace.record(action_id=action_id, operation=action.operation, state=replay["state"], error_code=replay["error_code"],
+                    references=replay["data"]["references"], elapsed_ms=replay["data"]["elapsed_ms"] or 0)
+            return replay
+        references = {"action_arguments_sha256": arguments_hash}
+        mutating = action.operation not in READ_ONLY_OPERATIONS | {"delegate", "delegate_temporary", "plan", "wait_parameters"}
+        if mutating:
+            self._delegation_state.begin_mutation()
+        replayed_final = None
         state, error = "succeeded", None
         try:
             if allowed_operations is not None and action.operation not in allowed_operations:
@@ -690,16 +778,31 @@ class NdtTools:
             state, error, result = "failed", "tool_failed", None
         finally:
             elapsed_ms = int((time.monotonic() - started) * 1000)
+            # Resuming a wait copies business references, never its call identity.
+            references["action_arguments_sha256"] = arguments_hash
+            if mutating and error in {"tool_timeout", "tool_failed", "agent_interrupted"}:
+                references["effect_status"] = "unknown"
             delegation_trace = trace_from_runtime(runtime)
             if delegation_trace is not None:
                 references.setdefault("delegation_id", delegation_trace.delegation_id)
-            async with self.sf() as session:
-                await session.execute(
-                    update(NdtActionRow).where(NdtActionRow.action_id == action_id, NdtActionRow.owner_user_id == self.owner).values(state=state, error_code=error, references=references, elapsed_ms=elapsed_ms)
-                )
-                await session.commit()
-            if state == "succeeded" and action.operation not in READ_ONLY_OPERATIONS | {"delegate", "delegate_temporary", "plan", "wait_parameters"}:
-                self._delegation_state["revision"] += 1
+            try:
+                async with self.sf() as session:
+                    changed = await session.execute(
+                        update(NdtActionRow).where(NdtActionRow.action_id == action_id, NdtActionRow.owner_user_id == self.owner,
+                            NdtActionRow.state == "running").values(state=state, error_code=error, references=references, elapsed_ms=elapsed_ms)
+                    )
+                    await session.commit()
+                    if not changed.rowcount:
+                        existing = await session.get(NdtActionRow, action_id)
+                        if existing is None:
+                            raise NdtConflictError("Action audit disappeared before completion")
+                        replayed_final = self._replay_output(existing)
+                        state, error, references = existing.state, existing.error_code, dict(existing.references)
+            finally:
+                # Even a failed final commit may have followed a real mutation.
+                # End the in-flight window and invalidate every earlier result.
+                if mutating:
+                    self._delegation_state.finish_mutation()
             if delegation_trace is not None:
                 delegation_trace.record(
                     action_id=action_id,
@@ -709,7 +812,11 @@ class NdtTools:
                     references=references,
                     elapsed_ms=elapsed_ms,
                 )
+        if replayed_final is not None:
+            return replayed_final
         output = {"action_id": action_id, "state": state, "error_code": error, "data": result}
+        if references.get("effect_status") == "unknown":
+            output["effect_status"] = "unknown"
         if result is None and "delegation_receipt" in references:
             output["delegation_receipt"] = references["delegation_receipt"]
         return output
@@ -941,9 +1048,11 @@ class NdtTools:
                 rows, next_offset = await self.plan_store.list(limit=action.list_limit, offset=action.list_offset, include_completed=action.include_completed)
                 return {"plans": [plan_summary(row) for row in rows], "next_offset": next_offset}
             if action.inspect_plan_id is not None:
-                row = await self.plan_store.read(action.inspect_plan_id)
-                refs.update(plan_id=row.plan_id, plan_revision=row.revision)
-                return plan_view(row, node_id=action.inspect_node_id)
+                result = await self.plan_store.inspect(action.inspect_plan_id, node_id=action.inspect_node_id,
+                    offset=action.inspect_offset, max_chars=action.inspect_max_chars,
+                    expected_hash=action.inspect_answer_sha256, expected_revision=action.expected_revision)
+                refs.update(plan_id=result["plan_id"], plan_revision=result["revision"])
+                return result
             if not action.nodes:
                 if action.resume_plan_id is None:
                     return {"steps": action.steps, "human_confirmation_points": ["missing_parameters", "engineering_conclusions", "approve", "finalize"]}

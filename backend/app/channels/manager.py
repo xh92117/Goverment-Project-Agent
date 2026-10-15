@@ -25,9 +25,7 @@ from app.channels.message_bus import (
 )
 from app.channels.store import ChannelStore
 from app.gateway.csrf_middleware import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, generate_csrf_token
-from app.gateway.internal_auth import create_internal_auth_headers
-from deerflow.config.paths import make_safe_user_id
-from deerflow.runtime.user_context import get_effective_user_id
+from app.gateway.internal_auth import INTERNAL_USER_ID, create_internal_auth_headers
 
 logger = logging.getLogger(__name__)
 
@@ -421,7 +419,7 @@ def _resolve_attachments(thread_id: str, artifacts: list[str]) -> list[ResolvedA
 
     attachments: list[ResolvedAttachment] = []
     paths = get_paths()
-    user_id = get_effective_user_id()
+    user_id = INTERNAL_USER_ID
     outputs_dir = paths.sandbox_outputs_dir(thread_id, user_id=user_id).resolve()
     for virtual_path in artifacts:
         # Security: only allow files from the agent outputs directory
@@ -488,15 +486,16 @@ async def _ingest_inbound_files(thread_id: str, msg: InboundMessage) -> list[dic
     if not msg.files:
         return []
 
+    from deerflow.config.paths import get_paths
     from deerflow.uploads.manager import (
         UnsafeUploadPathError,
         claim_unique_filename,
-        ensure_uploads_dir,
         normalize_filename,
         write_upload_file_no_symlink,
     )
 
-    uploads_dir = ensure_uploads_dir(thread_id)
+    uploads_dir = get_paths().sandbox_uploads_dir(thread_id, user_id=INTERNAL_USER_ID)
+    uploads_dir.mkdir(parents=True, exist_ok=True)
     seen_names = {entry.name for entry in uploads_dir.iterdir() if entry.is_file()}
 
     created: list[dict[str, Any]] = []
@@ -668,12 +667,10 @@ class ChannelManager:
         configurable["checkpoint_ns"] = ""
         configurable["thread_id"] = thread_id
 
-        # ``user_id`` drives user-scoped filesystem buckets that only accept
-        # ``[A-Za-z0-9_-]``, so normalize the channel id and keep the raw value
-        # under ``channel_user_id`` for platform-facing lookups.
-        run_context_identity: dict[str, Any] = {"thread_id": thread_id}
+        # Channels share one internal service principal, matching Gateway tool
+        # ownership. Platform identities remain metadata, not account bindings.
+        run_context_identity: dict[str, Any] = {"thread_id": thread_id, "user_id": INTERNAL_USER_ID, "system_role": "user"}
         if msg.user_id:
-            run_context_identity["user_id"] = make_safe_user_id(msg.user_id)
             run_context_identity["channel_user_id"] = msg.user_id
 
         run_context = _merge_dicts(

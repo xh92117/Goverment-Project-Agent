@@ -55,6 +55,9 @@ services:
       AGENT_BASE_SKILLS_PATH: /app/skills
       AGENT_BASE_KNOWLEDGE_ROOT: /data/workspace/knowledge_base
       GATEWAY_ENABLE_LOCAL_AUTH: "true"
+      ADMIN_BOOTSTRAP_TOKEN: ${ADMIN_BOOTSTRAP_TOKEN:?Set a random ADMIN_BOOTSTRAP_TOKEN in .env.docker.local}
+      AGENT_BASE_INTERNAL_AUTH_TOKEN: ${AGENT_BASE_INTERNAL_AUTH_TOKEN:?Set a stable internal service token in .env.docker.local}
+      AGENT_BASE_REQUIRE_INTERNAL_AUTH: "true"
       AGENT_BASE_STRICT_USER_CONTEXT: "true"
       NDT_LEGACY_ENABLED: "false"
       GATEWAY_CORS_ORIGINS: http://127.0.0.1:2333,http://localhost:2333,http://127.0.0.1:2334,http://localhost:2334

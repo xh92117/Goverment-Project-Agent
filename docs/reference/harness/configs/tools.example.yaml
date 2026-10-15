@@ -1,0 +1,33 @@
+# Tool configuration examples for Agent Base.
+
+tools:
+  - name: ls
+    group: filesystem
+    use: deerflow.sandbox.tools:ls_tool
+
+  - name: read_file
+    group: filesystem
+    use: deerflow.sandbox.tools:read_file_tool
+
+  - name: glob
+    group: filesystem
+    use: deerflow.sandbox.tools:glob_tool
+
+  - name: grep
+    group: filesystem
+    use: deerflow.sandbox.tools:grep_tool
+
+  - name: write_file
+    group: filesystem
+    use: deerflow.sandbox.tools:write_file_tool
+
+  - name: bash
+    group: bash
+    use: deerflow.sandbox.tools:bash_tool
+
+tool_groups:
+  - name: filesystem
+    description: "Read and write files inside the active sandbox."
+
+  - name: bash
+    description: "Execute shell commands through the configured sandbox."

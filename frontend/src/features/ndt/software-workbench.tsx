@@ -86,7 +86,7 @@ export function SoftwareWorkbench({ owner, project }: { owner: string; project: 
       {catalog.data?.length === 0 && <p>尚未登记分析软件。</p>}
       {software && operation && (
         <OperationStudio
-          key={`${software.package_sha256}:${operation.id}`}
+          key={`${owner}:${project}:${software.software_id}:${software.package_sha256}:${operation.id}`}
           owner={owner}
           project={project}
           software={software}
@@ -205,6 +205,7 @@ function OperationStudio({
   async function saveCustom() {
     if (!dataset || saving) return;
     const current = signal();
+    if (current.aborted) return;
     const parameters = customParameters();
     setSaving(true);
     setError("");
@@ -242,6 +243,7 @@ function OperationStudio({
   async function runAnalysis() {
     if (!dataset || running) return;
     const current = signal();
+    if (current.aborted) return;
     const submittedDataset = { datasetId: dataset.dataset_id, datasetVersion: dataset.version };
     const parameters = runMode === "custom" ? dataset.parameters : {};
     setRunning(true);
@@ -262,6 +264,7 @@ function OperationStudio({
       submissions.current.set(fingerprint, submission);
       if (!submission.analysisId) {
         const job = await submitSoftwareAnalysis(project, request, submission.key, current);
+        if (current.aborted) return;
         submission.analysisId = job.analysis_id;
       }
       if (current.aborted) return;
@@ -346,6 +349,7 @@ function OperationStudio({
               </button>
               {error && <p role="alert" className={styles.inlineError}>{error}</p>}
               <CurrentResult
+                key={`${owner}:${project}:${analysis?.analysis_id ?? ""}:${result.data?.result_id ?? ""}`}
                 owner={owner}
                 project={project}
                 analysis={analysis}
@@ -464,6 +468,7 @@ function CurrentResult({
   onDeleted: () => void;
 }) {
   const client = useQueryClient();
+  const signal = useNdtScope(owner, `${project}:publish:${analysis?.analysis_id ?? ""}:${result?.result_id ?? ""}`);
   const [targetProject, setTargetProject] = useState(project);
   const [title, setTitle] = useState("");
   const [publishing, setPublishing] = useState(false);
@@ -504,6 +509,8 @@ function CurrentResult({
   }
   async function publishResult() {
     if (!analysis || !result?.result_id || !targetProject || publishing) return;
+    const current = signal();
+    if (current.aborted) return;
     const selected = projects.data?.find((item) => item.project_id === targetProject);
     if (!window.confirm(`确认将当前分析结果发布到项目“${selected?.name ?? targetProject}”吗？发布后可被检测报告导入。`)) return;
     const signature = JSON.stringify([targetProject, project, analysis.analysis_id, title.trim()]);
@@ -512,14 +519,15 @@ function CurrentResult({
     setPublishError("");
     setNotice("");
     try {
-      await publishAnalysisResult(targetProject, project, analysis.analysis_id, title, publishKey.current.key);
+      await publishAnalysisResult(targetProject, project, analysis.analysis_id, title, publishKey.current.key, current);
+      if (current.aborted) return;
       publishKey.current = null;
       setNotice("结果已发布，可在目标项目的成果中心“检测结果”中查询。");
       await client.invalidateQueries({ queryKey: [...ndtKey(owner, targetProject), "published-results"] });
     } catch (caught) {
-      setPublishError(`结果发布失败：${String(caught)}`);
+      if (!current.aborted) setPublishError(`结果发布失败：${String(caught)}`);
     } finally {
-      setPublishing(false);
+      if (!current.aborted) setPublishing(false);
     }
   }
   return (
@@ -559,7 +567,7 @@ function CurrentResult({
         </label>
         <label>
           结果名称
-          <input value={title} maxLength={255} placeholder={`${String(result.vendor_result.lineName ?? "SDK")} 检测结果`} onChange={(event) => setTitle(event.target.value)} />
+          <input value={title} disabled={publishing} maxLength={255} placeholder={`${String(result.vendor_result.lineName ?? "SDK")} 检测结果`} onChange={(event) => setTitle(event.target.value)} />
         </label>
         <button type="button" disabled={publishing || !targetProject} onClick={() => void publishResult()}>{publishing ? "正在推送…" : "确认并推送至项目"}</button>
         {projects.error && <p role="alert">项目读取失败：{String(projects.error)}</p>}
@@ -575,21 +583,30 @@ function CurrentResult({
 }
 
 function DeleteAnalysisButton({ owner, project, analysis, onDeleted }: { owner: string; project: string; analysis: Analysis; onDeleted: () => void }) {
+  return <ScopedDeleteAnalysisButton key={`${owner}:${project}:${analysis.analysis_id}:${analysis.revision}`} owner={owner} project={project} analysis={analysis} onDeleted={onDeleted} />;
+}
+
+function ScopedDeleteAnalysisButton({ owner, project, analysis, onDeleted }: { owner: string; project: string; analysis: Analysis; onDeleted: () => void }) {
   const client = useQueryClient();
+  const signal = useNdtScope(owner, `${project}:delete-analysis:${analysis.analysis_id}:${analysis.revision}`);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   async function remove() {
     if (busy || !window.confirm("确认删除这条分析结果吗？已推送到成果中心的结果快照不会被删除。")) return;
+    const current = signal();
+    if (current.aborted) return;
     setBusy(true);
     setError("");
     try {
-      await deleteAnalysis(project, analysis);
+      await deleteAnalysis(project, analysis, current);
+      if (current.aborted) return;
       await client.invalidateQueries({ queryKey: [...ndtKey(owner, project), "analyses"] });
+      if (current.aborted) return;
       onDeleted();
     } catch (caught) {
-      setError(`删除失败：${String(caught)}`);
+      if (!current.aborted) setError(`删除失败：${String(caught)}`);
     } finally {
-      setBusy(false);
+      if (!current.aborted) setBusy(false);
     }
   }
   return (

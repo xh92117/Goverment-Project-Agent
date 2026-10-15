@@ -108,6 +108,8 @@ services:
       - WATCHPACK_POLLING=true
       - CI=true
       - AGENT_BASE_INTERNAL_GATEWAY_BASE_URL=http://gateway:8001
+      - AGENT_BASE_INTERNAL_AUTH_TOKEN=
+      - DEER_FLOW_INTERNAL_AUTH_TOKEN=
       - AGENT_BASE_TRUSTED_ORIGINS=${AGENT_BASE_TRUSTED_ORIGINS:-${DEER_FLOW_TRUSTED_ORIGINS:-http://localhost:2026,http://localhost:3000}}
     env_file:
       - ../frontend/.env

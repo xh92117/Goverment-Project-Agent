@@ -31,6 +31,8 @@ from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMes
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 
+from deerflow.runtime.runs.store.base import validated_model_usage
+
 if TYPE_CHECKING:
     from deerflow.runtime.events.store.base import RunEventStore
 
@@ -79,6 +81,8 @@ class RunJournal(BaseCallbackHandler):
         self._lead_agent_tokens = 0
         self._subagent_tokens = 0
         self._middleware_tokens = 0
+        self._token_usage_by_model: dict[str, dict[str, int]] = {}
+        self._llm_model_names: dict[str, str] = {}
 
         # Dedup: LangChain may fire on_llm_end multiple times for the same run_id
         self._counted_llm_run_ids: set[str] = set()
@@ -111,6 +115,9 @@ class RunJournal(BaseCallbackHandler):
                 if key in initial_state:
                     setattr(self, attribute, initial_state[key])
             self._counted_external_source_ids.update(initial_state.get("external_source_ids", []))
+            totals = {"input_tokens": self._total_input_tokens, "output_tokens": self._total_output_tokens, "total_tokens": self._total_tokens}
+            buckets = validated_model_usage(initial_state.get("token_usage_by_model"), totals)
+            self._token_usage_by_model = buckets if buckets is not None else ({"unknown": totals} if self._total_tokens else {})
             self._llm_call_index = int(initial_state.get("llm_call_index", self._llm_call_count))
             self._human_input_recorded = self._first_human_msg is not None
 
@@ -220,6 +227,7 @@ class RunJournal(BaseCallbackHandler):
         """Track a model call without treating its prompt as incoming user input."""
         rid = str(run_id)
         self._llm_start_times[rid] = time.monotonic()
+        self._llm_model_names[rid] = (kwargs.get("metadata") or {}).get("deerflow_model_name") or "unknown"
         self._llm_call_index += 1
         self._seen_llm_starts.add(rid)
 
@@ -234,6 +242,7 @@ class RunJournal(BaseCallbackHandler):
     def on_llm_start(self, serialized: dict, prompts: list[str], *, run_id: UUID, parent_run_id: UUID | None = None, tags: list[str] | None = None, metadata: dict[str, Any] | None = None, **kwargs: Any) -> None:
         # Fallback: on_chat_model_start is preferred. This just tracks latency.
         self._llm_start_times[str(run_id)] = time.monotonic()
+        self._llm_model_names[str(run_id)] = (metadata or {}).get("deerflow_model_name") or "unknown"
 
     def on_llm_end(
         self,
@@ -263,6 +272,7 @@ class RunJournal(BaseCallbackHandler):
 
             # Latency
             rid = str(run_id)
+            model_name = self._llm_model_names.get(rid, "unknown")
             start = self._llm_start_times.pop(rid, None)
             latency_ms = int((time.monotonic() - start) * 1000) if start else None
 
@@ -297,6 +307,7 @@ class RunJournal(BaseCallbackHandler):
                 content=message.model_dump(),
                 metadata={
                     "caller": caller,
+                    "model_name": model_name,
                     "usage": usage_dict,
                     "latency_ms": latency_ms,
                     "llm_call_index": call_index,
@@ -319,6 +330,7 @@ class RunJournal(BaseCallbackHandler):
                     self._total_output_tokens += output_tk
                     self._total_tokens += total_tk
                     self._llm_call_count += 1
+                    self._add_model_usage(model_name, input_tk, output_tk, total_tk)
 
                     if caller.startswith("subagent:"):
                         self._subagent_tokens += total_tk
@@ -331,9 +343,11 @@ class RunJournal(BaseCallbackHandler):
 
         if messages:
             self._counted_message_llm_run_ids.add(str(run_id))
+        self._llm_model_names.pop(str(run_id), None)
 
     def on_llm_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
         self._llm_start_times.pop(str(run_id), None)
+        self._llm_model_names.pop(str(run_id), None)
         self._put(event_type="llm.error", category="trace", content=str(error))
 
     def on_tool_start(self, serialized, input_str, *, run_id, parent_run_id=None, tags=None, metadata=None, inputs=None, **kwargs):
@@ -445,6 +459,12 @@ class RunJournal(BaseCallbackHandler):
 
     # -- Public methods (called by worker) --
 
+    def _add_model_usage(self, model_name, input_tokens, output_tokens, total_tokens):
+        bucket = self._token_usage_by_model.setdefault(model_name or "unknown", {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+        bucket["input_tokens"] += input_tokens
+        bucket["output_tokens"] += output_tokens
+        bucket["total_tokens"] += total_tokens
+
     def record_external_llm_usage_records(
         self,
         records: list[dict[str, int | str]],
@@ -480,6 +500,8 @@ class RunJournal(BaseCallbackHandler):
             self._total_output_tokens += record.get("output_tokens", 0) or 0
             self._total_tokens += total_tk
             self._llm_call_count += 1
+            self._add_model_usage(record.get("model_name"), record.get("input_tokens", 0) or 0,
+                                  record.get("output_tokens", 0) or 0, total_tk)
 
             caller = str(record.get("caller", ""))
             if caller.startswith("subagent:"):
@@ -634,6 +656,7 @@ class RunJournal(BaseCallbackHandler):
             "lead_agent_tokens": self._lead_agent_tokens,
             "subagent_tokens": self._subagent_tokens,
             "middleware_tokens": self._middleware_tokens,
+            "token_usage_by_model": {model: dict(tokens) for model, tokens in self._token_usage_by_model.items()},
             "message_count": self._msg_count,
             "last_ai_message": self._last_ai_msg,
             "first_human_message": self._first_human_msg,

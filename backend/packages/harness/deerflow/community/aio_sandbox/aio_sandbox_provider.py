@@ -75,6 +75,24 @@ def _open_lock_file(lock_path):
     return open(lock_path, "a", encoding="utf-8")
 
 
+async def _run_reuse_check_async(check, thread_id: str | None, sandbox_id: str) -> str | None:
+    """Retain reuse locks until a blocking inspection ends, even when cancelled."""
+    pending = asyncio.create_task(asyncio.to_thread(check, thread_id, sandbox_id))
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not pending.cancelled():
+            pending.exception()
+        raise
+
+
 async def _acquire_thread_lock_async(lock: threading.Lock) -> None:
     """Acquire a threading.Lock without polling or using the default executor."""
     loop = asyncio.get_running_loop()
@@ -169,6 +187,15 @@ class AioSandboxProvider(SandboxProvider):
         """
         return isinstance(self._backend, LocalContainerBackend)
 
+    @property
+    def upload_file_group_id(self) -> int | None:
+        if not self.uses_thread_data_mounts:
+            return None
+        group_id = self._config.get("upload_gid")
+        if type(group_id) is not int or group_id <= 0:
+            raise ValueError("Local AIO uploads require sandbox.upload_gid (a dedicated positive POSIX group)")
+        return group_id
+
     # 鈹€鈹€ Factory methods 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
     def _create_backend(self) -> SandboxBackend:
@@ -192,6 +219,7 @@ class AioSandboxProvider(SandboxProvider):
             container_prefix=self._config["container_prefix"],
             config_mounts=self._config["mounts"],
             environment=self._config["environment"],
+            upload_gid=self._config.get("upload_gid"),
         )
 
     # 鈹€鈹€ Configuration 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
@@ -214,6 +242,7 @@ class AioSandboxProvider(SandboxProvider):
             "environment": self._resolve_env_vars(sandbox_config.environment or {}),
             # provisioner URL for dynamic pod management (e.g. http://provisioner:8002)
             "provisioner_url": getattr(sandbox_config, "provisioner_url", None) or "",
+            "upload_gid": getattr(sandbox_config, "upload_gid", None),
         }
 
     @staticmethod
@@ -292,6 +321,8 @@ class AioSandboxProvider(SandboxProvider):
 
         if thread_id:
             mounts.extend(self._get_thread_mounts(thread_id))
+            if self.uses_thread_data_mounts:
+                self.prepare_uploads_directory(get_paths().sandbox_uploads_dir(thread_id, user_id=get_effective_user_id()))
             logger.info(f"Adding thread mounts for thread {thread_id}: {mounts}")
 
         skills_mount = self._get_skills_mount()
@@ -497,11 +528,18 @@ class AioSandboxProvider(SandboxProvider):
 
         scope_key = self._thread_scope_key(thread_id)
 
+        if self.uses_thread_data_mounts:
+            with self._lock:
+                entry = self._warm_pool.get(sandbox_id)
+            if entry is not None:
+                self._backend.require_upload_group(entry[0].container_name)
+
         with self._lock:
             if sandbox_id not in self._warm_pool:
                 return None
 
-            info, _ = self._warm_pool.pop(sandbox_id)
+            info, _ = self._warm_pool[sandbox_id]
+            self._warm_pool.pop(sandbox_id)
             sandbox = AioSandbox(id=sandbox_id, base_url=info.sandbox_url)
             self._sandboxes[sandbox_id] = sandbox
             self._sandbox_infos[sandbox_id] = info
@@ -610,6 +648,8 @@ class AioSandboxProvider(SandboxProvider):
                  sandbox_id is deterministic from thread_id so no shared state file
                  is needed 鈥?any process can derive the same container name)
         """
+        if thread_id and self.uses_thread_data_mounts:
+            self.upload_file_group_id  # Validate before discovery or mounted file access.
         cached_id = self._reuse_in_process_sandbox(thread_id)
         if cached_id is not None:
             return cached_id
@@ -633,6 +673,8 @@ class AioSandboxProvider(SandboxProvider):
 
     async def _acquire_internal_async(self, thread_id: str | None) -> str:
         """Async counterpart to ``_acquire_internal``."""
+        if thread_id and self.uses_thread_data_mounts:
+            self.upload_file_group_id
         cached_id = self._reuse_in_process_sandbox(thread_id)
         if cached_id is not None:
             return cached_id
@@ -641,7 +683,7 @@ class AioSandboxProvider(SandboxProvider):
         sandbox_id = self._sandbox_id_for_thread(thread_id)
 
         # 鈹€鈹€ Layer 1.5: Warm pool (container still running, no cold-start) 鈹€鈹€
-        reclaimed_id = self._reclaim_warm_pool_sandbox(thread_id, sandbox_id)
+        reclaimed_id = await _run_reuse_check_async(self._reclaim_warm_pool_sandbox, thread_id, sandbox_id)
         if reclaimed_id is not None:
             return reclaimed_id
 
@@ -697,7 +739,7 @@ class AioSandboxProvider(SandboxProvider):
             locked = True
             # Re-check in-process caches under the file lock in case another
             # thread in this process won the race while we were waiting.
-            cached_id = self._recheck_cached_sandbox(thread_id, sandbox_id)
+            cached_id = await _run_reuse_check_async(self._recheck_cached_sandbox, thread_id, sandbox_id)
             if cached_id is not None:
                 return cached_id
 

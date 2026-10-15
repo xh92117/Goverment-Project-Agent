@@ -22,6 +22,10 @@ import bcrypt
 _CURRENT_VERSION = 2
 _PREFIX_V2 = "$dfv2$"
 _PREFIX_V1 = "$dfv1$"
+_BCRYPT_ROUNDS = 12
+# Valid, fixed-cost bcrypt work for absent/corrupt local credentials. No account
+# can authenticate against this value; keep its cost aligned with new hashes.
+_DUMMY_BCRYPT_HASH = b"$2b$12$GS8P.VXd4..ZyLdU.RVw7evGPUo8n.8gAoF63HKmniN8hNw6WtodO"
 
 
 def _pre_hash_v2(password: str) -> bytes:
@@ -31,16 +35,19 @@ def _pre_hash_v2(password: str) -> bytes:
 
 def hash_password(password: str) -> str:
     """Hash a password (current version: v2 — SHA-256 + bcrypt)."""
-    raw = bcrypt.hashpw(_pre_hash_v2(password), bcrypt.gensalt()).decode("utf-8")
+    raw = bcrypt.hashpw(_pre_hash_v2(password), bcrypt.gensalt(rounds=_BCRYPT_ROUNDS)).decode("utf-8")
     return f"{_PREFIX_V2}{raw}"
 
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
+def verify_password(plain_password: str, hashed_password: str | None) -> bool:
     """Verify a password, auto-detecting the hash version.
 
     Accepts v2 (``$dfv2$…``), v1 (``$dfv1$…``), and bare bcrypt hashes
     (treated as v1 for backward compatibility with pre-versioning data).
     """
+    if hashed_password is None:
+        bcrypt.checkpw(_pre_hash_v2(plain_password), _DUMMY_BCRYPT_HASH)
+        return False
     try:
         if hashed_password.startswith(_PREFIX_V2):
             bcrypt_hash = hashed_password[len(_PREFIX_V2) :]
@@ -54,7 +61,8 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         return bcrypt.checkpw(plain_password.encode("utf-8"), bcrypt_hash.encode("utf-8"))
     except ValueError:
         # bcrypt raises ValueError for malformed or corrupt hashes (e.g., invalid salt).
-        # Fail closed rather than crashing the request.
+        # Fail closed after real current-cost work, just like an absent account.
+        bcrypt.checkpw(_pre_hash_v2(plain_password), _DUMMY_BCRYPT_HASH)
         return False
 
 
@@ -72,7 +80,7 @@ async def hash_password_async(password: str) -> str:
     return await asyncio.to_thread(hash_password, password)
 
 
-async def verify_password_async(plain_password: str, hashed_password: str) -> bool:
+async def verify_password_async(plain_password: str, hashed_password: str | None) -> bool:
     """Verify a password against its hash (non-blocking).
 
     Wraps the blocking bcrypt operation in a thread pool to avoid

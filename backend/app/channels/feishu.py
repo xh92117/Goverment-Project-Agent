@@ -21,8 +21,9 @@ from app.channels.message_bus import (
     OutboundMessage,
     ResolvedAttachment,
 )
+from app.gateway.internal_auth import INTERNAL_USER_ID, get_internal_user
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
-from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.runtime.user_context import reset_current_user, set_current_user
 from deerflow.sandbox.sandbox_provider import get_sandbox_provider
 
 logger = logging.getLogger(__name__)
@@ -370,7 +371,7 @@ class FeishuChannel(Channel):
             return f"Failed to obtain the [{type}]"
 
         paths = get_paths()
-        user_id = get_effective_user_id()
+        user_id = INTERNAL_USER_ID
         paths.ensure_thread_dirs(thread_id, user_id=user_id)
         uploads_dir = paths.sandbox_uploads_dir(thread_id, user_id=user_id).resolve()
 
@@ -399,6 +400,9 @@ class FeishuChannel(Channel):
 
         virtual_path = f"{VIRTUAL_PATH_PREFIX}/uploads/{resolved_target.name}"
 
+        # Provider acquisition has no explicit owner argument; scope only this
+        # internal synchronization to the same service bucket as the tools.
+        token = set_current_user(get_internal_user())
         try:
             sandbox_provider = get_sandbox_provider()
             sandbox_id = sandbox_provider.acquire(thread_id)
@@ -411,6 +415,8 @@ class FeishuChannel(Channel):
         except Exception:
             logger.exception("[Feishu] failed to sync resource into non-local sandbox: %s", virtual_path)
             return f"Failed to obtain the [{type}]"
+        finally:
+            reset_current_user(token)
 
         logger.info("[Feishu] downloaded resource mapped: file_key=%s -> %s", file_key, virtual_path)
         return virtual_path

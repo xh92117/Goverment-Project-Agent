@@ -1,19 +1,24 @@
 """Explicit web tools and configured MCP servers for the NDT runtime."""
 
+import asyncio
 import json
 import logging
 import re
+import threading
 import time
+from concurrent.futures import Future
 from urllib.parse import urlparse
 
-from langchain_core.tools import BaseTool, StructuredTool
+from langchain_core.messages import ToolMessage
+from langchain_core.tools import BaseTool, StructuredTool, Tool
 
 from deerflow.community.simple_web.tools import _valid_http_url
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.mcp.cache import get_cached_mcp_tools
 from deerflow.reflection import resolve_variable
 from deerflow.runtime.user_context import get_current_user
-from deerflow.tools.mcp_metadata import tag_mcp_tool
+from deerflow.tools.mcp_metadata import is_mcp_tool, tag_mcp_tool
+from deerflow.tools.results import tool_result_outcome
 
 WEB_TOOL_NAMES = {"web_search", "web_fetch"}
 SANDBOX_TOOL_NAMES = {"bash", "ls", "glob", "grep", "read_file", "write_file", "str_replace"}
@@ -38,7 +43,7 @@ def temporary_tools(app_config, integrations=(), *, conversation_files=False):
     forbidden = {
         "ndt_action", "research_progress", "research_review", "stage_progress", "ask_clarification", "task", "memory_search", "memory_get",
         "delegate", "delegate_temporary", "setup_agent", "update_agent", "skill_manage",
-        "read_conversation_file", "write_conversation_file", *SANDBOX_TOOL_NAMES,
+        "read_conversation_file", "write_conversation_file", "read_tool_output", *SANDBOX_TOOL_NAMES,
     }
     result = {tool.name: tool for tool in integrations if tool.name not in forbidden}
     if isolated_execution_enabled(app_config):
@@ -68,6 +73,7 @@ def web_tools(app_config):
             tool = resolve_variable(use, BaseTool)
             if tool.name != config.name:
                 raise ValueError(f"NDT web tool name mismatch: {config.name}")
+            logger.info("NDT web tool name=%s configured=%s effective=%s", config.name, config.use, use)
             tools.append(tool)
     return tools
 
@@ -84,6 +90,122 @@ def _public_urls(text: str) -> set[str]:
         if _valid_http_url(url):
             urls.add(url)
     return urls
+
+
+async def _invoke_web_tool(tool, args):
+    """Settle LangChain's sync worker before allowing its caller to cancel."""
+    implementation = type(tool).ainvoke
+    threaded = (
+        implementation in (StructuredTool.ainvoke, Tool.ainvoke) and not tool.coroutine
+        or implementation is BaseTool.ainvoke and type(tool)._arun is BaseTool._arun
+    )
+    if not threaded:
+        return await tool.ainvoke(args), False, None
+    pending = asyncio.create_task(tool.ainvoke(args))
+    cancelled = False
+    while not pending.done():
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            if pending.cancelled():
+                raise
+            cancelled = True
+        except Exception:
+            break
+    try:
+        return pending.result(), cancelled, None
+    except Exception as exc:
+        return None, cancelled, exc
+
+
+async def _wait_for_fetch(future, on_cancel=lambda: None):
+    pending = asyncio.wrap_future(future)
+    cancelled = False
+    while not pending.done():
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            if not cancelled:
+                cancelled = True
+                on_cancel()
+    result, error = pending.result()
+    return result, error, cancelled
+
+
+def _coalesced_web_fetch(fetch, *, audit):
+    """Share only in-flight reads within this worker's authorized tool wrapper."""
+    flights = {}
+    lock = threading.Lock()
+
+    async def invoke(**kwargs):
+        if kwargs.get("refresh"):
+            return await fetch(**kwargs)
+        try:
+            key = json.dumps({name: value for name, value in kwargs.items() if name != "refresh"}, sort_keys=True, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return await fetch(**kwargs)
+        while True:
+            with lock:
+                flight = flights.get(key)
+                closing = flight is not None and flight["closing"]
+                joined = flight is not None
+                if not closing:
+                    if flight is None:
+                        producer = asyncio.create_task(fetch(**kwargs))
+                        flight = {"future": Future(), "producer": producer, "waiters": 0, "closing": False}
+                        flights[key] = flight
+
+                        def settled(task, current=flight):
+                            try:
+                                outcome = (task.result(), None)
+                            except BaseException as exc:
+                                outcome = (None, exc)
+                            with lock:
+                                if flights.get(key) is current:
+                                    del flights[key]
+                                current["future"].set_result(outcome)
+
+                        producer.add_done_callback(settled)
+                    flight["waiters"] += 1
+            if not closing:
+                break
+            _, _, cancelled = await _wait_for_fetch(flight["future"])
+            if cancelled:
+                raise asyncio.CancelledError
+
+        def cancel_waiter():
+            with lock:
+                flight["waiters"] -= 1
+                if not flight["waiters"] and not flight["future"].done():
+                    flight["closing"] = True
+                    producer = flight["producer"]
+                    producer.get_loop().call_soon_threadsafe(producer.cancel)
+
+        result, error, cancelled = await _wait_for_fetch(flight["future"], cancel_waiter)
+        if joined and audit is not None:
+            entry = {"url": kwargs.get("url"), "status": "failed" if error else "completed", "coalesced_in_research": True}
+            if error:
+                entry["error_type"] = type(error).__name__
+            else:
+                content = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+                outcome = tool_result_outcome(ToolMessage(content=content, tool_call_id="coalesced_fetch"))
+                entry["status"] = "completed" if outcome == "succeeded" else outcome
+                try:
+                    payload = result if isinstance(result, dict) else json.loads(result)
+                    if isinstance(payload, dict):
+                        entry["status"] = payload.get("status", entry["status"])
+                except (TypeError, ValueError):
+                    pass
+            if cancelled:
+                entry["cancelled"] = True
+            audit["fetches"].append(entry)
+        if cancelled:
+            raise asyncio.CancelledError
+        if error is not None:
+            raise error
+        return result
+
+    return invoke
 
 
 def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), audit=None, research=None):
@@ -115,10 +237,13 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                     if denied:
                         return json.dumps({"status": "blocked", "reason": denied, "results": [], "next_action": "Submit research_progress with gaps and next_strategy; the orchestrator can renew this batch within the run budget."})
                 started = time.monotonic()
+                cancelled = False
                 try:
                     if research:
                         await research.run.persist_budget_reservation()
-                    result = await _tool.ainvoke(kwargs)
+                    result, cancelled, error = await _invoke_web_tool(_tool, kwargs)
+                    if error is not None:
+                        raise error
                 except Exception as exc:
                     entry.update(status="failed", error_type=type(exc).__name__)
                     if audit is not None:
@@ -126,6 +251,8 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                     if research:
                         research.task.searches.append(entry)
                     logger.warning("NDT web search failed engines=%s error=%s", entry["engines"], type(exc).__name__)
+                    if cancelled:
+                        raise asyncio.CancelledError from exc
                     raise
                 finally:
                     entry["elapsed_ms"] = int((time.monotonic() - started) * 1000)
@@ -172,6 +299,8 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                 if research:
                     research.task.searches.append(dict(entry))
                 logger.info("NDT web search status=%s engines=%s results=%s error=%s", entry["status"], entry["engines"], entry["result_count"], entry.get("reported_error"))
+                if cancelled:
+                    raise asyncio.CancelledError
                 return result
 
             scoped.append(StructuredTool(
@@ -196,6 +325,17 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                         audit["fetches"].append({"domain": domain, "status": "blocked", "reason": "url_not_from_current_search"})
                     return "Fetch blocked: use an exact public URL from this task, its search results, or a readable fetched page."
                 if research:
+                    if research.report or research.closed:
+                        return json.dumps({"status": "blocked", "reason": "checkpoint_submitted"})
+                    if not refresh:
+                        previous = next((entry for entry in reversed(research.task.fetches)
+                                         if entry.get("url") == url and entry.get("reader_args", {}) == reader_args), None)
+                        if previous and previous.get("code") == "reader_connection_failed" and 0 <= time.time() - previous.get("failed_at", 0) < 60:
+                            if audit is not None:
+                                audit["fetches"].append({**previous, "cached_failure": True})
+                            return json.dumps({"status": "failed", "code": "reader_connection_failed", "url": url,
+                                               "error": previous.get("reported_error"), "cached_failure": True,
+                                               "next_action": "This URL already failed with the same reader options. Report the blocker or use an available alternative; refresh=true explicitly retries."})
                     for source in reversed(list(research.task.evidence.values())):
                         fetched_at = source.get("fetched_at")
                         ttl = research.run.config.fetch_cache_ttl_seconds
@@ -203,70 +343,95 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                         if source["url"] == url and not refresh and fresh and source.get("reader_args", {}) == reader_args:
                             if research.report or research.closed:
                                 return json.dumps({"status": "blocked", "reason": "checkpoint_submitted"})
-                            audit["fetches"].append({"url": url, "domain": domain, "status": "ok", "cached_in_research": True,
+                            audit["fetches"].append({"url": url, "domain": domain, "reader_args": reader_args, "status": "ok", "cached_in_research": True,
                                                      "truncated": source.get("truncated", False)})
                             return json.dumps({"status": "ok", **source, "cached_in_research": True}, ensure_ascii=False)
                     denied = research.take("web_fetch")
                     if denied:
                         return json.dumps({"status": "blocked", "reason": denied, "next_action": "Submit research_progress with current evidence, gaps and next_strategy."})
                 started = time.monotonic()
+                cancelled = False
                 try:
                     if research:
                         await research.run.persist_budget_reservation()
-                    result = await _tool.ainvoke(kwargs)
+                    result, cancelled, error = await _invoke_web_tool(_tool, kwargs)
+                    if error is not None:
+                        raise error
+                except asyncio.CancelledError:
+                    entry = {"url": url, "domain": domain, "reader_args": reader_args, "status": "cancelled"}
+                    if audit is not None:
+                        audit["fetches"].append(entry)
+                    if research:
+                        research.task.fetches.append(dict(entry))
+                    raise
                 except Exception as exc:
                     if audit is not None:
-                        entry = {"url": url, "domain": domain, "status": "failed", "error_type": type(exc).__name__}
+                        entry = {"url": url, "domain": domain, "reader_args": reader_args, "status": "failed", "error_type": type(exc).__name__}
                         audit["fetches"].append(entry)
                         if research:
                             research.task.fetches.append(entry)
                     logger.warning("NDT web fetch failed domain=%s error=%s", domain, type(exc).__name__)
+                    if cancelled:
+                        raise asyncio.CancelledError from exc
                     raise
+                else:
+                    status = "completed"
+                    content = ""
+                    diagnostics = {}
+                    try:
+                        payload = result if isinstance(result, dict) else json.loads(result)
+                        if isinstance(payload, dict):
+                            status = payload.get("status") or ("failed" if payload.get("error") else "completed")
+                            content = payload.get("content", "")
+                            diagnostics = {key: payload[key] for key in ("error", "provider", "truncated", "code", "next_action") if key in payload}
+                    except (TypeError, ValueError):
+                        if isinstance(result, str) and result.startswith(("Fetch request failed:", "Error:", "Invalid URL:")):
+                            status = "failed"
+                            diagnostics["error"] = result[:500]
+                            if any(marker in result for marker in ("ConnectTimeout", "ConnectError", "provider_cooldown")):
+                                diagnostics.update(code="reader_connection_failed",
+                                                   next_action="The reader connection failed. Check the reported fallback outcome; do not infer anti-bot protection "
+                                                               "or retry the same URL. Report the failure or use an available alternative reader.")
+                                if "Jina" in result:
+                                    diagnostics["provider"] = "jina_ai"
+                        elif isinstance(result, str):
+                            content = result
+                    if isinstance(content, str):
+                        # Native readers append notices outside the body limit; keep
+                        # their meaning even when the evidence body is bounded again.
+                        diagnostics["truncated"] = diagnostics.get("truncated") is True or len(content) > 60000 or bool(re.search(
+                            r"(?m)^\[Reader notice: content truncated to \d+ characters\.\]$|^\[truncated\]$", content
+                        ))
+                    readable = status in {"ok", "completed"} and isinstance(content, str) and _readable_web_content(content)
+                    if readable:
+                        approved_urls.update(_public_urls(content[:60000]))
+                    if research:
+                        evidence_id = None
+                        if readable:
+                            evidence_id = research.source(url, content[:60000], truncated=diagnostics.get("truncated", False), reader_args=reader_args)
+                        elif status in {"ok", "completed"}:
+                            status = "unreadable"
+                        result = json.dumps({**diagnostics, "status": status, "url": url, "content": content[:60000] if isinstance(content, str) else "", "evidence_id": evidence_id,
+                                             "duplicate_of": research.task.evidence[evidence_id].get("duplicate_of") if evidence_id else None}, ensure_ascii=False)
+                    if audit is not None:
+                        entry = {"url": url, "domain": domain, "reader_args": reader_args, "status": status, "truncated": diagnostics.get("truncated", False),
+                                 "elapsed_ms": int((time.monotonic() - started) * 1000)}
+                        if diagnostics.get("error"):
+                            entry["reported_error"] = str(diagnostics["error"])[:500]
+                        if diagnostics.get("code"):
+                            entry["code"] = diagnostics["code"]
+                        if diagnostics.get("code") == "reader_connection_failed":
+                            entry.update(failed_at=time.time(), reader_args=reader_args)
+                        audit["fetches"].append(entry)
+                        if research:
+                            research.task.fetches.append(dict(entry))
+                    logger.info("NDT web fetch status=%s domain=%s code=%s error=%s", status, domain, diagnostics.get("code"), diagnostics.get("error"))
+                    if cancelled:
+                        raise asyncio.CancelledError
+                    return result
                 finally:
                     if research:
                         research.finish_call()
-                status = "completed"
-                content = ""
-                diagnostics = {}
-                try:
-                    payload = result if isinstance(result, dict) else json.loads(result)
-                    if isinstance(payload, dict):
-                        status = payload.get("status") or ("failed" if payload.get("error") else "completed")
-                        content = payload.get("content", "")
-                        diagnostics = {key: payload[key] for key in ("error", "provider", "truncated") if key in payload}
-                except (TypeError, ValueError):
-                    if isinstance(result, str) and result.startswith(("Fetch request failed:", "Error:", "Invalid URL:")):
-                        status = "failed"
-                        diagnostics["error"] = result[:500]
-                    elif isinstance(result, str):
-                        content = result
-                if isinstance(content, str):
-                    # Native readers append notices outside the body limit; keep
-                    # their meaning even when the evidence body is bounded again.
-                    diagnostics["truncated"] = diagnostics.get("truncated") is True or len(content) > 60000 or bool(re.search(
-                        r"(?m)^\[Reader notice: content truncated to \d+ characters\.\]$|^\[truncated\]$", content
-                    ))
-                readable = status in {"ok", "completed"} and isinstance(content, str) and _readable_web_content(content)
-                if readable:
-                    approved_urls.update(_public_urls(content[:60000]))
-                if research:
-                    evidence_id = None
-                    if readable:
-                        evidence_id = research.source(url, content[:60000], truncated=diagnostics.get("truncated", False), reader_args=reader_args)
-                    elif status in {"ok", "completed"}:
-                        status = "unreadable"
-                    result = json.dumps({**diagnostics, "status": status, "url": url, "content": content[:60000] if isinstance(content, str) else "", "evidence_id": evidence_id,
-                                         "duplicate_of": research.task.evidence[evidence_id].get("duplicate_of") if evidence_id else None}, ensure_ascii=False)
-                if audit is not None:
-                    entry = {"url": url, "domain": domain, "status": status, "truncated": diagnostics.get("truncated", False),
-                             "elapsed_ms": int((time.monotonic() - started) * 1000)}
-                    if diagnostics.get("error"):
-                        entry["reported_error"] = str(diagnostics["error"])[:500]
-                    audit["fetches"].append(entry)
-                    if research:
-                        research.task.fetches.append(dict(entry))
-                logger.info("NDT web fetch status=%s domain=%s", status, domain)
-                return result
 
             from pydantic import BaseModel, Field, create_model
             fetch_schema = original.args_schema
@@ -280,7 +445,7 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                 name=original.name,
                 description=original.description + " Fetch exact public URLs from the assignment, this task's web_search results, or its successfully read web_fetch pages.",
                 args_schema=fetch_schema,
-                coroutine=fetch,
+                coroutine=fetch if is_mcp_tool(original) else _coalesced_web_fetch(fetch, audit=audit),
                 metadata=original.metadata,
             ))
         else:

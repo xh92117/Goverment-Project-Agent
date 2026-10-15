@@ -214,6 +214,8 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
         settings[timeout_key] = Timeout(settings.get(timeout_key, DEFAULT_TIMEOUT))
 
     model_instance = model_class(**kwargs, **model_settings_from_config)
+    # Use the resolved configuration name for every caller's usage attribution.
+    model_instance.metadata = {**(model_instance.metadata or {}), "deerflow_model_name": name}
 
     if attach_tracing:
         callbacks = build_tracing_callbacks()

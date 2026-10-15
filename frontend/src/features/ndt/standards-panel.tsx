@@ -5,6 +5,7 @@ import { useRef, useState } from "react";
 
 import { createId } from "@/shared/lib/ids";
 
+import { useNdtScope } from "./hooks";
 import {
   activateStandards,
   buildStandards,
@@ -57,13 +58,21 @@ const initialMetadata: StandardMetadata = {
 };
 
 export function StandardsPanel({
+  owner,
   scope,
   canEdit,
 }: {
+  owner: string;
   scope: StandardsScope;
   canEdit: boolean;
 }) {
+  return <ScopedStandardsPanel key={`${owner}:${scope}`} owner={owner} scope={scope} canEdit={canEdit} />;
+}
+
+function ScopedStandardsPanel({ owner, scope, canEdit }: { owner: string; scope: StandardsScope; canEdit: boolean }) {
   const queryClient = useQueryClient();
+  const scopeKey = `standards:${scope}`;
+  const signal = useNdtScope(owner, scopeKey);
   const [open, setOpen] = useState(false);
   const [metadata, setMetadata] = useState<StandardMetadata>(initialMetadata);
   const [text, setText] = useState("");
@@ -77,14 +86,18 @@ export function StandardsPanel({
     null,
   );
   const catalog = useQuery({
-    queryKey: ["ndt-standards", scope],
-    queryFn: () => getStandardsCatalog(scope),
-    enabled: open,
+    queryKey: ["ndt", owner, scopeKey],
+    queryFn: ({ signal }) => getStandardsCatalog(scope, undefined, signal),
+    enabled: open && !!owner,
+    gcTime: 0,
+    retry: false,
   });
   const preview = useQuery({
-    queryKey: ["ndt-standards", scope, selected],
-    queryFn: () => getStandardsCatalog(scope, selected),
-    enabled: open && !!selected,
+    queryKey: ["ndt", owner, scopeKey, selected],
+    queryFn: ({ signal }) => getStandardsCatalog(scope, selected, signal),
+    enabled: open && !!owner && !!selected,
+    gcTime: 0,
+    retry: false,
   });
 
   function field<K extends keyof StandardMetadata>(
@@ -104,7 +117,9 @@ export function StandardsPanel({
   }
   async function build(event: React.FormEvent) {
     event.preventDefault();
-    if (!catalog.data || busy) return;
+    if (!owner || !canEdit || !catalog.data || busy) return;
+    const current = signal();
+    if (current.aborted) return;
     const body: StandardImport = {
       metadata,
       pages: text.trim() ? [{ page: null, text }] : [],
@@ -117,10 +132,12 @@ export function StandardsPanel({
     setError("");
     setMessage("");
     try {
-      const result = await buildStandards(scope, body, intent.current.key);
+      const result = await buildStandards(scope, body, intent.current.key, current);
+      if (current.aborted) return;
       await queryClient.invalidateQueries({
-        queryKey: ["ndt-standards", scope],
+        queryKey: ["ndt", owner, scopeKey],
       });
+      if (current.aborted) return;
       if (result.status !== "ready") {
         intent.current = null;
         throw new Error("此构建未完成或已失败。请检查版本记录后重新构建。");
@@ -128,13 +145,15 @@ export function StandardsPanel({
       setSelected(result.generation);
       setMessage("构建已通过质量检查。请核对下方版本资料后发布。");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "构建失败，请重试。");
+      if (!current.aborted) setError(cause instanceof Error ? cause.message : "构建失败，请重试。");
     } finally {
-      setBusy(false);
+      if (!current.aborted) setBusy(false);
     }
   }
   async function activate() {
-    if (!catalog.data || !selected || busy) return;
+    if (!owner || !canEdit || !catalog.data || !selected || busy) return;
+    const current = signal();
+    if (current.aborted) return;
     const payload = JSON.stringify([selected, catalog.data.revision]);
     if (activationIntent.current?.payload !== payload)
       activationIntent.current = { payload, key: createId() };
@@ -147,18 +166,21 @@ export function StandardsPanel({
         selected,
         catalog.data.revision,
         activationIntent.current.key,
+        current,
       );
+      if (current.aborted) return;
       await queryClient.invalidateQueries({
-        queryKey: ["ndt-standards", scope],
+        queryKey: ["ndt", owner, scopeKey],
       });
+      if (current.aborted) return;
       setMessage("已切换活动标准版本。历史版本仍可查看。");
       activationIntent.current = null;
     } catch (cause) {
-      setError(
+      if (!current.aborted) setError(
         cause instanceof Error ? cause.message : "切换失败，请刷新后重试。",
       );
     } finally {
-      setBusy(false);
+      if (!current.aborted) setBusy(false);
     }
   }
   const inputClass = styles.input;

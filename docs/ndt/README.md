@@ -26,7 +26,7 @@
 
 ## 复跑阶段 0 基线
 
-以下测试脚本、基线 JSON 和 `stages/` 验收记录为本地资料，已纳入 Git 忽略；新克隆不附带测试资料。最终证据保留清单见根 `.tools/test-evidence/README.md`；旧报告中的中间产物路径可能已在清理中移除。
+自第二轮测试入库后，离线测试源码、公开/虚构样本、最小回放与CI入口随Git分发。新克隆优先运行根目录`python scripts/ci_backend_light.py --junitxml test-results/backend.xml`及`python scripts/ci_frontend.py`，版本与依赖要求见[根README](../../README.md)。真实客户样本、模型轨迹、密钥、授权、生成基线和`stages/`历史验收记录仍本地保留；下方全历史基线命令不等同于当前统一门禁。最终证据保留清单见根`.tools/test-evidence/README.md`；旧报告中的中间产物路径可能已在清理中移除。
 
 从真实仓库根执行（Windows PowerShell）：
 
@@ -48,11 +48,11 @@ python scripts/ndt_baseline.py backend --label auth-rerun --auth true --tests te
 
 基础 `uv sync --frozen` 安装成功，但完整测试还需要已有锁文件中的 MCP、文档、检索、渠道、ACP、Kubernetes extras；这些是既有测试依赖，未引入新产品依赖或修改 lock。pnpm 在仓库内使用 packageManager 指定的 10.26.2。Linux 将环境设置改为 shell 对应写法，不能将 Windows 结果视为 Linux 验收。
 
-`ndt_baseline.py` 对每条命令新建临时应用目录，从 `configs/ndt-baseline.example.yaml` 复制配置；环境只保留系统/工具发现变量，不继承业务配置、模型密钥、客户数据路径；禁用 dotenv 自动加载。临时配置不写入根 `config.yaml`，模型/MCP 为空，公开知识目录、运行状态都在临时根。源码根仍为真实仓库，运行状态/配置通过低优先级 `DEER_FLOW_*` fallback 指定，让测试可覆盖新/旧配置键；生产推荐配置键不变。测试的自带替身仍存在，真实 startup 在独立 Python 进程运行，不加载 pytest/conftest。
+`ndt_baseline.py` 对每条命令新建临时应用目录，从 `configs/ndt-baseline.example.yaml` 复制配置；环境只保留系统/工具发现变量，不继承业务配置、模型密钥、客户数据路径；禁用 dotenv 自动加载。临时配置不写入根 `config.yaml`，模型/MCP 为空，公开知识目录、运行状态都在临时根。源码根仍为真实仓库，运行状态/配置通过当前`AGENT_BASE_*`变量指定。测试的自带替身仍存在，真实 startup 在独立 Python 进程运行，不加载 pytest/conftest。
 
 `backend` 按顺序采集全套 pytest、ruff check、ruff format --check，遇到单项失败仍记录后续结果；退出码非零即至少一项失败。该命令结果不是把冻结的既有失败自动改写为通过：阶段 0 是否放行以执行计划的“基线可复跑、失败可解释、无本阶段新增回归”为准，详见阶段报告和失败清单。`--tests tests/test_*.py ...` 可指定相关回归，不能以其代替完整基线。日志与命令结果 JSON 位于 `.tools/ndt-stage0/<label>/`（Git 忽略）；使用不同 label 保留前后记录。
 
-完整套件默认 `--auth false`，对应仓库默认无认证开发模式；认证专项必须显式 `--auth true`。现有套件未统一声明运行前提：部分权限测试要求启用认证，而旧自定义目录测试要求无认证模式。在错误模式下的失败保留，正确模式的验证另列；不通过全局改业务配置来伪造全绿。
+该历史基线命令默认`--auth false`仅用于显式隔离测试，Gateway运行默认开启认证；认证专项必须显式`--auth true`。现有历史套件未统一声明运行前提：部分权限测试要求启用认证，而旧自定义目录测试要求无认证模式。在错误模式下的失败保留，正确模式的验证另列；不通过全局改业务配置来伪造全绿。
 
 `startup` 使用实际 Gateway/Uvicorn、临时 SQLite、真实认证与严格身份上下文：检查 health=200、setup-status=200、未认证 projects=401，然后正常关闭。模型、渠道调用与目标服务器均不在这个 smoke 的覆盖内；配置未指定 checkpointer 时线程 store 为内存，不能据此证明聊天持久化恢复。
 

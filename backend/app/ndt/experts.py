@@ -5,6 +5,7 @@ import json
 import logging
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import get_args
 from uuid import uuid4
 
@@ -24,6 +25,8 @@ from deerflow.subagents.config import SubagentConfig
 from deerflow.subagents.executor import SubagentExecutor, SubagentStatus, cleanup_background_task, get_background_task_result, request_cancel_background_task
 from deerflow.subagents.registry import apply_subagent_overrides
 from deerflow.tools.builtins.task_tool import _cache_subagent_usage, _report_subagent_usage, _summarize_usage
+from deerflow.tools.mcp_metadata import is_mcp_tool
+from deerflow.tools.scoped_tool_outputs import READ_TOOL_OUTPUT, ScopedToolOutputs
 
 logger = logging.getLogger(__name__)
 __all__ = ["EXPERT_SKILLS", "expert_configs", "load_expert_prompts", "make_delegate", "standalone_delegate_tool"]
@@ -92,6 +95,81 @@ def expert_configs(prompts, app_config, *, validate_skills=True):
     return configs
 
 
+async def _wait_for_delegate_cleanup(task_id, result):
+    """Join actual execution within its original cancellation grace."""
+    if not result.status.is_terminal:
+        request_cancel_background_task(task_id)
+
+    async def join():
+        deadline = (getattr(result, "cancellation_started_monotonic", None) or time.monotonic()) + getattr(result, "cleanup_grace_seconds", 10.0)
+        while not result.execution_finished.is_set():
+            if getattr(result, "cleanup_incomplete", False) or time.monotonic() >= deadline:
+                result.abandon_cleanup()
+                return
+            await asyncio.sleep(0.02)
+
+    stopped = asyncio.create_task(join())
+    cancelled = False
+    # Repeated cancellation does not reset the cleanup deadline.
+    while not stopped.done():
+        try:
+            await asyncio.shield(stopped)
+        except asyncio.CancelledError:
+            cancelled = True
+            request_cancel_background_task(task_id)
+    return cancelled
+
+
+def _delegate_receipt_records(result, child):
+    """Merge a phase's records with its saved child receipt projection."""
+    ai_messages = list(getattr(result, "ai_messages", None) or []) if result is not None else []
+    usage_records = list(getattr(result, "token_usage_records", None) or []) if result is not None else []
+    tool_results = list(getattr(result, "tool_results", None) or []) if result is not None else []
+    call_stats = getattr(result, "model_call_stats", None) if result is not None else None
+    if child is not None:
+        previous = child.info.get("usage_records", [])
+        usage_records = [*previous, *usage_records]
+        child.info["usage_records"] = usage_records
+        previous_messages = child.info.get("ai_messages", [])
+        by_id = {message.get("id") or json.dumps(message, sort_keys=True): message for message in [*previous_messages, *ai_messages]}
+        ai_messages = list(by_id.values())
+        child.info["ai_messages"] = ai_messages
+        tool_results = [*child.info.get("tool_results", []), *tool_results]
+        child.info["tool_results"] = tool_results
+        call_stats = {key: int((call_stats or {}).get(key, 0)) + int(child.info.get("call_stats", {}).get(key, 0))
+                      for key in {*(call_stats or {}), *child.info.get("call_stats", {})}}
+        child.info["call_stats"] = call_stats
+        if not call_stats:
+            call_stats = None
+    return ai_messages, usage_records, tool_results, call_stats
+
+
+def _delegate_receipt_timing(result, child, *, queued_at, execution_started, execution_finished):
+    """Keep scheduler wait separate from execution across saved phases."""
+    completed_at = time.monotonic()
+    submitted = getattr(result, "submitted_monotonic", None)
+    started = getattr(result, "execution_started_monotonic", None)
+    scheduler_wait = 0.0
+    if isinstance(submitted, (int, float)):
+        actual_start = started if isinstance(started, (int, float)) else execution_finished
+        scheduler_wait = min(max(0.0, actual_start - submitted), execution_finished - execution_started)
+    queue_ms = int((execution_started - queued_at + scheduler_wait) * 1000)
+    active_ms = int((execution_finished - execution_started - scheduler_wait) * 1000)
+    elapsed_ms = int((completed_at - queued_at) * 1000)
+    # Allocate sub-millisecond rounding to cleanup so totals agree.
+    timing = {"queue": queue_ms, "execution": active_ms,
+              "cleanup": elapsed_ms - queue_ms - active_ms, "elapsed": elapsed_ms}
+    if child is not None:
+        previous_timing = child.info.get("timing_ms")
+        if previous_timing is None:
+            old_execution = child.info.get("execution_ms", 0)
+            previous_timing = {"queue": 0, "execution": old_execution, "cleanup": 0, "elapsed": old_execution}
+        timing = {key: value + previous_timing.get(key, 0) for key, value in timing.items()}
+        child.info["timing_ms"] = timing
+        child.info["execution_ms"] = timing["execution"]
+    return timing
+
+
 def make_delegate(operations, *, prompts, app_config, model_name, middleware, integrations=(), owner=None, thread_id=None, research_run=None, execution_mode="standard", approval_runtime=None, memory_context=None):
     # ponytail: one run's specialists share the existing process scheduler; no second queue.
     slots = asyncio.Semaphore(app_config.subagents.max_concurrent_subagents)
@@ -106,6 +184,9 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
     if not owner or not thread_id:
         raise ValueError("Delegation requires an authenticated owner and conversation")
     catalog = temporary_tools(app_config, integrations, conversation_files=operations is None)
+    # Control helpers must come from the server, never an external MCP catalog.
+    for reserved_name in (READ_TOOL_OUTPUT, "tool_search"):
+        catalog.pop(reserved_name, None)
     if operations is not None:
         catalog["ndt_action"] = operations.tool(allowed_operations=READ_ONLY_OPERATIONS)
     # Scoped domain tools return readable pages; never replace them with an
@@ -214,11 +295,16 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                     tools=list(dict.fromkeys([*(config.tools or []), "memory_search", "memory_get"])))
             child = None
             resumed_stage = None
+            mcp_enabled = any(is_mcp_tool(tool) for tool in selected_tools)
+            output_read_tools = [READ_TOOL_OUTPUT] if mcp_enabled else []
             if approval_runtime is not None:
                 from app.ndt.approvals import ApprovalMiddleware, digest, plan_node_acceptance, plan_node_identity
                 key = digest([getattr(runtime, "tool_call_id", None) or task_fingerprint, plan_node_identity.get()])
                 child = await approval_runtime.child(key=key, assignment=assignment,
-                    tools=[tool.name for tool in selected_tools], operations=worker_operations)
+                    tools=[*[tool.name for tool in selected_tools], *output_read_tools], operations=worker_operations,
+                    read_tools=output_read_tools)
+                if child.info.get("cleanup_incomplete"):
+                    raise RuntimeError("Previous expert cleanup is incomplete; verify unknown effects before starting a new phase")
                 old_task_id, task_id = task_id, child.phase_id
                 child.info["acceptance"] = child.info.get("acceptance") or plan_node_acceptance.get() or {}
                 if not web_enabled:
@@ -300,8 +386,16 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                 extra_middlewares.append(ResearchMiddleware(research_run, batch=batch))
                 if child is not None:
                     extra_middlewares.insert(0, ApprovalMiddleware(approval_runtime, child=child))
+                scoped_outputs = None
+                if mcp_enabled:
+                    from deerflow.config.paths import get_paths
+                    scoped_outputs = ScopedToolOutputs(
+                        scope={"user_id": owner, "thread_id": thread_id, "project_id": context.get("project_id"), "ndt_task_id": task_id},
+                        storage_root=get_paths().thread_dir(thread_id, user_id=owner).resolve() / "tool-output-cache",
+                    )
                 executor = SubagentExecutor(config, selected_tools, app_config=worker_app_config, parent_model=model_name, thread_id=thread_id, runtime_context=context, extra_middlewares=extra_middlewares,
-                                           **({"execution_controller": child} if child is not None else {}))
+                                           **({"execution_controller": child} if child is not None else {}),
+                                           **({"scoped_tool_outputs": scoped_outputs} if scoped_outputs is not None else {}))
                 task_id = executor.execute_async(task, task_id=task_id)
                 async with asyncio.timeout(config.timeout_seconds + 60):
                     while True:
@@ -356,29 +450,44 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                     failure_to_raise = exc
             finally:
                 execution_finished = time.monotonic()
-                cleanup_started = execution_finished
                 if response is not None and expert == "temporary":
                     response["tools"] = list(tool_names)
                 result = get_background_task_result(task_id)
                 if result is not None:
-                    if not result.status.is_terminal:
-                        request_cancel_background_task(task_id)
+                    cancelled = await _wait_for_delegate_cleanup(task_id, result)
+                    if getattr(result, "cleanup_incomplete", False):
+                        if child is not None:
+                            with approval_runtime.state_lock:
+                                child.info.update(status="failed", cleanup_incomplete=True, effect_status="unknown")
+                                child.info.pop("resume_mode", None)
+                                child.info.pop("resume_approval_id", None)
+                            await approval_runtime.persist()
+                        if response is not None:
+                            response.update(execution_status="failed", cleanup_incomplete=True,
+                                            effect_status="unknown", usage_complete=False,
+                                            answer="专家取消清理超时；在途操作的实际结果未知。已阻止本阶段自动重试，请先核验实际结果。")
+                        logger.error("Expert cleanup incomplete task_id=%s; actual execution remains isolated", task_id)
+                        # Report the known snapshot now; later callbacks reconcile
+                        # only newly observed records through the same recorder.
+                        known = SimpleNamespace(usage_reported=False, token_usage_records=list(result.token_usage_records))
+                        _report_subagent_usage(runtime, known)
+                        result.usage_reported = known.usage_reported
+                        known_count = len(known.token_usage_records) if known.usage_reported else 0
+                        owner_loop = asyncio.get_running_loop()
 
-                    async def join():
-                        while not result.execution_finished.is_set():
-                            await asyncio.sleep(0.02)
+                        def report_late_usage(finished):
+                            late = list(finished.token_usage_records[known_count:])
+                            if late:
+                                proxy = SimpleNamespace(usage_reported=False, token_usage_records=late)
+                                try:
+                                    owner_loop.call_soon_threadsafe(_report_subagent_usage, runtime, proxy)
+                                except RuntimeError:
+                                    logger.error("Late expert usage cannot reach its closed parent loop task_id=%s records=%s", task_id, late)
 
-                    stopped = asyncio.create_task(join())
-                    cancelled = False
-                    # Repeated stop requests must not detach a still-writing expert.
-                    while not stopped.done():
-                        try:
-                            await asyncio.shield(stopped)
-                        except asyncio.CancelledError:
-                            cancelled = True
-                            request_cancel_background_task(task_id)
-                    _report_subagent_usage(runtime, result)
-                    if runtime is not None and not result.cancel_event.is_set():
+                        result.add_finish_callback(report_late_usage)
+                    else:
+                        _report_subagent_usage(runtime, result)
+                    if response is None and runtime is not None and not result.cancel_event.is_set():
                         _cache_subagent_usage(runtime.tool_call_id, _summarize_usage(result.token_usage_records))
                     cleanup_background_task(task_id)
                     if batch:
@@ -402,29 +511,13 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                     response["answer"] = response["research"]["summary"]
 
                 if response is not None:
-                    ai_messages = list(getattr(result, "ai_messages", None) or []) if result is not None else []
-                    usage_records = list(getattr(result, "token_usage_records", None) or []) if result is not None else []
-                    tool_results = list(getattr(result, "tool_results", None) or []) if result is not None else []
-                    call_stats = getattr(result, "model_call_stats", None) if result is not None else None
-                    active_ms = int((execution_finished - execution_started) * 1000)
-                    if child is not None:
-                        previous = child.info.get("usage_records", [])
-                        usage_records = [*previous, *usage_records]
-                        child.info["usage_records"] = usage_records
-                        previous_messages = child.info.get("ai_messages", [])
-                        by_id = {message.get("id") or json.dumps(message, sort_keys=True): message for message in [*previous_messages, *ai_messages]}
-                        ai_messages = list(by_id.values())
-                        child.info["ai_messages"] = ai_messages
-                        tool_results = [*child.info.get("tool_results", []), *tool_results]
-                        child.info["tool_results"] = tool_results
-                        call_stats = {key: int((call_stats or {}).get(key, 0)) + int(child.info.get("call_stats", {}).get(key, 0))
-                                      for key in {*(call_stats or {}), *child.info.get("call_stats", {})}}
-                        child.info["call_stats"] = call_stats
-                        if not call_stats:
-                            call_stats = None
-                        active_ms += child.info.get("execution_ms", 0)
-                        child.info["execution_ms"] = active_ms
-                    completed_at = time.monotonic()
+                    ai_messages, usage_records, tool_results, call_stats = _delegate_receipt_records(result, child)
+                    # Attribution resumes from the persisted child snapshot;
+                    # the RunJournal above still receives only this phase's calls.
+                    if result is not None and runtime is not None and not result.cancel_event.is_set():
+                        _cache_subagent_usage(runtime.tool_call_id, _summarize_usage(usage_records))
+                    timing = _delegate_receipt_timing(result, child, queued_at=queued_at,
+                                                     execution_started=execution_started, execution_finished=execution_finished)
                     response["delegation_receipt"] = build_delegation_receipt(
                         delegation_id=task_id,
                         fingerprint=task_fingerprint or "",
@@ -436,12 +529,15 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                         tool_results=tool_results,
                         usage_records=usage_records,
                         call_stats=call_stats,
-                        queue_ms=int((execution_started - queued_at) * 1000),
-                        execution_ms=active_ms,
-                        cleanup_ms=int((completed_at - cleanup_started) * 1000),
-                        elapsed_ms=int((completed_at - queued_at) * 1000),
+                        queue_ms=timing["queue"],
+                        execution_ms=timing["execution"],
+                        cleanup_ms=timing["cleanup"],
+                        elapsed_ms=timing["elapsed"],
                         web_enabled=web_enabled,
                     )
+                    if getattr(result, "cleanup_incomplete", False):
+                        response["delegation_receipt"].update(cleanup_incomplete=True, effect_status="unknown")
+                        response["delegation_receipt"]["usage"]["complete"] = False
                 if child is not None:
                     with approval_runtime.state_lock:
                         child.info["trace"] = trace.snapshot()
@@ -461,6 +557,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
         conversation_inputs = None
         if operations is not None and operations.conversation_inputs:
             conversation_inputs = operations.conversation_inputs.model_dump(mode="json")
+        state_revision, mutation_active = operations._delegation_state.snapshot() if operations is not None else (0, False)
         fingerprint = delegation_fingerprint(
             owner=owner,
             thread_id=thread_id,
@@ -473,7 +570,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
             web_research_depth=web_research_depth,
             research_goals=tuple(research_goals),
             conversation_inputs=conversation_inputs,
-            state_revision=operations._delegation_state["revision"] if operations is not None else 0,
+            state_revision=state_revision,
         )
 
         async def run():
@@ -491,10 +588,12 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
             )
 
         # Continuations intentionally start a new batch; only new, identical
-        # assignments may join or reuse an existing executor result.
-        if research_id:
+        # assignments may join or reuse an existing executor result. In-flight
+        # mutations also bypass reuse and never publish a reusable result.
+        if research_id or mutation_active:
             return await run()
-        return await delegation_registry.run(fingerprint, run)
+        return await delegation_registry.run(fingerprint, run,
+            state=operations._delegation_state if operations is not None else None, state_revision=state_revision)
 
     return delegate
 
@@ -504,7 +603,7 @@ def standalone_delegate_tool(delegate, *, plan_store=None):
     from langchain.tools import ToolRuntime
     from langchain_core.tools import StructuredTool
 
-    from app.ndt.planning import PlanConflictError, PlanNotFoundError, execute_persisted_plan, plan_summary, plan_view
+    from app.ndt.planning import PlanConflictError, PlanNotFoundError, execute_persisted_plan, plan_summary
     from app.ndt.tools import ActionInput, PlanNode, TemporaryDelegateInput, action_tool_description, action_tool_schema
 
     async def execute_delegate(action, runtime):
@@ -558,7 +657,9 @@ def standalone_delegate_tool(delegate, *, plan_store=None):
                 rows, next_offset = await plan_store.list(limit=action.list_limit, offset=action.list_offset, include_completed=action.include_completed)
                 result["data"] = {"plans": [plan_summary(row) for row in rows], "next_offset": next_offset}
             elif action.inspect_plan_id is not None:
-                result["data"] = plan_view(await plan_store.read(action.inspect_plan_id), node_id=action.inspect_node_id)
+                result["data"] = await plan_store.inspect(action.inspect_plan_id, node_id=action.inspect_node_id,
+                    offset=action.inspect_offset, max_chars=action.inspect_max_chars,
+                    expected_hash=action.inspect_answer_sha256, expected_revision=action.expected_revision)
             elif action.steps:
                 result["data"] = {
                     "steps": action.steps,

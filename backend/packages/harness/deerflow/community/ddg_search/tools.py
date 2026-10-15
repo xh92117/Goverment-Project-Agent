@@ -170,8 +170,11 @@ def web_search_tool(
             timeout=_bounded_int(timeout, DEFAULT_TIMEOUT, 120),
         )
     except Exception as exc:
-        logger.warning("DDGS search failed (%s)", type(exc).__name__)
-        return json.dumps({"status": "error", "code": "search_failed", "error": "Web search provider failed; retry the query later.", "query": query}, ensure_ascii=False)
+        logger.warning("DDGS search failed (%s) backend=%s region=%s timeout=%s", type(exc).__name__, backend, region, timeout)
+        return json.dumps({"status": "error", "code": "search_failed", "error": "Web search provider failed.",
+                           "error_type": type(exc).__name__, "provider": "ddgs", "backend": backend, "region": region,
+                           "next_action": "Provider failure is not evidence that information is absent. Read an already available relevant URL; do not repeatedly rephrase the query to retry a failed provider.",
+                           "query": query, "results": []}, ensure_ascii=False)
 
     if not results:
         return json.dumps({"status": "no_results", "query": query, "total_results": 0, "results": []}, ensure_ascii=False)
@@ -186,6 +189,10 @@ def web_search_tool(
     ]
 
     output = {
+        "status": "completed",
+        "provider": "ddgs",
+        "backend": backend,
+        "region": region,
         "query": query,
         "total_results": len(normalized_results),
         "results": normalized_results,

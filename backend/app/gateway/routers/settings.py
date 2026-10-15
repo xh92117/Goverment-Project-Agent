@@ -361,6 +361,8 @@ async def update_runtime_path_settings(
     body: RuntimePathSettingsUpdate,
 ) -> RuntimePathSettingsResponse:
     await _require_admin_user(request)
+    if os.environ.get("AGENT_BASE_SETTINGS_ENV_PATH"):
+        raise HTTPException(status_code=409, detail="DEPLOYMENT_MANAGED_PATHS: configure storage paths in the host deployment .env and redeploy")
     config_path = AppConfig.resolve_config_path()
     values = {
         NDT_AGENT_HOME_ENV: body.ndt_agent_home,

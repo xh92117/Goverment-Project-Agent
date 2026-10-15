@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "next build --webpack",
-    "check": "eslint . --ext .ts,.tsx && tsc --noEmit",
+    "check": "eslint . --ext .ts,.tsx && pnpm typecheck",
     "dev": "next dev --turbo",
     "format": "prettier --check .",
     "format:write": "prettier --write .",
@@ -15,7 +15,7 @@
     "start": "next start",
     "test": "vitest run",
     "test:e2e": "playwright test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "next typegen && tsc --noEmit"
   },
   "dependencies": {
     "@codemirror/lang-css": "^6.3.1",

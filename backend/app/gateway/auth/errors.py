@@ -22,6 +22,8 @@ class AuthErrorCode(StrEnum):
     PROVIDER_NOT_FOUND = "provider_not_found"
     NOT_AUTHENTICATED = "not_authenticated"
     SYSTEM_ALREADY_INITIALIZED = "system_already_initialized"
+    BOOTSTRAP_NOT_CONFIGURED = "bootstrap_not_configured"
+    INVALID_BOOTSTRAP_TOKEN = "invalid_bootstrap_token"
 
 
 class TokenError(StrEnum):

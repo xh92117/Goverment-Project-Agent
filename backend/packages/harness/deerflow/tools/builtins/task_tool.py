@@ -1,9 +1,14 @@
 """Task tool for delegating work to subagents."""
 
 import asyncio
+import copy
 import logging
+import threading
+import time
 import uuid
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
@@ -29,9 +34,62 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Cache subagent token usage by tool_call_id so TokenUsageMiddleware can
-# write it back to the triggering AIMessage's usage_metadata.
-_subagent_usage_cache: dict[str, dict[str, int]] = {}
+# Real tool calls hand usage to their ToolMessage through a request-local
+# capture. The bounded cache only preserves direct-call compatibility.
+_subagent_usage_cache: dict[str, dict[str, Any]] = {}
+_subagent_usage_cached_at: dict[str, float] = {}
+_subagent_usage_lock = threading.Lock()
+_SUBAGENT_USAGE_CACHE_TTL_SECONDS = 300
+_SUBAGENT_USAGE_CACHE_MAX_ENTRIES = 512
+_subagent_usage_capture: ContextVar[tuple[str, dict[str, Any]] | None] = ContextVar("subagent_usage_capture", default=None)
+
+
+@contextmanager
+def capture_subagent_usage(tool_call_id: str):
+    """Collect one tool invocation without sharing model call IDs across runs."""
+    usage: dict[str, Any] = {}
+    token = _subagent_usage_capture.set((tool_call_id, usage))
+    try:
+        yield usage
+    finally:
+        _subagent_usage_capture.reset(token)
+
+
+def snapshot_subagent_usage(usage: dict) -> dict:
+    """Freeze the known usage before attaching it to a checkpointed result."""
+    with _subagent_usage_lock:
+        return copy.deepcopy(usage)
+
+
+def _prune_subagent_usage_cache(now: float) -> None:
+    for call_id in list(_subagent_usage_cached_at):
+        if call_id not in _subagent_usage_cache or now - _subagent_usage_cached_at[call_id] >= _SUBAGENT_USAGE_CACHE_TTL_SECONDS:
+            _subagent_usage_cache.pop(call_id, None)
+            _subagent_usage_cached_at.pop(call_id, None)
+    # Direct callers historically inspect/seed the dictionary themselves.
+    for call_id in _subagent_usage_cache:
+        _subagent_usage_cached_at.setdefault(call_id, now)
+    while len(_subagent_usage_cache) > _SUBAGENT_USAGE_CACHE_MAX_ENTRIES:
+        oldest = min(_subagent_usage_cached_at, key=_subagent_usage_cached_at.get)
+        _subagent_usage_cache.pop(oldest, None)
+        _subagent_usage_cached_at.pop(oldest, None)
+
+
+def _merge_subagent_usage(previous: dict, usage: dict) -> dict:
+    merged = {
+        key: (previous.get(key, 0) or 0) + (usage.get(key, 0) or 0)
+        for key in ("input_tokens", "output_tokens", "total_tokens")
+    }
+    if previous.get("by_model") or usage.get("by_model"):
+        by_model = {}
+        for snapshot in (previous, usage):
+            buckets = snapshot.get("by_model") or ({"unknown": snapshot} if snapshot else {})
+            for model, tokens in buckets.items():
+                entry = by_model.setdefault(model, dict.fromkeys(("input_tokens", "output_tokens", "total_tokens"), 0))
+                for key in entry:
+                    entry[key] += tokens.get(key, 0) or 0
+        merged["by_model"] = by_model
+    return merged
 
 
 def _token_usage_cache_enabled(app_config: "AppConfig | None") -> bool:
@@ -45,11 +103,18 @@ def _token_usage_cache_enabled(app_config: "AppConfig | None") -> bool:
 
 def _cache_subagent_usage(tool_call_id: str, usage: dict | None, *, enabled: bool = True) -> None:
     if enabled and usage:
-        previous = _subagent_usage_cache.get(tool_call_id, {})
-        _subagent_usage_cache[tool_call_id] = {
-            key: (previous.get(key, 0) or 0) + (usage.get(key, 0) or 0)
-            for key in ("input_tokens", "output_tokens", "total_tokens")
-        }
+        with _subagent_usage_lock:
+            capture = _subagent_usage_capture.get()
+            if capture is not None:
+                if capture[0] != tool_call_id:
+                    raise ValueError("Subagent usage does not match its tool invocation")
+                capture[1].update(_merge_subagent_usage(capture[1], usage))
+                return
+            now = time.monotonic()
+            _prune_subagent_usage_cache(now)
+            _subagent_usage_cache[tool_call_id] = _merge_subagent_usage(_subagent_usage_cache.get(tool_call_id, {}), usage)
+            _subagent_usage_cached_at[tool_call_id] = now
+            _prune_subagent_usage_cache(now)
 
 
 def _runtime_value(runtime: Runtime | None, key: str) -> Any:
@@ -85,7 +150,17 @@ def _apply_execution_mode_subagent_budget(config: Any, runtime: Runtime | None, 
 
 
 def pop_cached_subagent_usage(tool_call_id: str) -> dict | None:
-    return _subagent_usage_cache.pop(tool_call_id, None)
+    with _subagent_usage_lock:
+        _prune_subagent_usage_cache(time.monotonic())
+        _subagent_usage_cached_at.pop(tool_call_id, None)
+        return _subagent_usage_cache.pop(tool_call_id, None)
+
+
+def peek_cached_subagent_usage(tool_call_id: str) -> dict | None:
+    """Read legacy direct-call usage without losing it before state commits."""
+    with _subagent_usage_lock:
+        _prune_subagent_usage_cache(time.monotonic())
+        return copy.deepcopy(_subagent_usage_cache.get(tool_call_id))
 
 
 def _is_subagent_terminal(result: Any) -> bool:
@@ -173,11 +248,20 @@ def _summarize_usage(records: list[dict] | None) -> dict | None:
     """Summarize token usage records into a compact dict for SSE events."""
     if not records:
         return None
-    return {
+    summary = {
         "input_tokens": sum(r.get("input_tokens", 0) or 0 for r in records),
         "output_tokens": sum(r.get("output_tokens", 0) or 0 for r in records),
-        "total_tokens": sum(r.get("total_tokens", 0) or 0 for r in records),
+        "total_tokens": sum(r.get("total_tokens", 0) or (r.get("input_tokens", 0) or 0) + (r.get("output_tokens", 0) or 0) for r in records),
     }
+    if any(record.get("model_name") for record in records):
+        by_model = {}
+        for record in records:
+            entry = by_model.setdefault(record.get("model_name") or "unknown", dict.fromkeys(summary, 0))
+            for key in entry:
+                entry[key] += ((record.get("total_tokens", 0) or (record.get("input_tokens", 0) or 0) + (record.get("output_tokens", 0) or 0))
+                               if key == "total_tokens" else record.get(key, 0) or 0)
+        summary["by_model"] = by_model
+    return summary
 
 
 def _report_subagent_usage(runtime: Any, result: Any) -> None:
@@ -474,8 +558,8 @@ async def task_tool(
             cleanup_background_task(task_id)
         else:
             _schedule_deferred_subagent_cleanup(task_id, trace_id, max_poll_count)
-        _subagent_usage_cache.pop(tool_call_id, None)
+        pop_cached_subagent_usage(tool_call_id)
         raise
     except Exception:
-        _subagent_usage_cache.pop(tool_call_id, None)
+        pop_cached_subagent_usage(tool_call_id)
         raise

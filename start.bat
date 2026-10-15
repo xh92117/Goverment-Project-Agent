@@ -143,7 +143,8 @@ if exist "%DEPENDENCY_STATE_DIR%\installed.flag" (
 )
 
 pushd backend >nul
-"..\.venv\Scripts\python.exe" -c "from PIL import Image; from langchain_anthropic import ChatAnthropic; from langchain_deepseek import ChatDeepSeek; from langchain_openai import ChatOpenAI; from app.gateway.app import app" >nul 2>&1
+rem Only check imports here; start_web_agent.py initializes the backend deployment secret before launching.
+"..\.venv\Scripts\python.exe" -c "import os; os.environ['AGENT_BASE_REQUIRE_INTERNAL_AUTH'] = 'false'; from PIL import Image; from langchain_anthropic import ChatAnthropic; from langchain_deepseek import ChatDeepSeek; from langchain_openai import ChatOpenAI; from app.gateway.app import app" >nul 2>&1
 set "BACKEND_CHECK=!ERRORLEVEL!"
 popd >nul
 if not "!BACKEND_CHECK!"=="0" exit /b 1

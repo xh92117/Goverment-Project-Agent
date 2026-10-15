@@ -1,7 +1,7 @@
 packages: []
 nodeLinker: hoisted
 packageImportMethod: copy
-storeDir: ../.venv/pnpm-store
+storeDir: ../.pnpm-store
 publicHoistPattern:
   - "*eslint*"
   - "*prettier*"

@@ -19,12 +19,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_RETRYABLE_SQLITE_MESSAGES = (
-    "database is locked",
-    "database table is locked",
-    "database is busy",
-)
-
 _RETRYABLE_SQLITE_ERROR_CODES = {
     sqlite3.SQLITE_BUSY,
     sqlite3.SQLITE_LOCKED,
@@ -48,12 +42,9 @@ def _is_retryable_persistence_error(exc: BaseException) -> bool:
             continue
         seen.add(id(current))
 
-        message = str(current).lower()
-        if any(fragment in message for fragment in _RETRYABLE_SQLITE_MESSAGES):
-            return True
-        if isinstance(current, (sqlite3.OperationalError, sqlite3.DatabaseError)):
+        if isinstance(current, sqlite3.DatabaseError):
             error_code = getattr(current, "sqlite_errorcode", None)
-            if error_code in _RETRYABLE_SQLITE_ERROR_CODES:
+            if type(error_code) is int and error_code >= 0 and error_code & 0xFF in _RETRYABLE_SQLITE_ERROR_CODES:
                 return True
         for chained in (getattr(current, "orig", None), current.__cause__, current.__context__):
             if isinstance(chained, BaseException):
@@ -316,7 +307,11 @@ class RunManager:
                 record.updated_at = _now_iso()
         if should_persist and self._store is not None:
             try:
-                await self._store.update_run_progress(run_id, **kwargs)
+                await self._call_store_with_retry(
+                    "update_run_progress",
+                    run_id,
+                    lambda: self._store.update_run_progress(run_id, **kwargs),
+                )
             except Exception:
                 logger.warning("Failed to persist run progress for %s", run_id, exc_info=True)
 

@@ -19,6 +19,10 @@ class CredentialsChangedError(ValueError):
     """Credentials changed after the caller verified its user snapshot."""
 
 
+class DuplicateAccountError(ValueError):
+    """A user already owns the requested account identifier."""
+
+
 class UserRepository(ABC):
     """Abstract interface for user data storage.
 
@@ -37,7 +41,7 @@ class UserRepository(ABC):
             Created User with ID assigned
 
         Raises:
-            ValueError: If email already exists
+            DuplicateAccountError: If email already exists
         """
         raise NotImplementedError
 

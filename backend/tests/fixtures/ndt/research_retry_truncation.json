@@ -1,0 +1,69 @@
+{
+  "fixture_kind": "synthetic-shape-compatible",
+  "provenance": "Fully synthetic text, reserved example.test URL and protocol-shaped model response. No real-model trace fidelity, supplier identifiers, hidden reasoning or customer material.",
+  "case_id": "synthetic-truncation",
+  "policy": "adaptive",
+  "model_responses": [
+    {
+      "type": "ai",
+      "data": {
+        "content": "",
+        "additional_kwargs": {
+          "tool_calls": [
+            {
+              "id": "broken",
+              "function": {
+                "name": "research_progress",
+                "arguments": "{\"summary\":\"incomplete"
+              }
+            }
+          ]
+        },
+        "response_metadata": {
+          "finish_reason": "length"
+        },
+        "type": "ai",
+        "name": null,
+        "id": "truncated",
+        "tool_calls": [],
+        "invalid_tool_calls": [
+          {
+            "type": "invalid_tool_call",
+            "id": "broken",
+            "name": "research_progress",
+            "args": "{\"summary\":\"incomplete",
+            "error": "invalid JSON"
+          }
+        ],
+        "usage_metadata": {
+          "input_tokens": 10,
+          "output_tokens": 20,
+          "total_tokens": 30
+        }
+      }
+    }
+  ],
+  "research": [
+    {
+      "research": {
+        "goals": {
+          "g1": "合成标准的实施日期",
+          "g2": "尚未取得证据的其他合成目标"
+        }
+      }
+    }
+  ],
+  "sources": [
+    {
+      "evidence": {
+        "5e1fd306f760e787a381ced0": {
+          "evidence_id": "5e1fd306f760e787a381ced0",
+          "url": "https://openstd.example.test/synthetic-standard-2023",
+          "content": "合成测试资料2023（并非真实标准）\n发布日期 2023-11-27\n实施日期 2024-06-01\n主管部门 合成测试部门。",
+          "content_hash": "9fb21172bd3595eb3b2d92e73db1e4154e3dca09c8b3d3a71bf1d6e9c818b339"
+        }
+      }
+    }
+  ],
+  "trace_sha256": "358f5a7c620b48444b2dde7ab0c71c0a593f38149e137dcef496e668a3f616e9"
+}

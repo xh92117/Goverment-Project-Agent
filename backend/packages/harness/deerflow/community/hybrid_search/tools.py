@@ -14,10 +14,12 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 from langchain.tools import tool
 
+from deerflow.community.response_limits import ACCEPT_ENCODING, ResponseTooLarge, read_response_text
 from deerflow.community.simple_web import tools as simple_web
 from deerflow.config import get_app_config
 
@@ -366,17 +368,31 @@ def _fetch_jina_reader(url: str, max_chars: int) -> str:
 
 
 def _fetch_direct(url: str, max_chars: int, extra: dict[str, Any]) -> str:
-    headers = {"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36")}
+    headers = {
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"),
+        "Accept-Encoding": ACCEPT_ENCODING,
+    }
     with httpx.Client(
         timeout=float(extra.get("timeout", 20)),
-        follow_redirects=True,
+        follow_redirects=False,
         headers=headers,
-        trust_env=_coerce_bool(extra.get("trust_env"), True),
+        trust_env=False,
+        transport=simple_web._PublicDirectTransport(limits=httpx.Limits(max_keepalive_connections=0)),
         http2=False,
     ) as client:
-        response = client.get(url)
-        response.raise_for_status()
-    text = simple_web._clean_text(response.text)
+        current_url = url
+        for redirect_count in range(21):
+            with client.stream("GET", current_url) as response:
+                if response.is_redirect:
+                    location = response.headers.get("location")
+                    if not location or redirect_count == 20:
+                        raise ValueError("Web response redirect limit exceeded or location missing")
+                    current_url = urljoin(current_url, location)
+                    continue
+                response.raise_for_status()
+                body = read_response_text(response, require_text=False)
+                break
+    text = simple_web._clean_text(body)
     if len(text) > max_chars:
         return text[:max_chars].rstrip() + "\n\n[truncated]"
     return text
@@ -405,6 +421,8 @@ def web_fetch_tool(url: str, max_chars: int = 12000, providers: str = "") -> str
             if provider == "direct":
                 return _fetch_direct(url, max_chars, extra)
             failures.append(f"{provider}: unknown provider")
+        except ResponseTooLarge:
+            raise
         except Exception as exc:
             failures.append(f"{provider}: {type(exc).__name__}: {exc}")
     return "Fetch request failed: " + " | ".join(failures)

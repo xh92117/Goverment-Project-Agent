@@ -9,6 +9,8 @@ model context is never blown by a single large tool return.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import shlex
@@ -26,6 +28,8 @@ from langgraph.types import Command
 
 from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.sandbox.sandbox_provider import get_sandbox_provider
+from deerflow.tools.results import tool_result_outcome
+from deerflow.tools.scoped_tool_outputs import MAX_OUTPUT_PAGE_CHARS, READ_TOOL_OUTPUT, ScopedToolOutputs, run_output_io
 
 if TYPE_CHECKING:
     from deerflow.sandbox.sandbox import Sandbox
@@ -528,7 +532,7 @@ def _patch_result(
     return dc_replace(result, update={**update, "messages": new_messages})
 
 
-def _patch_model_messages(messages: list[Any], config: ToolOutputConfig) -> list[Any] | None:
+def _patch_model_messages(messages: list[Any], config: ToolOutputConfig, *, preserve: Callable[[ToolMessage], bool] | None = None) -> list[Any] | None:
     """Apply budget to historical ToolMessages in a model request. Returns ``None`` if unchanged.
 
     A cheap pre-scan bails out before allocating a new list when no historical
@@ -541,13 +545,16 @@ def _patch_model_messages(messages: list[Any], config: ToolOutputConfig) -> list
     tool-call time, so the only thing left for the history path to do is
     inline fallback truncation, which needs no sandbox.
     """
-    if not any(isinstance(msg, ToolMessage) and _tool_message_over_budget(msg, config) for msg in messages):
+    if not any(isinstance(msg, ToolMessage) and _tool_message_over_budget(msg, config) and not (preserve and preserve(msg)) for msg in messages):
         return None
 
     updated: list[Any] = []
     changed = False
     for msg in messages:
         if isinstance(msg, ToolMessage):
+            if preserve and preserve(msg):
+                updated.append(msg)
+                continue
             patched = _patch_tool_message(msg, config, outputs_path=None)
             if patched is not msg:
                 changed = True
@@ -565,9 +572,87 @@ def _patch_model_messages(messages: list[Any], config: ToolOutputConfig) -> list
 class ToolOutputBudgetMiddleware(AgentMiddleware[AgentState]):
     """Enforce per-result budget on tool outputs via externalization or truncation."""
 
-    def __init__(self, config: ToolOutputConfig | None = None) -> None:
+    def __init__(self, config: ToolOutputConfig | None = None, *, scoped_outputs: ScopedToolOutputs | None = None,
+                 mcp_tool_names: frozenset[str] = frozenset()) -> None:
         super().__init__()
         self._config = config if config is not None else _default_config()
+        self._scoped_outputs = scoped_outputs
+        self._mcp_tool_names = mcp_tool_names
+        self._preview_hashes: set[str] = set()
+        self.tools = [scoped_outputs.reader_tool()] if scoped_outputs is not None and mcp_tool_names else []
+        if self.tools:
+            self._config = self._config.model_copy(update={"exempt_tools": [*self._config.exempt_tools, READ_TOOL_OUTPUT]})
+
+    def _scoped_result(self, request: ToolCallRequest, result: ToolMessage | Command) -> ToolMessage | Command:
+        """Externalize only selected MCP calls, without granting filesystem tools."""
+        from deerflow.tools.mcp_metadata import is_mcp_tool
+
+        tool_name = request.tool_call.get("name")
+        if not self._scoped_outputs or tool_name not in self._mcp_tool_names or not is_mcp_tool(getattr(request, "tool", None)):
+            return result
+
+        def patch(message: Any) -> Any:
+            if not isinstance(message, ToolMessage) or tool_name in self._config.exempt_tools:
+                return message
+            text = _message_text(message.content)
+            trigger = _effective_trigger(tool_name, self._config)
+            if text is None or trigger < 0 or len(text) <= trigger:
+                return message
+            outcome = tool_result_outcome(message)
+            envelope: dict[str, Any] = {"status": outcome, "source_tool": tool_name, "total_chars": len(text)}
+            reference = None
+            threshold = self._config.tool_overrides.get(tool_name, self._config.externalize_min_chars)
+            if threshold > 0 and len(text) > threshold:
+                try:
+                    reference = self._scoped_outputs.save(text, tool_name=tool_name, outcome=outcome, runtime=request.runtime)
+                except (OSError, ValueError):
+                    logger.exception("Scoped MCP output persistence unavailable")
+            if reference is None:
+                envelope.update(preview=_build_fallback(text, tool_name=tool_name, max_chars=min(MAX_OUTPUT_PAGE_CHARS, self._config.fallback_max_chars or MAX_OUTPUT_PAGE_CHARS),
+                    head_chars=self._config.fallback_head_chars, tail_chars=self._config.fallback_tail_chars),
+                    truncated=True, instruction="Original output unavailable; narrow the source tool query.")
+            else:
+                head_end = min(self._config.preview_head_chars, MAX_OUTPUT_PAGE_CHARS, len(text))
+                tail_chars = min(self._config.preview_tail_chars, MAX_OUTPUT_PAGE_CHARS - head_end, len(text) - head_end)
+                envelope.update(reference, head=text[:head_end], tail=text[-tail_chars:] if tail_chars else "", truncated=True,
+                    instruction=f"Use {READ_TOOL_OUTPUT} with output_id, sha256, offset and limit <= 4000 to read the original; previews are incomplete.")
+            # The JSON outcome envelope keeps failed/empty results from turning
+            # into successful receipts merely because they now contain a preview.
+            preview = json.dumps(envelope, ensure_ascii=False)
+            preview_hash = hashlib.sha256(preview.encode("utf-8")).hexdigest()
+            self._preview_hashes.add(preview_hash)
+            if reference is not None:
+                try:
+                    self._scoped_outputs.register_preview(reference["output_id"], preview_hash)
+                except OSError:
+                    logger.exception("Could not retain MCP preview for checkpoint recovery")
+            marker = {"scope": self._scoped_outputs.scope_hash, "output_id": reference["output_id"] if reference else None}
+            return message.model_copy(update={"content": preview,
+                "additional_kwargs": {**message.additional_kwargs, "deerflow_scoped_output_preview": marker},
+                **({"status": "error"} if outcome == "failed" else {})})
+
+        if isinstance(result, ToolMessage):
+            return patch(result)
+        if isinstance(result.update, dict) and isinstance(result.update.get("messages"), list):
+            return dc_replace(result, update={**result.update, "messages": [patch(message) for message in result.update["messages"]]})
+        return result
+
+    def _uses_scoped_output(self, request: ToolCallRequest) -> bool:
+        from deerflow.tools.mcp_metadata import is_mcp_tool
+
+        return bool(self._scoped_outputs and request.tool_call.get("name") in self._mcp_tool_names and is_mcp_tool(getattr(request, "tool", None)))
+
+    def _preserve_scoped_preview(self, message: ToolMessage) -> bool:
+        marker = message.additional_kwargs.get("deerflow_scoped_output_preview")
+        text = _message_text(message.content)
+        if (not self._scoped_outputs or not isinstance(marker, dict) or marker.get("scope") != self._scoped_outputs.scope_hash
+                or text is None or len(text) > 32_000):
+            return False
+        preview_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if preview_hash in self._preview_hashes:
+            return True
+        output_id = marker.get("output_id")
+        return isinstance(output_id, str) and self._scoped_outputs.has_preview(output_id, preview_hash)
 
     @classmethod
     def from_app_config(cls, app_config: Any) -> ToolOutputBudgetMiddleware:
@@ -587,6 +672,8 @@ class ToolOutputBudgetMiddleware(AgentMiddleware[AgentState]):
         result = handler(request)
         if not self._config.enabled:
             return result
+        if self._uses_scoped_output(request):
+            return self._scoped_result(request, result)
         if not _needs_budget(result, self._config):
             return result
         outputs_path = _resolve_outputs_path(request)
@@ -602,6 +689,8 @@ class ToolOutputBudgetMiddleware(AgentMiddleware[AgentState]):
         result = await handler(request)
         if not self._config.enabled:
             return result
+        if self._uses_scoped_output(request):
+            return await run_output_io(self._scoped_result, request, result)
         if not _needs_budget(result, self._config):
             return result
         outputs_path = _resolve_outputs_path(request)
@@ -623,7 +712,7 @@ class ToolOutputBudgetMiddleware(AgentMiddleware[AgentState]):
         if self._config.enabled:
             messages = getattr(request, "messages", None)
             if isinstance(messages, list):
-                patched = _patch_model_messages(messages, self._config)
+                patched = _patch_model_messages(messages, self._config, preserve=self._preserve_scoped_preview)
                 if patched is not None:
                     request = request.override(messages=patched)
         return handler(request)
@@ -637,7 +726,7 @@ class ToolOutputBudgetMiddleware(AgentMiddleware[AgentState]):
         if self._config.enabled:
             messages = getattr(request, "messages", None)
             if isinstance(messages, list):
-                patched = _patch_model_messages(messages, self._config)
+                patched = await run_output_io(_patch_model_messages, messages, self._config, preserve=self._preserve_scoped_preview) if self._scoped_outputs else _patch_model_messages(messages, self._config)
                 if patched is not None:
                     request = request.override(messages=patched)
         return await handler(request)

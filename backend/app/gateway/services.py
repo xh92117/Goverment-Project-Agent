@@ -246,13 +246,11 @@ def inject_authenticated_user_context(config: dict[str, Any], request: Request) 
     if user_id is None:
         return
 
-    if getattr(user, "system_role", None) == INTERNAL_SYSTEM_ROLE:
-        return
-
     runtime_context = config.setdefault("context", {})
     if isinstance(runtime_context, dict):
         runtime_context["user_id"] = str(user_id)
-        runtime_context["system_role"] = str(getattr(user, "system_role", "user"))
+        role = getattr(user, "system_role", "user")
+        runtime_context["system_role"] = "user" if role == INTERNAL_SYSTEM_ROLE else str(role)
 
 
 def resolve_agent_factory(assistant_id: str | None, *, config: dict | None = None):

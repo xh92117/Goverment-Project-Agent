@@ -32,7 +32,7 @@ import {
   type RunApprovals,
   type ContextBudget,
 } from "@/features/chat/api";
-import { normalizeMessages, type LocalMessage } from "@/features/chat/message-utils";
+import type { LocalMessage } from "@/features/chat/message-utils";
 import { MessageList } from "@/features/chat/message-view";
 import { loadModels } from "@/features/settings/api";
 import { ApiError, apiJson, jsonBody } from "@/shared/api/client";
@@ -52,6 +52,7 @@ import {
   mergeNdtHistory,
 } from "./history";
 import { normalizeNdtMessages, visibleNdtAnswer } from "./messages";
+import { createNdtLiveHistory, createTextFrameBuffer } from "./stream-rendering";
 import { modes } from "./workbench";
 import type { NdtMode } from "./workbench";
 
@@ -127,6 +128,7 @@ export function NdtConversation({
   }, [thread]);
   const draftKeys = useRef(new Map<string, string>());
   const controller = useRef<AbortController | null>(null);
+  const activeOutput = useRef<ReturnType<typeof createTextFrameBuffer> | null>(null);
   const approvalRequest = useRef<AbortController | null>(null);
   const createdThread = useRef("");
   const loadedThread = useRef(initialThread);
@@ -134,6 +136,7 @@ export function NdtConversation({
   useEffect(() => () => {
     controller.current?.abort();
     approvalRequest.current?.abort();
+    activeOutput.current = null;
   }, []);
   useEffect(() => {
     const navigated = loadedThread.current !== initialThread;
@@ -145,6 +148,7 @@ export function NdtConversation({
     }
     controller.current?.abort();
     approvalRequest.current?.abort();
+    activeOutput.current = null;
     const current = new AbortController();
     controller.current = current;
     setThread(initialThread);
@@ -222,25 +226,35 @@ export function NdtConversation({
     let reconnect: AbortController | null = null;
     let joinedRun = "";
     let joinedStatus = "";
+    let streamRetryDelay = 3000;
+    let streamRetryAt = 0;
+    let lastEventSequence = -1;
+    let pollRetryDelay = 3000;
     let settlingPolls = 0;
     let live: LocalMessage | null = null;
+    let output: ReturnType<typeof createTextFrameBuffer> | undefined;
+    const savedHistory = createNdtLiveHistory();
     function renderLive() {
       if (current.signal.aborted || !live) return;
-      const saved = history.current.filter((item) =>
-        item.run_id !== joinedRun || normalizeMessages([item])[0]?.role === "user",
-      );
-      setMessages([...normalizeNdtMessages(saved, historyRuns.current), { ...live }]);
+      setMessages([...savedHistory(history.current, historyRuns.current, joinedRun), { ...live }]);
     }
     function joinRun(run: RunRecord) {
-      if (joinedRun === run.run_id &&
-        (joinedStatus === "waiting_approval") === (run.status === "waiting_approval")) return;
+      const sameRun = joinedRun === run.run_id;
+      const samePause = (joinedStatus === "waiting_approval") === (run.status === "waiting_approval");
+      if (sameRun && samePause && (run.status === "waiting_approval" || reconnect || Date.now() < streamRetryAt)) return;
+      output?.flush();
       reconnect?.abort();
+      if (!sameRun || !samePause) {
+        streamRetryDelay = 3000;
+        streamRetryAt = 0;
+        if (!sameRun) lastEventSequence = -1;
+      }
       const connection = new AbortController();
-      reconnect = connection;
+      reconnect = run.status === "waiting_approval" ? null : connection;
       joinedRun = run.run_id;
       joinedStatus = run.status;
       const saved = normalizeNdtMessages(history.current.filter((item) => item.run_id === run.run_id));
-      live = {
+      if (!sameRun || !live) live = {
         id: `running-${run.run_id}`, role: "assistant",
         content: saved.filter((item) => item.role === "assistant").at(-1)?.content ?? "",
         actions: saved.flatMap((item) => item.actions ?? []),
@@ -248,20 +262,45 @@ export function NdtConversation({
       renderLive();
       if (run.status === "waiting_approval") return;
       let replayedText = false;
+      let replayStarted = false;
+      function startReplay() {
+        if (replayStarted) return;
+        replayStarted = true;
+        setContextOutputBytes(0);
+      }
       const seenTools = new Set<string>();
+      output = createTextFrameBuffer(connection.signal, (text, bytes) => {
+        if (current.signal.aborted || !live) return;
+        setContextOutputBytes((value) => value + bytes);
+        live = { ...live, content: (replayedText ? live.content : "") + text };
+        replayedText = true;
+        renderLive();
+      });
+      const streamOutput = output;
+      activeOutput.current = streamOutput;
       void streamRun({
         threadId: thread, agentId: "ndt", content: "",
         signal: connection.signal, resume: { runId: run.run_id },
+        onEventId: (eventId) => {
+          if (current.signal.aborted || connection.signal.aborted) return;
+          // Bridge IDs carry a per-run sequence; replay and heartbeats are not new progress.
+          const sequence = Number(/^\d+-(\d+)$/.exec(eventId)?.[1]);
+          if (!Number.isSafeInteger(sequence) || sequence <= lastEventSequence) return;
+          lastEventSequence = sequence;
+          streamRetryDelay = 3000;
+          streamRetryAt = 0;
+          setError("");
+        },
         onText: (chunk) => {
           if (current.signal.aborted || connection.signal.aborted || !live) return;
+          startReplay();
           setError("");
-          setContextOutputBytes((value) => value + new TextEncoder().encode(chunk).length);
-          live = { ...live, content: (replayedText ? live.content : "") + chunk };
-          replayedText = true;
-          renderLive();
+          streamOutput.push(chunk);
         },
         onAction: (action) => {
           if (current.signal.aborted || connection.signal.aborted || !live) return;
+          startReplay();
+          streamOutput.flush();
           const startsTool = action.kind === "tool" && action.status === "running" && !seenTools.has(action.id);
           if (startsTool) seenTools.add(action.id);
           live = { ...live, content: startsTool ? "" : live.content,
@@ -270,17 +309,32 @@ export function NdtConversation({
           renderLive();
         },
         onApprovals: (value) => {
-          if (!current.signal.aborted && !connection.signal.aborted) setApprovals(value);
+          if (!current.signal.aborted && !connection.signal.aborted) {
+            streamOutput.flush();
+            setApprovals(value);
+          }
         },
         onContextBudget: (budget) => {
           if (!current.signal.aborted && !connection.signal.aborted) {
+            streamOutput.flush();
+            replayStarted = true;
             setContextBudget(budget); setContextOutputBytes(0);
           }
         },
       }).catch((caught: unknown) => {
         if (!current.signal.aborted && !connection.signal.aborted) {
-          joinedRun = "";
+          streamOutput.flush();
           setError(`${String(caught)}。正在重新连接原运行。`);
+        }
+      }).finally(() => {
+        streamOutput.flush(); streamOutput.dispose();
+        if (activeOutput.current === streamOutput) activeOutput.current = null;
+        if (reconnect === connection) {
+          reconnect = null;
+          if (!current.signal.aborted && !connection.signal.aborted) {
+            streamRetryAt = Date.now() + streamRetryDelay;
+            streamRetryDelay = Math.min(streamRetryDelay * 2, 30000);
+          }
         }
       });
     }
@@ -364,22 +418,26 @@ export function NdtConversation({
           renderLive();
         } else if (settling) {
           // Run status can become terminal just before the journal is flushed.
+          output?.flush();
           reconnect?.abort();
           settlingPolls += 1;
         } else if (!current.signal.aborted && (historyUpdated || newlyEndedVisibleRun)) {
+          output?.flush();
           reconnect?.abort();
           joinedRun = "";
           live = null;
           setMessages(normalizeNdtMessages(history.current, historyRuns.current));
         }
         setRunChecked(true);
+        pollRetryDelay = 3000;
         if (!current.signal.aborted && (active || settling))
           timer = setTimeout(() => void poll(), 3000);
       } catch (caught) {
         if (leaveMissingThread(caught, thread, current.signal)) return;
         if (!current.signal.aborted) {
           setError(`${String(caught)}。正在重新读取运行状态。`);
-          timer = setTimeout(() => void poll(), 3000);
+          timer = setTimeout(() => void poll(), pollRetryDelay);
+          pollRetryDelay = Math.min(pollRetryDelay * 2, 30000);
         }
       }
     }
@@ -389,7 +447,7 @@ export function NdtConversation({
       reconnect?.abort();
       clearTimeout(timer);
     };
-  }, [thread, busy, reload, threadValid]);
+  }, [thread, busy, reload, threadValid, project, mode]);
   async function loadEarlier() {
     const before = history.current[0]?.seq;
     if (before === undefined || loadingEarlier || busy || !threadValid) return;
@@ -450,6 +508,7 @@ export function NdtConversation({
     setNotice("");
     setRunId("");
     let currentThread = thread;
+    let output: ReturnType<typeof createTextFrameBuffer> | undefined;
     try {
       if (!currentThread) {
         currentThread = createId();
@@ -499,6 +558,14 @@ export function NdtConversation({
         { id: answerId, role: "assistant", content: "" },
       ]);
       setInput("");
+      output = createTextFrameBuffer(signal, (chunk, bytes) => {
+        setContextOutputBytes((current) => current + bytes);
+        setMessages((items) => items.map((item) =>
+          item.id === answerId ? { ...item, content: item.content + chunk } : item,
+        ));
+      });
+      const streamOutput = output;
+      activeOutput.current = streamOutput;
       await streamRun({
         threadId: currentThread,
         agentId: "ndt",
@@ -523,28 +590,21 @@ export function NdtConversation({
         },
         onApprovals: (value) => {
           if (!signal.aborted) {
+            streamOutput.flush();
             setApprovals(value);
             if (value.approvals.some((item) => item.state === "pending"))
               setRemoteRun({ run_id: value.run_id, thread_id: currentThread, status: "waiting_approval" });
           }
         },
         onText: (chunk) => {
-          if (!signal.aborted) {
-            setContextOutputBytes((current) => current + new TextEncoder().encode(chunk).length);
-            setMessages((items) =>
-              items.map((item) =>
-                item.id === answerId
-                  ? { ...item, content: item.content + chunk }
-                  : item,
-              ),
-            );
-          }
+          streamOutput.push(chunk);
         },
         onContextBudget: (budget) => {
-          if (!signal.aborted) { setContextBudget(budget); setContextOutputBytes(0); }
+          if (!signal.aborted) { streamOutput.flush(); setContextBudget(budget); setContextOutputBytes(0); }
         },
         onAction: (action: StreamAction) => {
           if (!signal.aborted) {
+            streamOutput.flush();
             const startsTool =
               action.kind === "tool" &&
               action.status === "running" &&
@@ -575,6 +635,9 @@ export function NdtConversation({
         setInput(text);
       }
     } finally {
+      output?.flush();
+      output?.dispose();
+      if (activeOutput.current === output) activeOutput.current = null;
       if (!signal.aborted) {
         setBusy(false);
         if (!project && currentThread)
@@ -586,6 +649,7 @@ export function NdtConversation({
     }
   }
   async function cancel() {
+    activeOutput.current?.flush();
     try {
       const result = await cancelRun(thread, remoteRun?.run_id ?? runId);
       if (!controller.current?.signal.aborted)
@@ -609,6 +673,7 @@ export function NdtConversation({
     setApprovals(latest);
     if (latest.approvals.some((item) => item.state === "pending")) return;
     if (!["pending", "running"].includes(result.status)) return;
+    activeOutput.current?.flush();
     controller.current?.abort();
     const current = new AbortController();
     controller.current = current;
@@ -616,17 +681,23 @@ export function NdtConversation({
     setRemoteRun({ run_id: approvals.run_id, thread_id: thread, status: result.status });
     const answerId = createId();
     setMessages((items) => [...items, { id: answerId, role: "assistant", content: "" }]);
+    const output = createTextFrameBuffer(current.signal, (chunk, bytes) => {
+      setContextOutputBytes((value) => value + bytes);
+      setMessages((items) => items.map((item) => item.id === answerId ? { ...item, content: item.content + chunk } : item));
+    });
+    activeOutput.current = output;
     void streamRun({ threadId: thread, agentId: "ndt", content: "", signal: current.signal,
       resume: { runId: approvals.run_id, cursor: result.cursor },
-      onApprovals: (value) => { if (!current.signal.aborted) setApprovals(value); },
-      onText: (chunk) => { if (!current.signal.aborted) {
-        setContextOutputBytes((value) => value + new TextEncoder().encode(chunk).length);
-        setMessages((items) => items.map((item) => item.id === answerId ? { ...item, content: item.content + chunk } : item));
-      } },
-      onContextBudget: (budget) => { if (!current.signal.aborted) { setContextBudget(budget); setContextOutputBytes(0); } },
-      onAction: (action) => { if (!current.signal.aborted) setMessages((items) => items.map((item) => item.id === answerId ? { ...item, actions: [...(item.actions ?? []).filter((old) => old.id !== action.id), action] } : item)); },
+      onApprovals: (value) => { if (!current.signal.aborted) { output.flush(); setApprovals(value); } },
+      onText: output.push,
+      onContextBudget: (budget) => { if (!current.signal.aborted) { output.flush(); setContextBudget(budget); setContextOutputBytes(0); } },
+      onAction: (action) => { if (!current.signal.aborted) { output.flush(); setMessages((items) => items.map((item) => item.id === answerId ? { ...item, actions: [...(item.actions ?? []).filter((old) => old.id !== action.id), action] } : item)); } },
     }).catch((caught: unknown) => { if (!current.signal.aborted) setError(`${String(caught)}。请重新读取对话确认运行状态。`); })
-      .finally(() => { if (!current.signal.aborted) setBusy(false); });
+      .finally(() => {
+        output.flush(); output.dispose();
+        if (activeOutput.current === output) activeOutput.current = null;
+        if (!current.signal.aborted) setBusy(false);
+      });
   }
   async function saveDraft(kind: "plan" | "report") {
     const answer = saveAnswer;

@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 StreamBridgeType = Literal["memory", "redis"]
 
@@ -12,14 +12,15 @@ class StreamBridgeConfig(BaseModel):
 
     type: StreamBridgeType = Field(
         default="memory",
-        description="Stream bridge backend type. 'memory' uses in-process asyncio.Queue (single-process only). 'redis' uses Redis Streams (planned for Phase 2, not yet implemented).",
+        description="Stream bridge backend type. 'memory' uses an in-process retained event log (single-process only). 'redis' uses Redis Streams (planned for Phase 2, not yet implemented).",
     )
     redis_url: str | None = Field(
         default=None,
         description="Redis URL for the redis stream bridge type. Example: 'redis://localhost:6379/0'.",
     )
-    queue_maxsize: int = Field(
+    queue_maxsize: StrictInt = Field(
         default=256,
+        gt=0,
         description="Maximum number of events buffered per run in the memory bridge.",
     )
 

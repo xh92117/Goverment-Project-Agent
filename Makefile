@@ -23,7 +23,7 @@ help:
 	@echo "  make setup           - Interactive setup wizard (recommended for new users)"
 	@echo "  make doctor          - Check configuration and system requirements"
 	@echo "  make config          - Generate local config files (aborts if config already exists)"
-	@echo "  make config-upgrade  - Merge new fields from config.example.yaml into config.yaml"
+	@echo "  make config-upgrade  - Prepare a verified upgrade release; source config is preserved"
 	@echo "  make check           - Check if all required tools are installed"
 	@echo "  make ci              - Run the local release-hardening baseline"
 	@echo "  make ci-backend-light - Run lightweight backend regression"

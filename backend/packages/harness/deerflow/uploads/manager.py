@@ -23,6 +23,12 @@ class UnsafeUploadPathError(ValueError):
     """Raised when an upload destination is not a safe regular file path."""
 
 
+def _require_upload_owner(file_stat: os.stat_result) -> None:
+    if os.name != "nt" and file_stat.st_uid != os.geteuid():
+        # chmod/chgrp cannot remove the existing owner's control of the inode.
+        raise UnsafeUploadPathError("Upload target must be owned by the service user")
+
+
 # thread_id must be alphanumeric, hyphens, underscores, or dots only.
 _SAFE_THREAD_ID = re.compile(r"^[a-zA-Z0-9._-]+$")
 
@@ -45,9 +51,82 @@ def get_uploads_dir(thread_id: str) -> Path:
 
 def ensure_uploads_dir(thread_id: str) -> Path:
     """Return the uploads directory for a thread, creating it if needed."""
-    base = get_uploads_dir(thread_id)
-    base.mkdir(parents=True, exist_ok=True)
-    return base
+    validate_thread_id(thread_id)
+    paths = get_paths()
+    return ensure_private_upload_tree(paths.base_dir, paths.thread_dir(thread_id, user_id=get_effective_user_id()))
+
+
+def ensure_private_upload_tree(base_dir: Path, thread_dir: Path) -> Path:
+    """Protect only the upload ancestry inside the configured runtime root.
+
+    Do not traverse or chmod a symlinked component. The explicit runtime root
+    is trusted operator input and must not be writable by unrelated users.
+    No sibling tree or existing uploaded file is traversed here.
+    """
+    relative_thread = thread_dir.relative_to(base_dir)
+    base_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    base_stat = os.lstat(base_dir)
+    if not stat.S_ISDIR(base_stat.st_mode):
+        raise UnsafeUploadPathError("Upload runtime root is unsafe")
+    if os.name != "nt" and base_stat.st_mode & stat.S_IWOTH:
+        raise PermissionError("Upload runtime root must not be world-writable")
+    path = base_dir
+    components = (*relative_thread.parts, "user-data", "uploads")
+    for index, name in enumerate(components):
+        path = path / name
+        path.mkdir(mode=0o700, exist_ok=True)
+        previous = os.lstat(path)
+        set_upload_permissions(path, directory=True)
+        if (index == len(components) - 1 and os.name != "nt"
+                and previous.st_mode & 0o777 == 0o770 and previous.st_gid > 0):
+            # Preserve only the exact explicit provider grant, never legacy 777.
+            set_upload_permissions(path, group_id=previous.st_gid, directory=True)
+    return path
+
+
+def set_upload_permissions(
+    path: os.PathLike[str] | str,
+    *,
+    group_id: int | None = None,
+    directory: bool = False,
+    writable: bool = True,
+) -> None:
+    """Apply exact private/shared modes through a checked, non-symlink FD.
+
+    A dedicated POSIX group is the only additional principal allowed on a
+    bind-mounted upload. Windows ACLs are not represented by POSIX group bits;
+    refuse that deployment rather than silently claiming a shared-group grant.
+    """
+    if group_id is not None and (type(group_id) is not int or group_id <= 0):
+        raise ValueError("sandbox.upload_gid must be a positive integer")
+    if os.name == "nt":
+        if group_id is not None:
+            raise PermissionError("Shared-group uploads require a POSIX host")
+        file_stat = os.lstat(path)
+        expected_type = stat.S_ISDIR if directory else stat.S_ISREG
+        if not expected_type(file_stat.st_mode) or (not directory and file_stat.st_nlink != 1):
+            raise UnsafeUploadPathError("Upload permission target is unsafe")
+        os.chmod(path, 0o700 if directory else 0o600)
+        return
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if directory:
+        flags |= os.O_DIRECTORY
+    fd = os.open(path, flags)
+    try:
+        file_stat = os.fstat(fd)
+        expected_type = stat.S_ISDIR if directory else stat.S_ISREG
+        if not expected_type(file_stat.st_mode) or (not directory and file_stat.st_nlink != 1):
+            raise UnsafeUploadPathError("Upload permission target is unsafe")
+        _require_upload_owner(file_stat)
+        if group_id is not None:
+            os.fchown(fd, -1, group_id)
+        mode = 0o700 if directory else 0o600
+        if group_id is not None:
+            mode = 0o770 if directory else (0o660 if writable else 0o640)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
 
 
 def normalize_filename(filename: str) -> str:
@@ -159,6 +238,9 @@ def open_upload_file_no_symlink(base_dir: Path, filename: str) -> tuple[Path, ob
             opened_stat = os.fstat(fd)
             if not stat.S_ISREG(opened_stat.st_mode) or opened_stat.st_nlink != 1:
                 raise UnsafeUploadPathError(f"Upload destination is not an exclusive regular file: {safe_name}")
+            _require_upload_owner(opened_stat)
+            if os.name != "nt":
+                os.fchmod(fd, 0o600)
             os.ftruncate(fd, 0)
             fh = os.fdopen(fd, "wb")
             fd = -1
@@ -200,6 +282,9 @@ def open_upload_file_no_symlink(base_dir: Path, filename: str) -> tuple[Path, ob
         opened_stat = os.fstat(fd)
         if not stat.S_ISREG(opened_stat.st_mode) or opened_stat.st_nlink > 1:
             raise UnsafeUploadPathError(f"Upload destination is not an exclusive regular file: {safe_name}")
+        _require_upload_owner(opened_stat)
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)
         os.ftruncate(fd, 0)
         fh = os.fdopen(fd, "wb")
         fd = -1

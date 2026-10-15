@@ -9,6 +9,7 @@ import shutil
 from pathlib import Path
 from typing import Literal
 
+from app.ndt.json_utils import canonical_json
 from app.ndt.kb.schemas import StandardImport, StandardLicense, StandardStatus, StatusUpdate
 from deerflow.config.paths import get_paths
 from deerflow.knowledge.generations import GenerationConflict, KnowledgeGenerations, write_snapshot_file
@@ -28,7 +29,7 @@ def standard_storage_root(owner: str, scope: str) -> Path:
 
 
 def _json_bytes(value) -> bytes:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return canonical_json(value).encode("utf-8")
 
 
 def legacy_standard_metadata(entry: KnowledgeIndexEntry) -> dict:

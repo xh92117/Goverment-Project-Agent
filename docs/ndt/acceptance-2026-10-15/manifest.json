@@ -1,0 +1,56 @@
+{
+  "date": "2026-10-15",
+  "status": "offline_preparation_complete_live_acceptance_pending",
+  "research": {
+    "cases": 30,
+    "dev": 18,
+    "holdout": 12,
+    "families": 10,
+    "policies": 3,
+    "real_traces": 0,
+    "missing_pairs": 90,
+    "references_as_of": "2026-09-28"
+  },
+  "planning": {
+    "cases": 3,
+    "dev": 2,
+    "holdout": 1,
+    "families": 2,
+    "real_traces": 0
+  },
+  "memory": {
+    "cases": 100,
+    "calibration": 20,
+    "acceptance": 80,
+    "real_traces": 0,
+    "missing_traces": 300
+  },
+  "quality_acceptance_passed": null,
+  "sdk_accuracy_acceptance_passed": null,
+  "model_calls": 0,
+  "sdk_executions": 0,
+  "source_sha256": {
+    "backend/tests/evals/evaluate_ndt_research.py": "106e82f2ebfb93bbd8aa84abeee451717405508fbdd273b531ea70bc97e0b200",
+    "backend/tests/evals/evaluate_ndt_planning.py": "3955f5d65d90422a47e7e35d8c6c4f36e79cddcadf3f7cdd913bde17f1d95d93",
+    "scripts/ndt_memory_eval.py": "f69aa5686f9b1d5b562eefd873f2b836a2954b6dc103ef5204235b5d1e86151c",
+    "backend/tests/evals/ndt_web_research_cases.yaml": "850f95b9ccc3ff30d71afec6b13b9dcd36388e9c809c7cce0f8c1962fbebab84",
+    "backend/tests/evals/ndt_planning_cases.yaml": "216e318a574a3bc01f2c3fb783abdbe803159583c68ada624a1a064115dd153c",
+    "scripts/ndt_baseline.py": "8da7812631b7c0c0482b15b830445d4ede71d980fb45c134f780510e28dd6946"
+  },
+  "missing_inputs": [
+    "授权BIN/OAC3样本与双hash",
+    "独立参考指标/单位/容差/复核人",
+    "可信参数runner与实际验收",
+    "模型/任务/总调用费用预算及专家标注",
+    "目标部署环境与操作负责人",
+    "供应商请求ID/账单与对账口径"
+  ],
+  "files": {
+    "memory-labels.example.json": "71721d1bae250e8911f8c2b55cef9575ab491c8d607e9579cadb0657fae3071c",
+    "model-run-plan.template.json": "ce4f00e592cfd4f8193fa1ecd22dc2442b4c9c0c92623d4988f1e80686088619",
+    "planning-reviews.example.json": "8bcb816a6eeeb9bceafe410c52dbeaf4808c52b44a97b9260f9ab33b170fb47d",
+    "README.md": "276597472e139c530701bd18b65c80224db5c93460beafbe4a1997626d268cb4",
+    "research-reviews.example.json": "69a213f7513eb9b962ac32a3f3332c191d42e0950336164757da4dca8a6f1d6d",
+    "sdk-inputs.template.json": "8f64ef27cc329356fb6e14cd83fbbef7cf640c550ae9b981afd5d1c4689c2dbf"
+  }
+}

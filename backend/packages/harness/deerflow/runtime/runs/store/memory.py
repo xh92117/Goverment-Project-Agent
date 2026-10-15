@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from deerflow.runtime.runs.store.base import RunStore
+from deerflow.runtime.runs.store.base import TERMINAL_TOKEN_USAGE_STATUSES, TOKEN_USAGE_BY_MODEL_KEY, RunStore, aggregate_token_usage, usage_metadata
 
 
 class MemoryRunStore(RunStore):
@@ -31,6 +31,11 @@ class MemoryRunStore(RunStore):
         created_at=None,
     ):
         now = datetime.now(UTC).isoformat()
+        metadata = dict(metadata or {})
+        metadata.pop(TOKEN_USAGE_BY_MODEL_KEY, None)
+        previous = self._runs.get(run_id, {})
+        if TOKEN_USAGE_BY_MODEL_KEY in previous.get("metadata", {}):
+            metadata[TOKEN_USAGE_BY_MODEL_KEY] = previous["metadata"][TOKEN_USAGE_BY_MODEL_KEY]
         self._runs[run_id] = {
             "run_id": run_id,
             "thread_id": thread_id,
@@ -80,19 +85,31 @@ class MemoryRunStore(RunStore):
 
     async def update_run_completion(self, run_id, *, status, **kwargs):
         if run_id in self._runs:
+            run = self._runs[run_id]
+            by_model = kwargs.pop(TOKEN_USAGE_BY_MODEL_KEY, None)
+            totals = {key: (kwargs[field] if kwargs.get(field) is not None else run.get(field, 0)) or 0 for key, field in
+                      (("input_tokens", "total_input_tokens"), ("output_tokens", "total_output_tokens"), ("total_tokens", "total_tokens"))}
+            metadata = usage_metadata(run.get("metadata"), by_model, totals)
             self._runs[run_id]["status"] = status
             for key, value in kwargs.items():
                 if value is not None:
                     self._runs[run_id][key] = value
+            run["metadata"] = metadata
             self._runs[run_id]["updated_at"] = datetime.now(UTC).isoformat()
             return True
         return False
 
     async def update_run_progress(self, run_id, **kwargs):
         if run_id in self._runs and self._runs[run_id].get("status") == "running":
+            run = self._runs[run_id]
+            by_model = kwargs.pop(TOKEN_USAGE_BY_MODEL_KEY, None)
+            totals = {key: (kwargs[field] if kwargs.get(field) is not None else run.get(field, 0)) or 0 for key, field in
+                      (("input_tokens", "total_input_tokens"), ("output_tokens", "total_output_tokens"), ("total_tokens", "total_tokens"))}
+            metadata = usage_metadata(run.get("metadata"), by_model, totals)
             for key, value in kwargs.items():
                 if value is not None:
                     self._runs[run_id][key] = value
+            run["metadata"] = metadata
             self._runs[run_id]["updated_at"] = datetime.now(UTC).isoformat()
 
     async def list_pending(self, *, before=None):
@@ -108,23 +125,6 @@ class MemoryRunStore(RunStore):
         return results
 
     async def aggregate_tokens_by_thread(self, thread_id: str, *, include_active: bool = False) -> dict[str, Any]:
-        statuses = ("success", "error", "running", "waiting_approval") if include_active else ("success", "error")
+        statuses = TERMINAL_TOKEN_USAGE_STATUSES + (("running", "waiting_approval") if include_active else ())
         completed = [r for r in self._runs.values() if r["thread_id"] == thread_id and r.get("status") in statuses]
-        by_model: dict[str, dict] = {}
-        for r in completed:
-            model = r.get("model_name") or "unknown"
-            entry = by_model.setdefault(model, {"tokens": 0, "runs": 0})
-            entry["tokens"] += r.get("total_tokens", 0)
-            entry["runs"] += 1
-        return {
-            "total_tokens": sum(r.get("total_tokens", 0) for r in completed),
-            "total_input_tokens": sum(r.get("total_input_tokens", 0) for r in completed),
-            "total_output_tokens": sum(r.get("total_output_tokens", 0) for r in completed),
-            "total_runs": len(completed),
-            "by_model": by_model,
-            "by_caller": {
-                "lead_agent": sum(r.get("lead_agent_tokens", 0) for r in completed),
-                "subagent": sum(r.get("subagent_tokens", 0) for r in completed),
-                "middleware": sum(r.get("middleware_tokens", 0) for r in completed),
-            },
-        }
+        return aggregate_token_usage(completed)

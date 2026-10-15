@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import signal
 import socket
 import subprocess
@@ -109,6 +110,39 @@ def load_dotenv(env: dict[str, str]) -> None:
         value = value.strip().strip('"').strip("'")
         if key and key not in env:
             env[key] = value
+
+
+def _load_runtime_secret(env: dict[str, str], env_name: str, filename: str, description: str) -> str:
+    """Keep launcher-generated secrets stable and outside the source tree."""
+    if env.get(env_name):
+        if not env[env_name].strip():
+            raise SystemExit(f"{env_name} must not be blank.")
+        return env[env_name]
+    secret_path = ensure_runtime_path(Path(env["AGENT_BASE_HOME"]), "Invalid runtime directory") / filename
+    secret_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        descriptor = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        token = secret_path.read_text(encoding="utf-8").strip()
+        if not token:
+            raise SystemExit(f"{description} is empty: {secret_path}. Set {env_name} explicitly.")
+    else:
+        token = secrets.token_urlsafe(32)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as secret_file:
+            secret_file.write(token + "\n")
+    print(f"[setup] {description} file: {secret_path}", flush=True)
+    return token
+
+
+def load_admin_bootstrap_token(env: dict[str, str]) -> str:
+    return _load_runtime_secret(env, "ADMIN_BOOTSTRAP_TOKEN", ".admin-bootstrap-token", "Admin initialization secret")
+
+
+def load_internal_auth_token(env: dict[str, str]) -> str:
+    """Resolve the shared backend token before any Gateway process starts."""
+    if not env.get("AGENT_BASE_INTERNAL_AUTH_TOKEN") and env.get("DEER_FLOW_INTERNAL_AUTH_TOKEN"):
+        env = {**env, "AGENT_BASE_INTERNAL_AUTH_TOKEN": env["DEER_FLOW_INTERNAL_AUTH_TOKEN"]}
+    return _load_runtime_secret(env, "AGENT_BASE_INTERNAL_AUTH_TOKEN", ".internal-auth-token", "Internal service secret")
 
 
 def ensure_file(path: Path, message: str) -> None:
@@ -462,6 +496,12 @@ def main() -> int:
         raise SystemExit(f"Frontend port is already in use: {args.host}:{args.frontend_port}")
 
     env = build_env(args)
+    backend_env = env.copy()
+    backend_env["ADMIN_BOOTSTRAP_TOKEN"] = load_admin_bootstrap_token(env)
+    backend_env["AGENT_BASE_INTERNAL_AUTH_TOKEN"] = load_internal_auth_token(env)
+    frontend_env = env.copy()
+    for secret_name in ("ADMIN_BOOTSTRAP_TOKEN", "AGENT_BASE_INTERNAL_AUTH_TOKEN", "DEER_FLOW_INTERNAL_AUTH_TOKEN"):
+        frontend_env.pop(secret_name, None)
     log_dir = ensure_runtime_path(Path(env["NDT_LOG_ROOT"]), "Invalid log directory")
     backend_cmd = [
         str(backend_python),
@@ -490,10 +530,10 @@ def main() -> int:
     processes: list[subprocess.Popen[str]] = []
     try:
         print(f"[info] backend reload: {'enabled' if args.reload else 'disabled'}", flush=True)
-        processes.append(start_process("backend", backend_cmd, BACKEND_DIR, env, log_dir))
+        processes.append(start_process("backend", backend_cmd, BACKEND_DIR, backend_env, log_dir))
         if not wait_for_port("backend", processes[-1], args.host, args.backend_port, args.backend_timeout):
             return 1
-        processes.append(start_process("frontend", frontend_cmd, FRONTEND_DIR, env, log_dir))
+        processes.append(start_process("frontend", frontend_cmd, FRONTEND_DIR, frontend_env, log_dir))
         if not wait_for_port("frontend", processes[-1], args.host, args.frontend_port, args.frontend_timeout):
             return 1
         if not ensure_processes_stable(processes):

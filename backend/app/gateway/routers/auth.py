@@ -5,10 +5,12 @@ import logging
 import os
 import time
 from ipaddress import ip_address, ip_network
+from secrets import compare_digest
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, SecretStr, ValidationError, ValidatorFunctionWrapHandler, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 from sqlalchemy.exc import IntegrityError
 
 from app.gateway.auth import (
@@ -18,7 +20,7 @@ from app.gateway.auth import (
 from app.gateway.auth.config import get_auth_config
 from app.gateway.auth.errors import AuthErrorCode, AuthErrorResponse
 from app.gateway.auth.models import LoginAccount
-from app.gateway.auth.repositories.base import CredentialsChangedError
+from app.gateway.auth.repositories.base import CredentialsChangedError, DuplicateAccountError
 from app.gateway.csrf_middleware import is_secure_request
 from app.gateway.deps import get_current_user_from_request, get_local_provider
 
@@ -309,25 +311,18 @@ async def login_local(
     )
 
 
-@router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
-async def register(request: Request, response: Response, body: RegisterRequest):
+@router.post("/register", response_model=MessageResponse, status_code=status.HTTP_202_ACCEPTED)
+async def register(body: RegisterRequest):
     """Register a new user account (always 'user' role).
 
     The first admin is created explicitly through /initialize. This endpoint creates regular users.
-    Auto-login by setting the session cookie.
+    New and existing accounts receive the same acknowledgement without a session.
     """
     try:
-        user = await get_local_provider().create_user(email=body.email, password=body.password, system_role="user")
-    except ValueError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=AuthErrorResponse(code=AuthErrorCode.EMAIL_ALREADY_EXISTS, message="Email already registered").model_dump(),
-        )
-
-    token = create_access_token(str(user.id), token_version=user.token_version)
-    _set_session_cookie(response, token, request)
-
-    return UserResponse(id=str(user.id), email=user.email, system_role=user.system_role)
+        await get_local_provider().create_user(email=body.email, password=body.password, system_role="user")
+    except DuplicateAccountError:
+        pass
+    return MessageResponse(message="Registration request processed. Sign in with your email and password.")
 
 
 @router.post("/logout", response_model=MessageResponse)
@@ -468,16 +463,31 @@ class InitializeAdminRequest(BaseModel):
 
     email: LoginAccount
     password: str = Field(..., min_length=8)
+    bootstrap_token: SecretStr | None = Field(default=None, repr=False, exclude=True)
 
     _strong_password = field_validator("password")(classmethod(lambda cls, v: _validate_strong_password(v)))
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _redact_validation_inputs(cls, value: object, handler: ValidatorFunctionWrapHandler):
+        try:
+            return handler(value)
+        except ValidationError as exc:
+            # Missing/invalid fields otherwise echo the entire body, including secrets.
+            errors = exc.errors(include_input=False, include_url=False)
+            for error in errors:
+                error["type"] = PydanticCustomError(error["type"], error["msg"], error.get("ctx"))
+            raise ValidationError.from_exception_data(
+                cls.__name__, errors, hide_input=True
+            ) from None
 
 
 @router.post("/initialize", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 async def initialize_admin(request: Request, response: Response, body: InitializeAdminRequest):
     """Create the first admin account on initial system setup.
 
-    Only callable when no admin exists. Returns 409 Conflict if an admin
-    already exists.
+    Requires the deployment's ADMIN_BOOTSTRAP_TOKEN and no existing admin.
+    Returns 409 Conflict if an admin already exists.
 
     On success, the admin account is created with ``needs_setup=False`` and
     the session cookie is set.
@@ -487,6 +497,19 @@ async def initialize_admin(request: Request, response: Response, body: Initializ
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=AuthErrorResponse(code=AuthErrorCode.SYSTEM_ALREADY_INITIALIZED, message="System already initialized").model_dump(),
+        )
+
+    expected_token = os.getenv("ADMIN_BOOTSTRAP_TOKEN", "")
+    if not expected_token.strip():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=AuthErrorResponse(code=AuthErrorCode.BOOTSTRAP_NOT_CONFIGURED, message="Administrator bootstrap token is not configured").model_dump(),
+        )
+    supplied_token = body.bootstrap_token.get_secret_value() if body.bootstrap_token is not None else ""
+    if not compare_digest(supplied_token.encode("utf-8"), expected_token.encode("utf-8")):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=AuthErrorResponse(code=AuthErrorCode.INVALID_BOOTSTRAP_TOKEN, message="Administrator bootstrap token is missing or invalid").model_dump(),
         )
 
     try:

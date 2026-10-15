@@ -2,7 +2,7 @@
 
 import logging
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 logger = logging.getLogger(__name__)
 
@@ -84,8 +84,18 @@ class ResearchBudgetConfig(BaseModel):
         ge=1,
         description="Stop starting model calls once reported request-level usage reaches this threshold; None disables this cutoff.",
     )
+    max_reserved_tokens: StrictInt | None = Field(default=None, gt=0,
+        description="Optional hard admission ceiling for reported tokens plus unresolved per-call reservations; not a provider billing cap.")
+    model_call_token_reserve: StrictInt | None = Field(default=None, gt=0,
+        description="Explicit conservative token reservation for every foreground or summary model call; required with max_reserved_tokens.")
     timeout_seconds: int = Field(default=900, ge=1, le=7200)
     fetch_cache_ttl_seconds: int = Field(default=300, ge=0, le=86400, description="Maximum age of reused webpage bodies; 0 disables cache reuse. Refresh always charges the original fetch budget.")
+
+    @model_validator(mode="after")
+    def paired_token_reservation(self):
+        if (self.max_reserved_tokens is None) != (self.model_call_token_reserve is None):
+            raise ValueError("max_reserved_tokens and model_call_token_reserve must be configured together")
+        return self
 
 
 class ExecutionApprovalConfig(BaseModel):

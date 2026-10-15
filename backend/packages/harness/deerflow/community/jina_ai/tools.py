@@ -1,12 +1,11 @@
 import asyncio
 import logging
-import re
 from urllib.parse import urlparse
 
 from langchain.tools import tool
 
 from deerflow.community.jina_ai.jina_client import JinaClient
-from deerflow.community.simple_web.tools import _fetch_direct_text, _valid_http_url
+from deerflow.community.simple_web.tools import _fetch_direct_text, _run_blocking_to_completion, _valid_http_url
 from deerflow.config import get_app_config
 from deerflow.utils.readability import ReadabilityExtractor
 
@@ -48,27 +47,22 @@ def _coerce_proxy(value: object) -> str | None:
     return proxy or None
 
 
-async def _catalog_fallback(url: str, limit: int, error: str) -> str:
+async def _direct_fallback(url: str, limit: int, error: str) -> str:
     parsed = urlparse(url)
-    catalog_paths = {
-        "openstd.samr.gov.cn": {"/bzgk/std/newGbInfo", "/bzgk/gb/newGbInfo"},
-        "std.samr.gov.cn": {"/gb/search/gbDetailed"},
-    }
-    if parsed.path not in catalog_paths.get(parsed.hostname, set()):
-        return error
     try:
-        content = await asyncio.to_thread(_fetch_direct_text, url, max_chars=limit, tool_name="web_fetch")
+        content = await _run_blocking_to_completion(_fetch_direct_text, url, max_chars=limit, tool_name="web_fetch",
+                                                   allowed_domains=[parsed.hostname], public=True)
         if not content.strip() or content.startswith("Error:"):
-            return error + "\nOfficial catalog direct fallback returned no readable content."
-        return content + "\n\n[Reader notice: source=official_catalog_direct; Jina reading failed.]"
+            return error + "\nPublic direct fallback returned no readable content."
+        return content + "\n\n[Reader notice: source=public_direct; Jina reading failed; page content requires verification.]"
     except Exception as exc:
-        logger.warning("Official catalog direct fallback failed (%s)", type(exc).__name__)
-        return error + f"\nOfficial catalog direct fallback failed ({type(exc).__name__})."
+        logger.warning("Public direct fallback failed (%s)", type(exc).__name__)
+        return error + f"\nPublic direct fallback failed ({type(exc).__name__}). Do not repeat the same URL immediately; report the reader failure or use an available alternative."
 
 
 @tool("web_fetch", parse_docstring=True)
 async def web_fetch_tool(url: str, max_chars: int | None = None) -> str:
-    """Fetch the contents of a web page at a given URL.
+    """Fetch page content using Jina, with automatic public direct fallback on failure.
     Only fetch EXACT URLs that have been provided directly by the user or have been returned in results from the web_search and web_fetch tools.
     This tool can NOT access content that requires authentication, such as private Google Docs or pages behind login walls.
     Do NOT add www. to URLs that do NOT have them.
@@ -83,7 +77,7 @@ async def web_fetch_tool(url: str, max_chars: int | None = None) -> str:
     jina_client = JinaClient()
     timeout = 10
     proxy = None
-    trust_env = True
+    trust_env = False
     configured_max_chars = MAX_CHARS
     default_max_chars = DEFAULT_MAX_CHARS
     config = get_app_config().get_tool_config("web_fetch")
@@ -96,32 +90,25 @@ async def web_fetch_tool(url: str, max_chars: int | None = None) -> str:
             default_max_chars = configured_max_chars
     limit = min(max(1, _coerce_timeout(max_chars, default_max_chars)), configured_max_chars)
     timeout = max(1, min(timeout, 120))
-    parsed = urlparse(url)
-    if parsed.hostname == "www.weather.com.cn" and re.fullmatch(r"/weather(?:1d)?/\d{9}\.shtml", parsed.path):
-        # These public city forecasts are readable HTML; no reader proxy is needed.
-        try:
-            content = await asyncio.to_thread(_fetch_direct_text, url, max_chars=limit,
-                                            tool_name="web_fetch", allowed_domains=["weather.com.cn"])
-            if content.strip() and not content.startswith("Error:"):
-                return content + "\n\n[Reader notice: source=official_weather_direct.]"
-        except Exception as exc:
-            logger.warning("Official weather direct reading failed (%s)", type(exc).__name__)
-    html_content = await jina_client.crawl(url, return_format="html", timeout=timeout, proxy=proxy, trust_env=trust_env)
+    try:
+        html_content = await jina_client.crawl(url, return_format="html", timeout=timeout, proxy=proxy, trust_env=trust_env)
+    except (PermissionError, OSError):
+        return "Error: The page URL could not be verified as a public HTTP(S) target."
     if isinstance(html_content, str) and html_content.startswith("Error:"):
-        return await _catalog_fallback(url, limit, html_content)
+        return await _direct_fallback(url, limit, html_content)
     if not isinstance(html_content, str) or not html_content.strip():
-        return await _catalog_fallback(url, limit, "Error: The reader returned no page content.")
+        return await _direct_fallback(url, limit, "Error: The reader returned no page content.")
     try:
         article = await asyncio.to_thread(readability_extractor.extract_article, html_content, url=url)
         if not article.html_content or not article.html_content.strip():
-            return await _catalog_fallback(url, limit, "Error: No readable content could be extracted from this page.")
+            return await _direct_fallback(url, limit, "Error: No readable content could be extracted from this page.")
         content = article.to_markdown(including_title=False).strip()
         if not content:
-            return await _catalog_fallback(url, limit, "Error: No readable content could be extracted from this page.")
+            return await _direct_fallback(url, limit, "Error: No readable content could be extracted from this page.")
         markdown = f"# {article.title}\n\n{content}"
         if len(markdown) > limit:
             return markdown[:limit] + f"\n\n[Reader notice: content truncated to {limit} characters.]"
         return markdown
     except Exception as exc:
         logger.warning("Page extraction failed (%s)", type(exc).__name__)
-        return await _catalog_fallback(url, limit, "Error: The page could not be converted to readable content.")
+        return await _direct_fallback(url, limit, "Error: The page could not be converted to readable content.")

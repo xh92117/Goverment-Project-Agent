@@ -2,12 +2,14 @@
 
 import asyncio
 import copy
-import hashlib
-import json
 import threading
 from collections import Counter
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager, nullcontext
 from typing import Any
+
+from app.ndt.json_utils import canonical_json_hash
+from deerflow.tools.builtins.task_tool import _summarize_usage
 
 _OUTPUT_REFERENCE_KEYS = {
     "analysis_id",
@@ -19,6 +21,7 @@ _OUTPUT_REFERENCE_KEYS = {
     "evidence",
     "evidence_ref_id",
     "evidence_statuses",
+    "effect_status",
     "material",
     "operation_id",
     "operation_version",
@@ -42,6 +45,36 @@ class DelegationExecutionError(RuntimeError):
     def __init__(self, message: str, receipt: dict[str, Any]) -> None:
         super().__init__(message)
         self.receipt = receipt
+
+
+class DelegationState:
+    """Request-local mutation generation shared by all worker event loops."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._revision = 0
+        self._mutations = 0
+
+    def snapshot(self) -> tuple[int, bool]:
+        with self._lock:
+            return self._revision, bool(self._mutations)
+
+    @contextmanager
+    def cache_guard(self, revision: int):
+        # No await while holding this lock: cache admission and mutation
+        # admission have one linearization point across worker threads.
+        with self._lock:
+            yield self._revision == revision and self._mutations == 0
+
+    def begin_mutation(self) -> None:
+        with self._lock:
+            self._revision += 1
+            self._mutations += 1
+
+    def finish_mutation(self) -> None:
+        with self._lock:
+            self._revision += 1
+            self._mutations -= 1
 
 
 def delegation_fingerprint(
@@ -74,8 +107,7 @@ def delegation_fingerprint(
         "conversation_inputs": conversation_inputs,
         "state_revision": state_revision,
     }
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-    return hashlib.sha256(encoded).hexdigest()
+    return canonical_json_hash(payload)
 
 
 class DelegationRegistry:
@@ -85,13 +117,16 @@ class DelegationRegistry:
         self._lock = asyncio.Lock()
         self._tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
 
-    async def run(self, fingerprint: str, factory: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+    async def run(self, fingerprint: str, factory: Callable[[], Awaitable[dict[str, Any]]], *,
+                  state: DelegationState | None = None, state_revision: int = 0) -> dict[str, Any]:
         async with self._lock:
-            task = self._tasks.get(fingerprint)
-            created = task is None
-            if task is None:
-                task = asyncio.create_task(factory())
-                self._tasks[fingerprint] = task
+            with state.cache_guard(state_revision) if state is not None else nullcontext(True) as cacheable:
+                task = self._tasks.get(fingerprint) if cacheable else None
+                created = task is None
+                if task is None:
+                    task = asyncio.create_task(factory())
+                    if cacheable:
+                        self._tasks[fingerprint] = task
 
         try:
             result = await task if created else await asyncio.shield(task)
@@ -237,6 +272,7 @@ def build_delegation_receipt(
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "total_tokens": total_tokens,
+            "by_model": (_summarize_usage(usage_records) or {}).get("by_model", {}),
         },
         "tool_calls": {"total": sum(tool_names.values()), "by_name": dict(sorted(tool_names.items()))},
         "tool_results": {

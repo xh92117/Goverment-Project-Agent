@@ -23,7 +23,10 @@ from app.gateway.auth.errors import AuthErrorCode, AuthErrorResponse
 from app.gateway.authz import _ALL_PERMISSIONS, AuthContext
 from app.gateway.internal_auth import (
     INTERNAL_AUTH_HEADER_NAME,
+    INTERNAL_CALLER_HEADER_NAME,
+    INTERNAL_CHANNELS_CALLER,
     LEGACY_INTERNAL_AUTH_HEADER_NAME,
+    get_internal_permissions,
     get_internal_user,
     is_valid_internal_auth_token,
 )
@@ -80,17 +83,34 @@ class AuthMiddleware(BaseHTTPMiddleware):
     itself is fully handled here.
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, enforce_local_auth: bool = True) -> None:
         super().__init__(app)
+        self.enforce_local_auth = enforce_local_auth
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         if _is_public(request.url.path):
             return await call_next(request)
 
+        internal_attempt = any(name in request.headers for name in (INTERNAL_AUTH_HEADER_NAME, LEGACY_INTERNAL_AUTH_HEADER_NAME, INTERNAL_CALLER_HEADER_NAME))
+        if not self.enforce_local_auth and not internal_attempt:
+            return await call_next(request)
+
         internal_user = None
+        internal_permissions = None
         internal_token = request.headers.get(INTERNAL_AUTH_HEADER_NAME) or request.headers.get(LEGACY_INTERNAL_AUTH_HEADER_NAME)
-        if is_valid_internal_auth_token(internal_token):
+        if internal_attempt:
+            if not is_valid_internal_auth_token(internal_token) or request.headers.getlist(INTERNAL_CALLER_HEADER_NAME) != [INTERNAL_CHANNELS_CALLER]:
+                return JSONResponse(status_code=401, content={"detail": "Invalid internal Gateway credentials"})
             internal_user = get_internal_user()
+            internal_permissions = get_internal_permissions(request.method, request.url.path, request.scope.get("raw_path", b""))
+            request.state.internal_caller = INTERNAL_CHANNELS_CALLER
+            if internal_permissions is None:
+                request_id = str(uuid4())
+                self._write_audit_event(
+                    user_id=str(internal_user.id), request=request, request_id=request_id,
+                    status_code=403, started_at=monotonic(),
+                )
+                return JSONResponse(status_code=403, content={"detail": "Internal caller is not permitted for this endpoint"})
 
         # Non-public path: require session cookie
         if internal_user is None and not request.cookies.get("access_token"):
@@ -130,7 +150,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # None" branch short-circuits instead of running the entire
         # JWT-decode + DB-lookup pipeline a second time per request).
         request.state.user = user
-        request.state.auth = AuthContext(user=user, permissions=_ALL_PERMISSIONS)
+        request.state.auth = AuthContext(user=user, permissions=internal_permissions if internal_user is not None else _ALL_PERMISSIONS)
         request_id = str(uuid4())
         request.state.request_id = request_id
         started_at = monotonic()
@@ -179,6 +199,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     "path": request.url.path,
                     "status_code": status_code,
                     "duration_ms": round((monotonic() - started_at) * 1000, 3),
+                    **({"internal_caller": request.state.internal_caller} if getattr(request.state, "internal_caller", None) else {}),
                 },
             )
         except Exception:

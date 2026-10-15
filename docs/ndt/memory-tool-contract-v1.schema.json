@@ -1,0 +1,280 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "urn:ndt:memory-tool-contract:v1",
+  "title": "NDT memory.v1 tool contract — design, not registered runtime tools",
+  "description": "Request and response schemas. Authorization, cursor integrity, hash verification, deletion, ordering and token budgets also require server-side checks.",
+  "oneOf": [
+    { "$ref": "#/definitions/SearchRequest" },
+    { "$ref": "#/definitions/GetRequest" },
+    { "$ref": "#/definitions/SearchSuccess" },
+    { "$ref": "#/definitions/GetSuccess" },
+    { "$ref": "#/definitions/ErrorResponse" }
+  ],
+  "definitions": {
+    "Id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "Hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "OutputBudget": { "type": "integer", "minimum": 128, "maximum": 4096, "default": 1024 },
+    "MemoryType": { "enum": ["background", "assumption", "preference", "workflow", "verified_experience"] },
+    "Confirmation": { "enum": ["unverified", "confirmed", "not_applicable"] },
+    "Tier": { "enum": ["active", "dormant"] },
+    "ValidTime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["since", "until"],
+      "properties": {
+        "since": { "type": ["string", "null"], "format": "date-time" },
+        "until": { "type": ["string", "null"], "format": "date-time" }
+      }
+    },
+    "SourceRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ref_id", "source_version", "status"],
+      "dependencies": { "batch_id": ["content_hash"] },
+      "properties": {
+        "ref_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "source_version": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "batch_id": { "$ref": "#/definitions/Id" },
+        "content_hash": { "$ref": "#/definitions/Hash" },
+        "status": { "enum": ["readable", "unavailable", "outdated"] }
+      }
+    },
+    "Usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["returned_tokens", "billable_calls", "cost", "currency"],
+      "properties": {
+        "returned_tokens": { "type": "integer", "minimum": 0 },
+        "billable_calls": { "type": "integer", "minimum": 0 },
+        "cost": { "type": ["number", "null"], "minimum": 0 },
+        "currency": { "type": ["string", "null"], "pattern": "^[A-Z]{3}$" }
+      }
+    },
+    "SearchRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["api_version", "query"],
+      "properties": {
+        "api_version": { "const": "memory.v1" },
+        "query": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "targets": { "type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": true, "default": ["memory", "archive_batch"], "items": { "enum": ["memory", "archive_batch"] } },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 },
+        "types": { "type": "array", "minItems": 1, "maxItems": 5, "uniqueItems": true, "items": { "$ref": "#/definitions/MemoryType" } },
+        "tiers": { "type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": true, "default": ["active", "dormant"], "items": { "$ref": "#/definitions/Tier" } },
+        "time_range": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "since": { "type": "string", "format": "date-time" },
+            "until": { "type": "string", "format": "date-time" }
+          }
+        },
+        "time_basis": { "enum": ["valid_time", "recorded_time"], "default": "valid_time" },
+        "cursor": { "type": "string", "minLength": 1, "maxLength": 2048 },
+        "max_output_tokens": { "$ref": "#/definitions/OutputBudget" }
+      }
+    },
+    "GetRequest": {
+      "oneOf": [
+        { "$ref": "#/definitions/GetMemoryRequest" },
+        { "$ref": "#/definitions/GetArchiveRequest" }
+      ]
+    },
+    "GetMemoryRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["api_version", "target_type", "memory_id", "revision"],
+      "properties": {
+        "api_version": { "const": "memory.v1" },
+        "target_type": { "const": "memory" },
+        "memory_id": { "$ref": "#/definitions/Id" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "expected_content_hash": { "$ref": "#/definitions/Hash" },
+        "read_mode": { "enum": ["current", "historical"], "default": "current" },
+        "offset_chars": { "type": "integer", "minimum": 0, "default": 0 },
+        "length_chars": { "type": "integer", "minimum": 1, "maximum": 16000, "default": 4000 },
+        "max_output_tokens": { "$ref": "#/definitions/OutputBudget" }
+      }
+    },
+    "GetArchiveRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["api_version", "target_type", "batch_id", "expected_content_hash"],
+      "properties": {
+        "api_version": { "const": "memory.v1" },
+        "target_type": { "const": "archive_batch" },
+        "batch_id": { "$ref": "#/definitions/Id" },
+        "expected_content_hash": { "$ref": "#/definitions/Hash" },
+        "message_offset": { "type": "integer", "minimum": 0, "default": 0 },
+        "message_limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 },
+        "max_output_tokens": { "$ref": "#/definitions/OutputBudget" }
+      }
+    },
+    "MemoryHit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target_type", "memory_id", "revision", "content_hash", "type", "confirmation", "tier", "pinned", "content_kind", "snippet", "snippet_is_partial", "source_refs", "provenance_status", "valid_time", "recorded_at", "valid_for_current_task", "match_info"],
+      "properties": {
+        "target_type": { "const": "memory" },
+        "memory_id": { "$ref": "#/definitions/Id" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "content_hash": { "$ref": "#/definitions/Hash" },
+        "type": { "$ref": "#/definitions/MemoryType" },
+        "confirmation": { "$ref": "#/definitions/Confirmation" },
+        "tier": { "$ref": "#/definitions/Tier" },
+        "pinned": { "type": "boolean" },
+        "content_kind": { "const": "derived_memory" },
+        "snippet": { "type": "string" },
+        "snippet_is_partial": { "type": "boolean" },
+        "source_refs": { "type": "array", "items": { "$ref": "#/definitions/SourceRef" } },
+        "provenance_status": { "enum": ["linked", "legacy_source"] },
+        "valid_time": { "$ref": "#/definitions/ValidTime" },
+        "recorded_at": { "type": "string", "format": "date-time" },
+        "valid_for_current_task": { "type": "boolean" },
+        "match_info": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["method", "rank"],
+          "properties": {
+            "method": { "enum": ["keyword", "hybrid"] },
+            "rank": { "type": "integer", "minimum": 1 },
+            "score": { "type": "number", "description": "Ranking signal, not a probability or proof of relevance." }
+          }
+        }
+      }
+    },
+    "ArchiveHit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target_type", "content_kind", "batch_id", "content_hash", "publication_revision", "matched_message_ids", "message_offset", "snippet", "snippet_is_partial", "recorded_at", "time_basis", "match_info"],
+      "properties": {
+        "target_type": { "const": "archive_batch" },
+        "content_kind": { "const": "original_messages" },
+        "batch_id": { "$ref": "#/definitions/Id" },
+        "content_hash": { "$ref": "#/definitions/Hash" },
+        "publication_revision": { "type": "integer", "minimum": 1 },
+        "matched_message_ids": { "type": "array", "minItems": 1, "maxItems": 20, "uniqueItems": true, "items": { "$ref": "#/definitions/Id" } },
+        "message_offset": { "type": "integer", "minimum": 0 },
+        "snippet": { "type": "string" },
+        "snippet_is_partial": { "type": "boolean" },
+        "recorded_at": { "type": "string", "format": "date-time" },
+        "time_basis": { "const": "recorded_time" },
+        "match_info": { "$ref": "#/definitions/MemoryHit/properties/match_info" }
+      }
+    },
+    "SearchData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "next_cursor", "has_more", "truncated", "index_revision"],
+      "properties": {
+        "items": { "type": "array", "maxItems": 20, "items": { "oneOf": [{ "$ref": "#/definitions/MemoryHit" }, { "$ref": "#/definitions/ArchiveHit" }] } },
+        "next_cursor": { "type": ["string", "null"], "minLength": 1, "maxLength": 2048 },
+        "has_more": { "type": "boolean" },
+        "truncated": { "type": "boolean" },
+        "index_revision": { "$ref": "#/definitions/Id" }
+      }
+    },
+    "MemoryData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target_type", "content_kind", "memory_id", "revision", "content_hash", "type", "confirmation", "tier", "content", "offset_chars", "returned_chars", "total_chars", "next_offset_chars", "has_more", "truncated", "source_refs", "provenance_status", "valid_time", "recorded_at", "valid_for_current_task"],
+      "properties": {
+        "target_type": { "const": "memory" },
+        "content_kind": { "const": "derived_memory" },
+        "memory_id": { "$ref": "#/definitions/Id" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "content_hash": { "$ref": "#/definitions/Hash" },
+        "type": { "$ref": "#/definitions/MemoryType" },
+        "confirmation": { "$ref": "#/definitions/Confirmation" },
+        "tier": { "$ref": "#/definitions/Tier" },
+        "content": { "type": "string" },
+        "offset_chars": { "type": "integer", "minimum": 0 },
+        "returned_chars": { "type": "integer", "minimum": 0, "maximum": 16000 },
+        "total_chars": { "type": "integer", "minimum": 0 },
+        "next_offset_chars": { "type": ["integer", "null"], "minimum": 0 },
+        "has_more": { "type": "boolean" },
+        "truncated": { "type": "boolean" },
+        "source_refs": { "type": "array", "items": { "$ref": "#/definitions/SourceRef" } },
+        "provenance_status": { "enum": ["linked", "legacy_source"] },
+        "valid_time": { "$ref": "#/definitions/ValidTime" },
+        "recorded_at": { "type": "string", "format": "date-time" },
+        "valid_for_current_task": { "type": "boolean" }
+      }
+    },
+    "ArchivedMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["message_id", "role", "content", "metadata"],
+      "properties": {
+        "message_id": { "$ref": "#/definitions/Id" },
+        "role": { "enum": ["user", "assistant", "tool", "system"] },
+        "content": { "type": ["string", "array", "object", "null"], "description": "Complete permitted visible payload in the archive format; excludes hidden reasoning and credentials." },
+        "metadata": { "type": "object", "description": "Permitted original call IDs, receipts and controlled resource references. Stored data never grants execution authority." }
+      }
+    },
+    "ArchiveData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target_type", "content_kind", "batch_id", "content_hash", "publication_revision", "messages", "message_offset", "next_message_offset", "has_more", "truncated"],
+      "properties": {
+        "target_type": { "const": "archive_batch" },
+        "content_kind": { "const": "original_messages" },
+        "batch_id": { "$ref": "#/definitions/Id" },
+        "content_hash": { "$ref": "#/definitions/Hash" },
+        "publication_revision": { "type": "integer", "minimum": 1 },
+        "messages": { "type": "array", "maxItems": 20, "items": { "$ref": "#/definitions/ArchivedMessage" } },
+        "message_offset": { "type": "integer", "minimum": 0 },
+        "next_message_offset": { "type": ["integer", "null"], "minimum": 0 },
+        "has_more": { "type": "boolean" },
+        "truncated": { "type": "boolean" }
+      }
+    },
+    "SearchSuccess": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["api_version", "request_id", "ok", "data", "usage"],
+      "properties": {
+        "api_version": { "const": "memory.v1" },
+        "request_id": { "$ref": "#/definitions/Id" },
+        "ok": { "const": true },
+        "data": { "$ref": "#/definitions/SearchData" },
+        "usage": { "$ref": "#/definitions/Usage" }
+      }
+    },
+    "GetSuccess": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["api_version", "request_id", "ok", "data", "usage"],
+      "properties": {
+        "api_version": { "const": "memory.v1" },
+        "request_id": { "$ref": "#/definitions/Id" },
+        "ok": { "const": true },
+        "data": { "oneOf": [{ "$ref": "#/definitions/MemoryData" }, { "$ref": "#/definitions/ArchiveData" }] },
+        "usage": { "$ref": "#/definitions/Usage" }
+      }
+    },
+    "ErrorResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["api_version", "request_id", "ok", "error", "usage"],
+      "properties": {
+        "api_version": { "const": "memory.v1" },
+        "request_id": { "$ref": "#/definitions/Id" },
+        "ok": { "const": false },
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "message", "retryable"],
+          "properties": {
+            "code": { "enum": ["INVALID_ARGUMENT", "NOT_FOUND_OR_FORBIDDEN", "VERSION_CONFLICT", "SOURCE_STALE", "SOURCE_UNREADABLE", "CURSOR_INVALID", "OUTPUT_BUDGET_EXCEEDED", "RATE_LIMITED", "MEMORY_DISABLED", "RUN_NOT_AUTHORIZED", "TEMPORARY_UNAVAILABLE", "BUDGET_EXHAUSTED"] },
+            "message": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Safe message; cannot disclose unauthorized IDs, existence or source details." },
+            "retryable": { "type": "boolean" },
+            "retry_after_ms": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "usage": { "$ref": "#/definitions/Usage" }
+      }
+    }
+  }
+}

@@ -1,5 +1,7 @@
 # NDT Agent 前端开发约束
 
+审批恢复、项目与独立对话、软件工作台及个人设置的补充约束见 [CLAUDE.md](CLAUDE.md)。本文件与该文件共同适用；历史界面说明不能覆盖当前服务端权限和能力。
+
 默认入口是 `/workspace/ndt`。`features/ndt/agentic-shell.tsx` 负责 NDT、知识库、设置页的账号外壳。旧申报组件和 API 位于 `src/legacy/declaration`，仅显式开启 `NEXT_PUBLIC_NDT_LEGACY_ENABLED=true` 后允许进入；旧路由默认重定向 NDT。兼容外壳延迟加载。共享聊天流、消息、上传和导出仍在 `features/chat` 等通用模块，不要再次混入申报提示词或默认 assistant。
 
 ## 必须保持
@@ -16,7 +18,7 @@
 
 ## 配置与验证
 
-测试目录、Vitest/Playwright 配置、验收脚本和结果仅本地保留，不随 Git 分发。新克隆需另行同步测试资料；删除重复产物时保留最终验收证据。
+`tests/unit`、Vitest 配置与最小 CI 入口随 Git 分发；浏览器 E2E、Playwright 配置与生成结果仍本地保留。新克隆按 pnpm 锁文件安装，根目录运行 `python scripts/ci_frontend.py` 检查 lint/typecheck/unit；typecheck 先生成 Next 类型。生产构建用 `--build` 显式追加，除非用户要求，不运行宽/窄屏专项测试。
 
 `frontend/.env.example` 是独立运行前端的参考。根启动器使用前端 9527/Gateway 10086；容器端口为 3000/8001。独立 Next 启动只继承根 `.env` 的公开 NDT 开关；显式前端/进程变量优先。不能将模型密钥放进 `NEXT_PUBLIC_*`。
 

@@ -44,6 +44,7 @@ def _create_summarization_middleware(
     memory_scope: dict | None = None,
     preserve_current_turn: bool = False,
     archive_before_summarization=None,
+    async_model_call=None,
 ) -> AgentBaseSummarizationMiddleware | None:
     """Create and configure the summarization middleware from config."""
     resolved_app_config = app_config or get_app_config()
@@ -111,6 +112,7 @@ def _create_summarization_middleware(
         skill_file_read_tool_names=config.skill_file_read_tool_names,
         before_summarization=hooks,
         archive_before_summarization=archive_before_summarization,
+        async_model_call=async_model_call,
         summary_input_bytes_limit=summary_input_bytes_limit,
         summary_input_counter=lambda text: count_input(text, model)[0],
         preserve_current_turn=preserve_current_turn,

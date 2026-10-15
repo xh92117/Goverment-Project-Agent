@@ -212,11 +212,17 @@ def _ensure_namespace() -> None:
 # ── FastAPI lifespan ─────────────────────────────────────────────────────
 
 
+def _require_storage_policy() -> None:
+    if os.environ.get("PROVISIONER_ALLOW_HOST_PATH", "true").lower() != "true" and (not SKILLS_PVC_NAME or not USERDATA_PVC_NAME):
+        raise RuntimeError("Production provisioner requires SKILLS_PVC_NAME and USERDATA_PVC_NAME; hostPath volumes are disabled")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global core_v1
     if not os.environ.get("PROVISIONER_AUTH_TOKEN"):
         raise RuntimeError("PROVISIONER_AUTH_TOKEN must be configured for the provisioner and Gateway")
+    _require_storage_policy()
     _wait_for_kubeconfig()
     core_v1 = _init_k8s_client()
     _ensure_namespace()
@@ -271,6 +277,7 @@ def _sandbox_url(node_port: int) -> str:
 
 def _build_volumes(thread_id: str, user_id: str = DEFAULT_USER_ID) -> list[k8s_client.V1Volume]:
     """Build volume list: PVC when configured, otherwise hostPath."""
+    _require_storage_policy()
     if SKILLS_PVC_NAME:
         skills_vol = k8s_client.V1Volume(
             name="skills",
@@ -341,6 +348,7 @@ def _build_pod(sandbox_id: str, thread_id: str, user_id: str = DEFAULT_USER_ID) 
             },
         ),
         spec=k8s_client.V1PodSpec(
+            automount_service_account_token=False,
             containers=[
                 k8s_client.V1Container(
                     name="sandbox",
@@ -445,6 +453,8 @@ def _get_pod_phase(sandbox_id: str) -> str:
     """Return the Pod phase (Pending / Running / Succeeded / Failed / Unknown)."""
     try:
         pod = core_v1.read_namespaced_pod(_pod_name(sandbox_id), K8S_NAMESPACE)
+        if os.environ.get("PROVISIONER_ALLOW_HOST_PATH", "true").lower() != "true" and any(volume.host_path is not None for volume in pod.spec.volumes or []):
+            raise HTTPException(status_code=409, detail="SANDBOX_HOST_PATH_DISABLED: recreate this existing sandbox with the configured PVCs")
         return pod.status.phase or "Unknown"
     except ApiException:
         return "NotFound"

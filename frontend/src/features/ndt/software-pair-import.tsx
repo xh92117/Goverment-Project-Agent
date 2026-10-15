@@ -39,6 +39,7 @@ export function SoftwarePairImport({
   async function upload(rows: ImportItem[]) {
     if (busy || !rows.length) return;
     const current = signal();
+    if (current.aborted) return;
     setBusy(true);
     setErrors([]);
     let firstImported: Dataset | null = null;

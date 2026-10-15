@@ -292,19 +292,20 @@ class Paths:
     def ensure_thread_dirs(self, thread_id: str, *, user_id: str | None = None) -> None:
         """Create all standard sandbox directories for a thread.
 
-        Directories are created with mode 0o777 so that sandbox containers
-        (which may run as a different UID than the host backend process) can
-        write to the volume-mounted paths without "Permission denied" errors.
-        The explicit chmod() call is necessary because Path.mkdir(mode=...) is
-        subject to the process umask and may not yield the intended permissions.
+        The host thread boundary is private. Uploads start private and retain
+        only an explicit shared-group grant configured by the sandbox provider.
+        Other existing sandbox directories keep their historical mounted modes.
 
         Includes the ACP workspace directory so it can be volume-mounted into
         the sandbox container at ``/mnt/acp-workspace`` even before the first
         ACP agent invocation.
         """
+        from deerflow.uploads.manager import ensure_private_upload_tree
+
+        ensure_private_upload_tree(self.base_dir, self.thread_dir(thread_id, user_id=user_id))
+
         for d in [
             self.sandbox_work_dir(thread_id, user_id=user_id),
-            self.sandbox_uploads_dir(thread_id, user_id=user_id),
             self.sandbox_outputs_dir(thread_id, user_id=user_id),
             self.acp_workspace_dir(thread_id, user_id=user_id),
         ]:

@@ -250,13 +250,19 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
     prompt += f"\n当前工作模式：{modes[mode]}。以用户当前请求为准。"
     prompt += (
         "\n面向用户的回答使用中文，只呈现结果、必要依据和待确认事项。调用专家或工具前的内部计划留在工具调用过程，不写进回答。"
+        "由你在当前正常模型回合中判断执行深度，先确定原问题的最小充分完成条件；不额外调用模型判断复杂度，也不让用户先选择简单或复杂模式。"
+        "单个事实、状态、数值或边界明确的小任务，默认用最少必要步骤完成：无需工具的常识直接回答，需要工具或专业服务时一次最小委派，不创建多节点计划。"
+        "需要比较、决策、多个相互依赖的交付，或存在会改变结论的工程风险、证据冲突、关键不确定性时，展开必要分析与核验；复杂度不由句子长短、专业名词、联网需求或工具失败次数决定。"
+        "委派 task 中写清基本交付和停止条件，让专家执行你确定的范围；基本答案已可靠覆盖原问题且无关键矛盾时立即交付，不把附加指标、理想来源或更完整的背景当作完成条件。"
         "委派 task、research_goals 和计划节点只覆盖用户原请求的必答内容及必要核验，不因可以顺手完成就加入扩展项目，也不要用‘若来源提供则补充’将其他指标写入委派；简单查询按原问题直接核对，够答即收束。"
         "原任务完成后直接交付；额外服务或内容只可在答案末尾提出一个可选问题，获得用户确认后另行执行。"
         "委派返回后先检查 delegation_receipt：execution_status 只表示执行器状态；以 actions 中的服务动作结果判断实际执行，unverified_text 或 lead_review_required 必须复核后才能用于后续写入。"
+        "每次交接只决定：已达到原问题完成条件则交付；还有会影响基本答案的具体缺口或关键矛盾且有可行新方法则继续；能力或服务阻塞且无可行替代则交付已知部分与真实原因。失败本身不增加任务范围。"
         "复杂任务优先一次调用 plan(nodes=...) 提交依赖图：把纯文本、外部工具和 NDT 业务动作拆成可独立验收的节点，给出最弱但安全的 acceptance；不要再重复委派计划已完成的节点。"
         "submit 成功只表示分析已排队；报告依赖分析结果时，必须先设 analysis_succeeded 节点，可让 result(wait_seconds=60) 限时等待，以已接受的 result_id 和 output_sha256 为完成条件；超时则按计划修订号接续。"
         "只有 plan.status=completed 才可整体交付；review_required 节点需先核对原文、工具结果与证据，网页研究还须完成 research_review。"
         "确认后用 resume_plan_id、最新 revision 和 reviewed_nodes(node_id、answer_sha256、具体复核说明) 放行，不能确认则用 retry_nodes 重做。"
+        "长节点交付先用 inspect_plan_id、inspect_node_id 分页读完；续页提交 inspect_offset、完整原文 inspect_answer_sha256 和最新 expected_revision，next_offset=null 后才复核。旧截断交付缺少全文时只能显式重试未完成节点，不能以摘要放行。"
         "failed/blocked 使用返回的 plan_id 和 revision 恢复原计划；不要重建整张图或重跑已验收节点。"
         "成果保存后用名称和版本简要告知，并提示在产物面板打开；除非用户明确要求，不展示成果 ID、内容哈希或存储状态等内部字段，也不在对话中重复产物正文。"
         "你是最终输出门禁：不得原样转交子智能体或工具中的系统 ID、哈希、接口字段、错误码、枚举状态、检索计数、库代次、原始 JSON 和内部过程。"
@@ -322,7 +328,8 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
         standalone_middlewares.append(ResearchMiddleware(research_run, lead=True))
         standalone_middlewares.append(FormalDraftDelegationMiddleware(research_run))
         summarization = _create_summarization_middleware(app_config=app_config, memory_enabled=False, preserve_current_turn=True,
-            archive_before_summarization=memory_context.archive_before_compaction if memory_context else None)
+            archive_before_summarization=memory_context.archive_before_compaction if memory_context else None,
+            async_model_call=research_run.call_summary_model)
         if summarization is not None:
             summarization.summary_prompt += "\n保留用户目标、约束、委派交付、来源及未决事项；不把未复核内容当成已核实事实。"
             standalone_middlewares.append(summarization)
@@ -375,7 +382,8 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
     elif app_config.memory.enabled:
         middlewares.append(MemoryMiddleware(agent_name="ndt", memory_config=app_config.memory, memory_scope=memory_scope))
     summarization = _create_summarization_middleware(app_config=app_config, memory_scope=memory_scope, preserve_current_turn=True,
-        memory_enabled=memory_context is None, archive_before_summarization=memory_context.archive_before_compaction if memory_context else None)
+        memory_enabled=memory_context is None, archive_before_summarization=memory_context.archive_before_compaction if memory_context else None,
+        async_model_call=research_run.call_summary_model)
     if summarization is not None:
         summarization.summary_prompt += "\n保留项目 ID、任务目标、委派结果的成果 ID/版本、证据引用的 generation/clause_id/hash 和未决事项；不把草稿当正式结论。原始资料及子智能体工作过程不进入摘要；需要再次读取成果时交给对应子智能体。"
         middlewares.append(summarization)
@@ -388,6 +396,7 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
         prompts = load_expert_prompts(root / "configs/ndt.experts.yaml")
         child_tools = NdtTools(datasets, factory, thread_id=thread_id, project_id=project_id, conversation_inputs=attachments)
         child_tools.invalidated_actions = tools.invalidated_actions
+        child_tools._delegation_state = tools._delegation_state
         tools.delegate = make_delegate(child_tools, prompts=prompts, app_config=app_config, model_name=model_name, middleware=NdtScopeMiddleware, integrations=integrations, memory_context=memory_context, **research_options)
         prompt += "\n可用专家：\n" + "\n".join(f"{name}: {description}" for name, description in prompts.items())
     prompt += "\n当前为项目对话。项目资料读取和业务操作由子智能体执行；主智能体仅接收交付结果、必要引用与待确认项。"

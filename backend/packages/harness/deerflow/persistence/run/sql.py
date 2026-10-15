@@ -11,11 +11,11 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.persistence.run.model import RunRow
-from deerflow.runtime.runs.store.base import RunStore
+from deerflow.runtime.runs.store.base import TERMINAL_TOKEN_USAGE_STATUSES, TOKEN_USAGE_BY_MODEL_KEY, RunStore, aggregate_token_usage, usage_metadata
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_user_id
 from deerflow.utils.time import coerce_iso
 
@@ -103,6 +103,8 @@ class RunRepository(RunStore):
         resolved_user_id = resolve_user_id(user_id, method_name="RunRepository.put")
         now = datetime.now(UTC)
         created = datetime.fromisoformat(created_at) if created_at else now
+        metadata = dict(metadata or {})
+        metadata.pop(TOKEN_USAGE_BY_MODEL_KEY, None)
         values = {
             "thread_id": thread_id,
             "assistant_id": assistant_id,
@@ -121,6 +123,8 @@ class RunRepository(RunStore):
             if row is None:
                 session.add(RunRow(run_id=run_id, created_at=created, **values))
             else:
+                if TOKEN_USAGE_BY_MODEL_KEY in (row.metadata_json or {}):
+                    values["metadata_json"][TOKEN_USAGE_BY_MODEL_KEY] = row.metadata_json[TOKEN_USAGE_BY_MODEL_KEY]
                 for key, value in values.items():
                     setattr(row, key, value)
             await session.commit()
@@ -230,6 +234,7 @@ class RunRepository(RunStore):
         lead_agent_tokens: int = 0,
         subagent_tokens: int = 0,
         middleware_tokens: int = 0,
+        token_usage_by_model: dict | None = None,
         message_count: int = 0,
         last_ai_message: str | None = None,
         first_human_message: str | None = None,
@@ -258,6 +263,11 @@ class RunRepository(RunStore):
         if error is not None:
             values["error"] = error
         async with self._sf() as session:
+            row = (await session.execute(select(RunRow.metadata_json).where(RunRow.run_id == run_id))).first()
+            if row is None:
+                return False
+            values["metadata_json"] = usage_metadata(row.metadata_json, token_usage_by_model,
+                {"input_tokens": total_input_tokens, "output_tokens": total_output_tokens, "total_tokens": total_tokens})
             result = await session.execute(update(RunRow).where(RunRow.run_id == run_id).values(**values))
             await session.commit()
             return result.rowcount != 0
@@ -273,6 +283,7 @@ class RunRepository(RunStore):
         lead_agent_tokens: int | None = None,
         subagent_tokens: int | None = None,
         middleware_tokens: int | None = None,
+        token_usage_by_model: dict | None = None,
         message_count: int | None = None,
         last_ai_message: str | None = None,
         first_human_message: str | None = None,
@@ -297,56 +308,44 @@ class RunRepository(RunStore):
         if first_human_message is not None:
             values["first_human_message"] = first_human_message[:2000]
         async with self._sf() as session:
+            row = (await session.execute(select(RunRow.metadata_json, RunRow.status, RunRow.total_input_tokens,
+                RunRow.total_output_tokens, RunRow.total_tokens).where(RunRow.run_id == run_id))).first()
+            if row is None or row.status != "running":
+                return
+            values["metadata_json"] = usage_metadata(row.metadata_json, token_usage_by_model,
+                {"input_tokens": row.total_input_tokens if total_input_tokens is None else total_input_tokens,
+                 "output_tokens": row.total_output_tokens if total_output_tokens is None else total_output_tokens,
+                 "total_tokens": row.total_tokens if total_tokens is None else total_tokens})
             await session.execute(update(RunRow).where(RunRow.run_id == run_id, RunRow.status == "running").values(**values))
             await session.commit()
 
     async def aggregate_tokens_by_thread(self, thread_id: str, *, include_active: bool = False) -> dict[str, Any]:
-        """Aggregate token usage via a single SQL GROUP BY query."""
-        statuses = ("success", "error", "running", "waiting_approval") if include_active else ("success", "error")
+        """Load scoped counters once and share model attribution with memory storage."""
+        statuses = TERMINAL_TOKEN_USAGE_STATUSES + (("running", "waiting_approval") if include_active else ())
         _completed = RunRow.status.in_(statuses)
         _thread = RunRow.thread_id == thread_id
-        model_name = func.coalesce(RunRow.model_name, "unknown")
-
         stmt = (
             select(
-                model_name.label("model"),
-                func.count().label("runs"),
-                func.coalesce(func.sum(RunRow.total_tokens), 0).label("total_tokens"),
-                func.coalesce(func.sum(RunRow.total_input_tokens), 0).label("total_input_tokens"),
-                func.coalesce(func.sum(RunRow.total_output_tokens), 0).label("total_output_tokens"),
-                func.coalesce(func.sum(RunRow.lead_agent_tokens), 0).label("lead_agent"),
-                func.coalesce(func.sum(RunRow.subagent_tokens), 0).label("subagent"),
-                func.coalesce(func.sum(RunRow.middleware_tokens), 0).label("middleware"),
+                RunRow.model_name,
+                RunRow.metadata_json[TOKEN_USAGE_BY_MODEL_KEY].label(TOKEN_USAGE_BY_MODEL_KEY),
+                RunRow.total_tokens,
+                RunRow.total_input_tokens,
+                RunRow.total_output_tokens,
+                RunRow.lead_agent_tokens,
+                RunRow.subagent_tokens,
+                RunRow.middleware_tokens,
             )
             .where(_thread, _completed)
-            .group_by(model_name)
         )
 
+        totals = aggregate_token_usage(())
         async with self._sf() as session:
-            rows = (await session.execute(stmt)).all()
-
-        total_tokens = total_input = total_output = total_runs = 0
-        lead_agent = subagent = middleware = 0
-        by_model: dict[str, dict] = {}
-        for r in rows:
-            by_model[r.model] = {"tokens": r.total_tokens, "runs": r.runs}
-            total_tokens += r.total_tokens
-            total_input += r.total_input_tokens
-            total_output += r.total_output_tokens
-            total_runs += r.runs
-            lead_agent += r.lead_agent
-            subagent += r.subagent
-            middleware += r.middleware
-
-        return {
-            "total_tokens": total_tokens,
-            "total_input_tokens": total_input,
-            "total_output_tokens": total_output,
-            "total_runs": total_runs,
-            "by_model": by_model,
-            "by_caller": {
-                "lead_agent": lead_agent,
-                "subagent": subagent,
-                "middleware": middleware,
-            },
-        }
+            rows = await session.stream(stmt.execution_options(yield_per=100))
+            try:
+                async for batch in rows.mappings().partitions(100):
+                    aggregate_token_usage(
+                        ({**row, "metadata": {TOKEN_USAGE_BY_MODEL_KEY: row[TOKEN_USAGE_BY_MODEL_KEY]}} for row in batch), totals,
+                    )
+            finally:
+                await rows.close()
+        return totals

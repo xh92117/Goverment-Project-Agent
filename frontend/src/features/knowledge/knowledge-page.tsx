@@ -192,6 +192,9 @@ export function KnowledgePage() {
     staleTime: 60_000,
   });
   const canManagePublic = canManagePublicKnowledge(authState.data);
+  let standardsOwner = "";
+  if (authState.data?.kind === "authenticated") standardsOwner = authState.data.user.id;
+  else if (authState.data?.kind === "disabled") standardsOwner = "auth-disabled";
   const canReadPublic = canReadPublicKnowledge(authState.data);
   const [knowledgeScope, setKnowledgeScope] =
     useState<KnowledgeScope>("private");
@@ -854,7 +857,7 @@ export function KnowledgePage() {
           )}
 
           <StandardsPanel
-            key={knowledgeScope}
+            owner={standardsOwner}
             scope={knowledgeScope}
             canEdit={canEditKnowledge}
           />

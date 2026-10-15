@@ -12,6 +12,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field
 
 from deerflow.config import get_app_config
+from deerflow.knowledge.model_response import response_text as _response_text
 from deerflow.models import create_chat_model
 
 _SYSTEM_PROMPT = """你是“知识源归档子智能体”，只负责选择文件的物理来源类别和专业领域。
@@ -44,20 +45,6 @@ class _ClassificationPayload(BaseModel):
     domain: str
     confidence: float = Field(ge=0.0, le=1.0)
     reason: str = ""
-
-
-def _response_text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict) and isinstance(block.get("text"), str):
-                parts.append(block["text"])
-        return "\n".join(parts)
-    return str(content or "")
 
 
 def _parse_payload(content: Any) -> _ClassificationPayload:

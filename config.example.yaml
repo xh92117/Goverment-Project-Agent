@@ -28,7 +28,8 @@ tools:
   - name: web_fetch
     group: web
     use: deerflow.community.jina_ai.tools:web_fetch_tool
-    # Jina HTML -> Readability article -> Markdown. Optional JINA_API_KEY.
+    # Jina HTML -> Readability; failures use validated public direct fallback.
+    # Optional JINA_API_KEY. Connect timeout <=5s; connection errors cool down 60s.
     max_chars: 12000
     timeout: 30
     trust_env: true
@@ -38,6 +39,11 @@ tool_groups:
 sandbox:
   use: deerflow.sandbox.local:LocalSandboxProvider
   allow_host_bash: false
+  # Local Docker AIO bind-mount uploads require an explicitly chosen POSIX group.
+  # Gateway must be able to assign this group; the container receives --group-add.
+  # Choose a dedicated group on your deployment host, then uncomment:
+  # upload_gid: 60000
+  # LocalSandboxProvider and remote file-sync backends do not require this field.
 
 # State paths derive from NDT_AGENT_HOME; do not hardcode a workstation path.
 database:
@@ -68,6 +74,12 @@ subagents:
     max_model_calls: 160
     # Optional reported-token cutoff for this request; unset means unlimited.
     # max_reported_tokens: 100000
+    # Optional hard admission reservation; configure BOTH as positive integers.
+    # Choose a conservative per-call reserve for your models before enabling.
+    # Reported + unresolved + new reserve is checked atomically before dispatch.
+    # This is not an actual provider token or invoice ceiling.
+    # max_reserved_tokens: 1000000
+    # model_call_token_reserve: 300000
     timeout_seconds: 900
   # Experts inherit the main model. Each entry may override model/budgets.
   agents:

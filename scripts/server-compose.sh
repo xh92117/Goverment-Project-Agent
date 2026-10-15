@@ -33,15 +33,18 @@ env_file_path() {
     printf '%s' "$value"
 }
 
-# The settings page persists host paths in .env; shell overrides remain explicit.
+# Production storage paths are deployment-managed; shell overrides remain explicit.
 export AGENT_BASE_HOME="${AGENT_BASE_HOME:-$(env_file_path AGENT_BASE_HOME)}"
 export AGENT_BASE_HOME="${AGENT_BASE_HOME:-$SERVER_STATE_ROOT/data}"
 export AGENT_BASE_KNOWLEDGE_ROOT="${AGENT_BASE_KNOWLEDGE_ROOT:-$(env_file_path AGENT_BASE_KNOWLEDGE_ROOT)}"
 export AGENT_BASE_KNOWLEDGE_ROOT="${AGENT_BASE_KNOWLEDGE_ROOT:-$SERVER_STATE_ROOT/public-knowledge}"
 export AGENT_BASE_CONFIG_PATH="${AGENT_BASE_CONFIG_PATH:-$REPO_ROOT/config.yaml}"
 export AGENT_BASE_EXTENSIONS_CONFIG_PATH="${AGENT_BASE_EXTENSIONS_CONFIG_PATH:-$REPO_ROOT/extensions_config.json}"
-export AGENT_BASE_DOCKER_SOCKET="${AGENT_BASE_DOCKER_SOCKET:-/var/run/docker.sock}"
+export AGENT_BASE_SETTINGS_ENV_HOST_PATH="${AGENT_BASE_SETTINGS_ENV_HOST_PATH:-$(env_file_path AGENT_BASE_SETTINGS_ENV_HOST_PATH)}"
+export AGENT_BASE_SETTINGS_ENV_HOST_PATH="${AGENT_BASE_SETTINGS_ENV_HOST_PATH:-$SERVER_STATE_ROOT/settings.env}"
 export AGENT_BASE_REPO_ROOT="$REPO_ROOT"
+export SKILLS_PVC_NAME="${SKILLS_PVC_NAME:-$(env_file_path SKILLS_PVC_NAME)}"
+export USERDATA_PVC_NAME="${USERDATA_PVC_NAME:-$(env_file_path USERDATA_PVC_NAME)}"
 export NDT_TELEGRAPHPOLE_LINUX_LICENSE_PATH="${NDT_TELEGRAPHPOLE_LINUX_LICENSE_PATH:-$REPO_ROOT/instrument-sdks/telegraphpole/linux/TelegraphPole.lic}"
 
 for required_file in "$AGENT_BASE_CONFIG_PATH" "$AGENT_BASE_EXTENSIONS_CONFIG_PATH"; do
@@ -56,6 +59,15 @@ if [ ! -f "$NDT_TELEGRAPHPOLE_LINUX_LICENSE_PATH" ]; then
 fi
 
 install -d -m 0750 "$AGENT_BASE_HOME" "$AGENT_BASE_KNOWLEDGE_ROOT"
+install -d -m 0750 "$(dirname "$AGENT_BASE_SETTINGS_ENV_HOST_PATH")"
+if [ ! -e "$AGENT_BASE_SETTINGS_ENV_HOST_PATH" ]; then
+    (umask 077; : > "$AGENT_BASE_SETTINGS_ENV_HOST_PATH")
+fi
+if [ ! -f "$AGENT_BASE_SETTINGS_ENV_HOST_PATH" ]; then
+    echo "Settings environment path must be an existing regular file." >&2
+    exit 1
+fi
+chmod 600 "$AGENT_BASE_SETTINGS_ENV_HOST_PATH"
 
 container_env_value() {
     local container_name="$1"
@@ -82,14 +94,30 @@ load_or_create_secret() {
     local container_name="$3"
     local value="${!env_name:-}"
 
-    if [ -z "$value" ] && [ -s "$secret_file" ]; then
+    # Persistent credentials must never follow links or silently rotate on damage.
+    if { [ -e "$secret_file" ] || [ -L "$secret_file" ]; } && { [ ! -f "$secret_file" ] || [ -L "$secret_file" ] || [ ! -r "$secret_file" ]; }; then
+        echo "$env_name secret file must be a readable regular file, not a link: $secret_file" >&2
+        return 1
+    fi
+    if [ -z "$value" ]; then
+        value="$(env_file_path "$env_name")"
+    fi
+    if [ -z "$value" ] && [ -e "$secret_file" ]; then
         value="$(<"$secret_file")"
+        if [[ -z "${value//[[:space:]]/}" ]]; then
+            echo "$env_name secret file must not be blank: $secret_file. Set $env_name explicitly." >&2
+            return 1
+        fi
     fi
     if [ -z "$value" ]; then
         value="$(container_env_value "$container_name" "$env_name")"
     fi
     if [ -z "$value" ]; then
         value="$(generate_secret)"
+    fi
+    if [[ -z "${value//[[:space:]]/}" ]]; then
+        echo "$env_name must not be blank; configure a stable deployment secret." >&2
+        return 1
     fi
 
     umask 077
@@ -101,6 +129,8 @@ load_or_create_secret() {
 
 load_or_create_secret "BETTER_AUTH_SECRET" "$AGENT_BASE_HOME/.better-auth-secret" "ndt-agent-frontend"
 load_or_create_secret "AGENT_BASE_INTERNAL_AUTH_TOKEN" "$AGENT_BASE_HOME/.internal-auth-token" "ndt-agent-gateway"
+load_or_create_secret "ADMIN_BOOTSTRAP_TOKEN" "$AGENT_BASE_HOME/.admin-bootstrap-token" "ndt-agent-gateway"
+load_or_create_secret "PROVISIONER_AUTH_TOKEN" "$AGENT_BASE_HOME/.provisioner-auth-token" "ndt-agent-provisioner"
 
 detect_sandbox_mode() {
     local sandbox_use=""
@@ -122,9 +152,14 @@ detect_sandbox_mode() {
         }
     ' "$AGENT_BASE_CONFIG_PATH")"
 
-    if [[ "$sandbox_use" == *"deerflow.community.aio_sandbox:AioSandboxProvider"* ]] && [ -n "$provisioner_url" ]; then
+    # Ignore YAML quotes/comments around an empty URL so local AIO cannot pass.
+    provisioner_url="${provisioner_url%%#*}"
+    provisioner_url="${provisioner_url//\"/}"
+    provisioner_url="${provisioner_url//\'/}"
+    provisioner_url="${provisioner_url//[[:space:]]/}"
+    if [[ "$sandbox_use" == *":AioSandboxProvider"* ]] && [ -n "$provisioner_url" ] && [ "$provisioner_url" != "null" ] && [ "$provisioner_url" != "~" ]; then
         echo "provisioner"
-    elif [[ "$sandbox_use" == *"deerflow.community.aio_sandbox:AioSandboxProvider"* ]]; then
+    elif [[ "$sandbox_use" == *":AioSandboxProvider"* ]]; then
         echo "aio"
     else
         echo "local"
@@ -139,18 +174,32 @@ compose_command=(docker compose \
 compose_args=("$@")
 
 if [ "${compose_args[0]:-}" = "up" ]; then
+    sandbox_mode="$(detect_sandbox_mode)"
+    if [ "$sandbox_mode" = "aio" ]; then
+        echo "Production Gateway has no host Docker socket. Configure sandbox.provisioner_url before starting AIO sandbox mode." >&2
+        exit 1
+    fi
     has_explicit_service=false
+    provisioner_requested=false
     for arg in "${compose_args[@]}"; do
+        if [ "$arg" = "provisioner" ]; then
+            provisioner_requested=true
+        fi
         case "$arg" in
             nginx|frontend|gateway|worker|provisioner)
                 has_explicit_service=true
-                break
                 ;;
         esac
     done
 
+    if [ "$sandbox_mode" = "provisioner" ] || [ "$provisioner_requested" = true ]; then
+        if [ -z "$SKILLS_PVC_NAME" ] || [ -z "$USERDATA_PVC_NAME" ]; then
+            echo "Production provisioner requires SKILLS_PVC_NAME and USERDATA_PVC_NAME. Create/populate the PVCs and configure their names before starting remote AIO mode." >&2
+            exit 1
+        fi
+    fi
+
     if [ "$has_explicit_service" = false ]; then
-        sandbox_mode="$(detect_sandbox_mode)"
         server_services=(frontend gateway worker nginx)
         if [ "$sandbox_mode" = "provisioner" ]; then
             server_services+=(provisioner)

@@ -1,5 +1,6 @@
 import asyncio
 from abc import ABC, abstractmethod
+from pathlib import Path
 
 from deerflow.config import get_app_config
 from deerflow.reflection import resolve_class
@@ -11,6 +12,16 @@ class SandboxProvider(ABC):
 
     uses_thread_data_mounts: bool = False
     needs_upload_permission_adjustment: bool = True
+
+    @property
+    def upload_file_group_id(self) -> int | None:
+        """Dedicated upload group, or None for same-user/RPC file access."""
+        return None
+
+    def prepare_uploads_directory(self, uploads_dir: Path) -> None:
+        from deerflow.uploads.manager import set_upload_permissions
+
+        set_upload_permissions(uploads_dir, group_id=self.upload_file_group_id, directory=True)
 
     @abstractmethod
     def acquire(self, thread_id: str | None = None) -> str:

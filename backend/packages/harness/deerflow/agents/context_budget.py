@@ -6,6 +6,8 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import SystemMessage, convert_to_openai_messages
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
+from deerflow.runtime.diagnostics import record
+
 
 def available_input(model, config):
     profile = getattr(model, "profile", None) or {}
@@ -72,6 +74,14 @@ def bind_input_budget(summarization, model, config, prompt, tools, *, injection_
 
 def emit_context_budget(budget):
     from langgraph.config import get_stream_writer
+    record("context.input_used", budget["used_tokens"])
+    record("context.input_limit", budget["input_limit"])
+    if budget["used_tokens"] >= budget["input_limit"] * 0.8:
+        record("context.pressure")
+    if budget["used_tokens"] > budget["input_limit"]:
+        record("context.over_limit")
+    if budget.get("count_method") in {"model_estimate", "byte_upper_bound"}:
+        record("context." + budget["count_method"])
     try:
         get_stream_writer()({"type": "context_budget", "budget": budget})
     except RuntimeError:

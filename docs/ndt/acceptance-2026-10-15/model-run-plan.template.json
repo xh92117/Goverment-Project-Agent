@@ -1,0 +1,11 @@
+{
+  "kind": "unapproved_live_evaluation_plan_not_application_config",
+  "model": null,
+  "provider": null,
+  "selected_cases": [],
+  "max_total_model_calls": null,
+  "max_spend_amount": null,
+  "currency": null,
+  "reviewer": null,
+  "note": "真实执行前明确模型、任务、调用/费用预算和人工复核。此计划不代表已实现供应商账单硬上限。"
+}

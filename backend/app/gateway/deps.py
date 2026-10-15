@@ -200,8 +200,10 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         sf = get_session_factory()
         if sf is not None:
             from app.ndt.planning import recover_running_plans
+            from app.ndt.tools import recover_running_actions
             from deerflow.persistence.run import RunRepository
 
+            await recover_running_actions(sf)
             await recover_running_plans(sf)
             app.state.run_store = RunRepository(sf)
         else:

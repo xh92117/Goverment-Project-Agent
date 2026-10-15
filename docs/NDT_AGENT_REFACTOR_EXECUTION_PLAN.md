@@ -4,13 +4,15 @@
 > 本文件统一按 Linux 独立后台计算进程加载 C++ .so 的路线实施；MCP 为按需扩展，不是首版必建服务。具体绑定方式在阶段 0/5 核验。  
 > 计划可执行不代表阶段已完成；阶段实施与验证状态见 docs/ndt/stages/。任何阶段只有满足其前置材料与验收条件才能通过。
 
+现行路径与部署说明（2026-10-08）：本文件保留初始阶段计划和当时的验收设想；当前运行能力以根 README、`contracts/ndt/orchestration.md` 及已验证源码为准。Gateway 的运行控制与实时流仍在进程内，当前固定一个 Gateway worker，Linux 分析使用独立计算 worker；旧多 Gateway worker 设想须在运行归属机制完成扩展并验证后另行启用。
+
 ## 1. 依据、效力与当前执行口径
 
 2026-09-15 用户后续调整近期目标：先完成 Windows 基础可运行版，补齐简洁主/子智能体提示词、默认专家协作、四模式前端与真实模型配置。U01–U07 相关检测软件、真实标准、正式成果和生产验收后续补充，不作为一般问答、资料准备与聊天草稿运行的前提。该补充覆盖先前将全部依赖视为基础运行阻塞的解释，不撤销权威数值、许可与生产发布边界。见 `ndt/stages/runtime-report.md`。2026-09-20 用户要求删除成果复核意见等流程；本版 D13 覆盖旧审核状态机描述。
 
 本计划依据 [原始需求 v1.0.0](reference/NDT_AGENT_REFACTOR_PLAN_CODEX.v1.md)、当前仓库源码及本次用户答复编制。原文中的工程约束继续适用；本文件明确记载的修订覆盖原文相应建议。原文第 19 节的启动 Prompt 是历史参考，后续使用本文件第 10 节。
 
-目标仓库：`D:/program flies/智能体开发/NDT AGENT/Goverment-Project-Agent`。工作区上级目录不是 Git 仓库。所有 Git、代码图、测试和阶段报告均定位到该仓库。
+目标仓库根：`D:/program flies/智能体开发/NDT AGENT`。旧 `Goverment-Project-Agent` 子目录名不再作为仓库根。所有 Git、代码图、测试和阶段报告均定位到实际 Git 根。
 
 | 编号 | 已确认事实或执行决策 | 状态与含义 |
 |---|---|---|
@@ -112,7 +114,7 @@ Python ctypes 提供 C 兼容类型和共享库函数调用能力；原生接口
 | 结构化结果 | `mcp/tools.py::_convert_call_tool_result` 保留 `structuredContent` 为 artifact | 如未来启用 NDT MCP，须实测该字段完整性；首版直接保存分析服务结构化结果，不能反解析聊天文字 |
 | 依赖 | 锁文件含 `mcp==1.27.0`、`langchain-mcp-adapters==0.2.2` | 先验证锁定组合，不因网上新协议版本顺手升级整个框架 |
 | 数据库 | 已有 SQLAlchemy 异步 engine、SQLite/WAL 及 Postgres 配置 | NDT 元数据与版本事务优先复用现有持久层；单机不默认加 Redis/Celery/Postgres |
-| 服务器 | `docker/docker-compose.server.yaml` 为 Linux，Gateway 默认 4 workers | 不能依赖单进程内存锁；计算 worker 的库/依赖须在目标 Linux 镜像实测 |
+| 服务器 | 首次预检时 Gateway 为 4 workers；当前 `docker/docker-compose.server.yaml` 固定 1 个 Gateway worker，并使用独立 Linux 计算 worker | 聊天运行控制和实时流仍归属单 Gateway 进程；不得对同一运行数据库启动多个 Gateway 实例；计算 worker 的库/依赖须在目标 Linux 镜像实测 |
 | 参考 UI | 上级 `NDT Agentic UI/NDT Agentic UI/ndt-agent-ui/`，Vite/AntD；含 mock 登录、随机信号、浏览器 FFT | 仅迁移四模式、页面组织和图表交互；使用现有 Next.js 与真实认证 |
 
 ### 2.1 首次计划预检结果（不等于当前环境已验收）
@@ -398,7 +400,7 @@ draft 可导出且标明草稿；导出不会改变状态。DOCX 来自指定冻
 **前置**：阶段 5；U07 冻结目标规模。此阶段替代原文的超声/GPR阶段。
 
 - 实施第 5.4 节的任务状态机、受限队列、认领/租约、attempt fencing 和恢复巡检。
-- 以至少两个 Gateway worker、多个账号访问同一任务存储和受限计算 worker 验证，不能只测单 Web worker。
+- 当前以一个 Gateway worker、多个账号和独立受限计算 worker 验证任务存储的提交、认领和恢复竞争。初始“至少两个 Gateway worker”的设想不作为现行部署门槛；扩展 Gateway 前必须先实现跨进程的运行控制与实时流归属，再增加相应故障验证。
 - 未验证可重入/线程安全的库在单计算进程内串行执行；验证跨任务状态清理，限制计算进程数、库内部线程、内存与临时磁盘，不按 Web 账号数直接增加并发。
 - 故障注入：提交响应丢失、Gateway/计算 worker/宿主重启、native 崩溃或卡住、租约失效但旧进程仍运行、磁盘满、输出截断、迟到结果、取消与完成竞争。进程级故障用受控测试库/执行器验证，真实库重复调用与恢复另行记录。
 - 执行状态未知则 needs_attention；记录操作员如何核实、接纳或重试。原软件不支持断点续算时如实提供“重新执行”，不用“续算”误导用户。
@@ -509,7 +511,7 @@ draft 可导出且标明草稿；导出不会改变状态。DOCX 来自指定冻
 - 执行恢复演练：应用/配置、数据库及 attempt 记录、原始数据、结果、报告、知识 generation、固定版本库/依赖与必要工作目录协调恢复；先核实在执行任务再重新认领，恢复后验证完整追溯链。
 - 发布工件齐备后交付。远程 push、生产部署、对外发送报告按用户后续明确指令执行。
 
-**验收门槛**：staging 完整 smoke 通过；多 Gateway worker + Linux 计算 worker + 真实 .so 环境通过；备份/恢复达到 U07；回滚不会丢弃新数据；兼容接口可用；运行手册可复现。
+**验收门槛**：staging 完整 smoke 通过；当前单 Gateway worker + 独立 Linux 计算 worker + 真实 .so 环境通过；备份/恢复达到 U07；回滚不会丢弃新数据；兼容接口可用；运行手册可复现。多 Gateway 实例属于另行扩展的部署能力，不因本计划自动开放。
 
 **回滚**：先停止接新任务并协调已有 attempt，再回退应用/worker/适配器/配方/模板版本或知识 generation；数据库使用 expand-contract，保留新增数据，恢复备份前明确恢复点后数据的处理策略。
 
@@ -662,7 +664,7 @@ pnpm build
 | 提交/重启竞争导致重复执行或接纳旧结果 | 单一持久任务、幂等键、attempt、结果 hash 与 reconcile | 开发；6 |
 | 旧文件/工具路径破坏不可变原件 | 独立受控路径、对象权限、Agent allowlist、旧入口负向测试 | 开发；1、4、7 |
 | 报告引用随索引更新漂移 | 证据快照、generation、历史来源保留及访问复核 | 开发；2–3、8 |
-| 多 worker 的进程内锁失效 | 数据库唯一键/状态认领；至少两 worker 故障测试 | 开发；6、11 |
+| Gateway 与计算进程间的任务竞争 | 当前固定单 Gateway worker；分析使用数据库唯一键/状态认领，验证独立计算 worker 的故障恢复。多 Gateway 扩展须另行解决运行和流归属 | 开发；6、11 |
 | 标准/算法缺少专业核验 | 合成与真实分开，U04/U05 未关闭不得工程验收 | 用户指定专业人员；3、5、8 |
 | 只跑 mock 宣称首版完成 | 真实 Linux .so + worker + Gateway 的独立验收记录 | 开发与用户验收；5、10–12 |
 
@@ -671,7 +673,7 @@ pnpm build
 后续启动时使用下面模板，避免误执行原始需求中的旧路线：
 
 ```text
-以 docs/NDT_AGENT_REFACTOR_EXECUTION_PLAN.md（当前基线 v2.1.1）为本项目执行计划。
+以 docs/NDT_AGENT_REFACTOR_EXECUTION_PLAN.md（计划版本 v2.1.2，含现行路径与部署说明）为本项目阶段执行计划。
 先完整读取适用的 AGENTS.md 及其引用文档、当前计划和上一阶段报告。
 本次只执行阶段【编号】；不要自动跨阶段。
 

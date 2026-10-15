@@ -1,0 +1,70 @@
+name: Offline checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offline-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_DOTENV_DISABLED: "1"
+  NEXT_TELEMETRY_DISABLED: "1"
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
+      UV_PYTHON: "3.12"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.11.20"
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.3"
+          package-manager-cache: false
+      - name: Install locked dependencies
+        working-directory: backend
+        run: uv sync --locked --all-packages --extra mcp --extra documents --extra search --extra channels --extra acp --extra sandbox-kubernetes --python 3.12
+      - name: Check Python source
+        # Keep pre-existing line-length/import formatting out of the first correctness gate.
+        run: uv run --project backend --frozen --no-sync python -m ruff check backend/app backend/packages/harness/deerflow scripts/ci_backend_light.py scripts/ci_frontend.py scripts/ndt_baseline.py scripts/config_release.py scripts/enable_ndt_context.py --extend-ignore E501,I001
+      - name: Run offline regression
+        run: uv run --project backend --frozen --no-sync python scripts/ci_backend_light.py --junitxml test-results/backend.xml
+      - name: Keep test report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: backend-junit
+          path: test-results/backend.xml
+          if-no-files-found: warn
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.3"
+          package-manager-cache: false
+      - name: Install pnpm
+        run: npm install --global pnpm@10.26.2
+      - name: Install locked dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+      - name: Check frontend
+        run: python3 scripts/ci_frontend.py

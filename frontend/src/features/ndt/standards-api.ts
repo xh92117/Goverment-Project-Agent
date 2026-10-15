@@ -51,10 +51,12 @@ const endpoint = (scope: StandardsScope, path = "") =>
 export function getStandardsCatalog(
   scope: StandardsScope,
   generation?: string,
+  signal?: AbortSignal,
 ) {
   return apiJson<StandardsCatalog>(
     endpoint(scope) +
       (generation ? `&generation=${encodeURIComponent(generation)}` : ""),
+    { signal },
   );
 }
 
@@ -62,11 +64,13 @@ export function buildStandards(
   scope: StandardsScope,
   body: StandardImport,
   key: string,
+  signal?: AbortSignal,
 ) {
   return apiJson<{ generation: string; status: string }>(
     endpoint(scope, "/builds"),
     {
       method: "POST",
+      signal,
       headers: { "Idempotency-Key": key },
       body: jsonBody(body),
     },
@@ -78,11 +82,13 @@ export function activateStandards(
   generation: string,
   revision: number,
   key: string,
+  signal?: AbortSignal,
 ) {
   return apiJson<{ active: string; revision: number }>(
     endpoint(scope, "/activation"),
     {
       method: "POST",
+      signal,
       headers: { "Idempotency-Key": key },
       body: jsonBody({ generation, expected_version: revision }),
     },

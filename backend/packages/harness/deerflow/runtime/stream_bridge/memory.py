@@ -9,6 +9,8 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
+from deerflow.runtime.diagnostics import record
+
 from .base import END_SENTINEL, HEARTBEAT_SENTINEL, StreamBridge, StreamEvent
 
 logger = logging.getLogger(__name__)
@@ -30,9 +32,17 @@ class MemoryStreamBridge(StreamBridge):
     """
 
     def __init__(self, *, queue_maxsize: int = 256) -> None:
+        if type(queue_maxsize) is not int or queue_maxsize <= 0:
+            raise ValueError("queue_maxsize must be a positive integer")
         self._maxsize = queue_maxsize
         self._streams: dict[str, _RunStream] = {}
         self._counters: dict[str, int] = {}
+        self._retained_events = 0
+
+    def diagnostics(self) -> dict:
+        """Current retained event log totals, not an SSE consumer queue."""
+        return {"available": True, "kind": "retained_event_log", "streams": len(self._streams),
+                "retained_events": self._retained_events, "per_run_limit": self._maxsize}
 
     # -- helpers ---------------------------------------------------------------
 
@@ -57,6 +67,7 @@ class MemoryStreamBridge(StreamBridge):
                 return stream.start_offset + index + 1
 
         if stream.events:
+            record("sse.replay_cursor_miss")
             logger.warning(
                 "last_event_id=%s not found in retained buffer; replaying from earliest retained event",
                 last_event_id,
@@ -78,10 +89,17 @@ class MemoryStreamBridge(StreamBridge):
         entry = StreamEvent(id=self._next_id(run_id), event=event, data=data)
         async with stream.condition:
             stream.events.append(entry)
+            current = self._streams.get(run_id) is stream
+            if current:
+                self._retained_events += 1
             if len(stream.events) > self._maxsize:
                 overflow = len(stream.events) - self._maxsize
                 del stream.events[:overflow]
                 stream.start_offset += overflow
+                if current:
+                    self._retained_events -= overflow
+                record("sse.evicted_events", overflow)
+            record("sse.retained_per_run", len(stream.events))
             stream.condition.notify_all()
 
     async def publish_end(self, run_id: str) -> None:
@@ -104,6 +122,7 @@ class MemoryStreamBridge(StreamBridge):
         while True:
             async with stream.condition:
                 if next_offset < stream.start_offset:
+                    record("sse.subscriber_lag")
                     logger.warning(
                         "subscriber for run %s fell behind retained buffer; resuming from offset %s",
                         run_id,
@@ -140,7 +159,10 @@ class MemoryStreamBridge(StreamBridge):
             return
         self._streams.pop(run_id, None)
         self._counters.pop(run_id, None)
+        if target is not None:
+            self._retained_events -= len(target.events)
 
     async def close(self) -> None:
         self._streams.clear()
         self._counters.clear()
+        self._retained_events = 0

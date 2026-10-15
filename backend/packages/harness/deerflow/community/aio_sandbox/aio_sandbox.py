@@ -363,5 +363,5 @@ class AioSandbox(Sandbox):
                 base64_content = base64.b64encode(content).decode("utf-8")
                 self._client.file.write_file(file=path, content=base64_content, encoding="base64")
             except Exception as e:
-                logger.error(f"Failed to update file in sandbox: {e}")
+                logger.error("Failed to update file in sandbox (error_type=%s)", type(e).__name__)
                 raise

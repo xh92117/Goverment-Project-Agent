@@ -1,0 +1,39 @@
+{
+  "kind": "pending_expert_inputs_not_an_execution_manifest",
+  "sdk_executed": false,
+  "case_id": null,
+  "bin_filename": null,
+  "bin_sha256": null,
+  "companion_filename": null,
+  "companion_sha256": null,
+  "format": "BIN/OAC3",
+  "software_id": "telegraphpole",
+  "package_version": null,
+  "operation_version": null,
+  "platform": null,
+  "licensed_hostname": null,
+  "machine_license_status": null,
+  "parameter_mode": null,
+  "sampling_time_unit": null,
+  "raw_amplitude_unit": null,
+  "source_of_unit_confirmation": null,
+  "independent_expectations": [
+    {
+      "field": null,
+      "definition": null,
+      "unit": null,
+      "expected_value": null,
+      "absolute_tolerance": null,
+      "relative_tolerance": null,
+      "acceptance_rule": null,
+      "independent_reference_source": null,
+      "reviewer": null
+    }
+  ],
+  "parameter_runner": {
+    "trusted_signature_verified": null,
+    "real_parameter_acceptance_completed": null,
+    "approved_sha256": null
+  },
+  "note": "未提供原件或独立参考。不得从被测SDK输出反推真值，不填写猜测单位，不放授权内容。该模板不会启动任务。"
+}

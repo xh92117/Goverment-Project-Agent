@@ -89,8 +89,8 @@ def _convert_pdf_with_pymupdf4llm(file_path: Path) -> str | None:
 
     try:
         return pymupdf4llm.to_markdown(str(file_path))
-    except Exception:
-        logger.exception("pymupdf4llm failed to convert %s; falling back to MarkItDown", file_path.name)
+    except Exception as exc:
+        logger.warning("pymupdf4llm conversion failed (error_type=%s); falling back to MarkItDown", type(exc).__name__)
         return None
 
 
@@ -157,13 +157,15 @@ async def convert_file_to_markdown(file_path: Path) -> Path | None:
         else:
             text = _do_convert(file_path, pdf_converter)
 
+        from deerflow.uploads.manager import write_upload_file_no_symlink
+
         md_path = file_path.with_suffix(".md")
-        md_path.write_text(text, encoding="utf-8")
+        write_upload_file_no_symlink(md_path.parent, md_path.name, text.encode("utf-8"))
 
         logger.info("Converted %s to markdown: %s (%d chars)", file_path.name, md_path.name, len(text))
         return md_path
     except Exception as e:
-        logger.error("Failed to convert %s to markdown: %s", file_path.name, e)
+        logger.error("Document conversion failed (error_type=%s)", type(e).__name__)
         return None
 
 

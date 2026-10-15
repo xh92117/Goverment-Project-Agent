@@ -191,6 +191,10 @@ if  [ "$CMD" != "down" ] && [ -z "$AGENT_BASE_INTERNAL_AUTH_TOKEN" ]; then
     fi
 fi
 export AGENT_BASE_INTERNAL_AUTH_TOKEN
+if [ "$CMD" != "down" ] && [[ -z "${AGENT_BASE_INTERNAL_AUTH_TOKEN//[[:space:]]/}" ]]; then
+    echo "AGENT_BASE_INTERNAL_AUTH_TOKEN is empty: $_internal_auth_token_file. Set a stable internal service token explicitly." >&2
+    exit 1
+fi
 
 # ── detect_sandbox_mode ───────────────────────────────────────────────────────
 

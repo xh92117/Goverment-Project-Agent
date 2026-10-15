@@ -21,6 +21,7 @@ from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
 from deerflow.config import get_app_config
+from deerflow.knowledge.model_response import response_text as _response_text
 from deerflow.models import create_chat_model
 
 
@@ -135,20 +136,6 @@ def _prepare_model_image(data: bytes, mime_type: str) -> tuple[bytes, str]:
         output = io.BytesIO()
         image.save(output, format="JPEG", quality=90, optimize=True)
         return output.getvalue(), "image/jpeg"
-
-
-def _response_text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict) and isinstance(block.get("text"), str):
-                parts.append(block["text"])
-        return "\n".join(parts)
-    return str(content or "")
 
 
 def _parse_payload(content: Any) -> _MultimodalPayload:

@@ -642,6 +642,7 @@ export async function streamRun({
   resume,
   onApprovals,
   onContextBudget,
+  onEventId,
 }: {
   threadId: string;
   content: string;
@@ -655,6 +656,7 @@ export async function streamRun({
   resume?: { runId: string; cursor?: string | null };
   onApprovals?: (value: RunApprovals) => void;
   onContextBudget?: (value: ContextBudget) => void;
+  onEventId?: (eventId: string) => void;
 }) {
   const response = await apiFetch(
     resume ? `/api/threads/${encodeURIComponent(threadId)}/runs/${encodeURIComponent(resume.runId)}/stream` : `/api/threads/${encodeURIComponent(threadId)}/runs/stream`,
@@ -718,13 +720,16 @@ export async function streamRun({
 
       try {
         const parsed = JSON.parse(raw) as unknown;
+        const eventId = lines.find((line) => line.startsWith("id:"))?.slice(3).trim();
         const custom = asRecord(parsed);
         if (eventType === "custom" && custom?.type === "context_budget") {
           const budget = asRecord(custom.budget);
           if (budget && typeof budget.used_tokens === "number" && Number.isFinite(budget.used_tokens)
             && budget.used_tokens >= 0 && typeof budget.input_limit === "number" && Number.isFinite(budget.input_limit)
-            && budget.input_limit >= 0 && ["model_estimate", "byte_upper_bound"].includes(String(budget.count_method)))
+            && budget.input_limit >= 0 && ["model_estimate", "byte_upper_bound"].includes(String(budget.count_method))) {
             onContextBudget?.(budget as unknown as ContextBudget);
+            if (eventId && !signal?.aborted) onEventId?.(eventId);
+          }
           continue;
         }
         if (eventType === "approval") onApprovals?.(parsed as RunApprovals);
@@ -761,6 +766,7 @@ export async function streamRun({
             }
           }
         }
+        if (eventId && !signal?.aborted) onEventId?.(eventId);
       } catch {
         // Ignore non-JSON SSE payloads.
       }

@@ -316,7 +316,9 @@ if ! { \
     exit 1
 fi
 
-"$REPO_ROOT/scripts/config-upgrade.sh"
+# Startup never rewrites a mounted configuration. Build/review a release with
+# make config-upgrade, then explicitly select its path before restarting.
+echo "Configuration is preserved. Use 'make config-upgrade' to prepare a separate, verified release."
 
 # ── Install dependencies ────────────────────────────────────────────────────
 
@@ -355,7 +357,7 @@ if ! $SKIP_INSTALL; then
     # in particular). Required for postgres extras — see PR #2584.
     # Intentionally unquoted to splat multiple `--extra X` pairs.
     (cd backend && uv sync --quiet --all-packages $UV_EXTRAS_FLAGS) || { echo "✗ Backend dependency install failed"; exit 1; }
-    (cd frontend && pnpm install --silent) || { echo "✗ Frontend dependency install failed"; exit 1; }
+    (cd frontend && env -u AGENT_BASE_INTERNAL_AUTH_TOKEN -u DEER_FLOW_INTERNAL_AUTH_TOKEN pnpm install --silent) || { echo "✗ Frontend dependency install failed"; exit 1; }
     echo "✓ Dependencies synced"
 else
     echo "⏩ Skipping dependency install (--skip-install)"
@@ -379,6 +381,18 @@ mkdir -p "$AGENT_BASE_HOME"
 AGENT_BASE_HOME="$(cd "$AGENT_BASE_HOME" && pwd -P)"
 BACKEND_RUNTIME_HOME="$(cd "$REPO_ROOT/backend" && pwd -P)/.agent-base"
 export AGENT_BASE_HOME
+
+# Generate once in the account's runtime home, before starting Gateway workers.
+# The helper logs only the file path to stderr; the token stays in the backend env.
+AGENT_BASE_INTERNAL_AUTH_TOKEN="$("$RUNTIME_PYTHON" -c '
+import contextlib, os, sys
+sys.path.insert(0, "backend/packages/harness")
+from start_web_agent import load_internal_auth_token
+with contextlib.redirect_stdout(sys.stderr):
+    token = load_internal_auth_token(dict(os.environ))
+print(token)
+')"
+export AGENT_BASE_INTERNAL_AUTH_TOKEN
 
 # Extra flags for uvicorn
 if $DEV_MODE && ! $DAEMON_MODE; then
@@ -456,7 +470,7 @@ run_service "Gateway" \
 
 # 2. Frontend
 run_service "Frontend" \
-    "cd frontend && $FRONTEND_CMD > ../logs/frontend.log 2>&1" \
+    "cd frontend && env -u AGENT_BASE_INTERNAL_AUTH_TOKEN -u DEER_FLOW_INTERNAL_AUTH_TOKEN $FRONTEND_CMD > ../logs/frontend.log 2>&1" \
     3000 120
 
 # 3. Nginx

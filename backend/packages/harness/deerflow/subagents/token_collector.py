@@ -16,9 +16,11 @@ from langchain_core.callbacks import BaseCallbackHandler
 class SubagentTokenCollector(BaseCallbackHandler):
     """Lightweight callback handler that collects LLM token usage within a subagent."""
 
-    def __init__(self, caller: str):
+    def __init__(self, caller: str, model_name: str | None = None):
         super().__init__()
         self.caller = caller
+        self.model_name = model_name or "unknown"
+        self._model_names: dict[str, str] = {}
         self._lock = threading.Lock()
         self._records: list[dict[str, int | str]] = []
         self._counted_run_ids: set[str] = set()
@@ -29,16 +31,21 @@ class SubagentTokenCollector(BaseCallbackHandler):
     def on_chat_model_start(self, serialized: dict, messages: list, *, run_id: Any, **kwargs: Any) -> None:
         with self._lock:
             self._attempted_run_ids.add(str(run_id))
+            metadata = kwargs.get("metadata") or {}
+            self._model_names[str(run_id)] = metadata.get("deerflow_model_name") or self.model_name
 
     def on_llm_start(self, serialized: dict, prompts: list[str], *, run_id: Any, **kwargs: Any) -> None:
         with self._lock:
             self._attempted_run_ids.add(str(run_id))
+            metadata = kwargs.get("metadata") or {}
+            self._model_names[str(run_id)] = metadata.get("deerflow_model_name") or self.model_name
 
     def on_llm_error(self, error: BaseException, *, run_id: Any, **kwargs: Any) -> None:
         with self._lock:
             rid = str(run_id)
             self._attempted_run_ids.add(rid)
             self._failed_run_ids.add(rid)
+            self._model_names.pop(rid, None)
 
     def on_llm_end(
         self,
@@ -72,11 +79,17 @@ class SubagentTokenCollector(BaseCallbackHandler):
                         {
                             "source_run_id": rid,
                             "caller": self.caller,
+                            "model_name": self._model_names.pop(rid, self.model_name),
                             "input_tokens": input_tk,
                             "output_tokens": output_tk,
                             "total_tokens": total_tk,
                         }
                     )
+                    response_metadata = getattr(gen.message, "response_metadata", None)
+                    if isinstance(response_metadata, dict):
+                        actual_model = response_metadata.get("model_name") or response_metadata.get("model")
+                        if isinstance(actual_model, str) and actual_model:
+                            self._records[-1]["actual_model_name"] = actual_model
                     return
 
     def snapshot_records(self) -> list[dict[str, int | str]]:

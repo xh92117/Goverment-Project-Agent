@@ -163,6 +163,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
   async function createProject() {
     if (busy) return;
     const current = signal();
+    if (current.aborted) return;
     const projectName = name.trim();
     if (projectRequest.current?.name !== projectName)
       projectRequest.current = { name: projectName, key: createId() };
@@ -181,6 +182,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
       if (current.aborted) return;
       projectRequest.current = null;
       await projects.refetch();
+      if (current.aborted) return;
       dialog.current?.close();
       setName("");
       router.push(

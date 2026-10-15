@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 from collections import defaultdict
+from dataclasses import replace
 from typing import Any, override
 
 from langchain.agents import AgentState
@@ -11,10 +13,50 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.todo import Todo
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.runtime import Runtime
+from langgraph.types import Command
 
 logger = logging.getLogger(__name__)
 
 TOKEN_USAGE_ATTRIBUTION_KEY = "token_usage_attribution"
+SUBAGENT_TOKEN_USAGE_KEY = "subagent_token_usage"
+SUBAGENT_TOKEN_USAGE_BY_CALL_KEY = "subagent_token_usage_by_call"
+_TOKEN_KEYS = ("input_tokens", "output_tokens", "total_tokens")
+
+
+def _valid_usage(usage: Any) -> bool:
+    if not isinstance(usage, dict) or any(type(usage.get(key)) is not int or usage[key] < 0 for key in _TOKEN_KEYS):
+        return False
+    by_model = usage.get("by_model", {})
+    return isinstance(by_model, dict) and all(
+        isinstance(model, str) and isinstance(tokens, dict)
+        and all(type(tokens.get(key)) is int and tokens[key] >= 0 for key in _TOKEN_KEYS)
+        for model, tokens in by_model.items()
+    )
+
+
+def _usage_from_tool_message(message: ToolMessage) -> dict | None:
+    carrier = message.artifact if isinstance(message.artifact, dict) and SUBAGENT_TOKEN_USAGE_KEY in message.artifact else message.additional_kwargs
+    receipt = carrier.get(SUBAGENT_TOKEN_USAGE_KEY)
+    if isinstance(receipt, dict) and type(receipt.get("version")) is int and receipt["version"] == 1 and _valid_usage(receipt.get("usage")):
+        return receipt["usage"]
+    return None
+
+
+def _attach_subagent_usage(output: Any, tool_call_id: str, usage: dict) -> Any:
+    if not usage:
+        return output
+    if isinstance(output, ToolMessage) and output.tool_call_id == tool_call_id:
+        receipt = {"version": 1, "usage": copy.deepcopy(usage)}
+        if output.artifact is None or isinstance(output.artifact, dict):
+            return output.model_copy(update={"artifact": {**(output.artifact or {}), SUBAGENT_TOKEN_USAGE_KEY: receipt}})
+        # Preserve non-dictionary artifacts exactly; ToolMessage's extra metadata
+        # is also omitted by the installed providers' request serializers.
+        return output.model_copy(update={"additional_kwargs": {**output.additional_kwargs, SUBAGENT_TOKEN_USAGE_KEY: receipt}})
+    if isinstance(output, Command) and isinstance(output.update, dict):
+        messages = output.update.get("messages")
+        if isinstance(messages, list):
+            return replace(output, update={**output.update, "messages": [_attach_subagent_usage(message, tool_call_id, usage) for message in messages]})
+    return output
 
 
 def _string_arg(value: Any) -> str | None:
@@ -217,17 +259,6 @@ def _infer_step_kind(message: AIMessage, actions: list[dict[str, Any]]) -> str:
     return "thinking"
 
 
-def _has_tool_call(message: AIMessage, tool_call_id: str) -> bool:
-    """Return True if the AIMessage contains a tool_call with the given id."""
-    for tc in message.tool_calls or []:
-        if isinstance(tc, dict):
-            if tc.get("id") == tool_call_id:
-                return True
-        elif hasattr(tc, "id") and tc.id == tool_call_id:
-            return True
-    return False
-
-
 def _build_attribution(message: AIMessage, todos: list[Todo]) -> dict[str, Any]:
     tool_calls = getattr(message, "tool_calls", None) or []
     actions: list[dict[str, Any]] = []
@@ -267,51 +298,71 @@ def _build_attribution(message: AIMessage, todos: list[Todo]) -> dict[str, Any]:
 class TokenUsageMiddleware(AgentMiddleware):
     """Logs token usage from model responses and annotates the AI step."""
 
-    def _apply(self, state: AgentState) -> dict | None:
+    @override
+    def wrap_tool_call(self, request, handler):
+        from deerflow.tools.builtins.task_tool import capture_subagent_usage, snapshot_subagent_usage
+
+        call_id = request.tool_call["id"]
+        with capture_subagent_usage(call_id) as usage:
+            output = handler(request)
+        return _attach_subagent_usage(output, call_id, snapshot_subagent_usage(usage))
+
+    @override
+    async def awrap_tool_call(self, request, handler):
+        from deerflow.tools.builtins.task_tool import capture_subagent_usage, snapshot_subagent_usage
+
+        call_id = request.tool_call["id"]
+        with capture_subagent_usage(call_id) as usage:
+            output = await handler(request)
+        return _attach_subagent_usage(output, call_id, snapshot_subagent_usage(usage))
+
+    def _apply(self, state: AgentState, *, allow_legacy_cache: bool = True) -> dict | None:
         messages = state.get("messages", [])
         if not messages:
             return None
 
-        # Annotate subagent token usage onto the AIMessage that dispatched it.
-        # When a task tool completes, its usage is cached by tool_call_id.  Detect
-        # the ToolMessage → search backward for the corresponding AIMessage → merge.
-        # Walk backward through consecutive ToolMessages before the new AIMessage
-        # so that multiple concurrent task tool calls all get their subagent tokens
-        # written back to the same dispatch message (merging into one update).
+        # Tool receipts survive process restarts with the result checkpoint.
+        # The applied snapshot and counters share one AIMessage state update, so
+        # a rejected commit can replay it and a committed replay adds no tokens.
         state_updates: dict[int, AIMessage] = {}
-        if len(messages) >= 2:
-            from deerflow.tools.builtins.task_tool import pop_cached_subagent_usage
+        dispatches: dict[str, int] = {}
+        for idx, message in enumerate(messages):
+            if isinstance(message, AIMessage):
+                for call in message.tool_calls:
+                    if call.get("id"):
+                        dispatches[call["id"]] = idx
+                continue
+            if not isinstance(message, ToolMessage) or message.tool_call_id not in dispatches:
+                continue
+            subagent_usage = _usage_from_tool_message(message)
+            if subagent_usage is None and allow_legacy_cache:
+                from deerflow.tools.builtins.task_tool import peek_cached_subagent_usage
 
-            idx = len(messages) - 2
-            while idx >= 0:
-                tool_msg = messages[idx]
-                if not isinstance(tool_msg, ToolMessage) or not tool_msg.tool_call_id:
-                    break
-
-                subagent_usage = pop_cached_subagent_usage(tool_msg.tool_call_id)
-                if subagent_usage:
-                    # Search backward from the ToolMessage to find the AIMessage
-                    # that dispatched it.  A single model response can dispatch
-                    # multiple task tool calls, so we can't assume a fixed offset.
-                    dispatch_idx = idx - 1
-                    while dispatch_idx >= 0:
-                        candidate = messages[dispatch_idx]
-                        if isinstance(candidate, AIMessage) and _has_tool_call(candidate, tool_msg.tool_call_id):
-                            # Accumulate into an existing update for the same
-                            # AIMessage (multiple task calls in one response),
-                            # or merge fresh from the original message.
-                            existing_update = state_updates.get(dispatch_idx)
-                            prev = existing_update.usage_metadata if existing_update else (getattr(candidate, "usage_metadata", None) or {})
-                            merged = {
-                                **prev,
-                                "input_tokens": prev.get("input_tokens", 0) + subagent_usage["input_tokens"],
-                                "output_tokens": prev.get("output_tokens", 0) + subagent_usage["output_tokens"],
-                                "total_tokens": prev.get("total_tokens", 0) + subagent_usage["total_tokens"],
-                            }
-                            state_updates[dispatch_idx] = candidate.model_copy(update={"usage_metadata": merged})
-                            break
-                        dispatch_idx -= 1
-                idx -= 1
+                subagent_usage = peek_cached_subagent_usage(message.tool_call_id)
+            if not subagent_usage:
+                continue
+            dispatch_idx = dispatches[message.tool_call_id]
+            candidate = state_updates.get(dispatch_idx, messages[dispatch_idx])
+            additional_kwargs = dict(candidate.additional_kwargs)
+            applied = dict(additional_kwargs.get(SUBAGENT_TOKEN_USAGE_BY_CALL_KEY, {}))
+            previous_usage = applied.get(message.tool_call_id, {})
+            if previous_usage == subagent_usage:
+                continue
+            previous = candidate.usage_metadata or {}
+            merged = {**previous, **{
+                key: previous.get(key, 0) + subagent_usage[key] - previous_usage.get(key, 0)
+                for key in _TOKEN_KEYS
+            }}
+            if subagent_usage.get("by_model") or previous_usage.get("by_model"):
+                by_model = {model: dict(tokens) for model, tokens in additional_kwargs.get("subagent_token_usage_by_model", {}).items()}
+                for model in subagent_usage.get("by_model", {}).keys() | previous_usage.get("by_model", {}).keys():
+                    entry = by_model.setdefault(model, dict.fromkeys(_TOKEN_KEYS, 0))
+                    for key in _TOKEN_KEYS:
+                        entry[key] += subagent_usage.get("by_model", {}).get(model, {}).get(key, 0) - previous_usage.get("by_model", {}).get(model, {}).get(key, 0)
+                additional_kwargs["subagent_token_usage_by_model"] = by_model
+            applied[message.tool_call_id] = copy.deepcopy(subagent_usage)
+            additional_kwargs[SUBAGENT_TOKEN_USAGE_BY_CALL_KEY] = applied
+            state_updates[dispatch_idx] = candidate.model_copy(update={"usage_metadata": merged, "additional_kwargs": additional_kwargs})
 
         last = messages[-1]
         if not isinstance(last, AIMessage):
@@ -351,8 +402,8 @@ class TokenUsageMiddleware(AgentMiddleware):
 
     @override
     def after_model(self, state: AgentState, runtime: Runtime) -> dict | None:
-        return self._apply(state)
+        return self._apply(state, allow_legacy_cache=False)
 
     @override
     async def aafter_model(self, state: AgentState, runtime: Runtime) -> dict | None:
-        return self._apply(state)
+        return self._apply(state, allow_legacy_cache=False)

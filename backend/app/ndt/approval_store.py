@@ -1,12 +1,22 @@
 """Owner-bound durable execution proposals, decisions, grants, and receipts."""
 
 import copy
+import hashlib
+import json
+import logging
+import time
 from datetime import UTC, datetime
 from uuid import uuid4
 
 from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-from app.ndt.models import NdtApprovalRow, NdtExecutionSnapshotRow, NdtToolExecutionRow
+from app.ndt.models import NdtApprovalRow, NdtExecutionSnapshotRow, NdtResearchContentRow, NdtToolExecutionRow
+from deerflow.runtime.diagnostics import measured_async, record
+
+logger = logging.getLogger(__name__)
+_CONTENT_REF = "__ndt_content_ref"
 
 
 class ApprovalConflict(ValueError):
@@ -127,22 +137,97 @@ class ApprovalStore:
     async def snapshot(self):
         async with self.sf() as session:
             row = await session.scalar(select(NdtExecutionSnapshotRow).where(*self.scope(NdtExecutionSnapshotRow)))
-            return None if row is None else {"state": row.state, "config": copy.deepcopy(row.config_json),
-                                            "runtime": copy.deepcopy(row.runtime_json), "revision": row.revision}
+            if row is None:
+                return None
+            runtime = copy.deepcopy(row.runtime_json)
+            research = runtime.get("research")
+            sources = self._research_sources(runtime)
+            if research is not None:
+                version = research.get("version")
+                has_refs = any(_CONTENT_REF in source for source in sources)
+                if (type(version) is not int or version not in {1, 2}
+                        or (version == 1 and any(_CONTENT_REF in source or not isinstance(source.get("content"), str) for source in sources))
+                        or (version == 2 and not has_refs)
+                        or (version == 2 and any(_CONTENT_REF not in source or "content" in source for source in sources))):
+                    raise ApprovalConflict("研究快照格式不受支持，不能恢复该运行。")
+                if any(not isinstance(source[_CONTENT_REF], str) or len(source[_CONTENT_REF]) != 64
+                       or any(char not in "0123456789abcdef" for char in source[_CONTENT_REF])
+                       for source in sources if _CONTENT_REF in source):
+                    raise ApprovalConflict("研究正文引用损坏，不能恢复该运行。")
+            hashes = {source[_CONTENT_REF] for source in sources if _CONTENT_REF in source}
+            if hashes:
+                bodies = dict((await session.execute(select(NdtResearchContentRow.content_hash, NdtResearchContentRow.content)
+                    .where(*self.scope(NdtResearchContentRow), NdtResearchContentRow.content_hash.in_(hashes)))).all())
+                if hashes != bodies.keys() or any(hashlib.sha256(body.encode()).hexdigest() != key for key, body in bodies.items()):
+                    raise ApprovalConflict("研究正文缺失或损坏，不能恢复该运行。")
+                for source in sources:
+                    if _CONTENT_REF in source:
+                        source["content"] = bodies[source.pop(_CONTENT_REF)]
+                research["version"] = 1  # Hydrated logical ledger; storage version 2 is never passed to ResearchRun.
+            return {"state": row.state, "config": copy.deepcopy(row.config_json), "runtime": runtime, "revision": row.revision}
 
+    @staticmethod
+    def _research_sources(runtime):
+        return [source for task in (runtime.get("research") or {}).get("tasks", {}).values()
+                for source in task.get("evidence", {}).values()]
+
+    @measured_async("snapshot.save")
     async def save(self, *, config, runtime, state="running"):
+        started = time.perf_counter()
+        saved = copy.deepcopy(runtime)
+        research = saved.get("research")
+        bodies = {}
+        if research is not None and (type(research.get("version")) is not int or research["version"] != 1):
+            raise ApprovalConflict("研究快照格式不受支持，不能保存该运行。")
+        for source in self._research_sources(saved):
+            if _CONTENT_REF in source:
+                raise ApprovalConflict("保存研究快照必须提供完整正文。")
+            if not isinstance(source.get("content"), str):
+                raise ApprovalConflict("保存研究快照必须提供完整正文。")
+            body = source.pop("content")
+            key = hashlib.sha256(body.encode()).hexdigest()
+            source[_CONTENT_REF] = key
+            bodies[key] = body
+        if bodies:
+            research["version"] = 2  # Older inline-only readers must reject references before execution resumes.
+        content_bytes = content_count = 0
         async with self.sf() as session:
+            if bodies:
+                existing = set((await session.scalars(select(NdtResearchContentRow.content_hash)
+                    .where(*self.scope(NdtResearchContentRow), NdtResearchContentRow.content_hash.in_(bodies)))).all())
+                for key in bodies.keys() - existing:
+                    insert = sqlite_insert if session.bind.dialect.name == "sqlite" else postgres_insert
+                    inserted = await session.scalar(insert(NdtResearchContentRow).values(
+                        run_id=self.run_id, owner_user_id=self.owner, thread_id=self.thread_id,
+                        project_id=self.project_id, content_hash=key, content=bodies[key])
+                        .on_conflict_do_nothing(index_elements=["run_id", "content_hash"])
+                        .returning(NdtResearchContentRow.content_hash))
+                    if inserted is None:
+                        # A concurrent cancellation/continuation may save the same
+                        # legacy inline body. Its scoped identity must still match.
+                        if await session.scalar(select(NdtResearchContentRow.content_hash).where(
+                                *self.scope(NdtResearchContentRow), NdtResearchContentRow.content_hash == key)) is None:
+                            raise ApprovalConflict("研究正文范围不匹配，不能保存该运行。")
+                    else:
+                        content_bytes += len(bodies[key].encode())
+                        content_count += 1
             row = await session.scalar(select(NdtExecutionSnapshotRow).where(*self.scope(NdtExecutionSnapshotRow)))
             if row is None:
                 row = NdtExecutionSnapshotRow(run_id=self.run_id, owner_user_id=self.owner,
                     thread_id=self.thread_id, project_id=self.project_id, config_json=copy.deepcopy(config),
-                    runtime_json=copy.deepcopy(runtime), state=state)
+                    runtime_json=saved, state=state)
                 session.add(row)
             else:
-                row.config_json, row.runtime_json, row.state = copy.deepcopy(config), copy.deepcopy(runtime), state
+                row.config_json, row.runtime_json, row.state = copy.deepcopy(config), saved, state
                 row.revision += 1
                 row.updated_at = datetime.now(UTC)
             await session.commit()
+        record("snapshot.new_content_bytes", content_bytes)
+        record("snapshot.new_content_count", content_count)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("NDT snapshot saved run_id=%s runtime_json_bytes=%s config_json_bytes=%s new_content_bytes=%s new_content_count=%s elapsed_ms=%.2f",
+                self.run_id, len(json.dumps(saved, ensure_ascii=False).encode()), len(json.dumps(config, ensure_ascii=False).encode()),
+                content_bytes, content_count, (time.perf_counter() - started) * 1000)
 
     async def receipt(self, call_id):
         async with self.sf() as session:

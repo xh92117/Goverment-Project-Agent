@@ -16,6 +16,7 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.ndt.memory.contracts import GetMemoryRequest, SearchRequest
+from app.ndt.json_utils import canonical_json as canonical, canonical_json_hash as digest
 from app.ndt.memory.models import (
     MemoryArchiveRow,
     MemoryAttemptRow,
@@ -33,14 +34,6 @@ from app.ndt.memory.models import (
 from app.ndt.models import NdtAgentThreadRow, NdtDeletedResourceRow, NdtProjectProfileRow
 from deerflow.config.memory_config import user_memory_config
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
-
-
-def canonical(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def digest(value):
-    return hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
 def text_hash(value):

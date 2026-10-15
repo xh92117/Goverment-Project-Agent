@@ -1167,6 +1167,8 @@ class DeerFlowClient:
             ValueError: If any supplied path exists but is not a regular file.
         """
         from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS, convert_file_to_markdown
+        from deerflow.sandbox.sandbox_provider import get_sandbox_provider
+        from deerflow.uploads.manager import open_upload_file_no_symlink, set_upload_permissions
 
         # Validate all files upfront to avoid partial uploads.
         resolved_files = []
@@ -1184,6 +1186,9 @@ class DeerFlowClient:
                 has_convertible_file = True
 
         uploads_dir = ensure_uploads_dir(thread_id)
+        sandbox_provider = get_sandbox_provider()
+        upload_group_id = sandbox_provider.upload_file_group_id
+        sandbox_provider.prepare_uploads_directory(uploads_dir)
         uploaded_files: list[dict] = []
 
         conversion_pool = None
@@ -1205,7 +1210,13 @@ class DeerFlowClient:
         try:
             for src_path, dest_name in resolved_files:
                 dest = uploads_dir / dest_name
-                shutil.copy2(src_path, dest)
+                if dest.exists() and src_path.samefile(dest):
+                    raise shutil.SameFileError("Source and upload destination are the same file")
+                with src_path.open("rb") as source_stream:
+                    dest, upload_stream = open_upload_file_no_symlink(uploads_dir, dest_name)
+                    with upload_stream:
+                        shutil.copyfileobj(source_stream, upload_stream)
+                set_upload_permissions(dest, group_id=upload_group_id)
 
                 info: dict[str, Any] = {
                     "filename": dest_name,
@@ -1223,15 +1234,15 @@ class DeerFlowClient:
                             md_path = conversion_pool.submit(_convert_in_thread, dest).result()
                         else:
                             md_path = asyncio.run(convert_file_to_markdown(dest))
-                    except Exception:
+                    except Exception as exc:
                         logger.warning(
-                            "Failed to convert %s to markdown",
-                            src_path.name,
-                            exc_info=True,
+                            "Document conversion failed (error_type=%s)",
+                            type(exc).__name__,
                         )
                         md_path = None
 
                     if md_path is not None:
+                        set_upload_permissions(md_path, group_id=upload_group_id)
                         info["markdown_file"] = md_path.name
                         info["markdown_path"] = str(uploads_dir / md_path.name)
                         info["markdown_virtual_path"] = upload_virtual_path(md_path.name)

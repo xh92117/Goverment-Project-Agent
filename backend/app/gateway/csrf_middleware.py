@@ -14,6 +14,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 
+from app.gateway.internal_auth import INTERNAL_AUTH_HEADER_NAME, INTERNAL_CALLER_HEADER_NAME, LEGACY_INTERNAL_AUTH_HEADER_NAME
+
 CSRF_COOKIE_NAME = "csrf_token"
 CSRF_HEADER_NAME = "X-CSRF-Token"
 CSRF_TOKEN_LENGTH = 64  # bytes
@@ -174,10 +176,13 @@ def is_allowed_auth_origin(request: Request) -> bool:
 class CSRFMiddleware(BaseHTTPMiddleware):
     """Middleware that implements CSRF protection using Double Submit Cookie pattern."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, internal_only: bool = False) -> None:
         super().__init__(app)
+        self.internal_only = internal_only
 
     async def dispatch(self, request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        if self.internal_only and not any(name in request.headers for name in (INTERNAL_AUTH_HEADER_NAME, LEGACY_INTERNAL_AUTH_HEADER_NAME, INTERNAL_CALLER_HEADER_NAME)):
+            return await call_next(request)
         _is_auth = is_auth_endpoint(request)
 
         if should_check_csrf(request) and _is_auth and not is_allowed_auth_origin(request):

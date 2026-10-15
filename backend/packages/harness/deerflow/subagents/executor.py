@@ -4,6 +4,7 @@ import asyncio
 import atexit
 import logging
 import threading
+import time
 import uuid
 from collections.abc import Callable, Coroutine
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -37,8 +38,12 @@ if TYPE_CHECKING:
     # `from deerflow.subagents import SubagentExecutor`, which re-enters this
     # still-initializing package. Type-only here keeps the annotation precise.
     from deerflow.tools.builtins.tool_search import DeferredToolSetup
+    from deerflow.tools.scoped_tool_outputs import ScopedToolOutputs
 
 logger = logging.getLogger(__name__)
+
+# Bound orchestration waits without claiming that an uncooperative tool stopped.
+CANCELLATION_GRACE_SECONDS = 10.0
 
 
 _previous_shutdown_isolated_subagent_loop = globals().get("_shutdown_isolated_subagent_loop")
@@ -92,6 +97,8 @@ class SubagentResult:
     error: str | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
+    submitted_monotonic: float | None = None
+    execution_started_monotonic: float | None = None
     ai_messages: list[dict[str, Any]] | None = None
     tool_results: list[dict[str, Any]] = field(default_factory=list)
     token_usage_records: list[dict[str, int | str]] = field(default_factory=list)
@@ -99,9 +106,16 @@ class SubagentResult:
     usage_reported: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     cancel_reason: str | None = field(default=None, repr=False)
+    cancellation_started_monotonic: float | None = field(default=None, repr=False)
+    cleanup_incomplete: bool = False
+    cleanup_grace_seconds: float = field(default_factory=lambda: CANCELLATION_GRACE_SECONDS, repr=False)
     execution_finished: threading.Event = field(default_factory=threading.Event, repr=False)
     _execution_task: asyncio.Task | None = field(default=None, init=False, repr=False)
+    _scheduler_future: Future[None] | None = field(default=None, init=False, repr=False)
     _state_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _usage_collector: Any | None = field(default=None, init=False, repr=False)
+    _finish_callbacks: list[Callable] = field(default_factory=list, init=False, repr=False)
+    _cleanup_requested: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self):
         """Initialize mutable defaults."""
@@ -112,12 +126,54 @@ class SubagentResult:
         with self._state_lock:
             if self.cancel_reason != "user":
                 self.cancel_reason = reason
-            if self.cancel_event.is_set():
+            if self.cancellation_started_monotonic is not None:
                 return
             self.cancel_event.set()
+            self.cancellation_started_monotonic = time.monotonic()
             task = self._execution_task
+            scheduler_future = self._scheduler_future
+        if scheduler_future is not None:
+            scheduler_future.cancel()
         if task is not None:
             task.get_loop().call_soon_threadsafe(task.cancel)
+
+    def snapshot_usage(self) -> None:
+        if self._usage_collector is not None:
+            self.token_usage_records = self._usage_collector.snapshot_records()
+            self.model_call_stats = self._usage_collector.snapshot_call_stats()
+
+    def abandon_cleanup(self) -> None:
+        """Stop waiting; real execution and its capacity remain until it exits."""
+        with self._state_lock:
+            if self.execution_finished.is_set():
+                return
+            self.cleanup_incomplete = True
+        self.snapshot_usage()
+        self.try_set_terminal(
+            SubagentStatus.CANCELLED if self.cancel_reason == "user" else SubagentStatus.TIMED_OUT,
+            error="Cancellation cleanup exceeded its grace period; in-flight effects are unknown. Do not automatically retry.",
+        )
+
+    def add_finish_callback(self, callback: Callable) -> None:
+        with self._state_lock:
+            finished = self.execution_finished.is_set()
+            if not finished:
+                self._finish_callbacks.append(callback)
+        if finished:
+            callback(self)
+
+    def finish_execution(self) -> None:
+        with self._state_lock:
+            self._execution_task = None
+            self.execution_finished.set()
+            callbacks, self._finish_callbacks = self._finish_callbacks, []
+        for callback in callbacks:
+            try:
+                callback(self)
+            except Exception:
+                logger.exception("Subagent completion callback failed for %s", self.task_id)
+        if self._cleanup_requested:
+            cleanup_background_task(self.task_id)
 
     def try_set_terminal(
         self,
@@ -173,13 +229,17 @@ class _ProcessSubagentCapacityGate:
         self._condition = threading.Condition()
         self._active = 0
 
-    def acquire(self, limit: int, cancel_event: threading.Event) -> bool:
+    def acquire(self, limit: int, cancel_event: threading.Event, *, timeout_seconds: float | None = None) -> bool:
         bounded_limit = max(1, min(MAX_PROCESS_SUBAGENT_CAPACITY, limit))
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
         with self._condition:
             while self._active >= bounded_limit:
                 if cancel_event.is_set():
                     return False
-                self._condition.wait(timeout=0.1)
+                remaining = deadline - time.monotonic() if deadline is not None else 0.1
+                if remaining <= 0:
+                    return False
+                self._condition.wait(timeout=min(0.1, remaining))
             if cancel_event.is_set():
                 return False
             self._active += 1
@@ -349,6 +409,7 @@ class SubagentExecutor:
         runtime_context: dict[str, Any] | None = None,
         extra_middlewares: list[Any] | None = None,
         execution_controller: Any | None = None,
+        scoped_tool_outputs: "ScopedToolOutputs | None" = None,
     ):
         """Initialize the executor.
 
@@ -381,6 +442,7 @@ class SubagentExecutor:
         self.runtime_context = dict(runtime_context or {})
         self.extra_middlewares = list(extra_middlewares or [])
         self.execution_controller = execution_controller
+        self.scoped_tool_outputs = scoped_tool_outputs
         self._execution_timed_out = False
         # Generate trace_id if not provided (for top-level calls)
         self.trace_id = trace_id or str(uuid.uuid4())[:8]
@@ -415,6 +477,16 @@ class SubagentExecutor:
 
         # Reuse shared middleware composition with lead agent.
         middlewares = build_subagent_runtime_middlewares(app_config=app_config, model_name=self.model_name, lazy_init=True, deferred_setup=deferred_setup)
+        if self.scoped_tool_outputs is not None:
+            from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
+            from deerflow.tools.mcp_metadata import is_mcp_tool
+
+            # Enable the generated reader only after agent and skill filtering;
+            # its registry cannot discover a tool denied by the worker policy.
+            mcp_names = frozenset(tool.name for tool in (tools if tools is not None else self.tools) if is_mcp_tool(tool))
+            if mcp_names:
+                middlewares = [ToolOutputBudgetMiddleware(config=app_config.tool_output, scoped_outputs=self.scoped_tool_outputs,
+                    mcp_tool_names=mcp_names) if isinstance(item, ToolOutputBudgetMiddleware) else item for item in middlewares]
         middlewares.extend(self.extra_middlewares)
         if self.execution_controller is not None:
             from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
@@ -495,15 +567,22 @@ class SubagentExecutor:
 
         # Read each skill's SKILL.md content and create conversation items
         messages = []
+        required_names = set(self.config.skills or [])
         for skill in skills:
             try:
                 content = await asyncio.to_thread(read_skill_body, skill.skill_file)
                 content = content.strip()
-                if content:
-                    messages.append(SystemMessage(content=f'<skill name="{skill.name}">\n{content}\n</skill>'))
-                    logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} loaded skill: {skill.name}")
-            except Exception:
+            except Exception as exc:
+                if skill.name in required_names:
+                    raise ValueError(f"Subagent {self.config.name}: required skill {skill.name} instruction body could not be read") from exc
                 logger.debug(f"[trace={self.trace_id}] Failed to read skill {skill.name}", exc_info=True)
+                continue
+            if not content:
+                if skill.name in required_names:
+                    raise ValueError(f"Subagent {self.config.name}: required skill {skill.name} instruction body is empty")
+                continue
+            messages.append(SystemMessage(content=f'<skill name="{skill.name}">\n{content}\n</skill>'))
+            logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} loaded skill: {skill.name}")
 
         return messages
 
@@ -617,7 +696,8 @@ class SubagentExecutor:
 
             # Token collector for subagent LLM calls
             collector_caller = f"subagent:{self.config.name}"
-            collector = SubagentTokenCollector(caller=collector_caller)
+            collector = SubagentTokenCollector(caller=collector_caller, model_name=self.model_name)
+            result._usage_collector = collector
 
             # Build config with thread_id for sandbox access and recursion limit
             run_config: RunnableConfig = {
@@ -696,6 +776,8 @@ class SubagentExecutor:
 
             logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} completed async execution")
             token_usage_records = collector.snapshot_records()
+            if result.cleanup_incomplete:
+                return result
             if self.execution_controller is not None and await self.execution_controller.saved(agent, run_config):
                 result.try_set_terminal(SubagentStatus.WAITING_APPROVAL, result="等待用户选择后继续执行。",
                                         token_usage_records=token_usage_records)
@@ -792,7 +874,7 @@ class SubagentExecutor:
                 result.try_set_terminal(SubagentStatus.WAITING_APPROVAL, result="已保存进度，等待阶段授权。",
                                         token_usage_records=collector.snapshot_records() if collector is not None else None)
         except asyncio.CancelledError:
-            if self.execution_controller is not None and self._execution_timed_out and result.cancel_reason == "timeout":
+            if self.execution_controller is not None and self._execution_timed_out and result.cancel_reason == "timeout" and not result.cleanup_incomplete:
                 await self.execution_controller.hit_execution_timeout()
                 result.try_set_terminal(SubagentStatus.WAITING_APPROVAL, result="已保存进度，等待阶段授权。")
                 return result
@@ -912,11 +994,15 @@ class SubagentExecutor:
             task_id=task_id,
             trace_id=self.trace_id,
             status=SubagentStatus.PENDING,
+            submitted_monotonic=time.monotonic(),
         )
 
         logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} starting async execution, task_id={task_id}, timeout={self.config.timeout_seconds}s")
 
         with _background_tasks_lock:
+            previous = _background_tasks.get(task_id)
+            if previous is not None and not previous.execution_finished.is_set():
+                raise RuntimeError("Previous execution has not finished cleanup; automatic retry is blocked")
             _background_tasks[task_id] = result
 
         parent_context = copy_context()
@@ -925,6 +1011,15 @@ class SubagentExecutor:
         def run_task():
             process_slot_acquired = False
             execution_future = None
+            slot_lock = threading.Lock()
+            capacity_gate = _process_capacity_gate
+
+            def release_process_slot(_future=None):
+                nonlocal process_slot_acquired
+                with slot_lock:
+                    if process_slot_acquired:
+                        process_slot_acquired = False
+                        capacity_gate.release()
 
             async def run_execution():
                 with result._state_lock:
@@ -932,22 +1027,27 @@ class SubagentExecutor:
                 try:
                     if result.cancel_event.is_set():
                         raise asyncio.CancelledError
+                    result.execution_started_monotonic = time.monotonic()
                     return await self._aexecute(task, result)
                 except asyncio.CancelledError:
                     result.try_set_terminal(SubagentStatus.CANCELLED, error="Cancelled by user")
                     return result
                 finally:
-                    with result._state_lock:
-                        result._execution_task = None
-                    result.execution_finished.set()
+                    release_process_slot()
+                    result.finish_execution()
 
             try:
                 with _background_tasks_lock:
                     result_holder = _background_tasks[task_id]
 
-                process_slot_acquired = _process_capacity_gate.acquire(self._process_concurrency_limit(), result_holder.cancel_event)
+                process_slot_acquired = capacity_gate.acquire(self._process_concurrency_limit(), result_holder.cancel_event,
+                                                              timeout_seconds=self.config.timeout_seconds)
                 if not process_slot_acquired:
-                    result_holder.try_set_terminal(SubagentStatus.CANCELLED, error="Cancelled before a process execution slot became available")
+                    result_holder.try_set_terminal(
+                        SubagentStatus.CANCELLED if result_holder.cancel_event.is_set() else SubagentStatus.TIMED_OUT,
+                        error="Cancelled before a process execution slot became available" if result_holder.cancel_event.is_set()
+                        else "Timed out waiting for a process execution slot; execution did not start",
+                    )
                     return
 
                 with _background_tasks_lock:
@@ -960,34 +1060,51 @@ class SubagentExecutor:
                     parent_context,
                     run_execution,
                 )
-                try:
-                    # Wait for execution with timeout
-                    execution_future.result(timeout=self.config.timeout_seconds)
-                except FuturesTimeoutError:
-                    logger.error(f"[trace={self.trace_id}] Subagent {self.config.name} execution timed out after {self.config.timeout_seconds}s")
-                    # Signal cooperative cancellation and cancel the future
-                    if self.execution_controller is not None and not result_holder.cancel_event.is_set():
-                        self._execution_timed_out = True
-                    else:
-                        result_holder.try_set_terminal(
-                            SubagentStatus.TIMED_OUT,
-                            error=f"Execution timed out after {self.config.timeout_seconds} seconds",
-                        )
-                    result_holder.request_cancel(reason="timeout" if self._execution_timed_out else "user")
-                    # Keep the process slot until async tools have unwound.
-                    execution_future.result()
+                execution_future.add_done_callback(release_process_slot)
+                deadline = time.monotonic() + self.config.timeout_seconds
+                while True:
+                    try:
+                        execution_future.result(timeout=0.05)
+                        break
+                    except FuturesTimeoutError:
+                        if execution_future.done():
+                            raise
+                        if result_holder.cancel_event.is_set() and result_holder.cancellation_started_monotonic is None:
+                            result_holder.request_cancel()
+                        if not result_holder.cancel_event.is_set() and time.monotonic() >= deadline:
+                            self._execution_timed_out = self.execution_controller is not None
+                            if self.execution_controller is None:
+                                result_holder.try_set_terminal(SubagentStatus.TIMED_OUT,
+                                    error=f"Execution timed out after {self.config.timeout_seconds} seconds")
+                            result_holder.request_cancel(reason="timeout")
+                        cancelled_at = result_holder.cancellation_started_monotonic
+                        if result_holder.cleanup_incomplete or (cancelled_at is not None and time.monotonic() - cancelled_at >= result_holder.cleanup_grace_seconds):
+                            result_holder.abandon_cleanup()
+                            logger.error("Subagent %s cleanup incomplete; execution capacity remains reserved", task_id)
+                            break
             except Exception as e:
                 logger.exception(f"[trace={self.trace_id}] Subagent {self.config.name} async execution failed")
-                with _background_tasks_lock:
-                    task_result = _background_tasks[task_id]
-                task_result.try_set_terminal(SubagentStatus.FAILED, error=str(e))
+                result.try_set_terminal(SubagentStatus.FAILED, error=str(e))
             finally:
                 if execution_future is None:
-                    result.execution_finished.set()
-                if process_slot_acquired:
-                    _process_capacity_gate.release()
+                    release_process_slot()
+                    result.finish_execution()
 
-        _scheduler_pool.submit(run_task)
+        def scheduler_done(future):
+            if future.cancelled():
+                result.try_set_terminal(SubagentStatus.CANCELLED, error="Cancelled before scheduled execution started")
+                result.finish_execution()
+
+        scheduler_future = _scheduler_pool.submit(run_task)
+        scheduler_future.add_done_callback(scheduler_done)
+        with result._state_lock:
+            result._scheduler_future = scheduler_future
+            cancelled = result.cancel_event.is_set()
+        # Cancellation may arrive while submit() is still publishing its Future.
+        # Future.cancel() only succeeds before run_task starts; active tools must
+        # retain their existing cleanup and process-slot lifetime.
+        if cancelled:
+            scheduler_future.cancel()
         return task_id
 
 
@@ -1048,7 +1165,10 @@ def cleanup_background_task(task_id: str) -> None:
 
         # Only clean up tasks that are in a terminal state to avoid races with
         # the background executor still updating the task entry.
-        if result.status.is_terminal or result.completed_at is not None:
+        if result._scheduler_future is not None and not result.execution_finished.is_set():
+            result._cleanup_requested = True
+            logger.warning("Retaining unfinished background task %s until its actual cleanup completes", task_id)
+        elif result.status.is_terminal or result.completed_at is not None:
             del _background_tasks[task_id]
             logger.debug("Cleaned up background task: %s", task_id)
         else:

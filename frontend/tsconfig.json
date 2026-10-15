@@ -41,5 +41,11 @@
     ".next/types/**/*.ts",
     ".next/dev/types/**/*.ts"
   ],
-  "exclude": ["node_modules", "generated"]
+  "exclude": [
+    "node_modules",
+    "generated",
+    "tests/e2e",
+    "tests/e2e-real-backend",
+    "playwright*.config.ts"
+  ]
 }

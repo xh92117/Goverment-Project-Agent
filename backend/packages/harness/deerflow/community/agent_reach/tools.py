@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 import httpx
 from langchain.tools import tool
 
+from deerflow.community.response_limits import ACCEPT_ENCODING, ResponseTooLarge, aread_response_text
 from deerflow.community.simple_web import tools as simple_web
 
 logger = logging.getLogger(__name__)
@@ -225,6 +226,10 @@ async def web_fetch_tool(url: str, max_chars: int = 12000) -> str:
     """
     if not simple_web._valid_http_url(url):
         return json.dumps({"status": "rejected", "error": "invalid_public_url"})
+    try:
+        await simple_web._run_blocking_to_completion(simple_web._public_url_addresses, url)
+    except (PermissionError, OSError):
+        return json.dumps({"status": "rejected", "error": "invalid_public_url"})
     limit = max(500, min(max_chars, 60000))
     diagnostics = []
     parsed = urlparse(url)
@@ -238,16 +243,20 @@ async def web_fetch_tool(url: str, max_chars: int = 12000) -> str:
     for provider in (("direct", "jina") if direct_first else ("jina", "direct")):
         try:
             if provider == "jina":
-                async with httpx.AsyncClient(timeout=simple_web._timeout("web_fetch", 30), trust_env=simple_web._trust_env("web_fetch")) as client:
-                    response = await client.get("https://r.jina.ai/" + url, headers={"Accept": "text/plain"})
-                    response.raise_for_status()
-                    content = response.text
+                async with httpx.AsyncClient(timeout=simple_web._timeout("web_fetch", 30), trust_env=simple_web._trust_env("web_fetch"), follow_redirects=False) as client:
+                    async with client.stream("GET", "https://r.jina.ai/" + url, headers={"Accept": "text/plain", "Accept-Encoding": ACCEPT_ENCODING}) as response:
+                        response.raise_for_status()
+                        content = await aread_response_text(response)
             else:
-                content = await asyncio.to_thread(simple_web._fetch_direct_text, url, max_chars=limit, tool_name="web_fetch")
+                content = await simple_web._run_blocking_to_completion(simple_web._fetch_direct_text, url, max_chars=limit, tool_name="web_fetch")
             if not _readable_body(content):
                 diagnostics.append({"provider": provider, "error": "unreadable_content"})
                 continue
             payload = {"status": "ok", "provider": provider, "url": url, "content": content[:limit], "truncated": len(content) > limit, "diagnostics": diagnostics}
+            break
+        except ResponseTooLarge:
+            diagnostics.append({"provider": provider, "error": "ResponseTooLarge"})
+            payload = {"status": "failed", "url": url, "error": "page_unreadable", "diagnostics": diagnostics}
             break
         except Exception as exc:
             diagnostics.append({"provider": provider, "error": type(exc).__name__})

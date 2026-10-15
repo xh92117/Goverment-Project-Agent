@@ -11,6 +11,8 @@ from langchain_core.messages import ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
+from deerflow.runtime.diagnostics import record
+
 
 def _tool_attempt_number(request: ToolCallRequest, tool_name: str) -> int:
     """Return the 1-based attempt number, including parallel calls in this turn."""
@@ -45,8 +47,10 @@ class ToolCallBudgetMiddleware(AgentMiddleware[AgentState]):
 
         attempt = _tool_attempt_number(request, tool_name)
         if attempt <= limit:
+            record("tool_budget.admitted")
             return None
 
+        record("tool_budget.blocked")
         tool_call_id = str(request.tool_call.get("id") or "missing_tool_call_id")
         return ToolMessage(
             content=(f"Error: Subagent tool-call budget exceeded for '{tool_name}'. Hard limit: {limit} call(s) per delegated task; blocked attempt: {attempt}. Stop calling this tool and finish with the evidence already collected."),

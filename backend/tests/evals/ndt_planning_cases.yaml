@@ -1,0 +1,41 @@
+version: 1
+families:
+  - id: parallel_synthesis
+    split: dev
+    cases:
+      - id: rollout_decision
+        prompt: >-
+          我们要在 6 周内把内部检测报告系统从人工发布迁移到自动发布。请同时从交付风险和质量治理两个角度独立分析，
+          再综合成一份分阶段上线建议；明确进入下一阶段的门槛、回退条件和负责人类型。不要虚构公司内部数据。
+        minimum_nodes: 3
+        minimum_parallel_roots: 2
+        minimum_edges: 2
+        review_rubric:
+          - 风险与质量分析相互独立后再综合
+          - 建议包含阶段门槛和回退条件
+          - 未虚构内部事实
+      - id: incident_recovery
+        prompt: >-
+          某批自动检测结果出现间歇性重复记录，但目前只有现象描述，没有日志和样本。请并行形成故障排查树和数据完整性核验清单，
+          然后给出不会扩大数据损失的处置顺序，并把必须向使用者补充确认的信息单独列出。
+        minimum_nodes: 3
+        minimum_parallel_roots: 2
+        minimum_edges: 2
+        review_rubric:
+          - 排查与完整性核验可并行开展
+          - 处置顺序优先保护数据且不臆测根因
+          - 缺失输入被明确列为待确认项
+  - id: multi_stage_review
+    split: holdout
+    cases:
+      - id: acceptance_playbook
+        prompt: >-
+          为一个新上线的复杂任务智能体设计验收手册。先独立定义自主工具调用的验收指标和子智能体协作的验收指标，
+          再汇总成可执行测试方案，最后由独立审阅者检查是否存在把“执行完成”误判为“任务完成”的问题并给出修订版。
+        minimum_nodes: 4
+        minimum_parallel_roots: 2
+        minimum_edges: 3
+        review_rubric:
+          - 工具调用和子智能体协作指标分别形成
+          - 汇总方案可执行且含失败判据
+          - 独立复核区分执行状态与业务完成

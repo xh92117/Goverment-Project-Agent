@@ -12,14 +12,63 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
+import time
 from pathlib import Path
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
+from deerflow.runtime.diagnostics import record, record_bytes
+
 
 def _json_serializer(obj: object) -> str:
     """JSON serializer with ensure_ascii=False for Chinese character support."""
-    return json.dumps(obj, ensure_ascii=False)
+    serialized = json.dumps(obj, ensure_ascii=False)
+    record_bytes("orm.json.serialized_bytes", serialized)
+    return serialized
+
+
+def _install_sqlite_write_diagnostics(engine: AsyncEngine) -> None:
+    """Measure ORM DML execution, including lock waits, without SQL labels.
+
+    This does not measure commit/checkpointer time or exact lock wait duration.
+    """
+    from sqlalchemy import event
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def before_write(_connection, _cursor, statement, _parameters, context, _executemany):
+        try:
+            operation = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+            if operation in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+                context._ndt_diagnostic_started = time.perf_counter()
+        except Exception:
+            return
+
+    def finish_write(context):
+        try:
+            started = getattr(context, "_ndt_diagnostic_started", None)
+            if started is None:
+                return False
+            del context._ndt_diagnostic_started
+            record("sqlite.write.duration_ms", (time.perf_counter() - started) * 1000)
+            return True
+        except Exception:
+            return False
+
+    @event.listens_for(engine.sync_engine, "after_cursor_execute")
+    def after_write(_connection, _cursor, _statement, _parameters, context, _executemany):
+        finish_write(context)
+
+    @event.listens_for(engine.sync_engine, "handle_error")
+    def failed_write(exception_context):
+        try:
+            if finish_write(exception_context.execution_context):
+                record("sqlite.write.failed")
+                code = getattr(exception_context.original_exception, "sqlite_errorcode", None)
+                if type(code) is int and code & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                    record("sqlite.write.locked")
+        except Exception:
+            return
 
 
 logger = logging.getLogger(__name__)
@@ -101,6 +150,7 @@ async def init_engine(
 
         os.makedirs(sqlite_dir or ".", exist_ok=True)
         _engine = create_async_engine(url, echo=echo, json_serializer=_json_serializer)
+        _install_sqlite_write_diagnostics(_engine)
 
         # Enable WAL on every new connection. SQLite PRAGMA settings are
         # per-connection, so we wire the listener instead of running PRAGMA

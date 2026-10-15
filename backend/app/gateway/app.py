@@ -10,11 +10,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.gateway.config import get_gateway_config
 from app.gateway.csrf_middleware import get_configured_cors_origins
 from app.gateway.deps import langgraph_runtime
+from app.gateway.internal_auth import validate_internal_auth_configuration
 from app.gateway.routers import (
     agents,
     artifacts,
     assistants_compat,
     channels,
+    diagnostics,
     exports,
     knowledge,
     mcp,
@@ -166,6 +168,36 @@ async def _migrate_orphaned_threads(store, admin_user_id: str) -> int:
 
 
 @asynccontextmanager
+async def _runtime_diagnostics_history(app: FastAPI) -> AsyncGenerator[None, None]:
+    """Keep diagnostic persistence outside business resources and failures."""
+    from deerflow.config.paths import get_paths
+    from deerflow.runtime.diagnostics import registry
+    from deerflow.runtime.diagnostics_history import RuntimeDiagnosticsHistory
+
+    history = None
+    try:
+        history = RuntimeDiagnosticsHistory(get_paths().base_dir / "diagnostics", registry)
+        history.start()
+    except Exception:
+        try:
+            logger.warning("Runtime diagnostic history unavailable")
+        except Exception:
+            pass
+    app.state.runtime_diagnostics_history = history
+    try:
+        yield
+    finally:
+        if history is not None:
+            try:
+                await history.close()
+            except Exception:
+                try:
+                    logger.warning("Runtime diagnostic history shutdown failed")
+                except Exception:
+                    pass
+
+
+@asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application lifespan handler."""
 
@@ -190,6 +222,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # snapshot on `app.state` to keep that contract enforceable.
     try:
         startup_config = get_app_config()
+        validate_internal_auth_configuration((startup_config.model_extra or {}).get("channels"))
         from app.ndt.configuration import validate_ndt_assets
 
         await asyncio.to_thread(validate_ndt_assets, startup_config)
@@ -222,7 +255,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.warning("tiktoken warm-up skipped", exc_info=True)
 
     # Initialize LangGraph runtime components (StreamBridge, RunManager, checkpointer, store)
-    async with langgraph_runtime(app, startup_config):
+    async with _runtime_diagnostics_history(app), langgraph_runtime(app, startup_config):
         logger.info("LangGraph runtime initialised")
 
         if config.enable_local_auth:
@@ -296,6 +329,7 @@ def create_app() -> FastAPI:
     Returns:
         Configured FastAPI application instance.
     """
+    validate_internal_auth_configuration()
     config = get_gateway_config()
     docs_url = "/docs" if config.enable_docs else None
     redoc_url = "/redoc" if config.enable_docs else None
@@ -391,15 +425,14 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
         ],
     )
 
-    if config.enable_local_auth:
-        from app.gateway.auth_middleware import AuthMiddleware
-        from app.gateway.csrf_middleware import CSRFMiddleware
+    from app.gateway.auth_middleware import AuthMiddleware
+    from app.gateway.csrf_middleware import CSRFMiddleware
 
-        # Auth: reject unauthenticated requests to non-public paths (fail-closed safety net)
-        app.add_middleware(AuthMiddleware)
+    # Internal credentials stay bounded even in explicit no-auth development.
+    app.add_middleware(AuthMiddleware, enforce_local_auth=config.enable_local_auth)
 
-        # CSRF: Double Submit Cookie pattern for state-changing authenticated requests
-        app.add_middleware(CSRFMiddleware)
+    # Channel clients send the same double-submit tokens as browser clients.
+    app.add_middleware(CSRFMiddleware, internal_only=not config.enable_local_auth)
 
     # CORS: the unified nginx endpoint is same-origin by default. Split-origin
     # browser clients must opt in with this explicit Gateway allowlist so CORS
@@ -467,6 +500,8 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
 
     # Settings API is mounted at /api/settings
     app.include_router(settings.router)
+
+    app.include_router(diagnostics.router)
 
     # Assistants compatibility API (LangGraph Platform stub)
     app.include_router(assistants_compat.router)

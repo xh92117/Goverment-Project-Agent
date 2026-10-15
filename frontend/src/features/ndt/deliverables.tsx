@@ -47,6 +47,7 @@ async function updateReportWithImportedResults(
       },
     }),
   });
+  signal.throwIfAborted();
   await streamRun({
     threadId,
     agentId: "ndt",
@@ -105,6 +106,7 @@ export function Deliverables({
   async function create() {
     if (busy) return;
     const current = signal();
+    if (current.aborted) return;
     const scope = `${owner}:${project}:${kind}`;
     if (createRequest.current?.scope !== scope)
       createRequest.current = { scope, key: createId() };
@@ -120,6 +122,7 @@ export function Deliverables({
       if (!current.aborted) {
         createRequest.current = null;
         await items.refetch();
+        if (current.aborted) return;
         open(item.deliverable_id, true);
       }
     } catch (caught) {
@@ -351,6 +354,7 @@ function Draft({
   async function act(operation: "save" | "md" | "docx") {
     if (busy || !head.data || !version) return;
     const active = signal();
+    if (active.aborted) return;
     const importingResults =
       operation === "save" && head.data.kind === "report" && showResultImport;
     let savedRevision: number | null = null;
@@ -374,9 +378,11 @@ function Draft({
           headers: { "Idempotency-Key": mutationKey(operation, payload) },
           body: jsonBody(payload),
         });
+        if (active.aborted) return;
         savedRevision = saved.version;
         if (importingResults) {
           await updateReportWithImportedResults(project, value, active);
+          if (active.aborted) return;
           const refreshed = await apiJson<NdtDeliverableVersion[]>(
             `${deliverablePath(value)}/versions`,
             { signal: active },
