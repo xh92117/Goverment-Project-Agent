@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain.agents import create_agent
@@ -74,7 +75,8 @@ def test_frozen_truncation_retries_through_real_graph_with_accounting_and_scope_
     async def revalidate():
         checked.append(run.model_calls)
 
-    scope = NdtScopeMiddleware(SimpleNamespace(bind=bind, conversation_inputs=[], invalidated_actions=set(), revalidate_evidence=revalidate), recover_context=False)
+    scope = NdtScopeMiddleware(SimpleNamespace(bind=bind, conversation_inputs=[], invalidated_actions=set(), revalidate_evidence=revalidate,
+        report_delivery_from_messages=AsyncMock(return_value=None)), recover_context=False)
     model, graph = graph_for(current, [failed, corrected], scope=scope)
     result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="交接已读事实")]}, config={"recursion_limit": 60}))
     assert current.report["outcome"] == "needs_more" and current.report["gaps"]
@@ -191,7 +193,8 @@ def test_retried_graph_rechecks_permissions_before_second_model_call():
         if len(checks) == 3:
             raise PermissionError("Evidence permission revoked between attempts")
 
-    scope = NdtScopeMiddleware(SimpleNamespace(bind=bind, conversation_inputs=[], invalidated_actions=set(), revalidate_evidence=revalidate), recover_context=False)
+    scope = NdtScopeMiddleware(SimpleNamespace(bind=bind, conversation_inputs=[], invalidated_actions=set(), revalidate_evidence=revalidate,
+        report_delivery_from_messages=AsyncMock(return_value=None)), recover_context=False)
     model, graph = graph_for(current, [truncated()], scope=scope)
     with pytest.raises(PermissionError):
         asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="task")]}, config={"recursion_limit": 50}))

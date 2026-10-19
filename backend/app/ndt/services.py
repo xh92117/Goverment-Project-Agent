@@ -20,7 +20,7 @@ from app.gateway.project_store import ProjectResponse, ProjectStore
 from app.ndt.deliverables import candidate_markdown
 from app.ndt.json_utils import canonical_json_hash
 from app.ndt.models import NdtDeletedResourceRow, NdtDeliverableRow, NdtDeliverableVersionRow, NdtEvidenceRefRow, NdtProjectProfileRow, NdtPublishedAnalysisResultRow
-from app.ndt.repositories import NdtIdempotencyConflict, NdtRepository, NdtRepositoryError
+from app.ndt.repositories import NdtIdempotencyConflict, NdtReportValidationError, NdtRepository, NdtRepositoryError
 from app.ndt.schemas import (
     NDT_PROJECT_TYPE,
     NdtDeliverableCreateRequest,
@@ -273,12 +273,41 @@ class NdtProjectService:
         # Export only the business document authored by the report/plan expert.
         return version.content
 
+    async def preflight_report(self, project_id, body, *, idempotency_key, deliverable_id=None):
+        """Resolve inherited fields before requesting approval, without claiming a write."""
+        await self.get_project(project_id)
+        operation = "ndt.deliverable.update" if deliverable_id else "ndt.deliverable.create"
+        if await self._repository.get_idempotency(self._owner_user_id, operation, idempotency_key) is not None:
+            # Existing outcomes/conflicts belong to the normal idempotency path.
+            return
+        if deliverable_id:
+            row = await self.get_deliverable(deliverable_id)
+            if row.project_id != project_id:
+                raise PermissionError("Draft belongs to another project")
+            if row.kind != "report":
+                return
+            version = await self.get_current_deliverable_version(deliverable_id)
+            if row.version != body.expected_version or version.version != row.version:
+                raise NdtReportValidationError(["saved_version_changed"])
+            content = version.content if body.content is None else body.content
+            title = row.title if body.title is None else body.title
+            result_ids = version.analysis_result_ids if body.analysis_result_ids is None else body.analysis_result_ids
+            published_ids = version.published_result_ids if body.published_result_ids is None else body.published_result_ids
+        else:
+            if body.kind != "report":
+                return
+            content, title = body.content, body.title
+            result_ids, published_ids = body.analysis_result_ids, body.published_result_ids
+        await self._repository.preflight_report(self._owner_user_id, project_id, content=content, title=title,
+            result_ids=result_ids, published_result_ids=published_ids, deliverable_id=deliverable_id)
+
     async def create_deliverable(
         self,
         project_id: str,
         body: NdtDeliverableCreateRequest,
         *,
         idempotency_key: str,
+        enforce_report_policy: bool = False,
     ) -> NdtDeliverableResponse:
         await self.get_project(project_id)
         request_hash = _request_hash({"project_id": project_id, **body.model_dump(mode="json")})
@@ -295,6 +324,7 @@ class NdtProjectService:
             operation="ndt.deliverable.create",
             idempotency_key=idempotency_key,
             request_hash=request_hash,
+            enforce_report_policy=enforce_report_policy,
             response_json_factory=lambda row, version: self._deliverable_response_from_version(row, version).model_dump(mode="json"),
         )
         return NdtDeliverableResponse.model_validate(self._success_json(result.response_json))
@@ -314,6 +344,7 @@ class NdtProjectService:
         body: NdtDeliverablePatchRequest,
         *,
         idempotency_key: str,
+        enforce_report_policy: bool = False,
     ) -> NdtDeliverableResponse:
         if await self._deleted("deliverable", deliverable_id):
             raise NdtNotFoundError("NDT deliverable deleted.")
@@ -337,6 +368,7 @@ class NdtProjectService:
             operation="ndt.deliverable.update",
             idempotency_key=idempotency_key,
             request_hash=request_hash,
+            enforce_report_policy=enforce_report_policy,
             response_json_factory=lambda head, version, _results, _published, _source_plan, _evidence: self._deliverable_response_from_version(head, version).model_dump(mode="json"),
         )
         self._raise_deliverable_write_failure(result.outcome)

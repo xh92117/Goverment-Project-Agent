@@ -1273,3 +1273,15 @@ def test_deepseek_disabled_mode_is_explicit_without_enable_settings(monkeypatch,
         assert "extra_body" not in captured
     else:
         assert captured["extra_body"]["thinking"] == {"type": "disabled"}
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_runtime_owned_retries_override_sdk_and_thinking_settings(monkeypatch, managed):
+    model = _make_model(when_thinking_disabled={"max_retries": 7, "extra_body": {"enable_thinking": False}})
+    model.max_retries = 4
+    config = _make_app_config([model])
+    _patch_factory(monkeypatch, config)
+    factory_module.create_chat_model(app_config=config, managed_retries=managed)
+    assert FakeChatModel.captured_kwargs["max_retries"] == (0 if managed else 7)
+    assert FakeChatModel.captured_kwargs["extra_body"]["enable_thinking"] is False
+    assert model.max_retries == 4

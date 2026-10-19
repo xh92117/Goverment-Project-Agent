@@ -12,7 +12,7 @@ from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-from app.ndt.models import NdtApprovalRow, NdtExecutionSnapshotRow, NdtResearchContentRow, NdtToolExecutionRow
+from app.ndt.models import NdtApprovalRow, NdtExecutionPlanRow, NdtExecutionSnapshotRow, NdtResearchContentRow, NdtToolExecutionRow
 from deerflow.runtime.diagnostics import measured_async, record
 
 logger = logging.getLogger(__name__)
@@ -228,6 +228,21 @@ class ApprovalStore:
             logger.debug("NDT snapshot saved run_id=%s runtime_json_bytes=%s config_json_bytes=%s new_content_bytes=%s new_content_count=%s elapsed_ms=%.2f",
                 self.run_id, len(json.dumps(saved, ensure_ascii=False).encode()), len(json.dumps(config, ensure_ascii=False).encode()),
                 content_bytes, content_count, (time.perf_counter() - started) * 1000)
+
+    async def delivery_calls_settled(self, plan_ids=()):
+        """A delivery retry cannot resolve pending or unknown tool effects."""
+        async with self.sf() as session:
+            unsettled = await session.scalar(select(NdtToolExecutionRow.call_id).where(
+                *self.scope(NdtToolExecutionRow), NdtToolExecutionRow.state != "completed").limit(1))
+            if unsettled is not None:
+                return False
+            if plan_ids:
+                completed = set((await session.scalars(select(NdtExecutionPlanRow.plan_id).where(
+                    NdtExecutionPlanRow.owner_user_id == self.owner, NdtExecutionPlanRow.project_id == self.project_id,
+                    NdtExecutionPlanRow.thread_id == self.thread_id, NdtExecutionPlanRow.plan_id.in_(set(plan_ids)),
+                    NdtExecutionPlanRow.status == "completed"))).all())
+                return completed == set(plan_ids)
+            return True
 
     async def receipt(self, call_id):
         async with self.sf() as session:

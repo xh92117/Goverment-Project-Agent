@@ -132,7 +132,7 @@ def test_state_change_prevents_reusing_an_older_delegation(ndt, monkeypatch):
         first = await delegate("temporary", "Summarize project state", role="project editor")
         changed = await ndt.execute({
             "operation": "draft_create",
-            "draft": {"kind": "report", "title": "State revision", "content": "changed"},
+            "draft": {"kind": "plan", "title": "State revision", "content": "changed"},
             "idempotency_key": "delegation-state-revision",
         })
         second = await delegate("temporary", "Summarize project state", role="project editor")
@@ -210,11 +210,26 @@ def test_generated_tools_are_intersected_with_server_capabilities(ndt, monkeypat
     worker = CaptureModel(responses=[AIMessage(content="never")])
     delegate, _ = real_delegate(ndt, monkeypatch, worker)
     ndt.delegate = delegate
+    schema = ndt.tool(allowed_operations=ORCHESTRATOR_OPERATIONS).args_schema
+    for operation in ("delegate_temporary", "plan"):
+        action = {"operation": "delegate_temporary", "role": "reader", "task": "read", "tools": ["project"]} if operation == "delegate_temporary" else {
+            "operation": "plan", "nodes": [{"node_id": "read", "worker": "temporary", "role": "reader", "task": "read", "tools": ["project"]}]}
+        with pytest.raises(ValidationError):
+            schema.model_validate({"action": action})
+    accepted = schema.model_validate({"action": {"operation": "delegate_temporary", "role": "reader", "task": "read", "tools": ["ndt_action"]}})
+    assert accepted.action.tools == ["ndt_action"]
+    plan = schema.model_validate({"action": {"operation": "plan", "nodes": [
+        {"node_id": "read", "worker": "temporary", "role": "reader", "task": "read", "tools": ["ndt_action"],
+         "acceptance": "ndt_action_verified", "required_operations": ["materials_read"]}]}})
+    assert plan.action.nodes[0].tools == ["ndt_action"]
 
     async def run():
         for name in ("bash", "task", "setup_agent", "not-installed"):
             result = await ndt.execute({"operation": "delegate_temporary", "role": "user-defined role", "task": "work", "tools": [name]})
             assert result["error_code"] == "permission_denied"
+            assert result["data"]["reason"] == "invalid_tool_selection"
+            assert result["data"]["effect_status"] == "not_started"
+            assert "ndt_action" in result["data"]["available_tools"]
         assert worker.captured == []
         token = set_current_user(SimpleNamespace(id="another-user"))
         try:
@@ -295,8 +310,8 @@ def test_standalone_uses_same_orchestration_without_project_access(ndt, monkeypa
     assert child.bound_names == []
     assert "<project_memory>" not in str(child.captured)
     delegate = experts.make_delegate(None, prompts={}, app_config=config(), model_name="test", middleware=agent.NdtScopeMiddleware, owner=ndt.owner, thread_id="standalone")
-    denied = asyncio.run(experts.standalone_delegate_tool(delegate).ainvoke({"action": {"operation": "delegate_temporary", "role": "reader", "task": "read", "tools": ["ndt_action"]}}))
-    assert denied["error_code"] == "permission_denied"
+    with pytest.raises(ValidationError):
+        asyncio.run(experts.standalone_delegate_tool(delegate).ainvoke({"action": {"operation": "delegate_temporary", "role": "reader", "task": "read", "tools": ["ndt_action"]}}))
 
 
 def test_prompts_and_tool_results_have_no_development_stage_instructions(ndt):

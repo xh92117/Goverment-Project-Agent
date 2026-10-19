@@ -91,6 +91,20 @@ def public_approval(row):
         "decision": None if row["decision"] is None else {"option_id": row["decision"]["option_id"]}}
 
 
+class DeliveryOnlyMiddleware(AgentMiddleware):
+    """Resume a failed final model node without permitting another tool effect."""
+
+    async def awrap_model_call(self, request, handler):
+        response = await handler(request.override(tools=[], tool_choice=None, messages=[*request.messages,
+            HumanMessage(content="本次只接续最终回复。使用已完成委派及已保存成果，说明已核实内容与缺口；不得重新执行工具、创建成果或将候选成果称为已审核。", name="delivery_recovery")]))
+        if any(getattr(message, "tool_calls", None) for message in response.result):
+            raise ApprovalConflict("最终回复恢复不能发起新的工具调用。")
+        return response
+
+    async def awrap_tool_call(self, request, handler):
+        raise ApprovalConflict("最终回复恢复不能执行工具。")
+
+
 class ApprovalRuntime:
     """One logical run's controller; SQL always runs on its owning Gateway loop."""
 
@@ -106,6 +120,8 @@ class ApprovalRuntime:
         self.research = None
         self.bridge = None
         self.active = False
+        self.graph = None
+        self.graph_config = None
 
     @property
     def journal_state(self):
@@ -154,6 +170,15 @@ class ApprovalRuntime:
 
     async def prepare_input(self, graph, config, initial):
         from langgraph.types import Command
+        if self.state.get("delivery_only"):
+            saved = await graph.aget_state(config)
+            checkpoint_id = (saved.config or {}).get("configurable", {}).get("checkpoint_id")
+            if (not self.state.get("delivery_checkpoint") or checkpoint_id != self.state["delivery_checkpoint"]
+                    or saved.next != ("model",) or any(task.interrupts for task in saved.tasks)):
+                raise ApprovalConflict("最终回复检查点已变化，不能接续该运行。")
+            self.graph, self.graph_config = graph, config
+            return None
+        self.graph, self.graph_config = graph, config
         return await checkpoint_resume_input(graph, config) if isinstance(initial, Command) else initial
 
     async def finish_segment(self):
@@ -167,6 +192,23 @@ class ApprovalRuntime:
         if self.research is not None:
             self.research.pause_clock()
         self.active = False
+        self.state.pop("delivery_checkpoint", None)
+        if status == "error" and self.graph is not None:
+            children = list(self.state["children"].values())
+            if (not self.state.get("stopped") and not self.pending() and children
+                    and not (self.research is not None and self.research.pending_reviews())
+                    and all(child.get("status") == "completed" and child.get("response")
+                            and not child.get("cleanup_incomplete") for child in children)):
+                try:
+                    saved = await self.graph.aget_state(self.graph_config)
+                    if (saved.next == ("model",) and any(task.error for task in saved.tasks)
+                            and not any(task.interrupts for task in saved.tasks)
+                            and await self.store.delivery_calls_settled(self.state["plans"].values())):
+                        self.state["delivery_checkpoint"] = saved.config["configurable"]["checkpoint_id"]
+                        self.state["delivery_policy"] = policy_digest(self.app_config)
+                except Exception:
+                    # Missing evidence disables recovery; never mask the original failure.
+                    self.state.pop("delivery_checkpoint", None)
         await self.on_owner_loop(self._persist, status)
 
     async def refresh(self):
@@ -715,10 +757,18 @@ class ApprovalMiddleware(AgentMiddleware):
             if call["name"] != "tool_search" and call["name"] not in phase_info.get("allowed_tools", phase_info["tools"]):
                 if message := await self._tool_stage_request(request, "scope_expansion"):
                     return message
+        preflight_error = None
         if self.child is not None and not read_only:
             binding = await self.child.binding(call, runtime=request.runtime)
-            if message := await self._authorize_child_write(call, request, phase_id=phase_id, call_id=call_id,
-                    argument_hash=argument_hash, operation=operation, receipt=receipt, binding=binding):
+            if (receipt is None and not mcp_sourced and not binding.get("resource_unavailable")
+                    and call["name"] == "ndt_action" and operation in {"draft_create", "draft_update"}):
+                from app.ndt.tools import NdtTools
+                if isinstance(self.child.operations, NdtTools):
+                    # Respect the expert's tool schema before early domain reads.
+                    request.tool.args_schema.model_validate(call["args"])
+                    preflight_error = await self.child.operations.preflight_report(call["args"]["action"])
+            if preflight_error is None and (message := await self._authorize_child_write(call, request, phase_id=phase_id, call_id=call_id,
+                    argument_hash=argument_hash, operation=operation, receipt=receipt, binding=binding)):
                 return message
         if self.control.state.get("stopped"):
             return ToolMessage(content="用户已停止执行。", tool_call_id=call["id"], name=call["name"])
@@ -737,7 +787,11 @@ class ApprovalMiddleware(AgentMiddleware):
             guard = binding["file_guard"]
             file_token = approved_file_versions.set({(guard["sandbox_id"], guard["path"]): binding["resource_version"]})
         try:
-            result = await handler(request)
+            if preflight_error is not None:
+                rejected = await self.child.operations.execute(call["args"]["action"], runtime=request.runtime, preflight_error=preflight_error)
+                result = ToolMessage(content=json.dumps(rejected, ensure_ascii=False), tool_call_id=call["id"], name=call["name"])
+            else:
+                result = await handler(request)
         except GraphBubbleUp:
             await self.control.on_owner_loop(self.control.store.record_call, call_id, phase_id=phase_id,
                 tool_name=call["name"], arguments_hash=argument_hash, state="waiting")
@@ -875,7 +929,7 @@ class ApprovalMiddleware(AgentMiddleware):
             return None
         messages = state.get("messages", [])
         if any(isinstance(message, AIMessage) and any(message.additional_kwargs.get(key) for key in
-               ("deerflow_error_fallback", "safety_termination", "refusal")) for message in messages[-1:]):
+               ("deerflow_error_fallback", "safety_termination", "refusal", "ndt_report_recovery_stopped")) for message in messages[-1:]):
             return None
         batch = self.child.batch
         report = self.child.info.get("stage_report")

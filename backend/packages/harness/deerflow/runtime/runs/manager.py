@@ -448,19 +448,26 @@ class RunManager:
         await self._persist_status(record, status, error=error)
         logger.info("Run %s -> %s", run_id, status.value)
 
-    async def claim_resume(self, record: RunRecord) -> bool:
+    async def claim_resume(self, record: RunRecord, *, expected_status: RunStatus = RunStatus.waiting_approval) -> bool:
         """Claim one continuation of the same logical run, including after restart."""
         async with self._lock:
             current = self._runs.get(record.run_id, record)
-            if current.status != RunStatus.waiting_approval or (current.task is not None and not current.task.done()):
+            if current.status != expected_status or (current.task is not None and not current.task.done()):
                 return False
+            if expected_status == RunStatus.error:
+                stored = await self._store.list_by_thread(current.thread_id, user_id=current.user_id, limit=1) if self._store else []
+                if (stored and stored[0]["run_id"] != current.run_id) or any(
+                    other.thread_id == current.thread_id and other.run_id != current.run_id
+                    and (other.created_at >= current.created_at or other.status in (RunStatus.pending, RunStatus.running, RunStatus.waiting_approval)
+                         or (other.task is not None and not other.task.done())) for other in self._runs.values()):
+                    return False
             current.store_only = False
             current.abort_event = asyncio.Event()
             current.status = RunStatus.pending
             current.error = None
             self._runs[current.run_id] = current
             if not await self._persist_status(current, RunStatus.pending):
-                current.status = RunStatus.waiting_approval
+                current.status = expected_status
                 raise RuntimeError("Continuation claim could not be persisted")
             return True
 

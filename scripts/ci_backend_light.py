@@ -47,6 +47,13 @@ LIGHTWEIGHT_TESTS = [
     "tests/test_config_version.py",
     "tests/test_ndt_adaptive_research.py",
     "tests/test_ndt_phase_approvals.py",
+    "tests/test_ndt_delivery_recovery.py",
+    "tests/test_ndt_result_references.py",
+    "tests/test_ndt_report_validation.py",
+    "tests/test_ndt_report_recovery.py",
+    "tests/test_ndt_report_preflight.py",
+    "tests/test_ndt_report_wording.py",
+    "tests/test_ndt_report_semantics.py",
     # Preserve queued-call cancellation and untrusted tool/version safeguards.
     "tests/test_ndt_tool_management_authorization_fix.py",
     "tests/test_ndt_aio_version_fix.py",

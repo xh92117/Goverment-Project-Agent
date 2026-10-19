@@ -28,6 +28,58 @@ def request():
     return SimpleNamespace(runtime=SimpleNamespace(context={}))
 
 
+@pytest.mark.parametrize("strict", [False, True])
+def test_transient_retry_reenters_shared_budget_and_preserves_unknown_usage(strict):
+    import httpx
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+    from deerflow.config.app_config import get_app_config
+
+    async def run_case():
+        run = ResearchRun(budget() if strict else ResearchBudgetConfig())
+        saved = []
+        async def persist():
+            saved.append(run.export_state())
+        run.persist_budget = persist
+        research = ResearchMiddleware(run)
+        retry = LLMErrorHandlingMiddleware(app_config=get_app_config(), propagate_errors=True, max_attempts=2)
+        retry.retry_base_delay_ms = 0
+        calls = []
+        async def provider(req):
+            calls.append(1)
+            assert saved[-1]["model_calls"] == len(calls)
+            if len(calls) == 1:
+                raise httpx.ReadError("synthetic transport interruption")
+            return response()
+        await retry.awrap_model_call(request(), lambda req: research.awrap_model_call(req, provider))
+        assert len(calls) == (1 if strict else 2)
+        assert run.snapshot()["unknown_usage_calls"] == 1
+        assert run.snapshot()["model_calls"] == len(calls)
+        restored = ResearchRun.restore(run.config, run.export_state(), persist_budget=persist)
+        if strict:
+            assert restored.reserve_model_attempt(lead=True) is None
+            assert restored.snapshot()["reserved_model_tokens"] == 50
+    asyncio.run(run_case())
+
+
+def test_exhausted_model_retries_propagate_and_cancellation_is_not_retried():
+    import httpx
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+    from deerflow.config.app_config import get_app_config
+
+    async def run_case():
+        for error, expected in ((httpx.ReadError("offline"), 2), (asyncio.CancelledError(), 1), (ValueError("bad request"), 1)):
+            retry = LLMErrorHandlingMiddleware(app_config=get_app_config(), propagate_errors=True, max_attempts=2)
+            retry.retry_base_delay_ms = 0
+            calls = []
+            async def provider(req):
+                calls.append(1)
+                raise error
+            with pytest.raises(type(error)):
+                await retry.awrap_model_call(request(), provider)
+            assert len(calls) == expected
+    asyncio.run(run_case())
+
+
 @pytest.mark.parametrize("values", [
     {"max_reserved_tokens": 100}, {"model_call_token_reserve": 50},
     {"max_reserved_tokens": True, "model_call_token_reserve": 50},

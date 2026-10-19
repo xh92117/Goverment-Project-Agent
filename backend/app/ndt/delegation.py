@@ -18,6 +18,10 @@ _OUTPUT_REFERENCE_KEYS = {
     "dataset_id",
     "dataset_version",
     "deliverable_id",
+    "deliverable_kind",
+    "version_id",
+    "report_review",
+    "report_rejection",
     "evidence",
     "evidence_ref_id",
     "evidence_statuses",
@@ -37,6 +41,16 @@ _OUTPUT_REFERENCE_KEYS = {
     "standard_generations",
     "version",
 }
+
+
+class InvalidToolSelection(PermissionError):
+    """A catalog selection error, before any worker or domain operation starts."""
+
+    def __init__(self, available_tools):
+        super().__init__("Select tools from the current worker catalog")
+        self.data = {"reason": "invalid_tool_selection", "effect_status": "not_started",
+                     "available_tools": sorted(available_tools),
+                     "message": "工具名称不在当前目录中；尚未执行资料读取，不能据此判断文件权限。项目资料操作须选择 ndt_action，再由子智能体调用具体 operation。"}
 
 
 class DelegationExecutionError(RuntimeError):

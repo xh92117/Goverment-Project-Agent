@@ -13,6 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 SCHEMA_VERSION = "1.0.0"
 NDT_PROJECT_TYPE = "ndt-impact-echo"
+_ANALYSIS_RESULT_IDS_DESCRIPTION = "Accepted result lineage in this project: use result.result_id, never analysis_id or published_result_id. This does not publish a result or authorize importing unpublished SDK output into a report."
+_PUBLISHED_RESULT_IDS_DESCRIPTION = "Results explicitly published to this project: use published_result_id returned by published_results, never source_result_id, result_id or analysis_id. If none is published, report the gap; do not substitute an accepted result ID."
 
 
 class ContractHeader(BaseModel):
@@ -66,12 +68,20 @@ class NdtProjectResponse(BaseModel):
     updated_at: str
 
 
+_DRAFT_CONTENT_DESCRIPTION = (
+    "完整正文。报告必须保持已发布资料的信息粒度：只有总数、完整数量和个别缺项时，"
+    "用汇总列表，不生成逐条记录表、不反推其余编号或未说明的单元格状态。"
+    "项目登记方法只写登记性质；没有提供活动/设备资料应写资料未提供，不能断言没有检测、没有使用设备。"
+    "结果表每个单元格和每项肯定/否定陈述均须有实际来源；不能因合成演示声明而补全事实。"
+)
+
+
 class NdtDeliverableCreateRequest(_RequestModel):
     kind: Literal["plan", "report"]
     title: str = Field(min_length=1, max_length=255)
-    content: str = Field(max_length=2_000_000)
-    analysis_result_ids: list[str] = Field(default_factory=list, max_length=50)
-    published_result_ids: list[str] = Field(default_factory=list, max_length=50)
+    content: str = Field(max_length=2_000_000, description=_DRAFT_CONTENT_DESCRIPTION)
+    analysis_result_ids: list[str] = Field(default_factory=list, max_length=50, description=_ANALYSIS_RESULT_IDS_DESCRIPTION)
+    published_result_ids: list[str] = Field(default_factory=list, max_length=50, description=_PUBLISHED_RESULT_IDS_DESCRIPTION)
     source_plan_version_id: str | None = Field(default=None, min_length=1, max_length=64)
     evidence_ref_ids: list[str] = Field(default_factory=list, max_length=50)
 
@@ -85,9 +95,9 @@ class NdtDeliverableCreateRequest(_RequestModel):
 class NdtDeliverablePatchRequest(_RequestModel):
     expected_version: int = Field(ge=1)
     title: str | None = Field(default=None, max_length=255)
-    content: str | None = Field(default=None, max_length=2_000_000)
-    analysis_result_ids: list[str] | None = Field(default=None, max_length=50)
-    published_result_ids: list[str] | None = Field(default=None, max_length=50)
+    content: str | None = Field(default=None, max_length=2_000_000, description=_DRAFT_CONTENT_DESCRIPTION)
+    analysis_result_ids: list[str] | None = Field(default=None, max_length=50, description=_ANALYSIS_RESULT_IDS_DESCRIPTION)
+    published_result_ids: list[str] | None = Field(default=None, max_length=50, description=_PUBLISHED_RESULT_IDS_DESCRIPTION)
     source_plan_version_id: str | None = Field(default=None, min_length=1, max_length=64)
     evidence_ref_ids: list[str] | None = Field(default=None, max_length=50)
 

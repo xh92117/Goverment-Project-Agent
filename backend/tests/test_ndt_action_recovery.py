@@ -24,7 +24,7 @@ from app.ndt.planning import execute_plan
 from app.ndt.tools import ActionInput, NdtTools, PlanNode, recover_running_actions
 
 
-DRAFT = {"operation": "draft_create", "draft": {"kind": "report", "title": "Synthetic draft", "content": "Synthetic text"},
+DRAFT = {"operation": "draft_create", "draft": {"kind": "plan", "title": "Synthetic draft", "content": "Synthetic text"},
          "idempotency_key": "synthetic-draft"}
 
 

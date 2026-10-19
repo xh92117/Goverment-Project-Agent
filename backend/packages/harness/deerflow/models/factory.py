@@ -79,7 +79,7 @@ def _apply_stream_chunk_timeout_default(model_use_path: str, model_settings_from
     model_settings_from_config["stream_chunk_timeout"] = _DEFAULT_STREAM_CHUNK_TIMEOUT_SECONDS
 
 
-def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *, app_config: AppConfig | None = None, attach_tracing: bool = True, **kwargs) -> BaseChatModel:
+def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *, app_config: AppConfig | None = None, attach_tracing: bool = True, managed_retries: bool = False, **kwargs) -> BaseChatModel:
     """Create a chat model instance from the config.
 
     Args:
@@ -213,6 +213,10 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
         timeout_key = "timeout" if "timeout" in settings else "request_timeout"
         settings[timeout_key] = Timeout(settings.get(timeout_key, DEFAULT_TIMEOUT))
 
+    if managed_retries:
+        # Each runtime retry must pass through admission and durable metering.
+        kwargs.pop("max_retries", None)
+        model_settings_from_config["max_retries"] = 0
     model_instance = model_class(**kwargs, **model_settings_from_config)
     # Use the resolved configuration name for every caller's usage attribution.
     model_instance.metadata = {**(model_instance.metadata or {}), "deerflow_model_name": name}

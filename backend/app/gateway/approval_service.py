@@ -185,3 +185,47 @@ async def resume_authorized(record, request, store):
     await bridge.publish(record.run_id, "approval", {"run_id": record.run_id,
         "approvals": [public_approval(row) for row in rows], "status": "pending"})
     return {"status": "pending", "cursor": cursor}
+
+
+async def resume_delivery(record, request, store):
+    """Explicitly retry only the failed final model node of the latest run."""
+    from app.gateway.services import resolve_agent_factory, validate_ndt_run
+    from app.ndt.approval_store import ApprovalConflict
+    from app.ndt.approvals import policy_digest
+
+    manager, bridge, ctx = get_run_manager(request), get_stream_bridge(request), get_run_context(request)
+    if record.status != RunStatus.error:
+        return {"status": record.status.value, "cursor": record.resume_cursor}
+    if record.task is not None and not record.task.done():
+        raise ApprovalConflict("原运行仍在收尾，请稍后接续。")
+    saved = await store.snapshot()
+    runtime = saved["runtime"] if saved else {}
+    if (not saved or saved["state"] != "error" or not runtime.get("delivery_checkpoint")
+            or runtime.get("stopped") or runtime.get("delivery_policy") != policy_digest(ctx.app_config)
+            or any(row["state"] == "pending" for row in await store.list())
+            or not await store.delivery_calls_settled(runtime.get("plans", {}).values())):
+        raise ApprovalConflict("该运行没有可安全接续的最终回复检查点。已保存成果仍可在成果区查看。")
+    if ctx.checkpointer is None:
+        raise ApprovalConflict("执行检查点不可用。")
+    latest = await ctx.checkpointer.aget_tuple({"configurable": {"thread_id": record.thread_id, "checkpoint_ns": ""}})
+    if latest is None or latest.config["configurable"]["checkpoint_id"] != runtime["delivery_checkpoint"]:
+        raise ApprovalConflict("对话已继续或检查点已变化，不能接续旧运行。")
+    config = copy.deepcopy(saved["config"])
+    await validate_ndt_run(record.thread_id, await ctx.thread_store.get(record.thread_id), "ndt", config, record.metadata)
+    controller = ApprovalRuntime(store, config=config, app_config=ctx.app_config, saved=runtime)
+    controller.state["delivery_only"] = True
+    await controller.refresh()
+    if not await manager.claim_resume(record, expected_status=RunStatus.error):
+        raise ApprovalConflict("该运行已被接续，或对话已有更新的运行。")
+    try:
+        record = await manager.get(record.run_id, user_id=record.user_id)
+        cursor = await bridge.begin_segment(record.run_id)
+    except BaseException:
+        await asyncio.shield(manager.set_status(record.run_id, RunStatus.error))
+        raise
+    record.resume_cursor = cursor
+    record.task = asyncio.create_task(run_agent(
+        bridge, manager, record, ctx=replace(ctx, execution_controller=controller),
+        agent_factory=resolve_agent_factory("ndt", config=config), graph_input=None, config=config,
+        stream_modes=["values", "messages", "updates", "custom"], stream_subgraphs=True))
+    return {"status": "pending", "cursor": cursor}

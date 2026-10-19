@@ -299,6 +299,7 @@ def test_internal_token_requires_fixed_caller(client, internal_headers, caller):
         ("PATCH", "/api/threads/abc"),
         ("POST", "/api/threads/abc/state"),
         ("POST", "/api/threads/abc/runs/run/approvals/id/decision"),
+        ("POST", "/api/threads/abc/runs/run/resume-delivery"),
         ("POST", "/api/threads/abc/runs/wait/extra"),
         ("POST", "/api/threads/abc/runs/wait/"),
         ("GET", "/api/models/"),

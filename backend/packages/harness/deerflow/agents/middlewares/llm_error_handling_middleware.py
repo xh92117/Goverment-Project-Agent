@@ -105,8 +105,12 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
     retry_base_delay_ms: int = 1000
     retry_cap_delay_ms: int = 8000
 
-    def __init__(self, *, app_config: AppConfig, **kwargs: Any) -> None:
+    def __init__(self, *, app_config: AppConfig, propagate_errors: bool = False, max_attempts: int = 3, **kwargs: Any) -> None:
         super().__init__(**kwargs)
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be positive")
+        self.propagate_errors = propagate_errors
+        self.retry_max_attempts = max_attempts
 
         self.circuit_failure_threshold = app_config.circuit_breaker.failure_threshold
         self.circuit_recovery_timeout_sec = app_config.circuit_breaker.recovery_timeout_sec
@@ -213,7 +217,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
     def _build_retry_delay_ms(self, attempt: int, exc: BaseException) -> int:
         retry_after = _extract_retry_after_ms(exc)
         if retry_after is not None:
-            return retry_after
+            return min(retry_after, self.retry_cap_delay_ms) if self.propagate_errors else retry_after
         backoff = self.retry_base_delay_ms * (2 ** max(0, attempt - 1))
         return min(backoff, self.retry_cap_delay_ms)
 
@@ -300,6 +304,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
         if self._check_circuit():
+            if self.propagate_errors:
+                raise RuntimeError("LLM circuit breaker is open")
             return self._build_error_fallback_message(
                 self._build_circuit_breaker_message(),
                 error_type="CircuitBreakerOpen",
@@ -343,6 +349,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 )
                 if retriable:
                     self._record_failure()
+                if self.propagate_errors:
+                    raise
                 return self._build_user_fallback_message(exc, reason)
 
     @override
@@ -352,6 +360,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelCallResult:
         if self._check_circuit():
+            if self.propagate_errors:
+                raise RuntimeError("LLM circuit breaker is open")
             return self._build_error_fallback_message(
                 self._build_circuit_breaker_message(),
                 error_type="CircuitBreakerOpen",
@@ -395,6 +405,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 )
                 if retriable:
                     self._record_failure()
+                if self.propagate_errors:
+                    raise
                 return self._build_user_fallback_message(exc, reason)
 
 

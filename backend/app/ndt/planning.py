@@ -82,7 +82,7 @@ def _persisted_result(result: dict[str, Any]) -> dict[str, Any]:
     answer = str(data.get("answer", ""))
     persisted = {
         key: copy.deepcopy(data[key])
-        for key in ("expert", "worker_id", "role", "tools", "execution_status", "delegation_receipt", "delivery_ref")
+        for key in ("expert", "worker_id", "role", "tools", "execution_status", "delegation_receipt", "delivery_ref", "report_delivery")
         if key in data
     }
     persisted["answer"] = answer[:_PERSISTED_ANSWER_LIMIT]
@@ -483,6 +483,8 @@ def _assessment(node: Any, action_result: dict[str, Any]) -> tuple[str, bool, st
             action.get("output_refs", {}).get("effect_status") == "unknown"
     ) for action in (receipt or {}).get("actions", [])):
         return "blocked", False, "unknown_mutation_requires_recovery", []
+    if data.get("report_delivery", {}).get("status") == "needs_revision":
+        return "blocked", False, "report_review_required", []
     successful_operations = {
         action.get("operation")
         for action in (receipt or {}).get("actions", [])

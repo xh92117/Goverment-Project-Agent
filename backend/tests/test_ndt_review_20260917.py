@@ -99,9 +99,13 @@ def test_standards_web_authorization_rejects_local_worker_without_search(ndt, mo
 
 
 def test_quality_reviewer_can_page_through_long_draft(ndt, monkeypatch):
+    from test_ndt_result_references import seed_results
+
     marker = "CRITICAL_MIDDLE_FINDING_20260917"
     content = "A" * 18000 + marker + "Z" * 18000
-    draft = asyncio.run(ndt.datasets.projects.create_deliverable(ndt.project_id, NdtDeliverableCreateRequest(kind="report", title="Long report", content=content), idempotency_key="long"))
+    _, published, _ = asyncio.run(seed_results(ndt))
+    draft = asyncio.run(ndt.datasets.projects.create_deliverable(ndt.project_id, NdtDeliverableCreateRequest(
+        kind="report", title="Long report", content=content, published_result_ids=[published]), idempotency_key="long"))
     model = CaptureModel(responses=[
         AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "draft_read", "deliverable_id": draft.deliverable_id}}, "id": "read"}]),
         AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "draft_read", "deliverable_id": draft.deliverable_id, "offset": 16000, "expected_version": draft.version}}, "id": "middle"}]),

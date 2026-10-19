@@ -410,6 +410,7 @@ class SubagentExecutor:
         extra_middlewares: list[Any] | None = None,
         execution_controller: Any | None = None,
         scoped_tool_outputs: "ScopedToolOutputs | None" = None,
+        managed_retries: bool = False,
     ):
         """Initialize the executor.
 
@@ -443,6 +444,7 @@ class SubagentExecutor:
         self.extra_middlewares = list(extra_middlewares or [])
         self.execution_controller = execution_controller
         self.scoped_tool_outputs = scoped_tool_outputs
+        self.managed_retries = managed_retries
         self._execution_timed_out = False
         # Generate trace_id if not provided (for top-level calls)
         self.trace_id = trace_id or str(uuid.uuid4())[:8]
@@ -471,12 +473,17 @@ class SubagentExecutor:
         app_config = self.app_config or get_app_config()
         if self.model_name is None:
             self.model_name = resolve_subagent_model_name(self.config, self.parent_model, app_config=app_config)
-        model = create_chat_model(name=self.model_name, thinking_enabled=False, app_config=app_config)
+        model = create_chat_model(name=self.model_name, thinking_enabled=False, app_config=app_config,
+                                  **({"managed_retries": True} if self.managed_retries else {}))
 
         from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
 
         # Reuse shared middleware composition with lead agent.
         middlewares = build_subagent_runtime_middlewares(app_config=app_config, model_name=self.model_name, lazy_init=True, deferred_setup=deferred_setup)
+        if self.managed_retries:
+            from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+            middlewares = [LLMErrorHandlingMiddleware(app_config=app_config, propagate_errors=True, max_attempts=2)
+                           if isinstance(item, LLMErrorHandlingMiddleware) else item for item in middlewares]
         if self.scoped_tool_outputs is not None:
             from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
             from deerflow.tools.mcp_metadata import is_mcp_tool

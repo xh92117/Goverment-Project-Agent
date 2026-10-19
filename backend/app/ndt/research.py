@@ -810,7 +810,7 @@ class ResearchMiddleware(AgentMiddleware):
             return {"messages": [cleaned.model_copy(update={"invalid_tool_calls": []})], "jump_to": "model"}
         if not self.lead or not isinstance(message, AIMessage) or message.tool_calls or not message.text.strip():
             return None
-        if any(message.additional_kwargs.get(key) for key in ("deerflow_error_fallback", "safety_termination", "research_delivery_recorded")):
+        if any(message.additional_kwargs.get(key) for key in ("deerflow_error_fallback", "safety_termination", "research_delivery_recorded", "ndt_report_recovery_stopped")):
             return None
         safe_delivery = message.text if message.additional_kwargs.get("research_delivery_gated") else self.run.unreviewed_delivery()
         if safe_delivery:

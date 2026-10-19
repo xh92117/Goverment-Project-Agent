@@ -21,6 +21,7 @@ from app.ndt.memory.service import MemoryService
 from app.ndt.planning import PlanStore
 from app.ndt.repositories import NdtRepository
 from app.ndt.research import RESEARCH_POLICY, ResearchMiddleware, ResearchRun
+from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
 from app.ndt.roles import COMMON_POLICY, ORCHESTRATOR_OPERATIONS
 from app.ndt.services import NdtProjectService
 from app.ndt.tools import EvidenceContextInvalid, NdtTools
@@ -87,6 +88,11 @@ class NdtScopeMiddleware(AgentMiddleware):
             await self.operations.revalidate_evidence()
         except EvidenceContextInvalid as exc:
             return {**self._reset_context(exc), "jump_to": "end"}
+        delivery = await self.operations.report_delivery_from_messages(state.get("messages", []))
+        if (delivery is not None and delivery["status"] == "needs_revision"
+                and not delivery["recovery"]["automatic_repair_allowed"]):
+            return {"messages": [AIMessage(content=delivery["summary"], additional_kwargs={
+                "ndt_report_recovery_stopped": True, "report_recovery": delivery["recovery"]})], "jump_to": "end"}
         return None
 
 
@@ -104,8 +110,9 @@ _LOOKUP_UNAVAILABLE = "本次未取得可核验的查询结果，无法给出可
 class FormalDraftDelegationMiddleware(AgentMiddleware):
     """Require a real delegation for formal drafts and explicit lookup requests."""
 
-    def __init__(self, research_run=None):
+    def __init__(self, research_run=None, operations=None):
         self.research_run = research_run
+        self.operations = operations
 
     async def awrap_model_call(self, request, handler):
         user_index = next(
@@ -118,9 +125,6 @@ class FormalDraftDelegationMiddleware(AgentMiddleware):
         user_text = request.messages[user_index].text
         formal_draft = bool(_FORMAL_DRAFT.search(user_text))
         explicit_lookup = bool(_EXPLICIT_LOOKUP.search(user_text)) and not formal_draft
-        if not formal_draft and not explicit_lookup:
-            return await handler(request)
-
         turn = request.messages[user_index + 1:]
         delegated_calls = {
             call["id"]: call["args"]["action"]["operation"]
@@ -133,6 +137,7 @@ class FormalDraftDelegationMiddleware(AgentMiddleware):
             and call["args"]["action"].get("operation") in _DRAFT_OPERATIONS
         }
         delivered = False
+        report_actions = []
         # An executor safety stop must not discard independently reviewed
         # evidence. This exception is only for lookups, never formal documents.
         if explicit_lookup and delegated_calls and self.research_run is not None:
@@ -150,10 +155,22 @@ class FormalDraftDelegationMiddleware(AgentMiddleware):
                 result = json.loads(message.content)
             except (TypeError, ValueError):
                 continue
-            if not isinstance(result, dict) or result.get("state") != "succeeded" or not isinstance(result.get("data"), dict):
+            if not isinstance(result, dict):
                 continue
-            data = result["data"]
+            data = result.get("data") if isinstance(result.get("data"), dict) else {}
             operation = delegated_calls[message.tool_call_id]
+            packets = [data]
+            if operation == "plan":
+                for node in data.get("nodes", []):
+                    packets.append(node)
+                    if isinstance(node.get("data"), dict):
+                        packets.append(node["data"])
+            if isinstance(result.get("delegation_receipt"), dict):
+                packets.append(result)
+            for packet in packets:
+                report_actions.extend(packet.get("delegation_receipt", {}).get("actions", []))
+            if result.get("state") != "succeeded":
+                continue
             if operation == "plan" and data.get("status") == "completed":
                 delivered = True
             elif (operation != "plan" and data.get("execution_status") == "completed"
@@ -162,7 +179,19 @@ class FormalDraftDelegationMiddleware(AgentMiddleware):
                   and data["delegation_receipt"].get("schema_version") == "ndt-delegation-receipt-v1"):
                 delivered = True
 
-        if not delivered:
+        report_delivery = None
+        if report_actions and self.operations is not None:
+            reviewed = await self.operations.review_report_delivery({"delegation_receipt": {"actions": report_actions}})
+            report_delivery = reviewed.get("report_delivery")
+            if (report_delivery is not None and report_delivery["status"] == "passed"
+                    and not report_delivery["write_attempted"] and not formal_draft):
+                report_delivery = None  # Preserve ordinary questions about a valid saved report.
+        if not formal_draft and not explicit_lookup and report_delivery is None:
+            return await handler(request)
+        if report_delivery is not None and report_delivery["status"] == "passed" and request.tool_choice != "research_review":
+            from app.ndt.report_review import review_report_handoff
+            return await review_report_handoff(request, handler, self.operations, report_delivery)
+        if not delivered or report_delivery is not None:
             # The model response is validated below before any draft text can stream.
             request = request.override(model_settings={**request.model_settings, "stream": False})
         action_available = any(getattr(tool, "name", None) == "ndt_action" for tool in request.tools)
@@ -181,6 +210,13 @@ class FormalDraftDelegationMiddleware(AgentMiddleware):
             )
         response = await handler(request)
         message = response.result[-1] if response.result else None
+        if isinstance(message, AIMessage) and report_delivery is not None:
+            # Do not let streamed/freeform completion claims outrun the saved body.
+            if message.tool_calls:
+                return ModelResponse(result=[message.model_copy(update={"content": ""})], structured_response=response.structured_response)
+            safe = message.model_copy(update={"content": report_delivery["summary"],
+                "additional_kwargs": {**message.additional_kwargs, "report_delivery_gated": True}})
+            return ModelResponse(result=[safe], structured_response=response.structured_response)
         if not isinstance(message, AIMessage) or delivered:
             return response
         # Pending plan evidence must be reviewed before the plan can complete.
@@ -325,6 +361,7 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
             standalone_middlewares.append(memory_context)
         if approval_runtime is not None:
             standalone_middlewares.insert(0, ApprovalMiddleware(approval_runtime))
+        standalone_middlewares.insert(0, LLMErrorHandlingMiddleware(app_config=app_config, propagate_errors=True, max_attempts=2))
         standalone_middlewares.append(ResearchMiddleware(research_run, lead=True))
         standalone_middlewares.append(FormalDraftDelegationMiddleware(research_run))
         summarization = _create_summarization_middleware(app_config=app_config, memory_enabled=False, preserve_current_turn=True,
@@ -341,13 +378,16 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
         lead_model = create_chat_model(
             name=model_name,
             thinking_enabled=bool(cfg.get("thinking_enabled", True) and app_config.get_model_config(model_name).supports_thinking),
-            reasoning_effort=cfg.get("reasoning_effort"), app_config=app_config, attach_tracing=False,
+            reasoning_effort=cfg.get("reasoning_effort"), app_config=app_config, attach_tracing=False, managed_retries=True,
         )
         if memory_context:
             memory_context.bind_budget(lead_model, prompt, standalone_tools, summarization)
         else:
             bind_input_budget(summarization, lead_model, app_config.memory.engineering, prompt, standalone_tools)
             standalone_middlewares.append(ContextBudgetMiddleware(app_config.memory.engineering, summarization_enabled=summarization is not None))
+        if approval_runtime is not None and approval_runtime.state.get("delivery_only"):
+            from app.ndt.approvals import DeliveryOnlyMiddleware
+            standalone_middlewares.append(DeliveryOnlyMiddleware())
         if context_only:
             return lead_model, prompt, standalone_tools
         return create_agent(
@@ -373,8 +413,9 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
     middlewares = [NdtScopeMiddleware(tools), DanglingToolCallMiddleware(), TokenUsageMiddleware()]
     if approval_runtime is not None:
         middlewares.insert(0, ApprovalMiddleware(approval_runtime))
+    middlewares.insert(0, LLMErrorHandlingMiddleware(app_config=app_config, propagate_errors=True, max_attempts=2))
     middlewares.append(ResearchMiddleware(research_run, lead=True))
-    middlewares.append(FormalDraftDelegationMiddleware(research_run))
+    middlewares.append(FormalDraftDelegationMiddleware(research_run, tools))
     date_config = app_config.model_copy(update={"memory": app_config.memory.model_copy(update={"injection_enabled": False})}) if memory_context else app_config
     middlewares.append(DynamicContextMiddleware(agent_name="ndt", app_config=date_config, memory_scope=memory_scope))
     if memory_context:
@@ -402,7 +443,7 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
     prompt += "\n当前为项目对话。项目资料读取和业务操作由子智能体执行；主智能体仅接收交付结果、必要引用与待确认项。"
     lead_model = create_chat_model(
         name=model_name, thinking_enabled=bool(cfg.get("thinking_enabled", True) and app_config.get_model_config(model_name).supports_thinking),
-        reasoning_effort=cfg.get("reasoning_effort"), app_config=app_config, attach_tracing=False,
+        reasoning_effort=cfg.get("reasoning_effort"), app_config=app_config, attach_tracing=False, managed_retries=True,
     )
     lead_tools = [tools.tool(allowed_operations=ORCHESTRATOR_OPERATIONS if delegation_enabled else {"plan"}), ask_clarification_tool, *recall_tools]
     if memory_context:
@@ -410,6 +451,9 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
     else:
         bind_input_budget(summarization, lead_model, app_config.memory.engineering, prompt, lead_tools)
         middlewares.append(ContextBudgetMiddleware(app_config.memory.engineering, summarization_enabled=summarization is not None))
+    if approval_runtime is not None and approval_runtime.state.get("delivery_only"):
+        from app.ndt.approvals import DeliveryOnlyMiddleware
+        middlewares.append(DeliveryOnlyMiddleware())
     if context_only:
         return lead_model, prompt, lead_tools
     return create_agent(

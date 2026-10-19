@@ -13,7 +13,7 @@ import yaml
 from langchain_core.messages import HumanMessage
 from langgraph.errors import GraphBubbleUp
 
-from app.ndt.delegation import DelegationExecutionError, DelegationRegistry, DelegationTrace, build_delegation_receipt, delegation_fingerprint
+from app.ndt.delegation import DelegationExecutionError, DelegationRegistry, DelegationTrace, InvalidToolSelection, build_delegation_receipt, delegation_fingerprint
 from app.ndt.integrations import SANDBOX_TOOL_NAMES, WEB_TOOL_NAMES, WebLookupUnavailable, search_scoped_web_tools, temporary_tools, web_tools
 from app.ndt.research import ResearchGoalsChanged, ResearchMiddleware, ResearchRun
 from app.ndt.roles import EXPERT_AUXILIARY_SKILLS, EXPERT_OPERATIONS, EXPERT_POLICY, EXPERT_SKILLS, READ_ONLY_OPERATIONS, TEMPORARY_POLICY, ExpertName, expert_skill_names, migrate_search_skills
@@ -239,7 +239,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                 if research_id and not tool_names:
                     tool_names = research_run.continuation_tools(research_id, scope=scope)
                 if set(tool_names) - catalog.keys():
-                    raise PermissionError("Requested tools are unavailable to this temporary worker")
+                    raise InvalidToolSelection(catalog)
                 selected_tools = [catalog[name] for name in dict.fromkeys(tool_names)]
                 web_enabled = bool(set(tool_names) & WEB_TOOL_NAMES)
                 config = SubagentConfig(
@@ -393,7 +393,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                         scope={"user_id": owner, "thread_id": thread_id, "project_id": context.get("project_id"), "ndt_task_id": task_id},
                         storage_root=get_paths().thread_dir(thread_id, user_id=owner).resolve() / "tool-output-cache",
                     )
-                executor = SubagentExecutor(config, selected_tools, app_config=worker_app_config, parent_model=model_name, thread_id=thread_id, runtime_context=context, extra_middlewares=extra_middlewares,
+                executor = SubagentExecutor(config, selected_tools, app_config=worker_app_config, parent_model=model_name, thread_id=thread_id, runtime_context=context, extra_middlewares=extra_middlewares, managed_retries=True,
                                            **({"execution_controller": child} if child is not None else {}),
                                            **({"scoped_tool_outputs": scoped_outputs} if scoped_outputs is not None else {}))
                 task_id = executor.execute_async(task, task_id=task_id)
@@ -591,10 +591,22 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
         # assignments may join or reuse an existing executor result. In-flight
         # mutations also bypass reuse and never publish a reusable result.
         if research_id or mutation_active:
-            return await run()
-        return await delegation_registry.run(fingerprint, run,
-            state=operations._delegation_state if operations is not None else None, state_revision=state_revision)
+            response = await run()
+        else:
+            response = await delegation_registry.run(fingerprint, run,
+                state=operations._delegation_state if operations is not None else None, state_revision=state_revision)
+        if operations is not None:
+            response = await operations.review_report_delivery(response)
+            if approval_runtime is not None and "report_delivery" in response:
+                phase_id = response.get("delegation_receipt", {}).get("delegation_id")
+                with approval_runtime.state_lock:
+                    child_info = approval_runtime.state["children"].get(phase_id)
+                    if child_info is not None:
+                        child_info["response"] = response
+                await approval_runtime.persist()
+        return response
 
+    delegate.available_tools = tuple(sorted(catalog))
     return delegate
 
 
@@ -628,6 +640,8 @@ def standalone_delegate_tool(delegate, *, plan_store=None):
                 result.update(state="waiting_approval", error_code=None)
         except ResearchGoalsChanged as exc:
             result.update(state="failed", error_code="research_goals_changed", data={"message": str(exc)})
+        except InvalidToolSelection as exc:
+            result.update(state="failed", error_code="permission_denied", data=exc.data)
         except PermissionError:
             result.update(state="failed", error_code="permission_denied")
         except TimeoutError:
@@ -697,4 +711,4 @@ def standalone_delegate_tool(delegate, *, plan_store=None):
 
     allowed = frozenset({"delegate_temporary", "plan"} if plan_store is not None else {"delegate_temporary"})
     description = action_tool_description(allowed) + " Standalone plan nodes must use temporary workers and cannot request ndt_action."
-    return StructuredTool.from_function(name="ndt_action", description=description, args_schema=action_tool_schema(allowed), coroutine=execute)
+    return StructuredTool.from_function(name="ndt_action", description=description, args_schema=action_tool_schema(allowed, getattr(delegate, "available_tools", None)), coroutine=execute)

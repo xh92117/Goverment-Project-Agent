@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain.agents import create_agent
@@ -210,7 +211,8 @@ def test_real_graph_uses_two_reserved_lead_calls_and_revalidates_scope():
     async def revalidate():
         checked.append(run.model_calls)
 
-    scope = NdtScopeMiddleware(SimpleNamespace(bind=bind, conversation_inputs=[], invalidated_actions=set(), revalidate_evidence=revalidate), recover_context=False)
+    scope = NdtScopeMiddleware(SimpleNamespace(bind=bind, conversation_inputs=[], invalidated_actions=set(), revalidate_evidence=revalidate,
+        report_delivery_from_messages=AsyncMock(return_value=None)), recover_context=False)
     model = CaptureModel(responses=[
         AIMessage(content="", tool_calls=[{"id": "review", "name": "research_review", "args": review_args(current)}], usage_metadata={"input_tokens": 12, "output_tokens": 8, "total_tokens": 20}),
         AIMessage(content="该办法适用于本地区公开检测业务。", id="final", usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}),

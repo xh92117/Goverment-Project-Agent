@@ -37,6 +37,7 @@ from app.ndt.models import (
     NdtProjectProfileRow,
     NdtPublishedAnalysisResultRow,
 )
+from app.ndt.reports import activity_grounding_feedback, observation_texts, report_body_issues, report_wording_feedback, unsupported_activity_claims
 
 T = TypeVar("T")
 
@@ -47,6 +48,27 @@ class NdtRepositoryError(RuntimeError):
 
 class NdtIdempotencyConflict(NdtRepositoryError):
     """The same owner/operation/key was reused with another request body."""
+
+
+class NdtInvalidResultReference(NdtRepositoryError):
+    """Result references rejected before draft writes, after confirmed rollback."""
+
+    def __init__(self, field: str) -> None:
+        self.field = field
+        source = "accepted result.result_id" if field == "analysis_result_ids" else "published_results.published_result_id"
+        super().__init__(f"{field} must contain unique {source} values in the current project. "
+                         "Analysis IDs, accepted result IDs and published result IDs are not interchangeable.")
+
+
+class NdtReportValidationError(NdtRepositoryError):
+    """An agent report was rejected before mutation and its claim rolled back."""
+
+    def __init__(self, issues: list[str], *, wording_feedback: dict | None = None, grounding_feedback: dict | None = None) -> None:
+        self.issues = issues
+        self.wording_feedback = wording_feedback
+        self.grounding_feedback = grounding_feedback
+        super().__init__("Report not saved. Cite results published to this project and remove internal fields/identifiers, implementation terms and tool-process narration from the body and title. Preserve verified facts and limitations. "
+                         "Do not publish automatically or substitute raw analysis references; an unpublished template may be returned without saving.")
 
 
 @dataclass(frozen=True)
@@ -192,20 +214,56 @@ class NdtRepository:
         return list(rows)
 
     @staticmethod
+    async def _validate_result_references(session: AsyncSession, owner: str, project: str, result_ids: list[str], published_result_ids: list[str]) -> None:
+        """Validate both namespaces in the write transaction before adding a draft/version."""
+        for field, ids, model, column in (
+            ("analysis_result_ids", result_ids, NdtAnalysisResultRow, NdtAnalysisResultRow.result_id),
+            ("published_result_ids", published_result_ids, NdtPublishedAnalysisResultRow, NdtPublishedAnalysisResultRow.published_result_id),
+        ):
+            if not ids:
+                continue
+            statement = select(column).where(model.owner_user_id == owner, model.project_id == project, column.in_(ids))
+            if model is NdtAnalysisResultRow:
+                statement = statement.where(model.accepted_at.is_not(None))
+            found = set(await session.scalars(statement))
+            if len(set(ids)) != len(ids) or found != set(ids):
+                # The idempotency claim is also rolled back. A failed rollback must
+                # propagate as an unknown effect, never as this safe input error.
+                await session.rollback()
+                raise NdtInvalidResultReference(field)
+
+    @staticmethod
+    async def _validate_agent_report(session, owner, project, *, content, title, result_ids, published_result_ids, deliverable_id=None):
+        published = list(await session.scalars(select(NdtPublishedAnalysisResultRow).where(
+            NdtPublishedAnalysisResultRow.owner_user_id == owner, NdtPublishedAnalysisResultRow.project_id == project,
+            NdtPublishedAnalysisResultRow.published_result_id.in_(published_result_ids))))
+        issues = []
+        if not published_result_ids:
+            issues.append("report_publication_required")
+        if not set(result_ids) <= {row.source_result_id for row in published}:
+            issues.append("unpublished_analysis_in_report")
+        values = [project, deliverable_id, *result_ids, *published_result_ids]
+        values.extend(value for row in published for value in (row.source_project_id, row.source_analysis_id, row.source_result_id, row.source_result_hash))
+        for row in published:
+            provenance = row.snapshot_json.get("provenance")
+            request = provenance.get("request") if isinstance(provenance, dict) else None
+            if isinstance(request, dict):
+                values.extend(request.get(key) for key in ("dataset_id", "raw_sha256", "source_plan_version_id"))
+        issues.extend(report_body_issues(title + "\n" + content, values))
+        observations = [text for row in published for text in observation_texts(row.snapshot_json.get("vendor_result", {}))]
+        unsupported = unsupported_activity_claims(title + "\n" + content, observations)
+        if unsupported:
+            issues.append("unsupported_activity_claim")
+        if issues:
+            await session.rollback()
+            raise NdtReportValidationError(issues, wording_feedback=(
+                report_wording_feedback(content, title=title) if "implementation_details_in_body" in issues else None),
+                grounding_feedback=activity_grounding_feedback(unsupported) if unsupported else None)
+
+    @staticmethod
     async def _attach_version_results(session: AsyncSession, owner: str, project: str, version_id: str, result_ids: list[str]) -> None:
-        if len(set(result_ids)) != len(result_ids):
-            raise NdtRepositoryError("Duplicate analysis result IDs are not allowed.")
+        # Both write entry points validate the full reference set before mutation.
         for ordinal, result_id in enumerate(result_ids):
-            accepted = await session.scalar(
-                select(NdtAnalysisResultRow.result_id).where(
-                    NdtAnalysisResultRow.owner_user_id == owner,
-                    NdtAnalysisResultRow.project_id == project,
-                    NdtAnalysisResultRow.result_id == result_id,
-                    NdtAnalysisResultRow.accepted_at.is_not(None),
-                )
-            )
-            if accepted is None:
-                raise NdtRepositoryError("Analysis result is not accepted in this project.")
             session.add(NdtDeliverableVersionAnalysisResultRow(
                 owner_user_id=owner,
                 project_id=project,
@@ -213,6 +271,13 @@ class NdtRepository:
                 result_id=result_id,
                 ordinal=ordinal,
             ))
+
+    async def preflight_report(self, owner, project, *, content, title, result_ids, published_result_ids, deliverable_id=None):
+        """Read-only early check; the actual write transaction must repeat it."""
+        async with self._sf() as session:
+            await self._validate_result_references(session, owner, project, result_ids, published_result_ids)
+            await self._validate_agent_report(session, owner, project, content=content, title=title,
+                result_ids=result_ids, published_result_ids=published_result_ids, deliverable_id=deliverable_id)
 
     @staticmethod
     async def _version_published_result_ids(session: AsyncSession, owner: str, project: str, version_id: str) -> list[str]:
@@ -229,18 +294,7 @@ class NdtRepository:
 
     @staticmethod
     async def _attach_version_published_results(session: AsyncSession, owner: str, project: str, version_id: str, published_result_ids: list[str]) -> None:
-        if len(set(published_result_ids)) != len(published_result_ids):
-            raise NdtRepositoryError("Duplicate published result IDs are not allowed.")
         for ordinal, published_result_id in enumerate(published_result_ids):
-            published = await session.scalar(
-                select(NdtPublishedAnalysisResultRow.published_result_id).where(
-                    NdtPublishedAnalysisResultRow.owner_user_id == owner,
-                    NdtPublishedAnalysisResultRow.project_id == project,
-                    NdtPublishedAnalysisResultRow.published_result_id == published_result_id,
-                )
-            )
-            if published is None:
-                raise NdtRepositoryError("Published analysis result is not available in this project.")
             session.add(
                 NdtDeliverableVersionPublishedResultRow(
                     owner_user_id=owner,
@@ -915,6 +969,7 @@ class NdtRepository:
         idempotency_key: str,
         request_hash: str,
         response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow], dict],
+        enforce_report_policy: bool = False,
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         analysis_result_ids = analysis_result_ids or []
         published_result_ids = published_result_ids or []
@@ -934,6 +989,10 @@ class NdtRepository:
                     return IdempotentWriteResult("replayed", response_json=claim.record.response_json)
                 raise NdtRepositoryError("A matching request is still being recovered.")
 
+            await self._validate_result_references(session, owner_user_id, project_id, analysis_result_ids, published_result_ids)
+            if enforce_report_policy and deliverable_type == "report":
+                await self._validate_agent_report(session, owner_user_id, project_id, content=content, title=title,
+                    result_ids=analysis_result_ids, published_result_ids=published_result_ids)
             row = NdtDeliverableRow(
                 deliverable_id=uuid4().hex,
                 owner_user_id=owner_user_id,
@@ -1243,6 +1302,7 @@ class NdtRepository:
         resource_kind: str,
         resource_id_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow], str],
         response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str], list[str], str | None, list[str]], dict],
+        enforce_report_policy: bool = False,
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         async with self._sf() as session:
             claim = await self._claim_in_session(
@@ -1292,6 +1352,10 @@ class NdtRepository:
             next_published_result_ids = published_result_ids if published_result_ids is not None else await self._version_published_result_ids(session, owner_user_id, project_id, current.deliverable_version_id)
             next_plan_version_id = source_plan_version_id if source_plan_version_supplied else await self._version_plan_id(session, owner_user_id, project_id, current.deliverable_version_id)
             next_evidence_ref_ids = evidence_ref_ids if evidence_ref_ids is not None else await self._version_evidence_ref_ids(session, owner_user_id, project_id, current.deliverable_version_id)
+            await self._validate_result_references(session, owner_user_id, project_id, next_result_ids, next_published_result_ids)
+            if enforce_report_policy and head.deliverable_type == "report":
+                await self._validate_agent_report(session, owner_user_id, project_id, content=next_content, title=next_title,
+                    result_ids=next_result_ids, published_result_ids=next_published_result_ids, deliverable_id=deliverable_id)
             if head.deliverable_type != "report" and next_plan_version_id is not None:
                 raise NdtRepositoryError("Only reports can cite a source plan version.")
             if head.deliverable_type == "report":
@@ -1376,6 +1440,7 @@ class NdtRepository:
         idempotency_key: str,
         request_hash: str,
         response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str], list[str], str | None, list[str]], dict],
+        enforce_report_policy: bool = False,
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         return await self._update_deliverable_idempotently(
             owner_user_id,
@@ -1395,6 +1460,7 @@ class NdtRepository:
             resource_kind="deliverable",
             resource_id_factory=lambda row, _version: row.deliverable_id,
             response_json_factory=response_json_factory,
+            enforce_report_policy=enforce_report_policy,
         )
 
     async def create_deliverable_version_idempotently(

@@ -430,7 +430,10 @@ class ApprovalDecisionRequest(BaseModel):
 
 
 async def _approval_record(thread_id, run_id, request):
-    record = await get_run_manager(request).get(run_id, user_id=await get_current_user(request))
+    owner = await get_current_user(request)
+    if owner is None:
+        raise HTTPException(401, "需要已登录账号才能访问执行授权。")
+    record = await get_run_manager(request).get(run_id, user_id=owner)
     if record is None or record.thread_id != thread_id or record.assistant_id != "ndt":
         raise HTTPException(404, "授权运行不存在。")
     return record
@@ -445,6 +448,18 @@ async def list_approvals(thread_id: str, run_id: str, request: Request):
     rows = await (await scoped_store(record)).list()
     return {"run_id": run_id, "status": record.status.value,
             "approvals": [public_approval(row) for row in rows]}
+
+
+@router.post("/{thread_id}/runs/{run_id}/resume-delivery")
+@require_permission("runs", "create", owner_check=True, require_existing=True)
+async def resume_run_delivery(thread_id: str, run_id: str, request: Request):
+    from app.gateway.approval_service import resume_delivery, scoped_store
+    from app.ndt.approval_store import ApprovalConflict
+    record = await _approval_record(thread_id, run_id, request)
+    try:
+        return await resume_delivery(record, request, await scoped_store(record))
+    except ApprovalConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.post("/{thread_id}/runs/{run_id}/approvals/{approval_id}/decision")

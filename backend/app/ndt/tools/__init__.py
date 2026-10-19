@@ -1,8 +1,10 @@
 """Project-bound Agent operations over the same NDT services as HTTP."""
 
 import asyncio
+import json
 import logging
 import time
+from copy import copy
 from functools import lru_cache, reduce
 from operator import or_
 from typing import Annotated, Any, Literal, get_args
@@ -17,13 +19,15 @@ from sqlalchemy.exc import IntegrityError
 
 from app.ndt.analysis import AnalysisAdmissionError, AnalysisCancelRequest, AnalysisService, AnalysisSubmitRequest
 from app.ndt.conversation_inputs import ConversationInputs, attached_input
-from app.ndt.delegation import DelegationExecutionError, DelegationState, trace_from_runtime
+from app.ndt.delegation import DelegationExecutionError, DelegationState, InvalidToolSelection, trace_from_runtime
 from app.ndt.integrations import WebLookupUnavailable
 from app.ndt.kb.retrieval import read_evidence, search_standards
 from app.ndt.kb.schemas import EvidenceRead, EvidenceRef, StandardsSearch
 from app.ndt.models import NdtActionRow, NdtAgentThreadRow
 from app.ndt.planning import PlanConflictError, PlanNotFoundError, PlanStore, execute_persisted_plan, plan_summary
 from app.ndt.research import ResearchGoalsChanged
+from app.ndt.repositories import NdtInvalidResultReference, NdtReportValidationError
+from app.ndt.reports import report_delivery_summary, report_recovery, review_stored_report
 from app.ndt.roles import EXPERT_OPERATIONS, READ_ONLY_OPERATIONS, ExpertName
 from app.ndt.schemas import NdtAnalysisPublishRequest, NdtDeliverableCreateRequest, NdtDeliverablePatchRequest
 from app.ndt.services import NdtConflictError, NdtNotFoundError
@@ -395,15 +399,28 @@ class ActionToolInput(ActionInput):
 
 
 @lru_cache(maxsize=32)
-def action_tool_schema(allowed_operations):
+def action_tool_schema(allowed_operations, temporary_tool_names=None):
     """Expose only executable operations; dispatch also checks the permission."""
-    if allowed_operations is None:
+    if allowed_operations is None and temporary_tool_names is None:
         return ActionToolInput
     models = []
     for model in ACTION_TYPES:
-        operations = set(get_args(model.model_fields["operation"].annotation)) & allowed_operations
+        operations = set(get_args(model.model_fields["operation"].annotation))
+        if allowed_operations is not None:
+            operations &= allowed_operations
         if operations:
-            models.append(create_model(f"Scoped{model.__name__}", __base__=model, operation=(Literal[tuple(sorted(operations))], ...)))
+            fields = {"operation": (Literal[tuple(sorted(operations))], ...)}
+            if temporary_tool_names is not None:
+                tool_field = copy(TemporaryDelegateInput.model_fields["tools"])
+                tool_type = list[Literal[temporary_tool_names]] if temporary_tool_names else list[str]
+                if not temporary_tool_names:
+                    tool_field = Field(default_factory=list, max_length=0)
+                if model is TemporaryDelegateInput:
+                    fields["tools"] = (tool_type, tool_field)
+                elif model is PlanInput:
+                    node = create_model("ScopedPlanNode", __base__=PlanNode, tools=(tool_type, tool_field))
+                    fields["nodes"] = (list[node], copy(PlanInput.model_fields["nodes"]))
+            models.append(create_model(f"Scoped{model.__name__}", __base__=model, **fields))
     if not models:
         raise ValueError("No NDT operations available")
     return create_model("ScopedActionToolInput", __base__=StrictInput, action=(Annotated[reduce(or_, models), Field(discriminator="operation")], ...), runtime=(Annotated[Any, InjectedToolArg], None))
@@ -467,7 +484,7 @@ def action_tool_description(allowed_operations):
     if "draft_read" in operations:
         parts.append("For draft_read/materials_read, follow next_offset until null before a complete review; pin expected_version/expected_hash from the first page.")
     if "draft_create" in operations:
-        parts.append("draft_create saves supplied text; draft_update requires the current expected_version. Report actual IDs and versions only after success.")
+        parts.append("draft_create saves supplied text; draft_update requires the current expected_version. Report actual IDs and versions only after success. published_result_ids accepts only published_results.published_result_id, never result_id or analysis_id; report missing publication instead of substituting an ID.")
     if "wait_parameters" in operations:
         parts.append("Persist wait_parameters before returning blocking questions to the orchestrator; resume revalidates the recorded input version.")
     if "software_catalog" in operations:
@@ -510,6 +527,7 @@ async def linked_draft_page(projects, row, *, offset=0, max_chars=8000):
         "analysis_lineage": current.analysis_lineage,
         "published_result_lineage": current.published_result_lineage,
         "revalidation_reasons": current.revalidation_reasons,
+        **({"report_review": review_stored_report(current)} if row.kind == "report" else {}),
     }
 
 
@@ -664,6 +682,8 @@ class NdtTools:
                            "recorded_state": row.state, "references": references, "elapsed_ms": row.elapsed_ms}}
         if unknown or conflict:
             output["effect_status"] = "unknown"
+        elif references.get("effect_status") == "not_started":
+            output["effect_status"] = "not_started"
         return output
 
     async def _claim_action(self, action, action_id, arguments_hash):
@@ -701,7 +721,18 @@ class NdtTools:
             await session.refresh(existing)
             return self._replay_output(existing)
 
-    async def execute(self, action, *, allowed_operations=None, runtime=None):
+    async def preflight_report(self, action):
+        """Return only confirmed input failures; unavailable checks fail closed."""
+        action = ActionInput(action=action).action
+        await self.authorize()
+        try:
+            await self.datasets.projects.preflight_report(self.project_id, action.draft,
+                idempotency_key=action.idempotency_key, deliverable_id=getattr(action, "deliverable_id", None))
+        except (NdtInvalidResultReference, NdtReportValidationError) as exc:
+            return exc
+        return None
+
+    async def execute(self, action, *, allowed_operations=None, runtime=None, preflight_error=None):
         from app.ndt.approvals import current_tool_execution_id, digest
         from langgraph.errors import GraphBubbleUp
         action = ActionInput(action=action).action
@@ -729,6 +760,11 @@ class NdtTools:
         try:
             if allowed_operations is not None and action.operation not in allowed_operations:
                 raise PermissionError("Operation is not available to this NDT expert")
+            if preflight_error is not None:
+                # Server-only rejection: reuse durable action identity, replay and audit;
+                # never dispatch the proposed business write without authorization.
+                references.update(deliverable_kind="report", deliverable_id=getattr(action, "deliverable_id", None), report_preflight=True)
+                raise preflight_error
             result = await self.dispatch(action, references, **({"runtime": runtime} if runtime is not None else {}))
             if action.operation in {"delegate", "delegate_temporary"} and result.get("execution_status") == "failed":
                 state, error = "failed", "tool_failed"
@@ -756,6 +792,22 @@ class NdtTools:
             state, error, result = "failed", "resource_unavailable", None
         except NdtConflictError:
             state, error, result = "failed", "stale_version", None
+        except NdtInvalidResultReference as exc:
+            state, error, result = "failed", "invalid_result_reference", {"field": exc.field, "message": str(exc)}
+            references.update(effect_status="not_started", invalid_result_reference=result)
+            if references.get("deliverable_kind") == "report":
+                references["report_rejection"] = {"issues": ["invalid_result_reference"]}
+                result["recovery"] = report_recovery([{"status": "needs_revision", "issues": ["invalid_result_reference"]}])
+        except NdtReportValidationError as exc:
+            state, error = "failed", "report_validation_failed"
+            result = {"issues": exc.issues, "message": str(exc),
+                      "recovery": report_recovery([{"status": "needs_revision", "issues": exc.issues}])}
+            if exc.wording_feedback:
+                result["wording_feedback"] = exc.wording_feedback
+            if exc.grounding_feedback:
+                result["grounding_feedback"] = exc.grounding_feedback
+            references.update(effect_status="not_started", report_rejection=result,
+                              deliverable_id=getattr(action, "deliverable_id", None), deliverable_kind="report")
         except PlanNotFoundError:
             state, error, result = "failed", "resource_unavailable", None
         except PlanConflictError:
@@ -767,6 +819,8 @@ class NdtTools:
         except DelegationExecutionError as exc:
             state, error, result = "failed", "tool_failed", None
             references["delegation_receipt"] = exc.receipt
+        except InvalidToolSelection as exc:
+            state, error, result = "failed", "permission_denied", exc.data
         except PermissionError:
             state, error, result = "failed", "permission_denied", None
         except AnalysisAdmissionError as exc:
@@ -815,11 +869,120 @@ class NdtTools:
         if replayed_final is not None:
             return replayed_final
         output = {"action_id": action_id, "state": state, "error_code": error, "data": result}
-        if references.get("effect_status") == "unknown":
-            output["effect_status"] = "unknown"
+        if references.get("effect_status") in {"unknown", "not_started"}:
+            output["effect_status"] = references["effect_status"]
         if result is None and "delegation_receipt" in references:
             output["delegation_receipt"] = references["delegation_receipt"]
         return output
+
+    async def report_delivery_from_messages(self, messages):
+        """Use this turn's tool identities to re-read scoped server audit, not model claims."""
+        from langchain_core.messages import HumanMessage, ToolMessage
+
+        start = next((index for index in range(len(messages) - 1, -1, -1)
+                      if isinstance(messages[index], HumanMessage) and not messages[index].name), -1)
+        ids = []
+        for message in messages[start + 1:]:
+            if not isinstance(message, ToolMessage) or message.name != "ndt_action":
+                continue
+            try:
+                output = json.loads(message.content)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(output, dict):
+                continue
+            if isinstance(output.get("action_id"), str):
+                ids.append(output["action_id"])
+            data = output.get("data") if isinstance(output.get("data"), dict) else {}
+            packets = [output, data]
+            for node in data.get("nodes", []):
+                packets.append(node)
+                if isinstance(node.get("data"), dict):
+                    packets.append(node["data"])
+            for packet in packets:
+                ids.extend(action["action_id"] for action in packet.get("delegation_receipt", {}).get("actions", [])
+                           if isinstance(action.get("action_id"), str))
+        if not ids:
+            return None
+        async with self.sf() as session:
+            rows = await session.scalars(select(NdtActionRow).where(
+                NdtActionRow.owner_user_id == self.owner, NdtActionRow.project_id == self.project_id,
+                NdtActionRow.thread_id == self.thread_id, NdtActionRow.action_id.in_(set(ids)),
+                NdtActionRow.operation.in_(["draft_create", "draft_update", "draft_read"])))
+            by_id = {row.action_id: row for row in rows}
+        actions = [{"action_id": row.action_id, "operation": row.operation, "state": row.state, "output_refs": row.references}
+                   for key in dict.fromkeys(ids) if (row := by_id.get(key)) is not None]
+        reviewed = await self.review_report_delivery({"delegation_receipt": {"actions": actions}})
+        return reviewed.get("report_delivery")
+
+    async def review_report_delivery(self, response):
+        """Re-read saved full versions at handoff, including cached child results."""
+        actions = response.get("delegation_receipt", {}).get("actions", [])
+        reports, rejected = {}, {}
+        unknown_writes = []
+        write_attempted = False
+        failed_repairs = {}
+        seen_actions = set()
+        for action in actions:
+            if action.get("action_id"):
+                if action["action_id"] in seen_actions:
+                    continue
+                seen_actions.add(action["action_id"])
+            refs = action.get("output_refs", {})
+            if refs.get("deliverable_kind") not in {None, "report"}:
+                continue
+            report_write = refs.get("deliverable_kind") == "report" and action.get("operation") in {"draft_create", "draft_update"}
+            write_attempted = write_attempted or report_write
+            if report_write and (refs.get("report_rejection") or refs.get("report_review", {}).get("status") == "needs_revision"):
+                # Unsaved creations share this turn's limit even if the lead changes workers.
+                key = refs.get("deliverable_id") or "new_report"
+                failed_repairs[key] = failed_repairs.get(key, 0) + 1
+            if refs.get("report_rejection"):
+                rejected[refs.get("deliverable_id")] = {"status": "needs_revision", "source": "prewrite_validation",
+                    "issues": refs["report_rejection"]["issues"],
+                    **({"wording_feedback": refs["report_rejection"]["wording_feedback"]}
+                       if refs["report_rejection"].get("wording_feedback") else {}),
+                    **({"grounding_feedback": refs["report_rejection"]["grounding_feedback"]}
+                       if refs["report_rejection"].get("grounding_feedback") else {})}
+            elif report_write and action.get("state") != "succeeded":
+                if refs.get("effect_status") == "unknown":
+                    unknown_writes.append({"status": "needs_revision", "source": "action_receipt", "issues": ["report_effect_unknown"]})
+                else:
+                    rejected[refs.get("deliverable_id")] = {"status": "needs_revision", "source": "action_receipt", "issues": ["report_write_failed"]}
+            if action.get("state") != "succeeded" or action.get("operation") not in {"draft_create", "draft_update", "draft_read"}:
+                continue
+            deliverable_id = refs.get("deliverable_id")
+            if not deliverable_id:
+                continue
+            try:
+                row = await self.datasets.projects.get_deliverable(deliverable_id)
+                if row.project_id != self.project_id:
+                    raise PermissionError("Report belongs to another project")
+                if row.kind != "report":
+                    continue
+                version = await self.datasets.projects.get_current_deliverable_version(deliverable_id)
+                review = review_stored_report(version)
+                if (version.version != refs.get("version") or version.content_hash != refs.get("content_hash")
+                        or (refs.get("version_id") and version.version_id != refs["version_id"])):
+                    review = {**review, "status": "needs_revision", "issues": [*review["issues"], "saved_version_changed"]}
+            except Exception:
+                # Reading failed after a possible write: never retry that write.
+                review = {"status": "needs_revision", "source": "unavailable", "issues": ["report_review_unavailable"]}
+            reports[deliverable_id] = {**review, "deliverable_id": deliverable_id}
+            if action.get("operation") in {"draft_create", "draft_update"} and review["status"] == "passed":
+                rejected.pop(deliverable_id, None)
+                if action["operation"] == "draft_create":
+                    rejected.pop(None, None)
+        reviews = [*reports.values(), *rejected.values(), *unknown_writes]
+        if not reviews:
+            return response
+        delivery = {"status": "needs_revision" if any(r["status"] != "passed" for r in reviews) else "passed",
+                    "write_attempted": write_attempted, "reviews": reviews, "summary": report_delivery_summary(reviews)}
+        delivery["recovery"] = report_recovery(reviews, repair_attempts=max(failed_repairs.values(), default=0))
+        if delivery["status"] != "passed":
+            delivery["summary"] += "\n" + delivery["recovery"]["instruction"]
+        return {**response, "report_delivery": delivery,
+                **({"answer": delivery["summary"]} if write_attempted or delivery["status"] != "passed" else {})}
 
     async def dispatch(self, action, refs, *, runtime=None):
         op = action.operation
@@ -829,21 +992,25 @@ class NdtTools:
         if op == "published_results":
             return [row.model_dump(mode="json") for row in await projects.list_published_results(self.project_id)]
         if op == "draft_create":
-            row = await projects.create_deliverable(self.project_id, action.draft, idempotency_key=action.idempotency_key)
-            refs.update(deliverable_id=row.deliverable_id, version=row.version, content_hash=row.content_hash)
-            return await linked_draft_page(projects, row)
+            refs["deliverable_kind"] = action.draft.kind
+            row = await projects.create_deliverable(self.project_id, action.draft, idempotency_key=action.idempotency_key, enforce_report_policy=True)
+            refs.update(deliverable_id=row.deliverable_id, deliverable_kind=row.kind, version=row.version, content_hash=row.content_hash)
+            page = await linked_draft_page(projects, row)
+            refs.update({key: page[key] for key in ("version_id", "report_review") if key in page})
+            return page
         if op in {"draft_read", "draft_update"}:
             row = await projects.get_deliverable(action.deliverable_id)
             if row.project_id != self.project_id:
                 raise PermissionError("Draft belongs to another project")
+            refs.update(deliverable_id=row.deliverable_id, deliverable_kind=row.kind)
             if op == "draft_update":
-                row = await projects.update_deliverable(action.deliverable_id, action.draft, idempotency_key=action.idempotency_key)
+                row = await projects.update_deliverable(action.deliverable_id, action.draft, idempotency_key=action.idempotency_key, enforce_report_policy=True)
             elif (action.offset and action.expected_version is None) or (action.expected_version is not None and action.expected_version != row.version):
                 raise NdtConflictError("Re-read the draft from offset zero with its current version")
-            refs.update(deliverable_id=row.deliverable_id, version=row.version, content_hash=row.content_hash)
-            if op == "draft_read":
-                return await linked_draft_page(projects, row, offset=action.offset, max_chars=action.max_chars)
-            return await linked_draft_page(projects, row)
+            refs.update(deliverable_id=row.deliverable_id, deliverable_kind=row.kind, version=row.version, content_hash=row.content_hash)
+            page = await linked_draft_page(projects, row, **({"offset": action.offset, "max_chars": action.max_chars} if op == "draft_read" else {}))
+            refs.update({key: page[key] for key in ("version_id", "report_review") if key in page})
+            return page
         if op == "materials_search":
             from deerflow.knowledge import KnowledgeIndexSearchRequest, search_knowledge_index_entries_combined
 
@@ -1095,6 +1262,6 @@ class NdtTools:
         return StructuredTool.from_function(
             name="ndt_action",
             description=action_tool_description(allowed_operations),
-            args_schema=action_tool_schema(allowed_operations),
+            args_schema=action_tool_schema(allowed_operations, getattr(self.delegate, "available_tools", None)),
             coroutine=execute_scoped,
         )

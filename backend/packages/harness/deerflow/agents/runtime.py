@@ -74,10 +74,11 @@ def _create_summarization_middleware(
     # ``_make_lead_agent``) already carries tracing callbacks; binding them
     # again at the model level would emit duplicate spans and break
     # ``session_id`` / ``user_id`` propagation.
+    retry_options = {"managed_retries": True} if async_model_call is not None else {}
     if config.model_name:
-        model = create_chat_model(name=config.model_name, thinking_enabled=False, app_config=resolved_app_config, attach_tracing=False)
+        model = create_chat_model(name=config.model_name, thinking_enabled=False, app_config=resolved_app_config, attach_tracing=False, **retry_options)
     else:
-        model = create_chat_model(thinking_enabled=False, app_config=resolved_app_config, attach_tracing=False)
+        model = create_chat_model(thinking_enabled=False, app_config=resolved_app_config, attach_tracing=False, **retry_options)
     summary_input_bytes_limit = None
     if archive_before_summarization or preserve_current_turn:
         memory_limits = resolved_app_config.memory.engineering
