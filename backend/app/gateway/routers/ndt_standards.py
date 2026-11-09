@@ -7,7 +7,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 
 from app.gateway.admin import require_admin_user
 from app.ndt.kb.retrieval import read_evidence, search_standards
-from app.ndt.kb.schemas import EvidenceRead, GenerationActivation, LicenseUpdate, StandardImport, StandardsSearch, StatusUpdate
+from app.ndt.kb.schemas import EvidenceRead, EvidenceRef, GenerationActivation, LicenseUpdate, StandardImport, StandardsSearch, StatusUpdate
 from app.ndt.kb.service import StandardsService
 from deerflow.knowledge.generations import GenerationConflict
 from deerflow.runtime.user_context import get_effective_user_id
@@ -18,8 +18,8 @@ Key = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=20
 
 
 async def _service(request: Request, scope: Scope, *, write: bool = False) -> StandardsService:
-    if scope == "public" and write:
-        await require_admin_user(request, resource="the public standards library")
+    if scope == "public":
+        await require_admin_user(request, resource="the public standards library", allow_auth_disabled=False)
     return StandardsService(owner=get_effective_user_id(), scope=scope, public_write=write)
 
 
@@ -61,12 +61,16 @@ async def read_clause(clause_id: str, request: Request, generation: str = Query(
 
 
 @router.post("/search")
-async def search(body: StandardsSearch):
+async def search(body: StandardsSearch, request: Request):
+    if body.scope != "private":
+        await require_admin_user(request, resource="public standards recall testing", allow_auth_disabled=False)
     return await _run(search_standards, get_effective_user_id(), body)
 
 
 @router.post("/evidence/read")
-async def evidence(body: EvidenceRead):
+async def evidence(body: EvidenceRead, request: Request):
+    if isinstance(body.reference, EvidenceRef) and body.reference.scope == "public":
+        await require_admin_user(request, resource="the public standards library", allow_auth_disabled=False)
     return await _run(read_evidence, get_effective_user_id(), body)
 
 

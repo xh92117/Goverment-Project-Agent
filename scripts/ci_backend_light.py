@@ -36,6 +36,8 @@ LIGHTWEIGHT_TESTS = [
     "tests/test_detect_uv_extras.py",
     "tests/test_ndt_baseline.py",
     "tests/test_ndt_snapshot_content.py",
+    "tests/test_ndt_standards_corpus_publication.py",
+    "tests/test_ndt_standards_corpus_api.py",
     # Request admission, compression, diagnostics and versioned configuration.
     "tests/test_ndt_model_admission_budget.py",
     "tests/test_runtime_diagnostics.py",

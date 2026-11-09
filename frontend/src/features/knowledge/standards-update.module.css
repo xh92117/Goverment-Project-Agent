@@ -1,0 +1,155 @@
+.panel {
+  margin-top: 16px;
+  padding: 20px;
+  border: 1px solid var(--c-border);
+  border-radius: 8px;
+}
+
+.group {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--c-border);
+}
+
+.panel summary {
+  cursor: pointer;
+  margin: 8px 0;
+}
+
+.parameterFields {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+}
+
+.field {
+  display: grid;
+  gap: 6px;
+  max-width: 480px;
+  margin: 12px 0;
+}
+
+.field span,
+.muted {
+  color: var(--c-ink-2);
+  font-size: 13px;
+}
+
+.field input,
+.field select,
+.button,
+.primary {
+  min-width: 0;
+  border: 1px solid var(--c-border-2);
+  border-radius: 6px;
+  padding: 8px 12px;
+  background: var(--c-surface);
+  color: var(--c-ink);
+  font: inherit;
+}
+
+.button,
+.primary {
+  cursor: pointer;
+}
+
+.button:disabled,
+.primary:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.primary {
+  border-color: var(--c-primary);
+  background: var(--c-primary);
+  color: var(--c-primary-contrast);
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.table th,
+.table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--c-border);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.search .field {
+  flex: 1 1 160px;
+  margin: 0;
+}
+
+.results {
+  display: grid;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.results li {
+  padding: 12px;
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+}
+
+.results p,
+.reader p {
+  margin: 6px 0;
+}
+
+.reader {
+  width: min(700px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  margin: auto;
+  padding: 20px;
+  border: 1px solid var(--c-border-2);
+  border-radius: 8px;
+  background: var(--c-surface);
+  color: var(--c-ink);
+}
+
+.reader::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+.reader header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.reader pre {
+  margin-top: 12px;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

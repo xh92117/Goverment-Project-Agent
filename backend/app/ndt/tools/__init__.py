@@ -22,7 +22,7 @@ from app.ndt.conversation_inputs import ConversationInputs, attached_input
 from app.ndt.delegation import DelegationExecutionError, DelegationState, InvalidToolSelection, trace_from_runtime
 from app.ndt.integrations import WebLookupUnavailable
 from app.ndt.kb.retrieval import read_evidence, search_standards
-from app.ndt.kb.schemas import EvidenceRead, EvidenceRef, StandardsSearch
+from app.ndt.kb.schemas import EvidenceRead, EvidenceRef, LibraryReference, StandardsSearch
 from app.ndt.models import NdtActionRow, NdtAgentThreadRow
 from app.ndt.planning import PlanConflictError, PlanNotFoundError, PlanStore, execute_persisted_plan, plan_summary
 from app.ndt.research import ResearchGoalsChanged
@@ -54,6 +54,10 @@ async def recover_running_actions(session_factory) -> int:
 
 
 def _evidence_key(reference):
+    if reference.get("schema_version") == "ndt-library-v2":
+        return ":".join(str(reference.get(field, "")) for field in (
+            "scope", "generation", "document_id", "anchor", "context_start", "context_end",
+        ))
     return ":".join(reference[field] for field in ("scope", "generation", "clause_id"))
 
 
@@ -174,7 +178,7 @@ class SearchInput(StrictInput):
 
 class EvidenceInput(StrictInput):
     operation: Literal["evidence"]
-    reference: EvidenceRef
+    reference: EvidenceRef | LibraryReference
 
 
 class ResumeInput(StrictInput):
@@ -603,7 +607,7 @@ class NdtTools:
                 for reference in refs.get("evidence", []):
                     key = _evidence_key(reference)
                     if key not in current_statuses:
-                        evidence = await asyncio.to_thread(read_evidence, self.owner, EvidenceRead(reference=EvidenceRef.model_validate(reference), purpose="external_model"))
+                        evidence = await asyncio.to_thread(read_evidence, self.owner, EvidenceRead(reference=reference, purpose="external_model"))
                         current_statuses[key] = evidence["current_status"]
                     # Compare every observation, even when another action read the same clause.
                     # Legacy actions without a snapshot require a one-time context reset too.

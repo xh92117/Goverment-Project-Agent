@@ -40,13 +40,17 @@ class KnowledgeGenerations:
         self.root = root.resolve()
 
     @contextmanager
-    def connect(self):
-        self.root.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.root / "catalog.sqlite3", timeout=30)
+    def connect(self, *, readonly=False):
+        database = self.root / "catalog.sqlite3"
+        initialize = not readonly or not database.is_file()
+        if initialize:
+            self.root.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(database, timeout=30)
         connection.row_factory = sqlite3.Row
         try:
-            connection.execute("PRAGMA synchronous=FULL")
-            connection.executescript("""
+            if initialize:
+                connection.execute("PRAGMA synchronous=FULL")
+                connection.executescript("""
                 CREATE TABLE IF NOT EXISTS state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), active TEXT, revision INTEGER NOT NULL);
                 INSERT OR IGNORE INTO state VALUES (1, NULL, 0);
                 CREATE TABLE IF NOT EXISTS generations (
@@ -54,7 +58,11 @@ class KnowledgeGenerations:
                     status TEXT NOT NULL, created_at TEXT NOT NULL, manifest TEXT, error TEXT);
                 CREATE TABLE IF NOT EXISTS operations (operation_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, response TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS policies (resource_id TEXT PRIMARY KEY, policy TEXT NOT NULL);
-            """)
+                """)
+                connection.commit()
+            if readonly:
+                connection.isolation_level = None
+                connection.execute("PRAGMA query_only=ON")
             yield connection
             connection.commit()
         finally:
@@ -156,15 +164,27 @@ class KnowledgeGenerations:
         directory = self.verify(generation)
         return generation, [KnowledgeIndexEntry(**entry) for entry in json.loads((directory / "index.json").read_text(encoding="utf-8"))]
 
+    @staticmethod
+    def _operation_receipt(connection, key: str, digest: str) -> dict[str, Any] | None:
+        previous = connection.execute("SELECT * FROM operations WHERE operation_key=?", (key,)).fetchone()
+        if previous is None:
+            return None
+        if previous["request_hash"] != digest:
+            raise GenerationConflict("Idempotency key conflict")
+        return json.loads(previous["response"])
+
+    def mutation_receipt(self, key: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        with self.connect(readonly=True) as connection:
+            return self._operation_receipt(connection, key, digest)
+
     def mutate(self, key: str, payload: dict[str, Any], action: Callable[[sqlite3.Connection], dict[str, Any]]) -> dict[str, Any]:
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            previous = connection.execute("SELECT * FROM operations WHERE operation_key=?", (key,)).fetchone()
-            if previous:
-                if previous["request_hash"] != digest:
-                    raise GenerationConflict("Idempotency key conflict")
-                return json.loads(previous["response"])
+            previous = self._operation_receipt(connection, key, digest)
+            if previous is not None:
+                return previous
             state = dict(connection.execute("SELECT active, revision FROM state WHERE singleton=1").fetchone())
             if state["revision"] != payload["expected_version"]:
                 raise GenerationConflict("Stale expected_version; refresh the catalog")

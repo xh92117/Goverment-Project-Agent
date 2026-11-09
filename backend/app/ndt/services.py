@@ -441,6 +441,10 @@ class NdtProjectService:
         return self._version_response(version, result_ids, published_ids, source_plan, [ref.evidence_ref_id for ref in evidence], analysis_lineage, published_lineage, list(dict.fromkeys(reasons)))
 
     def _evidence_revalidation_reasons(self, evidence: list[NdtEvidenceRefRow]) -> list[str]:
+        from app.ndt.kb.corpus_retrieval import _generation
+        from app.ndt.kb.corpus_store import CorpusLibrary
+        from app.ndt.kb.corpus_versions import version_state
+        from app.ndt.kb.schemas import LibraryReference
         from app.ndt.kb.service import StandardsService
 
         reasons = []
@@ -448,12 +452,20 @@ class NdtProjectService:
             try:
                 reference = ref.snapshot_json["reference"]
                 previous_status = ref.snapshot_json["current_status"]
-                document_status = ref.snapshot_json["document_status"]
-                service = StandardsService(owner=self._owner_user_id, scope=ref.scope)
-                current_status = service.current_status({"standard_id": reference["standard_id"], **document_status})
+                if reference.get("schema_version") == "ndt-library-v2":
+                    corpus = CorpusLibrary(self._owner_user_id)
+                    result = corpus.read(LibraryReference.model_validate(reference), purpose="external_model")
+                    current_status = result["current_status"]
+                    digest = version_state(corpus)["active_digest"]
+                    generation = _generation(digest) if digest else None
+                else:
+                    document_status = ref.snapshot_json["document_status"]
+                    service = StandardsService(owner=self._owner_user_id, scope=ref.scope)
+                    current_status = service.current_status({"standard_id": reference["standard_id"], **document_status})
+                    generation = service.store.state()["active"]
                 if current_status != previous_status:
                     reasons.append("standard_status_changed:" + ref.evidence_ref_id)
-                if service.store.state()["active"] != ref.index_generation:
+                if generation != ref.index_generation:
                     reasons.append("standard_index_changed:" + ref.evidence_ref_id)
             except (KeyError, OSError, ValueError, sqlite3.Error):
                 reasons.append("standard_evidence_unavailable:" + ref.evidence_ref_id)

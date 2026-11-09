@@ -173,6 +173,8 @@ docker compose --env-file .env.docker.local -f docker/docker-compose.local.yaml 
 
 访问前端 `http://127.0.0.1:2333`，后端健康检查 `http://127.0.0.1:2334/health`。端口仅对本机开放；页面通过 Nginx 同源访问后端。当前本机数据位于 `%USERPROFILE%\NDT Agent Docker`，由原 Windows 数据的数据库一致性副本初始化，沿用已有账号；此后两套数据独立。新安装需初始化管理员。`down` 保留数据，更新代码后重新执行 `up -d --build`。
 
+公共标准资料独立发布。迁移、启用、隔离验收和回退见 [公共标准知识库维护](docs/ndt/standards-library-operations.md)。
+
 镜像包含 `/app/instrument-sdks` 中的 SDK 发行文件，机器授权不打入镜像。当前 Docker 为 Linux 容器，电杆的 Windows 适配器不可在其中执行；已验证的电杆本机计算使用下方 Windows 原生启动入口。
 
 ### Windows（原生启动）

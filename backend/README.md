@@ -10,6 +10,8 @@
 
 FastAPI Gateway 与 DeerFlow / Agent Base 智能体运行框架。Windows 运行与统一配置见 [项目 README](../README.md)；架构细则见 [CLAUDE.md](CLAUDE.md)。
 
+公共标准迁移包的发布、验收和回退见 [维护说明](../docs/ndt/standards-library-operations.md)。
+
 智能体保存报告前必须关联当前项目已发布结果，不能以原始已接受结果绕过；正文与标题出现已识别内部字段或关联标识时，事务回滚并返回 `report_validation_failed/not_started`。历史版本及人工 HTTP 草稿入口保留兼容。报告读取、专家交接（含缓存恢复）和主智能体最终回复重新核对完整保存版本、哈希与来源；复核失败保留已发生写入，不自动重做，计划节点阻塞。通过表示发布条件与已识别内部字段检查通过，不表示工程结论或正式批准通过。无发布结果时只能交付未保存模板或缺口说明。
 
 ## 目录与职责

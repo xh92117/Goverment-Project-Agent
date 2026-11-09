@@ -198,6 +198,7 @@ htmlcov/
 !/docs/
 /docs/**
 !/docs/ndt/
+!/docs/ndt/standards-library-operations.md
 !/docs/ndt/memory-tool-contract-v1.schema.json
 !/docs/reference/
 !/docs/reference/harness/

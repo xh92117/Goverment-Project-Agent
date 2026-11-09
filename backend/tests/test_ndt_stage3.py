@@ -212,12 +212,16 @@ def test_http_two_users_admin_query_exact_and_evidence_matrix(service, monkeypat
             assert response.status_code == expected
             assert client.get(f"{base}/clauses/{ref['clause_id']}", params={"generation": private}).status_code == expected
             assert client.get(f"{base}/{ref['standard_id']}", params={"generation": private}).status_code == expected
-            pack = client.post(base + "/search", json={"standard_number": "SYNTHETIC-IE", "limit": 20}).json()
-            assert {item["scope"] for item in pack["results"]} == ({"private", "public"} if identity == "owner-a" else {"public"})
-            public_ref = next(item["reference"] for item in pack["results"] if item["scope"] == "public")
-            assert client.post(base + "/evidence/read", json={"reference": public_ref}).status_code == 200
-            status = {"status": "withdrawn", "status_source": "synthetic", "status_checked_on": "2026-09-15", "expected_version": 1}
-            assert client.patch(f"{base}/{public_ref['standard_id']}/status?scope=public", json=status, headers={"Idempotency-Key": "status"}).status_code == (200 if identity == "admin" else 403)
+            response = client.post(base + "/search", json={"standard_number": "SYNTHETIC-IE", "limit": 20})
+            assert response.status_code == (200 if identity == "admin" else 403)
+        public_ref = response.json()["results"][0]["reference"]
+        assert public_ref["scope"] == "public"
+        status = {"status": "withdrawn", "status_source": "synthetic", "status_checked_on": "2026-09-15", "expected_version": 1}
+        for identity in ("owner-a", "owner-b", "admin"):
+            user["id"] = identity
+            expected = 200 if identity == "admin" else 403
+            assert client.post(base + "/evidence/read", json={"reference": public_ref}).status_code == expected
+            assert client.patch(f"{base}/{public_ref['standard_id']}/status?scope=public", json=status, headers={"Idempotency-Key": "status"}).status_code == expected
         assert client.post(base + "/search", json={"query": "x", "owner": "owner-a"}).status_code == 422
         assert client.post(base + "/evidence/read", json={"reference": {**ref, "generation": "../../private"}}).status_code == 422
 

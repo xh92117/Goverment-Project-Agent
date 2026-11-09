@@ -1,7 +1,7 @@
 """Explicit standards provenance and reuse permissions, owned by the app."""
 
 from datetime import date
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -115,6 +115,60 @@ class StandardsSearch(StrictModel):
         return self
 
 
+StandardImageKey = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+class StandardsLookup(StrictModel):
+    """Business search with a server-selected scope and active sources."""
+
+    query: str = Field(default="", max_length=2000)
+    standard_number: str | None = Field(default=None, min_length=1, max_length=120)
+    edition: str | None = Field(default=None, min_length=1, max_length=120)
+    method: str | None = Field(default=None, min_length=1, max_length=160, description="试验方法编号或名称，例如 T 0101 或低应变法")
+    clause_number: str | None = Field(default=None, min_length=1, max_length=120)
+    statuses: list[Literal["unknown", "current", "superseded", "withdrawn"]] = Field(
+        default_factory=lambda: ["current"], min_length=1, max_length=4,
+        description="默认只查现行标准。需要查看效力待核验的资料时，请显式加入 unknown。",
+    )
+    valid_on: date | None = None
+    limit: int = Field(default=5, ge=1, le=20)
+    strategy: Literal["auto", "keyword", "hybrid"] = Field(default="auto", exclude_if=lambda value: value == "auto")
+    vector_profile: Literal["legacy", "contextual"] = Field(default="legacy", exclude_if=lambda value: value == "legacy",
+        description="Contextual is an explicit hybrid trial using a separately verified local index.")
+
+    @model_validator(mode="after")
+    def search_target(self):
+        if not self.query and not self.standard_number and not self.method:
+            raise ValueError("请提供查询、标准编号或试验方法")
+        if self.clause_number and not self.standard_number:
+            raise ValueError("条款编号需要同时指定标准编号")
+        if self.vector_profile != "legacy" and self.strategy != "hybrid":
+            raise ValueError("试用向量索引需要显式指定 hybrid 策略")
+        return self
+
+
+class LibraryReference(StrictModel):
+    schema_version: Literal["ndt-library-v2"] = "ndt-library-v2"
+    scope: Literal["private", "public"]
+    owner: str
+    generation: str = Field(pattern=r"^gen_[a-f0-9]{32}$")
+    document_id: str = Field(pattern=r"^doc_[a-f0-9]{32}$")
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    anchor: str = Field(min_length=1, max_length=250)
+    source_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    content_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    context_start: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    context_end: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def context_bounds(self):
+        if (self.context_start is None) != (self.context_end is None):
+            raise ValueError("证据片段需要完整的起止位置")
+        if self.context_start is not None and self.context_end <= self.context_start:
+            raise ValueError("证据片段结束位置须大于开始位置")
+        return self
+
+
 class EvidenceRef(StrictModel):
     schema_version: Literal["ndt-evidence-v1"] = "ndt-evidence-v1"
     scope: Literal["private", "public"]
@@ -126,5 +180,5 @@ class EvidenceRef(StrictModel):
 
 
 class EvidenceRead(StrictModel):
-    reference: EvidenceRef
+    reference: EvidenceRef | LibraryReference
     purpose: Literal["display", "snippets", "export", "external_model"] = "display"

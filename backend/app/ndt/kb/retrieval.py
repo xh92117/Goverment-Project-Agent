@@ -8,7 +8,7 @@ import unicodedata
 
 from pydantic import Field
 
-from app.ndt.kb.schemas import EvidenceRead, EvidenceRef, StandardsSearch, StrictModel
+from app.ndt.kb.schemas import EvidenceRead, EvidenceRef, LibraryReference, StandardsLookup, StandardsSearch, StrictModel
 from app.ndt.kb.service import StandardsService
 from deerflow.config import get_app_config
 from deerflow.knowledge.schemas import KnowledgeIndexSearchRequest
@@ -31,6 +31,24 @@ def normalize_number(value: str) -> str:
     return "".join(unicodedata.normalize("NFKC", value).upper().split())
 
 
+def normalize_test_method(value: str) -> str:
+    method = normalize_number(value)
+    return "IMPACT_ECHO" if method in {"冲击回波", "冲击回波法"} else method
+
+
+def standard_number_aliases(number: str, edition: str) -> set[str]:
+    normalized = normalize_number(number)
+    year = normalize_number(edition)
+    if not (len(year) == 4 and year.isascii() and year.isdecimal()):
+        return {normalized}
+    suffix = "-" + year
+    if normalized.endswith(suffix):
+        return {normalized, normalized.removesuffix(suffix)}
+    if len(normalized) >= 5 and normalized[-5] == "-" and normalized[-4:].isdigit():
+        return {normalized}
+    return {normalized, normalized + suffix}
+
+
 def evidence_reference(service: StandardsService, generation: str, entry) -> EvidenceRef:
     metadata = entry.metadata["ndt"]
     return EvidenceRef(scope=service.scope, generation=generation, clause_id=entry.index_id, **{key: metadata[key] for key in ("standard_id", "source_sha256", "content_sha256")})
@@ -38,6 +56,10 @@ def evidence_reference(service: StandardsService, generation: str, entry) -> Evi
 
 def read_evidence(owner: str, request: EvidenceRead) -> dict:
     reference = request.reference
+    if isinstance(reference, LibraryReference):
+        from app.ndt.kb.corpus_store import CorpusLibrary
+
+        return CorpusLibrary(owner).read(reference, purpose=request.purpose)
     service = StandardsService(owner=owner, scope=reference.scope)
     result = service.read_clause(reference.clause_id, reference.generation, purpose=request.purpose)
     if any(result["metadata"][key] != getattr(reference, key) for key in ("standard_id", "source_sha256", "content_sha256")):
@@ -146,6 +168,20 @@ def search_standards(owner: str, request: StandardsSearch, *, config: RetrievalC
         results.append({"score": score, **evidence})
         if len(results) == request.limit:
             break
+    if request.scope != "private" and not (request.generation or request.structures or request.regions):
+        from app.ndt.kb.corpus_store import CorpusLibrary
+
+        fields = request.model_dump(include={"query", "standard_number", "edition", "clause_number", "statuses", "valid_on", "limit"})
+        if "method" in request.model_fields_set:
+            fields["method"] = request.method
+        diagnostics = {}
+        generation, hits = CorpusLibrary(owner).search(
+            StandardsLookup(**fields), purpose=request.purpose, diagnostics=diagnostics,
+        )
+        if generation is not None:
+            generations["public_corpus"] = generation
+            results = (hits + results)[:request.limit]
+            warnings.extend(diagnostics.get("warnings", []))
     versions = {}
     for result in results:
         meta = result["metadata"]

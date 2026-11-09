@@ -25,6 +25,7 @@ from app.gateway.routers import (
     ndt_analysis,
     ndt_datasets,
     ndt_projects,
+    ndt_library,
     ndt_standards,
     runs,
     settings,
@@ -476,6 +477,7 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     app.include_router(ndt_datasets.router)
     app.include_router(ndt_analysis.router)
     app.include_router(ndt_standards.router)
+    app.include_router(ndt_library.router)
 
     # Exports API is mounted at /api/exports
     app.include_router(exports.router)

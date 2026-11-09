@@ -276,7 +276,10 @@ def test_http_owner_public_license_and_generic_knowledge_boundaries(service, mon
             assert client.get(f"/api/ndt/standards/clauses/{clause}/export?scope={scope}&generation={generation}").status_code == 403
             for other in ("owner-b", "admin"):
                 owner["id"] = other
-                assert client.get(url).status_code == (404 if scope == "private" else 200)
+                expected = 404 if scope == "private" else 200 if other == "admin" else 403
+                assert client.get(url).status_code == expected
+                if scope == "public":
+                    assert client.get("/api/ndt/standards?scope=public").status_code == expected
             owner["id"] = "owner-b"
             assert client.post("/api/ndt/standards/activation?scope=public", json={"generation": generation, "expected_version": 1}, headers={"Idempotency-Key": "bad"}).status_code == 403
 

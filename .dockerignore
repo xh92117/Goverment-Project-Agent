@@ -57,7 +57,8 @@ tests/
 # Exclude directories not needed in Docker context
 # Frontend build only needs frontend/
 # Backend build only needs backend/
-scripts/
+scripts/*
+!scripts/import_ndt_standards.py
 logs/
 docker/
 skills/

@@ -129,6 +129,7 @@ WORKDIR /app
 
 # Copy backend with pre-built virtualenv from builder
 COPY --from=builder /app/backend /app/backend
+COPY scripts/import_ndt_standards.py ./scripts/import_ndt_standards.py
 # Copy project-shipped agent templates into the final runtime image
 COPY --from=builder /app/configs ./configs
 COPY --from=builder /app/instrument-sdks ./instrument-sdks
