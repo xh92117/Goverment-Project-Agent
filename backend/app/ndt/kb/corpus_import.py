@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 DATABASE_NAME = "agent_knowledge.sqlite3"
 MANIFEST_NAME = "manifest.json"
+REQUIRES_ACTIVATION = "requires_activation"
 CHUNK_SIZE = 1024 * 1024
 MAX_DATABASE_BYTES = 1024 * CHUNK_SIZE
 MAX_CHECKSUM_BYTES = 64 * 1024
@@ -297,8 +298,9 @@ def _existing_receipt(directory: Path, expected_sha256: str, expected: dict | No
     if digest != expected_sha256:
         raise ValueError("现有暂存副本校验失败")
     if expected is None:
-        expected = {**_verify_database(database, digest), "status": "staged"}
-    if receipt != expected:
+        expected = {**_verify_database(database, digest), "status": "staged", REQUIRES_ACTIVATION: True}
+    legacy = {key: value for key, value in expected.items() if key != REQUIRES_ACTIVATION}
+    if receipt != expected and receipt != legacy:
         raise ValueError("现有暂存副本校验失败")
     return receipt
 
@@ -318,7 +320,7 @@ def stage_package(package: Path, data_root: Path, expected_sha256: str) -> dict:
         directory = Path(temporary)
         database = directory / DATABASE_NAME
         digest = _verify_archive(package, database, expected_sha256)
-        receipt = {**_verify_database(database, digest), "status": "staged"}
+        receipt = {**_verify_database(database, digest), "status": "staged", REQUIRES_ACTIVATION: True}
         if target.exists() or target.is_symlink():
             return _existing_receipt(target, digest, receipt)
 

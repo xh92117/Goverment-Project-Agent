@@ -42,6 +42,12 @@ jobs:
         run: uv run --project backend --frozen --no-sync python -m ruff check backend/app backend/packages/harness/deerflow scripts/ci_backend_light.py scripts/ci_frontend.py scripts/ndt_baseline.py scripts/config_release.py scripts/enable_ndt_context.py --extend-ignore E501,I001
       - name: Run offline regression
         run: uv run --project backend --frozen --no-sync python scripts/ci_backend_light.py --junitxml test-results/backend.xml
+      - name: Check real Gateway permissions
+        run: |
+          uv run --project backend --frozen --no-sync python scripts/ndt_baseline.py ndt-startup --label ci-real-http || {
+            cat .tools/ndt-stage0/ci-real-http/startup.log
+            exit 1
+          }
       - name: Keep test report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

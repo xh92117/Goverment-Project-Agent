@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import secrets
 import os
+import secrets
 from pathlib import Path
 
 import httpx
@@ -47,17 +47,27 @@ async def standards_probe(client: httpx.AsyncClient) -> None:
     for identity, cookies in sessions.items():
         client.cookies = httpx.Cookies(cookies)
         for scope, ref in references.items():
-            expected = 200 if scope == "public" else (200 if identity == "owner-a" else 404)
+            if scope == "public":
+                expected = 200 if identity == "admin" else 403
+            else:
+                expected = 200 if identity == "owner-a" else 404
             await call("POST", base + "/evidence/read", expected=expected, json={"reference": ref})
             await call("GET", base + f"/clauses/{ref['clause_id']}", expected=expected, params={"scope": scope, "generation": ref["generation"]})
-        pack = await call("POST", base + "/search", json={"standard_number": "SYNTHETIC-IE-1", "limit": 20})
-        assert {result["scope"] for result in pack["results"]} == ({"public", "private"} if identity == "owner-a" else {"public"})
+        query = {"standard_number": "SYNTHETIC-IE-1", "limit": 20}
+        if identity == "admin":
+            pack = await call("POST", base + "/search", json=query)
+            assert {result["scope"] for result in pack["results"]} == {"public"}
+        else:
+            await call("POST", base + "/search", expected=403, json=query)
+            await call("POST", base + "/search", expected=403, json={**query, "scope": "public"})
+        pack = await call("POST", base + "/search", json={**query, "scope": "private"})
+        assert {result["scope"] for result in pack["results"]} == ({"private"} if identity == "owner-a" else set())
     client.cookies = httpx.Cookies(sessions["owner-b"])
     status = {"status": "withdrawn", "status_source": "synthetic smoke", "status_checked_on": "2026-09-15", "expected_version": 1}
     await call("PATCH", base + f"/{references['public']['standard_id']}/status?scope=public", expected=403, json=status, headers={"Idempotency-Key": "denied"})
     await call("POST", base + "/search", expected=422, json={"query": "x", "owner": "owner-a"})
-    response = await client.post(base + "/search", json={"query": "x"})
-    assert response.status_code == 403  # Real CSRF middleware, not a mocked route.
+    response = await client.post(base + "/search", headers={"Origin": origin}, json={"query": "x", "scope": "private"})
+    assert response.status_code == 403 and response.json()["detail"].startswith("CSRF token missing")
     client.cookies = httpx.Cookies(sessions["owner-a"])
     ref = references["private"]
     await call("PATCH", base + f"/{ref['standard_id']}/status", json=status, headers={"Idempotency-Key": "status"})

@@ -5,8 +5,8 @@ import sqlite3
 from pathlib import Path
 
 from app.ndt.json_utils import canonical_json_hash
-from app.ndt.kb.corpus_import import DATABASE_NAME, MANIFEST_NAME, SHA256, _filesystem_path
-from app.ndt.kb.corpus_retrieval import CORPUS_ENV, _catalog, _signature, _staged_database, _verify_file
+from app.ndt.kb.corpus_import import DATABASE_NAME, MANIFEST_NAME, REQUIRES_ACTIVATION, SHA256, _filesystem_path
+from app.ndt.kb.corpus_retrieval import CORPUS_ENV, _catalog, _signature, _staged_database, _staged_files, _verify_file
 from deerflow.knowledge.generations import GenerationConflict, KnowledgeGenerations
 from deerflow.utils.time import now_iso
 
@@ -56,10 +56,19 @@ def _live_version(row):
     return {**_version(row), "keyword_only": bool(row["live_keyword_only"]), "index_sha256": row["live_index_sha256"]}
 
 
-def _legacy_selection(db=None):
+def _legacy_selection(root: Path, db=None):
     digest = _environment_digest()
-    if digest and db is not None:
-        # A browser candidate cannot be bootstrapped by changing an environment variable.
+    if digest is None:
+        return None
+    try:
+        receipt, _, _ = _staged_files(root, digest)
+    except FileNotFoundError:
+        return None
+    # A new candidate becomes visible together with its activation requirement.
+    if REQUIRES_ACTIVATION in receipt:
+        return None
+    if db is not None:
+        # Older drafts may already have digest-scoped policies or acceptance records.
         draft = db.execute("SELECT 1 FROM policies WHERE resource_id GLOB ? LIMIT 1", (f"corpus:{digest}:*",)).fetchone()
         pending = _tables(db) and db.execute(
             "SELECT 1 FROM corpus_versions WHERE digest=? AND activated_at IS NULL", (digest,),
@@ -69,16 +78,16 @@ def _legacy_selection(db=None):
     return digest
 
 
-def _active_digest(db):
+def _active_digest(root: Path, db):
     managed, active = _active(db)
-    return active["digest"] if active else None if managed else _legacy_selection(db)
+    return active["digest"] if active else None if managed else _legacy_selection(root, db)
 
 
-def _was_published(db, digest):
+def _was_published(root: Path, db, digest):
     managed, _ = _active(db)
     if managed:
         return db.execute("SELECT 1 FROM corpus_versions WHERE digest=? AND activated_at IS NOT NULL", (digest,)).fetchone() is not None
-    return _legacy_selection(db) == digest
+    return _legacy_selection(root, db) == digest
 
 
 def select_corpus(root: Path, *, historical_digest: str | None = None) -> dict | None:
@@ -93,9 +102,9 @@ def select_corpus(root: Path, *, historical_digest: str | None = None) -> dict |
                 row = db.execute("SELECT * FROM corpus_versions WHERE digest=? AND activated_at IS NOT NULL",
                                  (historical_digest,)).fetchone()
                 return _live_version(row) if row else None
-            digest = _legacy_selection(db)
+            digest = _legacy_selection(root, db)
     else:
-        digest = _environment_digest()
+        digest = _legacy_selection(root)
     if digest and (historical_digest is None or historical_digest == digest):
         return {"digest": digest, "keyword_only": False, "index_sha256": None}
     return None
@@ -111,7 +120,7 @@ def version_state(library) -> dict:
         versions = [_version(row) for row in db.execute(
             "SELECT * FROM corpus_versions ORDER BY coalesce(accepted_at,activated_at) DESC,digest"
         )] if _tables(db) else []
-        active_digest = active["digest"] if active else None if managed else _legacy_selection(db)
+        active_digest = active["digest"] if active else None if managed else _legacy_selection(library.root, db)
         empty = managed and bool(db.execute("SELECT initially_empty FROM corpus_publication WHERE singleton=1").fetchone()[0])
     folder = _filesystem_path(library.root) / "corpora"
     staged = sorted(path.name for path in folder.iterdir()

@@ -92,7 +92,7 @@ class CorpusLibrary:
             with self.store.connect(readonly=True) as db:
                 db.execute("BEGIN")
                 revision = db.execute("SELECT revision FROM state WHERE singleton=1").fetchone()[0]
-                if digest is None and _active_digest(db) != (active[0] if active else None):
+                if digest is None and _active_digest(self.root, db) != (active[0] if active else None):
                     raise GenerationConflict("活动标准库已变化，请刷新目录")
                 return {"revision": revision, "documents": [
                     {**doc, "policy": self.corpus_policy(doc["document_id"], active[0], db=db)} for doc in docs
@@ -115,7 +115,7 @@ class CorpusLibrary:
             live, version = _policy_rows(db, document_id, digest)
             key = _scope_key(digest, document_id)
             if corpus_digest is not None:
-                if _was_published(db, digest):
+                if _was_published(self.root, db, digest):
                     raise GenerationConflict("已发布版本的许可须从正式库修改")
                 prior = version or {}
                 if live and not body.deleted and (live.get("deleted") or any(
@@ -125,7 +125,7 @@ class CorpusLibrary:
                     raise PermissionError("候选许可不能扩大正式库许可")
                 targets = (key,)
             else:
-                if _active_digest(db) != digest:
+                if _active_digest(self.root, db) != digest:
                     raise GenerationConflict("活动标准库已变化，请刷新目录")
                 prior = _effective_policy(live, version) or {}
                 targets = (document_id, key) if version else (document_id,)

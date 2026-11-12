@@ -9,11 +9,11 @@ from contextlib import closing
 import pytest
 
 from app.ndt.kb.corpus_diff import diff_corpora
-from app.ndt.kb.corpus_import import DATABASE_NAME, RECORD_COLUMNS, stage_package
+from app.ndt.kb.corpus_import import DATABASE_NAME, MANIFEST_NAME, RECORD_COLUMNS, REQUIRES_ACTIVATION, stage_package
 from app.ndt.kb.corpus_ranking import build_corpus_vectors
 from app.ndt.kb.corpus_retrieval import CORPUS_ENV, corpus_document_id
 from app.ndt.kb.corpus_store import CorpusLibrary, CorpusPermissions, CorpusPolicyPatch
-from app.ndt.kb.corpus_versions import accept_candidate, switch_version, version_state
+from app.ndt.kb.corpus_versions import accept_candidate, select_corpus, switch_version, version_state
 from app.ndt.kb.schemas import LibraryReference, StandardsLookup
 from deerflow.knowledge.generations import GenerationConflict
 
@@ -186,13 +186,48 @@ def test_explicit_live_revocation_blocks_stale_draft_and_historical_evidence(sta
         library.read(old)
 
 
-def test_legacy_policy_is_preserved_and_environment_cannot_select_a_draft(staged, monkeypatch):
-    library, baseline, candidate = staged
+def test_preconfigured_candidate_cannot_be_selected_without_catalog(tmp_path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    monkeypatch.setenv("AGENT_BASE_HOME", str(runtime))
+    digest, package = migration_package(tmp_path, "first-candidate")
+    monkeypatch.setenv(CORPUS_ENV, digest)
+    library = CorpusLibrary("admin")
+    assert select_corpus(library.root) is None
+
+    receipt = stage_package(package, runtime, digest)
+    assert receipt[REQUIRES_ACTIVATION] is True
+    assert not (library.store.root / "catalog.sqlite3").exists()
+    assert select_corpus(library.root) is None
+    assert select_corpus(library.root, historical_digest=digest) is None
+    assert stage_package(package, runtime, digest) == receipt
+
+
+def test_legacy_policy_is_preserved_and_environment_cannot_select_a_draft(tmp_path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    monkeypatch.setenv("AGENT_BASE_HOME", str(runtime))
+    library = CorpusLibrary("admin")
+    baseline, baseline_package = migration_package(tmp_path, "legacy-baseline")
+    candidate, candidate_package = migration_package(tmp_path, "candidate", updated=True)
+    legacy_receipt = stage_package(baseline_package, runtime, baseline)
+    legacy_receipt.pop(REQUIRES_ACTIVATION)
+    legacy_manifest = library.root / "corpora" / baseline / MANIFEST_NAME
+    legacy_manifest.write_text(json.dumps(legacy_receipt), encoding="utf-8")
     monkeypatch.setenv(CORPUS_ENV, baseline)
+    assert select_corpus(library.root)["digest"] == baseline
+    assert stage_package(baseline_package, runtime, baseline) == legacy_receipt
+
     _policy(library, NUMBER)
-    assert _search(library)[0]["content"] == ORIGINAL
-    _policy(library, NUMBER, digest=candidate, snippet_chars=12)
+    [original] = _search(library)
+    old = LibraryReference.model_validate(original["reference"])
+    assert original["content"] == ORIGINAL
+
     monkeypatch.setenv(CORPUS_ENV, candidate)
+    assert version_state(library)["active_digest"] is None
+    assert stage_package(candidate_package, runtime, candidate)[REQUIRES_ACTIVATION] is True
+    assert version_state(library)["active_digest"] is None
+    assert select_corpus(library.root, historical_digest=candidate) is None
+    assert _search(library) == []
+    _policy(library, NUMBER, digest=candidate, snippet_chars=12)
     assert version_state(library)["active_digest"] is None
     assert _search(library) == []
 
@@ -200,6 +235,9 @@ def test_legacy_policy_is_preserved_and_environment_cannot_select_a_draft(staged
     accepted = _accept(library, candidate)
     assert accepted["active_digest"] == baseline
     _switch(library, candidate)
-    assert len(_search(library)[0]["content"]) == 12
+    [activated] = _search(library)
+    assert activated["reference"]["revision"] == candidate
+    assert len(activated["content"]) == 12
+    assert library.read(old)["content"] == ORIGINAL
     _switch(library, baseline, rollback=True)
     assert _search(library)[0]["content"] == ORIGINAL

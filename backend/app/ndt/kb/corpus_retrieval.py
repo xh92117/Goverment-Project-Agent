@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from app.ndt.json_utils import canonical_json_hash
-from app.ndt.kb.corpus_import import CLAUSES, DATABASE_NAME, MANIFEST_NAME, SHA256, _clause_location, _filesystem_path, open_database
+from app.ndt.kb.corpus_import import CLAUSES, DATABASE_NAME, MANIFEST_NAME, REQUIRES_ACTIVATION, SHA256, _clause_location, _filesystem_path, open_database
 from app.ndt.kb.corpus_query import balanced_terms, broad_order, lexical_scorer, query_terms, source_context, text_support
 from app.ndt.kb.schemas import LibraryReference, StandardsLookup
 
@@ -86,8 +86,7 @@ def _verify_file(path: Path, digest: str, signature: tuple[int, ...]) -> None:
         raise ValueError("标准库暂存文件校验失败")
 
 
-@contextmanager
-def _staged_database(root: Path, digest: str):
+def _staged_files(root: Path, digest: str) -> tuple[dict, Path, tuple[int, ...]]:
     if not SHA256.fullmatch(digest):
         raise ValueError("配置的标准库摘要无效")
     directory = _filesystem_path(root) / "corpora" / digest
@@ -98,8 +97,15 @@ def _staged_database(root: Path, digest: str):
     signature = _signature(database)
     if (not isinstance(receipt, dict) or receipt.get("status") != "staged"
             or receipt.get("schema_version") != 3 or receipt.get("activates") is not False
+            or receipt.get(REQUIRES_ACTIVATION, True) is not True
             or receipt.get("database_sha256") != digest or receipt.get("database_bytes") != signature[2]):
         raise ValueError("标准库暂存回执不匹配")
+    return receipt, database, signature
+
+
+@contextmanager
+def _staged_database(root: Path, digest: str):
+    _, database, signature = _staged_files(root, digest)
     # Verify once per read operation and reject changes to the selected file.
     _verify_file(database, digest, signature)
     with open_database(database) as db:
