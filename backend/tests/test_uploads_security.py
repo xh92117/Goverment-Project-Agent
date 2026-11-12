@@ -63,7 +63,7 @@ def test_upload_error_boundary_covers_preparation_and_finalization(tmp_path, cap
         "acquire": patch.object(provider, "acquire", side_effect=error),
         "get": patch.object(provider, "get", side_effect=error),
         "convert": patch.object(uploads, "convert_file_to_markdown", AsyncMock(side_effect=error)),
-        "chmod": patch.object(uploads.os, "chmod", side_effect=error),
+        "chmod": patch.object(uploads, "set_upload_permissions", side_effect=error),
         "read": patch.object(Path, "read_bytes", side_effect=error),
         "sync": patch.object(provider.get.return_value, "update_file", side_effect=error),
     }
