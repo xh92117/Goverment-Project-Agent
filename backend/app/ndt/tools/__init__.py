@@ -21,6 +21,7 @@ from app.ndt.analysis import AnalysisAdmissionError, AnalysisCancelRequest, Anal
 from app.ndt.conversation_inputs import ConversationInputs, attached_input
 from app.ndt.delegation import DelegationExecutionError, DelegationState, InvalidToolSelection, trace_from_runtime
 from app.ndt.integrations import WebLookupUnavailable
+from app.ndt.json_utils import canonical_json_hash
 from app.ndt.kb.retrieval import read_evidence, search_standards
 from app.ndt.kb.schemas import EvidenceRead, EvidenceRef, LibraryReference, StandardsSearch
 from app.ndt.models import NdtActionRow, NdtAgentThreadRow
@@ -59,6 +60,14 @@ def _evidence_key(reference):
             "scope", "generation", "document_id", "anchor", "context_start", "context_end",
         ))
     return ":".join(reference[field] for field in ("scope", "generation", "clause_id"))
+
+
+def _evidence_snapshot(evidence):
+    status = evidence["current_status"]
+    if evidence["reference"]["scope"] == "public":
+        # Reset cached model context when its public excerpt is no longer the allowed one.
+        return {**status, "excerpt_sha256": canonical_json_hash(evidence["content"])}
+    return status
 
 
 class EvidenceContextInvalid(PermissionError):
@@ -608,7 +617,7 @@ class NdtTools:
                     key = _evidence_key(reference)
                     if key not in current_statuses:
                         evidence = await asyncio.to_thread(read_evidence, self.owner, EvidenceRead(reference=reference, purpose="external_model"))
-                        current_statuses[key] = evidence["current_status"]
+                        current_statuses[key] = _evidence_snapshot(evidence)
                     # Compare every observation, even when another action read the same clause.
                     # Legacy actions without a snapshot require a one-time context reset too.
                     if refs.get("evidence_statuses", {}).get(key) != current_statuses[key]:
@@ -1202,7 +1211,7 @@ class NdtTools:
             request = action.search.model_copy(update={"purpose": "external_model"})
             result = await asyncio.to_thread(search_standards, self.owner, request)
             refs["evidence"] = [row["reference"] for row in result["results"]]
-            refs["evidence_statuses"] = {_evidence_key(row["reference"]): row["current_status"] for row in result["results"]}
+            refs["evidence_statuses"] = {_evidence_key(row["reference"]): _evidence_snapshot(row) for row in result["results"]}
             self.standard_search_calls += 1
             self.standard_evidence_count = max(self.standard_evidence_count, result["count"])
             self.standard_generations.update(result["generations"])
@@ -1210,7 +1219,7 @@ class NdtTools:
         if op == "evidence":
             result, evidence_ref_id = await projects.read_and_pin_standard_evidence(self.project_id, action.reference)
             refs["evidence"] = [result["reference"]]
-            refs["evidence_statuses"] = {_evidence_key(result["reference"]): result["current_status"]}
+            refs["evidence_statuses"] = {_evidence_key(result["reference"]): _evidence_snapshot(result)}
             refs["evidence_ref_id"] = evidence_ref_id
             return {**result, "evidence_ref_id": evidence_ref_id}
         if op == "plan":

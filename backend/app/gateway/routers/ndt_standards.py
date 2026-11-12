@@ -7,7 +7,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 
 from app.gateway.admin import require_admin_user
 from app.ndt.kb.retrieval import read_evidence, search_standards
-from app.ndt.kb.schemas import EvidenceRead, EvidenceRef, GenerationActivation, LicenseUpdate, StandardImport, StandardsSearch, StatusUpdate
+from app.ndt.kb.schemas import EvidenceRead, GenerationActivation, LicenseUpdate, StandardImport, StandardsSearch, StatusUpdate
 from app.ndt.kb.service import StandardsService
 from deerflow.knowledge.generations import GenerationConflict
 from deerflow.runtime.user_context import get_effective_user_id
@@ -69,7 +69,7 @@ async def search(body: StandardsSearch, request: Request):
 
 @router.post("/evidence/read")
 async def evidence(body: EvidenceRead, request: Request):
-    if isinstance(body.reference, EvidenceRef) and body.reference.scope == "public":
+    if body.reference.scope == "public":
         await require_admin_user(request, resource="the public standards library", allow_auth_disabled=False)
     return await _run(read_evidence, get_effective_user_id(), body)
 

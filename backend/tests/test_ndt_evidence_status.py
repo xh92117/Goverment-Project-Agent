@@ -10,7 +10,7 @@ import pytest
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
-from sqlalchemy import update
+from sqlalchemy import select, update
 from test_ndt_review_20260917 import CaptureModel
 from test_ndt_stage2 import publish
 from test_ndt_stage2 import service as service
@@ -22,6 +22,7 @@ from test_ndt_stage7 import ndt as ndt
 from app.ndt.agent import NdtScopeMiddleware, NdtState
 from app.ndt.kb.retrieval import search_standards
 from app.ndt.kb.schemas import StandardsSearch, StatusUpdate
+from app.ndt.kb.service import StandardsService
 from app.ndt.models import NdtActionRow
 from app.ndt.roles import READ_ONLY_OPERATIONS
 from app.ndt.tools import EvidenceContextInvalid
@@ -130,6 +131,31 @@ def test_legacy_evidence_without_status_snapshot_requires_one_reset(ndt, service
         assert action["action_id"] in reset["ndt_invalidated_actions"]
         continued = await graph.ainvoke({"messages": [HumanMessage(content="new question")]}, config)
         assert continued["messages"][-1].content == "new response"
+
+    asyncio.run(exercise())
+
+
+def test_public_model_context_requires_the_current_excerpt_snapshot(ndt, service):
+    public = StandardsService(owner=service.owner, scope="public", public_write=True)
+    publish(public, current(external_model=True, snippet_chars=8))
+    action = call(ndt, operation="search", search={"standard_number": "SYNTHETIC-IE", "scope": "public"})
+    results = action["data"]["results"]
+    assert results and all(0 < len(hit["content"]) <= 8 for hit in results)
+
+    async def exercise():
+        await ndt.revalidate_evidence()
+        async with ndt.sf() as session:
+            row = (await session.execute(
+                select(NdtActionRow).where(NdtActionRow.action_id == action["action_id"]),
+            )).scalar_one()
+            old_snapshots = {
+                key: {name: value for name, value in snapshot.items() if name != "excerpt_sha256"}
+                for key, snapshot in row.references["evidence_statuses"].items()
+            }
+            row.references = {**row.references, "evidence_statuses": old_snapshots}
+            await session.commit()
+        with pytest.raises(EvidenceContextInvalid):
+            await ndt.revalidate_evidence()
 
     asyncio.run(exercise())
 

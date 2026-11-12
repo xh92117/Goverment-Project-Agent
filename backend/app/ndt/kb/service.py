@@ -239,7 +239,7 @@ class StandardsService:
         text = (self.store.directory(pinned) / entry.file_path).read_text(encoding="utf-8")
         if hashlib.sha256(text.encode()).hexdigest() != metadata["content_sha256"]:
             raise ValueError("Clause integrity check failed")
-        if purpose == "snippets":
+        if purpose == "snippets" or (self.scope == "public" and purpose == "external_model"):
             text = text[: license.snippet_chars]
         # Clause headings are licensed text too; do not leak an unbounded heading.
         safe_metadata = {key: value for key, value in metadata.items() if key != "title"}

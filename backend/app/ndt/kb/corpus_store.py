@@ -153,7 +153,7 @@ class CorpusLibrary:
             return None
         status = {"status": "unknown", "status_source": None, "status_checked_on": None, **policy.get("status", {})}
         limit = permissions.get("snippet_chars", 2000) if purpose in {"external_model", "snippets"} else None
-        return {"status": status, "snippet_chars": limit}
+        return {"status": status, "snippet_chars": limit, "model_excerpt": purpose == "external_model"}
 
     def grant(self, reference):
         self._grant_many([reference])
@@ -189,6 +189,8 @@ class CorpusLibrary:
     def read(self, reference, *, purpose="external_model", include=(), image_key=None):
         from app.ndt.kb.corpus_related import read_corpus_related
 
+        if purpose == "external_model" and (include or image_key is not None):
+            raise PermissionError("智能体仅可读取检索片段")
         self.check_grant(reference)
         with self.store.connect(readonly=True) as db:
             authorize = self._authorize(db, purpose)

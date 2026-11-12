@@ -5,13 +5,15 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from test_ndt_standards_corpus_publication import NUMBER, ORIGINAL, PHRASE, migration_package
+from test_ndt_standards_corpus_publication import NUMBER, ORIGINAL, PHRASE, _accept, _policy, _switch, migration_package
 
-from app.gateway.routers import ndt_library
+from app.gateway.routers import ndt_library, ndt_standards
 from app.ndt.kb import corpus_store
+from app.ndt.kb.corpus_import import stage_package
 from app.ndt.kb.retrieval import read_evidence, search_standards
 from app.ndt.kb.schemas import EvidenceRead, StandardsSearch
 from deerflow.config.paths import Paths
+from deerflow.runtime.user_context import reset_current_user, set_current_user
 
 PUBLIC = "/api/ndt/library/public"
 RELEASE = f"{PUBLIC}/standards-corpus"
@@ -28,11 +30,19 @@ def _client(tmp_path, monkeypatch):
 
     @app.middleware("http")
     async def install_test_identity(request, call_next):
-        if role := request.headers.get("X-Test-Role"):
-            request.state.user = SimpleNamespace(id=f"test-{role}", system_role=role)
-        return await call_next(request)
+        role = request.headers.get("X-Test-Role")
+        if not role:
+            return await call_next(request)
+        user = SimpleNamespace(id=f"test-{role}", system_role=role)
+        request.state.user = user
+        token = set_current_user(user)
+        try:
+            return await call_next(request)
+        finally:
+            reset_current_user(token)
 
     app.include_router(ndt_library.router)
+    app.include_router(ndt_standards.router)
     return TestClient(app)
 
 
@@ -121,3 +131,52 @@ def test_release_api_publishes_searchable_snippets_and_rolls_back(tmp_path, monk
         assert rolled_back["active_digest"] is None
         assert _ok(client.post(RECALL, json=QUERY, headers=ADMIN))["results"] == []
         assert PHRASE in _ok(client.post(f"{RECALL}/evidence", json=match["reference"], headers=ADMIN))["content"]
+
+
+def test_public_evidence_is_admin_only_and_agent_reads_cannot_continue(tmp_path, monkeypatch):
+    digest, package = migration_package(tmp_path, "api-public-evidence")
+    with _client(tmp_path, monkeypatch) as client:
+        admin = corpus_store.CorpusLibrary("test-admin")
+        member = corpus_store.CorpusLibrary("test-user")
+        limit = 8
+        stage_package(package, corpus_store.get_paths().base_dir, digest)
+        _policy(admin, NUMBER, digest=digest, snippet_chars=limit)
+        _accept(admin, digest)
+        _switch(admin, digest)
+
+        hits = []
+        for query in (ORIGINAL[:2], ORIGINAL[-3:-1]):
+            [hit] = search_standards(member.owner, StandardsSearch(
+                query=query, scope="public", standard_number=NUMBER, statuses=["unknown"], purpose="external_model",
+            ))["results"]
+            hits.append(hit)
+        first, second = hits
+        assert first["reference"] == second["reference"]
+        evidence = EvidenceRead(reference=first["reference"], purpose="external_model")
+        for result in (first, second, read_evidence(member.owner, evidence)):
+            assert result["content"] == ORIGINAL[:limit]
+            assert result["pagination"]["truncated"]
+            assert result["pagination"]["previous_reference"] is None
+            assert result["pagination"]["next_reference"] is None
+
+        direct_read = "/api/ndt/standards/evidence/read"
+        for purpose in ("display", "snippets", "export", "external_model"):
+            response = client.post(direct_read, headers={"X-Test-Role": "user"}, json={
+                "reference": first["reference"], "purpose": purpose,
+            })
+            assert response.status_code == 403
+            assert "Admin privileges required" in response.json()["detail"]
+
+        with pytest.raises(PermissionError, match="请先检索取得证据引用"):
+            read_evidence("another-member", evidence)
+        old_window = evidence.reference.model_copy(update={"context_start": limit, "context_end": limit * 2})
+        member.grant(old_window)
+        with pytest.raises(PermissionError):
+            read_evidence(member.owner, EvidenceRead(reference=old_window, purpose="external_model"))
+
+        [match] = _ok(client.post(RECALL, json={**QUERY, "query": ORIGINAL[:2]}, headers=ADMIN))["results"]
+        read = _ok(client.post(f"{RECALL}/evidence", json=match["reference"], headers=ADMIN))
+        continued = _ok(client.post(direct_read, json={
+            "reference": read["pagination"]["next_reference"], "purpose": "display",
+        }, headers=ADMIN))
+        assert read["content"] + continued["content"] == ORIGINAL

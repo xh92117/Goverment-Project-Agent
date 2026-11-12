@@ -211,6 +211,9 @@ def _evidence(reference: LibraryReference, document: dict, location: dict, acces
     limit = access["snippet_chars"]
     start = reference.context_start or 0
     end = reference.context_end if reference.context_end is not None else min(len(full_text), limit or len(full_text))
+    model_excerpt = access.get("model_excerpt", False)
+    if model_excerpt and start:
+        raise PermissionError("智能体仅可读取条款的固定检索片段，请重新检索")
     if end > len(full_text):
         raise ValueError("证据片段超出原文范围")
     if limit is not None and end - start > limit:
@@ -221,8 +224,8 @@ def _evidence(reference: LibraryReference, document: dict, location: dict, acces
         return reference.model_copy(update={"context_start": first, "context_end": last}).model_dump()
     pagination = {"total_chars": len(full_text), "start": start, "end": end,
                   "truncated": start > 0 or end < len(full_text),
-                  "previous_reference": window(max(0, start - page_size), start) if start else None,
-                  "next_reference": window(end, min(len(full_text), end + page_size)) if end < len(full_text) else None}
+                  "previous_reference": window(max(0, start - page_size), start) if start and not model_excerpt else None,
+                  "next_reference": window(end, min(len(full_text), end + page_size)) if end < len(full_text) and not model_excerpt else None}
     if pagination["truncated"]:
         warnings.append("clause_excerpt_truncated")
     return {
@@ -433,8 +436,13 @@ def search_corpus(
                 reference = _reference(digest, row, location)
                 limit = access["snippet_chars"]
                 if limit is not None and len(location["text"]) > limit:
-                    excerpt, start = source_context(location["text"], query, limit)
-                    reference = reference.model_copy(update={"context_start": start, "context_end": start + len(excerpt)})
+                    # Keep the model excerpt stable across searches for the same clause.
+                    if access.get("model_excerpt"):
+                        start, end = 0, limit
+                    else:
+                        excerpt, start = source_context(location["text"], query, limit)
+                        end = start + len(excerpt)
+                    reference = reference.model_copy(update={"context_start": start, "context_end": end})
                 evidence = _evidence(reference, document, location, access)
                 evidence.update(score=hit_scores.get(row_id, 0), route=hit_routes[row_id])
                 if candidate_only:
