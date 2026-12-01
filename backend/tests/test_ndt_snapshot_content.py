@@ -215,15 +215,17 @@ def test_snapshot_write_failure_rolls_back_new_body_and_stops_provider(tmp_path)
                 entered.append(True)
 
             def fail_snapshot(connection, cursor, statement, parameters, context, executemany):
-                if statement.startswith("UPDATE ndt_execution_snapshots"):
+                # Both the new body and the snapshot have been written, but
+                # neither may survive a failure before their shared commit.
+                if statement.startswith("INSERT INTO ndt_research_contents"):
                     raise RuntimeError("injected snapshot failure")
 
-            event.listen(engine.sync_engine, "before_cursor_execute", fail_snapshot)
+            event.listen(engine.sync_engine, "after_cursor_execute", fail_snapshot)
             try:
                 with pytest.raises(RuntimeError, match="injected snapshot failure"):
                     await ResearchMiddleware(research).awrap_model_call(SimpleNamespace(runtime=SimpleNamespace(context={})), provider)
             finally:
-                event.remove(engine.sync_engine, "before_cursor_execute", fail_snapshot)
+                event.remove(engine.sync_engine, "after_cursor_execute", fail_snapshot)
             assert entered == []
             assert await store.snapshot() == before
             async with store.sf() as session:

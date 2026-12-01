@@ -22,6 +22,11 @@ import type { LocalMessage } from "@/features/chat/message-utils";
 import type { AssistantCitation } from "@/features/chat/message-utils";
 import { writeClipboardText } from "@/shared/lib/clipboard";
 
+import { ExecutionTimeline } from "./execution-timeline";
+import { executionText, hasCompleteExecutionAnswer } from "./execution-trace";
+
+import styles from "./message-view.module.css";
+
 function copyText(content: string, onCopied?: () => void) {
   onCopied?.();
   void writeClipboardText(content).catch(() => undefined);
@@ -44,6 +49,13 @@ function UserMessage({
       <div className="msg-body">
         <div className="msg-content">
           <p>{message.content}</p>
+          {message.attachmentLabels?.length ? (
+            <ul aria-label="附件">
+              {message.attachmentLabels.map((label, index) => (
+                <li key={index}>{label}</li>
+              ))}
+            </ul>
+          ) : null}
         </div>
         <div className="user-message-actions" aria-label="用户消息操作">
           <button
@@ -79,7 +91,7 @@ function UserMessage({
 }
 
 function StreamActionIcon({ action }: { action: StreamAction }) {
-  if (action.status === "completed") return <CheckCircle2Icon size={14} />;
+  if (action.status === "completed" || action.status === "no_results") return <CheckCircle2Icon size={14} />;
   if (action.status === "error") return <TriangleAlertIcon size={14} />;
   if (action.status === "unconfirmed") return <TriangleAlertIcon size={14} />;
   if (action.status === "running") return <Loader2Icon size={14} />;
@@ -199,9 +211,13 @@ function AssistantMessage({
   onRegenerate,
   onCopied,
   actions,
+  footer,
   prepareContent,
+  ndtPresentation = false,
+  awaitingApproval = false,
 }: {
   actions?: React.ReactNode;
+  footer?: React.ReactNode;
   prepareContent?: (content: string, userPrompt?: string) => string;
   assistantName: string;
   message: LocalMessage;
@@ -210,10 +226,19 @@ function AssistantMessage({
   isStreaming?: boolean;
   onRegenerate?: (prompt: string, assistantIds: string[]) => void;
   onCopied?: () => void;
+  ndtPresentation?: boolean;
+  awaitingApproval?: boolean;
 }) {
+  const entries = message.execution?.entries;
+  const answer = entries?.filter((entry) => entry.kind === "answer" && entry.actor_id === "lead").at(-1);
+  const toolsRunning = Boolean(entries?.some((entry) => (entry.kind === "tool" || entry.kind === "task")
+    && ["queued", "preparing", "running"].includes(entry.status))) || Boolean(message.actions?.some((action) => action.status === "running"));
+  const text = ndtPresentation && !message.content.trim() && message.execution
+    ? executionText(message.execution)
+    : message.content;
   const visibleContent = useMemo(
-    () => prepareContent?.(message.content, userPrompt) ?? message.content,
-    [message.content, userPrompt, prepareContent],
+    () => prepareContent?.(text, userPrompt) ?? text,
+    [text, userPrompt, prepareContent],
   );
   const assistant = useMemo(
     () => prepareAssistantContent(stripEmoji(visibleContent)),
@@ -227,9 +252,63 @@ function AssistantMessage({
     />
   ), [assistant.content, isStreaming, onCopied]);
   const canRegenerate = Boolean(userPrompt && onRegenerate);
+  const useTraceAnswer = hasCompleteExecutionAnswer(message.execution)
+    || (!message.content.trim() && Boolean(message.execution?.entries.some((entry) => entry.kind === "answer" && entry.text?.trim())));
   const actionPanel = message.actions?.length ? (
-    <StreamActionList actions={message.actions} isStreaming={isStreaming} />
+    <StreamActionList actions={message.actions} isStreaming={isStreaming && !awaitingApproval} />
   ) : null;
+
+  const hasAnswer = Boolean(assistant.content.trim());
+  const renderedDelta = answer?.status === "running" || (!answer && !toolsRunning);
+  let phase: "waiting" | "settled" | "streaming" | "working" = "settled";
+  if (awaitingApproval) phase = "waiting";
+  else if (isStreaming) phase = hasAnswer && renderedDelta ? "streaming" : "working";
+  const controls = (
+    <div className="answer-actions" role="group" aria-label="回答操作">
+      {actions}
+      <button
+        type="button"
+        title="复制回答"
+        disabled={ndtPresentation && !hasAnswer}
+        onClick={() => copyText(visibleContent, onCopied)}
+      >
+        <CopyIcon />
+      </button>
+      <button
+        type="button"
+        title="重新生成"
+        disabled={!canRegenerate}
+        onClick={() => {
+          if (userPrompt) onRegenerate?.(userPrompt, assistantIds);
+        }}
+      >
+        <RefreshCwIcon />
+      </button>
+    </div>
+  );
+
+  if (ndtPresentation) {
+    const status = { waiting: "等待授权", working: toolsRunning ? "正在调用工具" : "正在处理", streaming: "正在流式输出", settled: "" }[phase];
+    return (
+      <div className={`msg ai ${styles.ndtAssistant}`} data-ndt-assistant="" data-response-phase={phase}>
+        <div className={styles.ndtAvatar} aria-hidden="true">检</div>
+        <div className={`msg-body ${styles.ndtBody}`}>
+          <div className={styles.ndtMeta}>
+            <strong>{assistantName}</strong>
+            {status && <span className={styles.ndtStatus} role="status">{status}</span>}
+          </div>
+          {message.execution ? <ExecutionTimeline trace={message.execution} compact /> : actionPanel}
+          <div className={`msg-content ${styles.ndtAnswer}`} data-ndt-answer="" data-streaming={phase === "streaming"}>
+            {hasAnswer ? <MarkdownRenderer content={assistant.content} isStreaming={phase === "streaming"} onCopied={onCopied} /> :
+              phase === "settled" && !message.execution && !actionPanel ? <span className="stream-placeholder">未生成完整回答，请继续或重新生成。</span> : null}
+          </div>
+          <CitationList citations={assistant.citations} />
+          {footer}
+          {(hasAnswer || canRegenerate) && controls}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -244,28 +323,16 @@ function AssistantMessage({
         <div className="answer-box">
           <div className="answer-head">
             <div className="msg-name">{assistantName}</div>
-            <div className="answer-actions">
-              {actions}
-              <button
-                type="button"
-                title="复制回答"
-                onClick={() => copyText(visibleContent, onCopied)}
-              >
-                <CopyIcon />
-              </button>
-              <button
-                type="button"
-                title="重新生成"
-                disabled={!canRegenerate}
-                onClick={() => {
-                  if (userPrompt) onRegenerate?.(userPrompt, assistantIds);
-                }}
-              >
-                <RefreshCwIcon />
-              </button>
-            </div>
+            {controls}
           </div>
-          {isStreaming ? actionPanel : null}
+          {message.execution ? <ExecutionTimeline trace={message.execution} renderAnswer={(entry) => {
+            if (!useTraceAnswer) return null;
+            const content = prepareContent?.(entry.text ?? "", userPrompt) ?? entry.text ?? "";
+            const part = prepareAssistantContent(stripEmoji(content));
+            return <><div className="msg-content"><MarkdownRenderer content={part.content} isStreaming={entry.status === "running"} onCopied={onCopied} /></div><CitationList citations={part.citations} /></>;
+          }} /> : null}
+          {(assistant.content || !isStreaming || !message.execution) && !useTraceAnswer ? <>
+          {isStreaming && !message.execution ? actionPanel : null}
           <div className="msg-content">
             {assistant.content ? (
               markdown
@@ -278,7 +345,9 @@ function AssistantMessage({
             )}
           </div>
           <CitationList citations={assistant.citations} />
-          {!isStreaming ? actionPanel : null}
+          {!isStreaming && !message.execution ? actionPanel : null}
+          </> : null}
+          {footer}
         </div>
       </div>
     </div>
@@ -293,14 +362,20 @@ export function MessageList({
   onRegenerate,
   onDeleteMessages,
   renderAssistantActions,
+  renderAssistantFooter,
   prepareAssistantContent: prepareContent,
+  ndtPresentation = false,
+  awaitingApproval = false,
 }: {
   renderAssistantActions?: (message: LocalMessage) => React.ReactNode;
+  renderAssistantFooter?: (message: LocalMessage) => React.ReactNode;
   prepareAssistantContent?: (content: string, userPrompt?: string) => string;
   assistantName?: string;
   messages: LocalMessage[];
   endRef?: RefObject<HTMLDivElement | null>;
   isRunning?: boolean;
+  ndtPresentation?: boolean;
+  awaitingApproval?: boolean;
   onRegenerate?: (prompt: string, assistantIds: string[]) => void;
   onDeleteMessages?: (messageIds: string[]) => void;
 }) {
@@ -320,7 +395,7 @@ export function MessageList({
   }, [copyToastVisible, copyToastTick]);
 
   return (
-    <div className="messages">
+    <div className={`messages${ndtPresentation ? ` ${styles.ndtMessages}` : ""}`}>
       {turns.map((turn, index) => (
         <div key={turn.id} className="message-turn">
           {turn.user ? (
@@ -347,8 +422,11 @@ export function MessageList({
               userPrompt={turn.user?.content}
               assistantIds={turn.assistantIds}
               isStreaming={isRunning && index === turns.length - 1}
+              awaitingApproval={awaitingApproval && index === turns.length - 1}
+              ndtPresentation={ndtPresentation}
               onRegenerate={isRunning ? undefined : onRegenerate}
               actions={renderAssistantActions?.(turn.assistant)}
+              footer={renderAssistantFooter?.(turn.assistant)}
               prepareContent={prepareContent}
               onCopied={showCopiedToast}
             />

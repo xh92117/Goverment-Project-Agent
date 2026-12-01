@@ -55,7 +55,10 @@ def sqlite_knowledge_index_exists(root: Path) -> bool:
 
 @contextmanager
 def _connect(path: Path, *, readonly: bool = False):
-    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True) if readonly else sqlite3.connect(path)
+    resolved = str(path.resolve())
+    # Windows extended-length prefixes are filesystem syntax, not URI hosts.
+    uri_path = Path("\\\\" + resolved[8:] if resolved.startswith("\\\\?\\UNC\\") else resolved[4:] if resolved.startswith("\\\\?\\") else resolved)
+    connection = sqlite3.connect(f"{uri_path.as_uri()}?mode=ro&immutable=1", uri=True) if readonly else sqlite3.connect(path)
     try:
         connection.row_factory = sqlite3.Row
         connection.create_function("knowledge_metadata_matches", 3, _matches_metadata_json, deterministic=True)
@@ -523,15 +526,14 @@ def _query_terms(query: str) -> list[str]:
             terms.append(cleaned)
 
     for chunk in _CJK_RE.findall(lower):
-        if len(chunk) < 3:
-            continue
-        for length in range(min(8, len(chunk)), 2, -1):
+        if chunk not in terms:
+            terms.append(chunk)
+        # Short Chinese words must survive the bounded term budget for questions.
+        for length in (2, 3, 4, 8):
             for start in range(0, len(chunk) - length + 1):
                 gram = chunk[start : start + length]
                 if gram not in terms:
                     terms.append(gram)
-        if chunk not in terms:
-            terms.append(chunk)
 
     return terms[:80]
 
@@ -674,11 +676,13 @@ def _fetch_like_entries(
 ) -> list[KnowledgeIndexCandidate]:
     clauses, params = _base_filters(request, allowed_index_ids)
     terms = _query_terms(request.query)
+    score = _lexical_scorer(request.query, terms)
+    connection.create_function("knowledge_lexical_score", 2, score, deterministic=True)
     if terms:
         like_clauses = []
         for term in terms:
-            like_clauses.append("e.search_text LIKE ?")
-            params.append(f"%{term}%")
+            like_clauses.append("instr(e.search_text, ?) > 0")
+            params.append(term)
         clauses.append("(" + " OR ".join(like_clauses) + ")")
 
     params.append(limit)
@@ -688,12 +692,29 @@ def _fetch_like_entries(
         SELECT e.index_id, e.entry_json, e.content_text
         FROM index_entries e
         {where_sql}
-        ORDER BY e.confidence DESC, e.updated_at DESC
+        ORDER BY knowledge_lexical_score(e.content_text, e.title) DESC,
+                 e.confidence DESC, e.updated_at DESC, e.index_id
         LIMIT ?
         """,
         params,
     ).fetchall()
     return _rows_to_candidates(rows)
+
+
+def _lexical_scorer(query: str, terms: list[str]):
+    phrase = query.lower().strip()
+    weights = [(term, len(term) ** 2) for term in terms]
+    total = sum(weight for _, weight in weights) or 1
+
+    def score(content: str, title: str) -> float:
+        body, heading = content.lower(), title.lower()
+        # A complete source phrase outranks incidental fragments in shared filenames.
+        exact = 2.0 if phrase and phrase in body else 0.0
+        coverage = sum(weight for term, weight in weights if term in body) / total
+        title_coverage = sum(weight for term, weight in weights if term in heading) / total
+        return exact + coverage + 0.25 * title_coverage
+
+    return score
 
 
 def _fetch_semantic_entries(
@@ -799,4 +820,9 @@ def search_sqlite_knowledge_index_candidates(
                 continue
             positions[entry_id] = len(entries)
             entries.append(candidate)
+        if request.search_mode != "semantic" and _CJK_RE.search(request.query):
+            # unicode61 does not segment Chinese; rank its substring fallback as well
+            # as FTS hits, while keeping the existing order for equal relevance.
+            score = _lexical_scorer(request.query, _query_terms(request.query))
+            entries.sort(key=lambda item: score(item.content_text, item.entry.title), reverse=True)
         return entries

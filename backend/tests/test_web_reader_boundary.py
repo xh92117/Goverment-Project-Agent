@@ -189,6 +189,34 @@ def test_direct_readers_ignore_environment_proxy_and_pin_all_redirects(monkeypat
 
 
 @pytest.mark.parametrize("path", ["official", "hybrid"])
+def test_direct_readers_keep_destinations_whole_within_character_limit(monkeypatch, path):
+    detail = "https://docs.example.org/releases/annual-notice.html"
+    body = ('<p>Current notice: <a href="//docs.example.org/releases/annual-notice.html">details</a></p>'
+            '<a href="file:///draft">draft</a><script><a href="/hidden">old</a></script>')
+    sync_mock(monkeypatch, lambda request: httpx.Response(
+        200, headers={"content-type": "text/html"}, stream=httpx.ByteStream(body.encode()), request=request))
+
+    def read(limit):
+        if path == "hybrid":
+            return hybrid._fetch_direct(URL, limit, {})
+        return simple._fetch_direct_text(URL, max_chars=limit, tool_name="web_fetch", allowed_domains=["news.example.com"])
+
+    full = read(1000)
+    assert "details" in full and detail in full
+    assert "file://" not in full and "/hidden" not in full
+    cut = read(full.index(detail) + len(detail) - 1)
+    assert "https://" not in cut and cut.endswith("[truncated]")
+
+
+def test_plain_text_example_does_not_publish_html_destinations(monkeypatch):
+    sample = b'Example: <a href="https://docs.example.org/unpublished">click</a>'
+    sync_mock(monkeypatch, lambda request: httpx.Response(
+        200, headers={"content-type": "text/plain"}, stream=httpx.ByteStream(sample), request=request))
+    result = simple._fetch_direct_text(URL, max_chars=1000, tool_name="web_fetch", allowed_domains=["news.example.com"])
+    assert "click" in result and "https://" not in result
+
+
+@pytest.mark.parametrize("path", ["official", "hybrid"])
 def test_direct_rebinding_on_redirect_never_connects_private_address(monkeypatch, path):
     sent, lookups = [], []
 

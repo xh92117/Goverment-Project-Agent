@@ -53,7 +53,8 @@ class ToolCallBudgetMiddleware(AgentMiddleware[AgentState]):
         record("tool_budget.blocked")
         tool_call_id = str(request.tool_call.get("id") or "missing_tool_call_id")
         return ToolMessage(
-            content=(f"Error: Subagent tool-call budget exceeded for '{tool_name}'. Hard limit: {limit} call(s) per delegated task; blocked attempt: {attempt}. Stop calling this tool and finish with the evidence already collected."),
+            content=(f"Error: Subagent tool-call budget exceeded for '{tool_name}'. Hard limit: {limit} call(s) per delegated task; blocked attempt: {attempt}. Hand off the evidence and unresolved work to the lead to decide the next strategy or batch."),
+            additional_kwargs={"tool_budget_exhausted": {"tool": tool_name, "limit": limit}},
             tool_call_id=tool_call_id,
             name=tool_name or "unknown_tool",
             status="error",

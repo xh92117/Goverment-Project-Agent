@@ -1,0 +1,3 @@
+# The filename of an archived manifest is the SHA-256 of its exact bytes.
+**/history/*.json -text -eol
+**/plugin.json text eol=lf

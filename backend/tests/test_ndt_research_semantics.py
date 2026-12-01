@@ -100,6 +100,42 @@ def review_args(current, decisions=None):
     return {"reviews": [{"research_id": current.task.research_id, "batch": current.task.batches, "decisions": decisions if decisions is not None else [decision()]}]}
 
 
+def test_source_fields_and_legacy_reviews_use_the_same_origin_boundary():
+    async def exercise():
+        config = ResearchBudgetConfig()
+        run = ResearchRun(config)
+        current = run.begin(research_id=None, binding=("owner",), goals=["公告"], assignment="核对公告", limits={})
+        heading = "Title of the published notice"
+        body = "This passage really is in the published text."
+        note = "[Reader notice: a diagnostic outside the source.]"
+        key = current.source(URL, f"Title: {heading}\nURL Source: {URL}\n\nMarkdown Content:\n{body}\n\n{note}")
+        source = current.task.evidence[key]
+        assert note not in source["content"] and source["reader_notes"] == [note]
+        await current.progress_tool().ainvoke({"outcome": "complete", "summary": "核对标题",
+            "claims": [{"goal_id": "g1", "evidence_id": key, "quote": heading}]})
+        current.close()
+        control = run.review_tool()
+        assert (await control.ainvoke(review_args(current)))["status"] == "rejected"
+        accepted = await control.ainvoke(review_args(current, [decision(support_level="metadata", statement=heading)]))
+        assert accepted["delivery"][0]["supported"][0]["quote"] == heading
+        saved = run.export_state()
+        task = saved["tasks"][current.task.research_id]
+        # Historical checkpoints used one combined string and may already contain an incorrect verdict.
+        task["evidence"][key].pop("reader_notes")
+        task["evidence"][key]["content"] += "\n\n" + note
+        task["review"]["decisions"][0].update(quote=note, support_level="body")
+        restored = ResearchRun.restore(config, saved)
+        assert not restored.delivery_evidence()[0]["supported"]
+        assert restored.reviewed_handoff({"research_id": current.task.research_id, "batch": 1})[0] == "partial"
+        # A structured publisher body may itself quote the reader's notation.
+        published = run.begin(research_id=None, binding=("other",), goals=["说明"], assignment="核对", limits={})
+        key = published.source(URL, body + "\n" + note, reader_notes=[])
+        submission = await published.progress_tool().ainvoke({"outcome": "complete", "summary": "引用来源",
+            "claims": [{"goal_id": "g1", "evidence_id": key, "quote": note}]})
+        assert submission["status"] == "recorded"
+    asyncio.run(exercise())
+
+
 def frozen(case, policy):
     path = Path(__file__).resolve().parents[2] / "test-results/ndt-web-agent-handoff-20260928.jsonl"
     if not path.exists():
@@ -260,6 +296,24 @@ def test_truncated_review_uses_final_reserve_without_retrying_review():
     assert middleware.review_output_failed and middleware.lead_closing
     assert not run.delivery_evidence()[0]["supported"]
     assert result["messages"][-1].content.startswith("网页研究尚未完成语义复核")
+
+
+def test_malformed_review_retry_is_charged_once_and_survives_restore():
+    run, current = ready()
+    error = AIMessage(content="unreviewed draft", response_metadata={"finish_reason": "tool_calls"},
+        invalid_tool_calls=[{"name": "research_review", "id": "bad", "args": '{"reviews":[{} }', "error": "invalid JSON"}],
+        usage_metadata={"input_tokens": 10, "output_tokens": 20, "total_tokens": 30})
+    model = CaptureModel(responses=[error, error.model_copy(update={"id": "second_attempt"})])
+    middleware = ResearchMiddleware(run, lead=True)
+    graph = create_agent(model=model, middleware=[middleware])
+    result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="核对通知的原文")]}))
+    assert len(model.captured) == run.model_calls == 2 and run.tokens == 60
+    assert model.bound_names == ["research_review"] and run.used == {"web_search": 0, "web_fetch": 0}
+    assert current.task.review is None and middleware.lead_closing
+    assert "尚未完成语义复核" in result["messages"][-1].text and "unreviewed draft" not in str(model.captured)
+    restored = ResearchRun.restore(run.config, run.export_state())
+    assert restored.review_retry_message_id == run.review_retry_message_id
+    assert not restored.is_review_retry(restored.review_submission_failure(error))
 
 
 def test_source_handoff_final_is_gated_even_when_lead_uses_remaining_call():

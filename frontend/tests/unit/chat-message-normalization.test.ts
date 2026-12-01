@@ -27,14 +27,14 @@ describe("normalizeMessages", () => {
 });
 
 describe("normalizeNdtMessages", () => {
-  it("keeps tool-call narration out of the answer and hides artifact metadata", () => {
+  it("preserves tool-call narration and hides artifact metadata", () => {
     const messages = normalizeNdtMessages([
       { type: "human", content: "写报告" },
       { type: "ai", content: "I'll delegate the report draft.", tool_calls: [{ id: "call-1", name: "ndt_action", args: {} }] },
       { type: "tool", name: "ndt_action", tool_call_id: "call-1", content: JSON.stringify({ state: "succeeded" }) },
       { type: "ai", content: "## 报告草稿已生成\n\n**成果 ID：** abc（kind=report, content_hash def）\n\n**报告结构**\n\n1. 项目概况" },
     ] as Parameters<typeof normalizeNdtMessages>[0]);
-    expect(messages.some((message) => message.content.includes("I'll delegate"))).toBe(false);
+    expect(messages.some((message) => message.content.includes("I'll delegate"))).toBe(true);
     expect(visibleNdtAnswer(messages.at(-1)!.content)).toBe("## 报告草稿已生成\n\n**报告结构**\n\n1. 项目概况");
     expect(visibleNdtAnswer(messages.at(-1)!.content, "请给出成果 ID")).toContain("成果 ID");
     expect(messages.flatMap((message) => message.actions ?? [])[0]?.status).toBe("completed");

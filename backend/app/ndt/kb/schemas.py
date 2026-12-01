@@ -17,15 +17,16 @@ class StandardLicense(StrictModel):
     export: bool = False
     external_model: bool = False
     external_embedding: bool = False
+    external_parser: bool = False
     snippet_chars: int = Field(default=240, ge=1, le=2000)
     authorization_source: str = Field(min_length=1, max_length=2000)
 
 
-class StandardMetadata(StrictModel):
+class LibraryStandardMetadata(StrictModel):
     standard_number: str = Field(min_length=1, max_length=120)
     edition: str = Field(min_length=1, max_length=120)
     title: str = Field(min_length=1, max_length=300)
-    method: Literal["impact_echo"] = "impact_echo"
+    method: str = Field(min_length=1, max_length=160)
     status: Literal["unknown", "current", "superseded", "withdrawn"] = "unknown"
     status_source: str | None = Field(default=None, max_length=2000)
     status_checked_on: date | None = None
@@ -44,6 +45,12 @@ class StandardMetadata(StrictModel):
         if self.status != "unknown" and (not self.status_source or not self.status_checked_on):
             raise ValueError("Known status requires a source and check date")
         return self
+
+
+class StandardMetadata(LibraryStandardMetadata):
+    """Metadata for the retained impact-echo-only import contract."""
+
+    method: Literal["impact_echo"] = "impact_echo"
 
 
 class StandardPage(StrictModel):
@@ -115,6 +122,7 @@ class StandardsSearch(StrictModel):
         return self
 
 
+StandardSupplement = Literal["context", "tables", "formulas", "rules", "images"]
 StandardImageKey = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 
 
@@ -128,7 +136,7 @@ class StandardsLookup(StrictModel):
     clause_number: str | None = Field(default=None, min_length=1, max_length=120)
     statuses: list[Literal["unknown", "current", "superseded", "withdrawn"]] = Field(
         default_factory=lambda: ["current"], min_length=1, max_length=4,
-        description="默认只查现行标准。需要查看效力待核验的资料时，请显式加入 unknown。",
+        description="省略时，普通正文查询包含现行和待核验资料，按日期或明确核验效力的查询默认只查现行。现行或合规依据请显式使用 current。",
     )
     valid_on: date | None = None
     limit: int = Field(default=5, ge=1, le=20)
@@ -145,6 +153,16 @@ class StandardsLookup(StrictModel):
         if self.vector_profile != "legacy" and self.strategy != "hybrid":
             raise ValueError("试用向量索引需要显式指定 hybrid 策略")
         return self
+
+
+class EvidenceRef(StrictModel):
+    schema_version: Literal["ndt-evidence-v1"] = "ndt-evidence-v1"
+    scope: Literal["private", "public"]
+    generation: str = Field(pattern=r"^gen_[a-f0-9]{32}$")
+    standard_id: str = Field(pattern=r"^std_[a-f0-9]{32}$")
+    clause_id: str = Field(pattern=r"^std_[a-f0-9]{32}_\d+_\d+$")
+    source_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    content_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class LibraryReference(StrictModel):
@@ -169,16 +187,14 @@ class LibraryReference(StrictModel):
         return self
 
 
-class EvidenceRef(StrictModel):
-    schema_version: Literal["ndt-evidence-v1"] = "ndt-evidence-v1"
+class MaterialReference(StrictModel):
+    schema_version: Literal["ndt-material-v1"] = "ndt-material-v1"
     scope: Literal["private", "public"]
-    generation: str = Field(pattern=r"^gen_[a-f0-9]{32}$")
-    standard_id: str = Field(pattern=r"^std_[a-f0-9]{32}$")
-    clause_id: str = Field(pattern=r"^std_[a-f0-9]{32}_\d+_\d+$")
-    source_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    owner: str
+    file_path: str = Field(min_length=1, max_length=1000)
     content_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class EvidenceRead(StrictModel):
-    reference: EvidenceRef | LibraryReference
+    reference: EvidenceRef | LibraryReference | MaterialReference
     purpose: Literal["display", "snippets", "export", "external_model"] = "display"

@@ -1,11 +1,21 @@
+import type { Reference } from "@/features/knowledge/library-api";
 import {
   apiErrorFromResponse,
   apiFetch,
   apiJson,
+  apiUrl,
   jsonBody,
 } from "@/shared/api/client";
 
 import type { NdtDeliverable, NdtDeliverableKind } from "./api";
+
+export interface DeliverableTemplate {
+  title: string;
+  scope: "private" | "public";
+  reference: Reference;
+  sections: string[];
+  field_count: number;
+}
 
 export interface Analysis {
   analysis_id: string;
@@ -15,6 +25,9 @@ export interface Analysis {
   raw_sha256: string;
   recipe_id: string;
   recipe_version: string;
+  software_id?: string | null;
+  operation_id?: string | null;
+  skill_name?: string | null;
   state: string;
   revision: number;
   attempt: { attempt_id: string; attempt_number: number; state: string } | null;
@@ -56,13 +69,14 @@ export function createCandidate(
   kind: NdtDeliverableKind,
   key: string,
   signal?: AbortSignal,
+  templateReference?: Reference,
 ) {
   return apiJson<NdtDeliverable>(
     `${projectPath(project)}/deliverables/candidate`,
     {
       method: "POST",
       headers: { "Idempotency-Key": key },
-      body: jsonBody({ kind }),
+      body: jsonBody({ kind, ...(templateReference ? { template_reference: templateReference } : {}) }),
       signal,
     },
   );
@@ -75,6 +89,17 @@ export function listAnalyses(
 ) {
   return apiJson<Analysis[]>(
     `${projectPath(project)}/analyses?limit=50&offset=${offset}`,
+    { signal },
+  );
+}
+
+export function getAnalysisStatus(
+  project: string,
+  analysis: string,
+  signal?: AbortSignal,
+) {
+  return apiJson<Analysis>(
+    `${projectPath(project)}/analyses/${id(analysis)}`,
     { signal },
   );
 }
@@ -173,23 +198,70 @@ export function publishAnalysisResult(
   );
 }
 
+export interface AnalysisImage {
+  artifact_id: string;
+  sha256: string;
+  size_bytes: number;
+  width: number;
+  height: number;
+  mime_type: "image/png" | "image/bmp";
+  derived_from_artifact_id?: string;
+}
+
+export interface AnalysisParameterResolution {
+  profile_version: string;
+  effective_parameters: Partial<Record<string, {
+    value: number | string;
+    unit: string;
+    source: string;
+  }>>;
+}
+
+export interface IaeResultData {
+  schema_version: "iae-result-v1";
+  axes: {
+    x_start: number;
+    x_end: number;
+    y_start: number;
+    y_end: number;
+    x_quantity: "depth" | "frequency";
+    x_unit: "m" | "sdk_frequency";
+    y_unit: "m";
+  };
+  evaluation: {
+    mileage_start_m: number;
+    point_interval_m: number;
+    impacts_per_point: number;
+    direction: string;
+    wave_speed_km_s: number;
+    auto_wave_speed_correction: boolean;
+    design_thickness_m: number[];
+    point_distances_m: number[];
+  };
+  mileage: {
+    records: number;
+    last_point_m: number | null;
+    filename_range_m: [number, number] | null;
+    filename_matches_points: boolean | null;
+  };
+}
+
 export interface AnalysisResult {
   analysis_id: string;
   state: string;
   result_id: string | null;
   output_sha256: string;
-  vendor_result: Record<string, string | number> | null;
-  record_results?: Array<{
-    record_index: number;
-    measurements: Record<string, string | number>;
-  }>;
+  vendor_result: Record<string, unknown> | null;
+  record_results?: Array<Record<string, unknown>>;
   vendor_json: string | null;
+  images?: { preview: AnalysisImage; original: AnalysisImage } | null;
+  iae_result?: IaeResultData;
   error_code: string | null;
   elapsed_seconds: number | null;
   warnings: string[];
   adapter_version: string;
   platform: "windows" | "linux";
-  provenance: Record<string, unknown>;
+  provenance: Record<string, unknown> & { parameter_resolution?: AnalysisParameterResolution | null };
   binary_sha256: Record<string, string>;
 }
 
@@ -206,6 +278,10 @@ export function getAnalysisResult(
 
 export function analysisResultUrl(project: string, analysis: string) {
   return `${projectPath(project)}/analyses/${id(analysis)}/result/raw`;
+}
+
+export function analysisImageUrl(project: string, analysis: string, image: "preview" | "original") {
+  return apiUrl(`${projectPath(project)}/analyses/${id(analysis)}/result/images/${image}`);
 }
 
 export async function exportDraft(

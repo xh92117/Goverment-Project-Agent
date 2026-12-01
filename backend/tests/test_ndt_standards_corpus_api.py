@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from test_ndt_standards_corpus_publication import NUMBER, ORIGINAL, PHRASE, _accept, _policy, _switch, migration_package
 
 from app.gateway.routers import ndt_library, ndt_standards
-from app.ndt.kb import corpus_store
+from app.ndt.kb import corpus_store, library, service
 from app.ndt.kb.corpus_import import stage_package
 from app.ndt.kb.retrieval import read_evidence, search_standards
 from app.ndt.kb.schemas import EvidenceRead, StandardsSearch
@@ -17,7 +17,7 @@ from deerflow.runtime.user_context import reset_current_user, set_current_user
 
 PUBLIC = "/api/ndt/library/public"
 RELEASE = f"{PUBLIC}/standards-corpus"
-RECALL = f"{PUBLIC}/standards-recall"
+RECALL = f"{RELEASE}/recall"
 ADMIN = {"X-Test-Role": "admin"}
 QUERY = {"query": PHRASE, "standard_number": NUMBER, "strategy": "keyword", "statuses": ["current", "unknown"]}
 
@@ -26,6 +26,8 @@ def _client(tmp_path, monkeypatch):
     paths = Paths(tmp_path / "runtime")
     monkeypatch.setattr(ndt_library, "get_paths", lambda: paths)
     monkeypatch.setattr(corpus_store, "get_paths", lambda: paths)
+    monkeypatch.setattr(library, "get_paths", lambda: paths)
+    monkeypatch.setattr(service, "get_paths", lambda: paths)
     app = FastAPI()
 
     @app.middleware("http")
@@ -111,7 +113,7 @@ def test_release_api_publishes_searchable_snippets_and_rolls_back(tmp_path, monk
                 headers={**headers, "Content-Type": "application/zip"},
             ).status_code == status
 
-        with pytest.raises(PermissionError, match="请先检索取得证据引用"):
+        with pytest.raises(library.UnretrievedReference):
             read_evidence("member", EvidenceRead(reference=match["reference"], purpose="external_model"))
         business = search_standards("member", StandardsSearch(
             query=PHRASE, scope="public", standard_number=NUMBER, statuses=["unknown"], purpose="external_model",
@@ -121,7 +123,7 @@ def test_release_api_publishes_searchable_snippets_and_rolls_back(tmp_path, monk
         assert hit["reference"]["revision"] == digest
         evidence = EvidenceRead(reference=hit["reference"], purpose="external_model")
         assert read_evidence("member", evidence)["content"] == ORIGINAL
-        with pytest.raises(PermissionError, match="请先检索取得证据引用"):
+        with pytest.raises(library.UnretrievedReference):
             read_evidence("another-member", evidence)
 
         rolled_back = _ok(client.post(
@@ -167,7 +169,7 @@ def test_public_evidence_is_admin_only_and_agent_reads_cannot_continue(tmp_path,
             assert response.status_code == 403
             assert "Admin privileges required" in response.json()["detail"]
 
-        with pytest.raises(PermissionError, match="请先检索取得证据引用"):
+        with pytest.raises(library.UnretrievedReference):
             read_evidence("another-member", evidence)
         old_window = evidence.reference.model_copy(update={"context_start": limit, "context_end": limit * 2})
         member.grant(old_window)

@@ -7,13 +7,25 @@ from hashlib import sha256
 from typing import override
 
 from langchain.agents import AgentState
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.graph import END
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
 logger = logging.getLogger(__name__)
+
+
+def clarification_options(options):
+    """Return the labels in the exact order presented to the user."""
+    if isinstance(options, str):
+        try:
+            options = json.loads(options)
+        except ValueError:
+            options = [options]
+    if options is None:
+        return []
+    return [str(item).strip() for item in (options if isinstance(options, (list, tuple)) else [options])]
 
 
 class ClarificationMiddlewareState(AgentState):
@@ -36,6 +48,18 @@ class ClarificationMiddleware(AgentMiddleware[ClarificationMiddlewareState]):
     """
 
     state_schema = ClarificationMiddlewareState
+
+    @hook_config(can_jump_to=["end"])
+    def before_model(self, state, runtime):
+        messages = state.get("messages") or []
+        if messages and isinstance(messages[-1], AIMessage) and messages[-1].name == "ask_clarification":
+            # The tools-to-model edge may still run after the presentation message was appended.
+            return {"jump_to": "end"}
+        return None
+
+    @hook_config(can_jump_to=["end"])
+    async def abefore_model(self, state, runtime):
+        return self.before_model(state, runtime)
 
     def _stable_message_id(self, tool_call_id: str, formatted_message: str) -> str:
         """Build a deterministic message ID so retried clarification calls replace, not append."""
@@ -67,21 +91,7 @@ class ClarificationMiddleware(AgentMiddleware[ClarificationMiddlewareState]):
         question = args.get("question", "")
         clarification_type = args.get("clarification_type", "missing_info")
         context = args.get("context")
-        options = args.get("options", [])
-
-        # Some models (e.g. Qwen3-Max) serialize array parameters as JSON strings
-        # instead of native arrays. Deserialize and normalize so `options`
-        # is always a list for the rendering logic below.
-        if isinstance(options, str):
-            try:
-                options = json.loads(options)
-            except (json.JSONDecodeError, TypeError):
-                options = [options]
-
-        if options is None:
-            options = []
-        elif not isinstance(options, list):
-            options = [options]
+        options = clarification_options(args.get("options"))
 
         # Type-specific prefixes. Keep them textual so frontend chat does not
         # inherit noisy emoji from internal clarification control flow.

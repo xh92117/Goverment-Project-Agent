@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Dataset } from "@/features/ndt/datasets-api";
 import { importDatasetPair, pairSoftwareFiles, preflightSoftware, type SoftwarePackage } from "@/features/ndt/software-api";
-import { deleteAnalysis, publishAnalysisResult, type Analysis } from "@/features/ndt/workbench-api";
+import { analysisImageUrl, deleteAnalysis, publishAnalysisResult, type Analysis } from "@/features/ndt/workbench-api";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -51,6 +51,14 @@ describe("software pair intake and shared preflight", () => {
       expect(headers.get("Idempotency-Key")).toBe("replay-key");
       expect(headers.get("X-CSRF-Token")).toBe("csrf");
     }
+  });
+  it("pins explicit IAE import and addresses images by project and task", async () => {
+    const fetcher = vi.fn().mockResolvedValue(new Response("{}"));
+    vi.stubGlobal("fetch", fetcher);
+    await importDatasetPair("p/a", new File(["bytes"], "1.bin"), new File(["{}"], "1.oac3"), "key", undefined, "iae");
+    expect(fetcher.mock.calls[0]?.[0]).toBe("/api/ndt/projects/p%2Fa/datasets/pair?software_id=iae");
+    expect(analysisImageUrl("p/a", "a/2", "preview")).toBe("/api/ndt/projects/p%2Fa/analyses/a%2F2/result/images/preview");
+    expect(analysisImageUrl("p/a", "a/2", "original")).toBe("/api/ndt/projects/p%2Fa/analyses/a%2F2/result/images/original");
   });
   it("pins dataset and SOP versions without executable controls", async () => {
     const fetcher = vi.fn().mockResolvedValue(new Response("{}"));

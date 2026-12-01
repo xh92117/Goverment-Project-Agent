@@ -804,6 +804,26 @@ class TestAsyncExecutionPath:
     """Test _aexecute() async execution path."""
 
     @pytest.mark.anyio
+    async def test_observed_execution_keeps_values_result_and_token_callbacks(self, classes, base_config, mock_agent, msg):
+        observer = MagicMock()
+        captured = {}
+
+        async def observed_stream(state, **kwargs):
+            captured.update(kwargs)
+            yield "messages", (msg.ai("partial", "msg-1"), {})
+            yield "values", {"messages": [msg.ai("Complete expert result", "msg-1")]}
+
+        mock_agent.astream = observed_stream
+        executor = classes["SubagentExecutor"](config=base_config, tools=[], execution_observer=observer)
+        with patch.object(executor, "_create_agent", return_value=mock_agent):
+            result = await executor._aexecute("Query public documents")
+        assert result.status == classes["SubagentStatus"].COMPLETED
+        assert result.result == "Complete expert result"
+        assert captured["stream_mode"] == ["values", "messages"]
+        assert observer in captured["config"]["callbacks"]
+        observer.trace.update.assert_called_once_with("task:" + result.task_id, status="running", persist=True)
+
+    @pytest.mark.anyio
     async def test_aexecute_success(self, classes, base_config, mock_agent, msg):
         """Test successful async execution returns completed result."""
         SubagentExecutor = classes["SubagentExecutor"]

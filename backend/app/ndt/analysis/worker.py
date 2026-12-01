@@ -5,14 +5,17 @@ import logging
 import os
 import signal
 import threading
+from contextlib import suppress
 from uuid import uuid4
 
 from app.gateway.project_store import make_project_store
-from app.ndt.analysis.artifacts import analysis_root, store_execution
+from app.ndt.analysis.artifacts import InvalidAnalysisImage, analysis_root, store_analysis_images, store_execution
 from app.ndt.analysis.repository import AnalysisRepository
+from app.ndt.dataset_schemas import ParameterSource
 from app.ndt.datasets import DatasetService
-from app.ndt.services import NdtProjectService
-from app.ndt.software_runtime import RESULT_WARNINGS, execute_vendor, runtime_adapter_version, runtime_binary_hashes, runtime_platform
+from app.ndt.services import NdtConflictError, NdtNotFoundError, NdtProjectService
+from app.ndt.software import SoftwareCatalog
+from app.ndt.software_runtime import NativeExecutionError
 
 logger = logging.getLogger(__name__)
 
@@ -102,9 +105,12 @@ class NativeAnalysisWorker:
             return False
         request, attempt = claimed
         datasets = self.datasets_factory(request.owner_user_id)
+        frozen = request.validation_snapshot_json
         stop = threading.Event()
         native = None
         artifact = None
+        image_artifacts = []
+        requires_image = False
         execution = {
             "schema_version": "ndt-native-execution-v1",
             "outcome": "failed",
@@ -113,54 +119,106 @@ class NativeAnalysisWorker:
             "record_results": [],
             "vendor_json": None,
             "elapsed_seconds": None,
-            "adapter_version": runtime_adapter_version(),
-            "platform": runtime_platform(),
-            "binary_sha256": runtime_binary_hashes(),
-            "warnings": RESULT_WARNINGS,
+            "adapter_version": None,
+            "platform": None,
+            "binary_sha256": {},
+            "warnings": [],
         }
         try:
+            # Resolve the immutable package and recipe recorded at submission.
+            catalog = SoftwareCatalog()
+            try:
+                package, digest, operation, adapter = await asyncio.to_thread(
+                    catalog.resolve_recipe, request.recipe_id, request.recipe_version, frozen["software_version"], frozen["package_sha256"]
+                )
+            except (NdtConflictError, NdtNotFoundError):
+                if not frozen.get("plugin_protocol"):
+                    raise
+                raise NativeExecutionError("plugin_version_unavailable") from None
+            requires_image = adapter.result_kind == "vendor_image_unreviewed"
+            execution.update(adapter.execution_defaults())
+            skill_name = catalog.skill_name(package)
+            if (
+                package.software_id != frozen["software_id"]
+                or digest != frozen["package_sha256"]
+                or operation.id != frozen["operation_id"]
+                or operation.version != frozen["operation_version"]
+                or operation.sop_version != frozen["sop_version"]
+                or frozen.get("adapter_id", adapter.adapter_id) != adapter.adapter_id
+                or frozen.get("skill_name", skill_name) != skill_name
+            ):
+                raise ValueError("Software operation snapshot changed")
             snapshot = await datasets.get(request.project_id, request.dataset_id, version=request.dataset_revision)
-            frozen = request.validation_snapshot_json
             if snapshot.model_dump(mode="json") != frozen["dataset"]:
                 raise ValueError("Dataset snapshot changed")
-            raw = await datasets.raw_path(snapshot)
-            metadata = await datasets.companion_path(snapshot)
-            # Preserve the exact catalog/SOP version accepted at submission.
-            from app.ndt.software import SoftwareCatalog
-
-            SoftwareCatalog().get(frozen["software_id"], frozen["software_version"], frozen["package_sha256"])
-            work = analysis_root(self.paths, request.owner_user_id) / request.analysis_id / attempt.attempt_id / "native"
-            native = asyncio.create_task(asyncio.to_thread(execute_vendor, work, raw, metadata, frozen["dataset"], stop, frozen["request"]["parameters"]))
-            while not native.done():
-                current = await self.repository.get_analysis_status(request.owner_user_id, request.project_id, request.analysis_id)
-                if self.stopping.is_set() or current is None or current["state"] != "running":
-                    stop.set()
-                await asyncio.sleep(0.1)
-            execution = await native
-            # Deleting the project or changing originals during execution cannot
-            # publish an accepted result even if the native program completed.
-            await datasets.projects.get_project(request.project_id)
-            await datasets.raw_path(snapshot)
+            parameters = frozen["request"]["parameters"]
+            if not package.is_plugin and (resolve_parameters := getattr(adapter, "resolve_parameters", None)):
+                resolved = resolve_parameters({name: ParameterSource.model_validate(value) for name, value in parameters.items()})
+                if resolved != frozen.get("parameter_resolution"):
+                    raise ValueError("Software parameter resolution changed")
+            raw, metadata = await adapter.input_paths(datasets, snapshot)
+            runtime = await asyncio.to_thread(catalog.operation_runtime, package, adapter, skill_name, for_worker=True)
+            if not runtime["can_execute"]:
+                execution["error_code"] = "plugin_unavailable" if package.is_plugin else "runtime_unavailable"
+            elif self.stopping.is_set():
+                execution.update(outcome="needs_attention", error_code="worker_interrupted")
+            else:
+                work = analysis_root(self.paths, request.owner_user_id) / request.analysis_id / attempt.attempt_id / "native"
+                execution_options = {"frozen": frozen} if package.is_plugin else {}
+                native = asyncio.create_task(asyncio.to_thread(adapter.execute, work, raw, metadata, frozen["dataset"], stop, parameters, **execution_options))
+                while not native.done():
+                    current = await self.repository.get_analysis_status(request.owner_user_id, request.project_id, request.analysis_id)
+                    if self.stopping.is_set() or current is None or current["state"] != "running":
+                        stop.set()
+                    await asyncio.sleep(0.1)
+                execution.update(await native)
+                # An accepted result requires a live project and unchanged input originals.
+                if execution["outcome"] == "succeeded":
+                    await datasets.projects.get_project(request.project_id)
+                    await adapter.input_paths(datasets, snapshot)
+        except NativeExecutionError as exc:
+            execution["error_code"] = exc.code
         except asyncio.CancelledError:
             stop.set()
-            if native:
-                execution = await asyncio.shield(native)
-            execution.update(outcome="needs_attention", error_code="worker_interrupted", vendor_result=None, vendor_json=None)
+            if native is not None:
+                with suppress(Exception):
+                    execution.update(await asyncio.shield(native))
+            execution.update(outcome="needs_attention", error_code="worker_interrupted", vendor_result=None, vendor_json=None, record_results=[])
         except Exception:
             stop.set()
-            if native:
-                await asyncio.shield(native)
-            execution.update(outcome="failed", error_code="input_or_environment_changed", vendor_result=None, vendor_json=None)
+            if native is not None:
+                with suppress(Exception):
+                    finished = await asyncio.shield(native)
+                    if finished["outcome"] == "needs_attention":
+                        execution.update(finished)
+            if execution["outcome"] != "needs_attention":
+                execution.update(outcome="failed", error_code="input_or_environment_changed", vendor_result=None, vendor_json=None, record_results=[])
             logger.exception("Native execution could not be accepted: %s", request.analysis_id)
-        execution["provenance"] = {key: value for key, value in request.validation_snapshot_json.items() if key != "dataset"}
+        bmp = execution.pop("image_bmp", None)
+        if execution["outcome"] == "succeeded" and requires_image:
+            try:
+                resolution = frozen.get("parameter_resolution") or {}
+                settings = resolution.get("sdk_settings") or {}
+                requested_size = settings.get("image_size") or resolution.get("image_size")
+                expected_size = (requested_size["width"], requested_size["height"]) if requested_size else None
+                execution["images"], image_artifacts = await asyncio.to_thread(
+                    store_analysis_images, self.paths, request.owner_user_id, request.analysis_id, attempt.attempt_id, bmp, expected_size
+                )
+            except InvalidAnalysisImage:
+                execution.update(outcome="failed", error_code="result_image_invalid")
+            except Exception:
+                execution.update(outcome="failed", error_code="result_storage_failed")
+                logger.exception("Native image storage failed: %s", request.analysis_id)
+        execution["provenance"] = {key: value for key, value in frozen.items() if key != "dataset"}
         try:
             artifact = await asyncio.to_thread(store_execution, self.paths, request.owner_user_id, request.analysis_id, attempt.attempt_id, execution)
-        except OSError:
-            execution.update(outcome="failed", error_code="result_storage_failed")
+        except (OSError, TypeError, ValueError):
+            if execution["outcome"] != "needs_attention":
+                execution.update(outcome="failed", error_code="result_storage_failed")
             logger.exception("Native result storage failed: %s", request.analysis_id)
         for retry in range(3):
             try:
-                await self.repository.finish(request, attempt, outcome=execution["outcome"], artifact=artifact, execution=execution)
+                await self.repository.finish(request, attempt, outcome=execution["outcome"], artifact=artifact, execution=execution, image_artifacts=image_artifacts)
                 break
             except Exception:
                 current = await self.repository.get_analysis_status(request.owner_user_id, request.project_id, request.analysis_id)

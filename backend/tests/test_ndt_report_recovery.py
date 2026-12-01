@@ -23,6 +23,8 @@ from app.ndt.reports import report_recovery
 from app.ndt.research import ResearchMiddleware, ResearchRun
 from app.ndt.schemas import NdtDeliverablePatchRequest
 from deerflow.config.subagents_config import ResearchBudgetConfig
+from deerflow.runtime.events.store.memory import MemoryRunEventStore
+from deerflow.runtime.journal import RunJournal
 
 
 def tool_message(result, call_id="call"):
@@ -232,14 +234,26 @@ def test_changing_workers_cannot_reset_failed_creation_limit(ndt):
     asyncio.run(run())
 
 
-def test_research_final_gate_preserves_report_deficiency(ndt, monkeypatch):
+@pytest.mark.parametrize("lead", [True, False])
+def test_research_final_gate_preserves_report_deficiency(ndt, monkeypatch, lead):
     async def run():
         bad = await execute_call(ndt, create(), "missing-publication")
         research = ResearchRun(ResearchBudgetConfig())
+        events = MemoryRunEventStore()
+        journal = RunJournal("run", "thread", events)
         monkeypatch.setattr(research, "unreviewed_delivery", lambda: "其他检索尚未核验")
         graph = create_agent(CaptureModel(responses=[AIMessage(content="should not run")]), tools=[],
-            middleware=[NdtScopeMiddleware(ndt), ResearchMiddleware(research, lead=True)])
-        result = await graph.ainvoke({"messages": [HumanMessage(content="保存报告"), tool_message(bad)]})
+            middleware=[NdtScopeMiddleware(ndt, recover_context=lead), ResearchMiddleware(research, lead=lead)])
+        result = await graph.ainvoke({"messages": [HumanMessage(content="保存报告"), tool_message(bad)]},
+            context={"__run_journal": journal})
         assert "已停止自动保存" in result["messages"][-1].content
         assert "其他检索" not in result["messages"][-1].content
+        await journal.flush()
+        messages = await events.list_messages("thread")
+        assert len(messages) == (1 if lead else 0)
+        if lead:
+            assert messages[0]["content"]["content"] == result["messages"][-1].content
+            completion = journal.get_completion_data()
+            assert completion["last_ai_message"] == result["messages"][-1].content
+            assert completion["llm_call_count"] == 0 and completion["total_tokens"] == 0
     asyncio.run(run())

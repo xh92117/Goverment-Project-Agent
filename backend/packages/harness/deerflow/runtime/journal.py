@@ -53,11 +53,13 @@ class RunJournal(BaseCallbackHandler):
         progress_reporter: Callable[[dict], Awaitable[None]] | None = None,
         progress_flush_interval: float = 5.0,
         initial_state: dict | None = None,
+        ndt_run: bool = False,
     ):
         super().__init__()
         self.run_id = run_id
         self.thread_id = thread_id
         self._store = event_store
+        self._ndt_run = ndt_run
         self._track_tokens = track_token_usage
         self._flush_threshold = flush_threshold
         self._progress_reporter = progress_reporter
@@ -195,6 +197,9 @@ class RunJournal(BaseCallbackHandler):
 
     def on_chain_end(self, outputs: Any, *, run_id: UUID, **kwargs: Any) -> None:
         waiting = isinstance(outputs, Mapping) and bool(outputs.get("__interrupt__"))
+        if (self._research_stream_guard and self._research_stream_guard.get("suppress")
+                and self._research_stream_guard.get("redact_response")):
+            outputs = {"delivery_validation_pending": True}
         self._put(event_type="run.pause" if waiting else "run.end", category="trace" if waiting else "outputs",
                   content=outputs, metadata={"status": "waiting_approval" if waiting else "success"})
         self._flush_sync()
@@ -301,10 +306,16 @@ class RunJournal(BaseCallbackHandler):
                 self._seen_llm_starts.add(rid)
 
             # Trace event: llm_response (OpenAI completion format)
+            recorded_message = message
+            if research_hidden and self._research_stream_guard.get("redact_response"):
+                recorded_message = message.model_copy(update={
+                    "content": "", "tool_calls": [], "invalid_tool_calls": [],
+                    "additional_kwargs": {"delivery_validation_pending": True}, "response_metadata": {},
+                })
             self._put(
                 event_type="llm.ai.response",
                 category="trace" if research_hidden else "message",
-                content=message.model_dump(),
+                content=recorded_message.model_dump(),
                 metadata={
                     "caller": caller,
                     "model_name": model_name,
@@ -348,7 +359,8 @@ class RunJournal(BaseCallbackHandler):
     def on_llm_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
         self._llm_start_times.pop(str(run_id), None)
         self._llm_model_names.pop(str(run_id), None)
-        self._put(event_type="llm.error", category="trace", content=str(error))
+        self._put(event_type="llm.error", category="trace", content=str(error),
+                  metadata={"caller": self._identify_caller(kwargs.get("tags"))})
 
     def on_tool_start(self, serialized, input_str, *, run_id, parent_run_id=None, tags=None, metadata=None, inputs=None, **kwargs):
         """Handle tool start event, cache tool call ID for later correlation"""
@@ -360,7 +372,8 @@ class RunJournal(BaseCallbackHandler):
         try:
             if isinstance(output, ToolMessage):
                 msg = cast(ToolMessage, output)
-                self._put(event_type="llm.tool.result", category="message", content=msg.model_dump())
+                self._put(event_type="llm.tool.result", category="message", content=msg.model_dump(),
+                          metadata={"caller": self._identify_caller(kwargs.get("tags"))})
                 self._record_message_summary(msg)
             elif isinstance(output, Command):
                 cmd = cast(Command, output)
@@ -387,8 +400,10 @@ class RunJournal(BaseCallbackHandler):
     # -- Internal methods --
 
     def _put(self, *, event_type: str, category: str, content: str | dict = "", metadata: dict | None = None) -> None:
+        from deerflow.runtime.serialization import public_event_record
+
         self._buffer.append(
-            {
+            public_event_record({
                 "thread_id": self.thread_id,
                 "run_id": self.run_id,
                 "event_type": event_type,
@@ -396,7 +411,7 @@ class RunJournal(BaseCallbackHandler):
                 "content": content,
                 "metadata": metadata or {},
                 "created_at": datetime.now(UTC).isoformat(),
-            }
+            }, ndt_run=self._ndt_run)
         )
         if len(self._buffer) >= self._flush_threshold:
             self._flush_sync()

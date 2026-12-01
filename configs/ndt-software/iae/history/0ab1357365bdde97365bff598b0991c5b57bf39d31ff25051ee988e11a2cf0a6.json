@@ -1,0 +1,713 @@
+{
+  "schema_version": "ndt-software-package-v2",
+  "software_id": "iae",
+  "method_family": "impact_echo",
+  "name": "IAE 冲击回波",
+  "version": "1.4.1",
+  "adapter_id": "ndt-sdk-cli-v1",
+  "platforms": [
+    "windows"
+  ],
+  "input_extensions": [
+    ".bin",
+    ".oac3"
+  ],
+  "operations": [
+    {
+      "id": "impact-echo-contour",
+      "name": "冲击回波频谱等值线分析",
+      "version": "1.3.0",
+      "input_formats": [
+        "iae-oac3-bin-v1"
+      ],
+      "parameters": [
+        {
+          "name": "analysis_method",
+          "label": "信号分析方法",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "fft",
+            "fftms",
+            "mem"
+          ],
+          "choice_labels": {
+            "fft": "FFT",
+            "fftms": "FFTms",
+            "mem": "MEM",
+            "sdk_default": "SDK 默认"
+          },
+          "group": "频谱分析"
+        },
+        {
+          "name": "fft_type",
+          "label": "FFT 频谱类型",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "amplitude",
+            "power"
+          ],
+          "choice_labels": {
+            "amplitude": "振幅频谱",
+            "power": "功率频谱"
+          },
+          "source_field": "spectrum_values.m_iFFTType",
+          "applies_when": {
+            "analysis_method": [
+              "fft",
+              "fftms"
+            ]
+          },
+          "group": "频谱分析"
+        },
+        {
+          "name": "frequency_start",
+          "label": "频谱起始频率",
+          "kind": "number",
+          "unit": "SDK 频率单位",
+          "required": false,
+          "minimum": 0,
+          "source_field": "spectrum_values.fxStart",
+          "applies_when": {
+            "analysis_method": [
+              "fft",
+              "fftms"
+            ]
+          },
+          "group": "频谱分析"
+        },
+        {
+          "name": "frequency_end",
+          "label": "频谱截止频率",
+          "kind": "number",
+          "unit": "SDK 频率单位",
+          "required": false,
+          "minimum": 0,
+          "source_field": "spectrum_values.fxFinal",
+          "applies_when": {
+            "analysis_method": [
+              "fft",
+              "fftms"
+            ]
+          },
+          "group": "频谱分析"
+        },
+        {
+          "name": "mem_mode",
+          "label": "MEM 模式",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "auto",
+            "stability",
+            "resolution"
+          ],
+          "choice_labels": {
+            "auto": "自动最优化",
+            "stability": "增强稳定性",
+            "resolution": "增强分辨力"
+          },
+          "source_field": "spectrum_values.m_iMEMMode",
+          "applies_when": {
+            "analysis_method": [
+              "mem"
+            ]
+          },
+          "group": "频谱分析"
+        },
+        {
+          "name": "mem_time_min",
+          "label": "MEM 最短时间",
+          "kind": "number",
+          "unit": "ms",
+          "required": false,
+          "minimum": 0,
+          "source_field": "spectrum_values.fTmin",
+          "applies_when": {
+            "analysis_method": [
+              "mem",
+              "fftms"
+            ]
+          },
+          "group": "频谱分析"
+        },
+        {
+          "name": "mem_time_max",
+          "label": "MEM 最长时间",
+          "kind": "number",
+          "unit": "ms",
+          "required": false,
+          "minimum": 0,
+          "source_field": "spectrum_values.fTmax",
+          "applies_when": {
+            "analysis_method": [
+              "mem",
+              "fftms"
+            ]
+          },
+          "group": "频谱分析"
+        },
+        {
+          "name": "mem_time_interval",
+          "label": "MEM 时间间隔",
+          "kind": "number",
+          "unit": "ms",
+          "required": false,
+          "minimum": 0,
+          "source_field": "spectrum_values.fTint",
+          "applies_when": {
+            "analysis_method": [
+              "mem",
+              "fftms"
+            ]
+          },
+          "group": "频谱分析"
+        },
+        {
+          "name": "spectrum_display",
+          "label": "频谱纵坐标模式",
+          "group": "频谱分析",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "standard",
+            "logarithmic",
+            "power"
+          ],
+          "choice_labels": {
+            "standard": "标准",
+            "logarithmic": "对数增强",
+            "power": "幂函数增强"
+          },
+          "source_field": "spectrum_values.m_iDspSpec"
+        },
+        {
+          "name": "pulse_correction",
+          "label": "冲击修正",
+          "group": "频谱分析",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "off",
+            "on"
+          ],
+          "choice_labels": {
+            "off": "关闭",
+            "on": "开启"
+          },
+          "source_field": "spectrum_values.m_iMODPULSE"
+        },
+        {
+          "name": "amplitude_normalization",
+          "label": "幅值归一化",
+          "group": "频谱分析",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "off",
+            "on"
+          ],
+          "choice_labels": {
+            "off": "关闭",
+            "on": "开启"
+          },
+          "source_field": "spectrum_values.m_iNORML"
+        },
+        {
+          "name": "fft_smoothing",
+          "label": "FFT 平滑",
+          "group": "频谱分析",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "off",
+            "on"
+          ],
+          "choice_labels": {
+            "off": "关闭",
+            "on": "开启"
+          },
+          "source_field": "spectrum_values.m_iSMOOTHFFT"
+        },
+        {
+          "name": "sensor_correction",
+          "label": "传感器自动修正",
+          "group": "频谱分析",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "off",
+            "on"
+          ],
+          "choice_labels": {
+            "off": "关闭",
+            "on": "开启"
+          },
+          "source_field": "spectrum_values.m_iMODSENRESN"
+        },
+        {
+          "name": "sensor_frequency",
+          "label": "传感器固有频率",
+          "group": "频谱分析",
+          "kind": "number",
+          "unit": "SDK 频率单位",
+          "required": false,
+          "minimum": 0,
+          "source_field": "spectrum_values.m_fSENDOMFRQ"
+        },
+        {
+          "name": "sensor_damping",
+          "label": "传感器阻尼比",
+          "group": "频谱分析",
+          "kind": "number",
+          "unit": "比值",
+          "required": false,
+          "minimum": 0,
+          "source_field": "spectrum_values.m_fSENDAMPRATIO"
+        },
+        {
+          "name": "baseline_correction",
+          "label": "基准线补正",
+          "group": "波形处理",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "off",
+            "on"
+          ],
+          "choice_labels": {
+            "off": "关闭",
+            "on": "开启"
+          },
+          "preset": "off"
+        },
+        {
+          "name": "wave_noise_treatment",
+          "label": "波形处理方式",
+          "group": "波形处理",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "none",
+            "bpf",
+            "emd",
+            "wavelet",
+            "least_squares",
+            "hamming"
+          ],
+          "choice_labels": {
+            "none": "无",
+            "bpf": "带通滤波",
+            "emd": "EMD",
+            "wavelet": "小波去噪",
+            "least_squares": "最小二乘",
+            "hamming": "汉明窗"
+          },
+          "preset": "none"
+        },
+        {
+          "name": "wave_smoothing_passes",
+          "label": "移动平滑次数",
+          "group": "波形处理",
+          "kind": "integer",
+          "unit": "次",
+          "required": false,
+          "preset": 0,
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        {
+          "name": "wave_integration",
+          "label": "积分处理",
+          "group": "波形处理",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "acceleration",
+            "velocity",
+            "displacement"
+          ],
+          "choice_labels": {
+            "acceleration": "加速度",
+            "velocity": "速度",
+            "displacement": "位移"
+          },
+          "preset": "acceleration"
+        },
+        {
+          "name": "trigger_noise_factor",
+          "label": "频道间混信消除系数",
+          "group": "波形处理",
+          "kind": "number",
+          "unit": "系数",
+          "required": false,
+          "preset": 0,
+          "minimum": 0
+        },
+        {
+          "name": "bandpass_upper",
+          "label": "带通滤波上限",
+          "group": "波形处理",
+          "kind": "number",
+          "unit": "kHz",
+          "required": false,
+          "preset": 25,
+          "minimum": 0
+        },
+        {
+          "name": "bandpass_lower",
+          "label": "带通滤波下限",
+          "group": "波形处理",
+          "kind": "number",
+          "unit": "kHz",
+          "required": false,
+          "preset": 0.5,
+          "minimum": 0
+        },
+        {
+          "name": "bandpass_transition",
+          "label": "带通滤波过渡频率",
+          "group": "波形处理",
+          "kind": "number",
+          "unit": "kHz",
+          "required": false,
+          "preset": 0.1,
+          "minimum": 0
+        },
+        {
+          "name": "emd_remove_order",
+          "label": "EMD 消除阶数",
+          "group": "波形处理",
+          "kind": "integer",
+          "unit": "阶",
+          "required": false,
+          "preset": 1,
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        {
+          "name": "emd_skip_points",
+          "label": "EMD 跳跃点数",
+          "group": "波形处理",
+          "kind": "integer",
+          "unit": "点",
+          "required": false,
+          "preset": 1,
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        {
+          "name": "mileage_start",
+          "label": "测线起点",
+          "group": "测线与波速",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "source_field": "impact_values.m_fYmin"
+        },
+        {
+          "name": "point_interval",
+          "label": "测点间隔",
+          "group": "测线与波速",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "source_field": "impact_values.m_fDy"
+        },
+        {
+          "name": "impacts_per_point",
+          "label": "每测点敲击次数",
+          "group": "测线与波速",
+          "kind": "integer",
+          "unit": "次",
+          "required": false,
+          "minimum": 1,
+          "maximum": 2147483647,
+          "source_field": "impact_values.m_iYNum"
+        },
+        {
+          "name": "detection_direction",
+          "label": "检测方向",
+          "group": "测线与波速",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "horizontal",
+            "vertical"
+          ],
+          "choice_labels": {
+            "horizontal": "水平",
+            "vertical": "垂直"
+          },
+          "source_field": "impact_values.m_sDetDirec"
+        },
+        {
+          "name": "wave_speed",
+          "label": "弹性波速",
+          "group": "测线与波速",
+          "kind": "number",
+          "unit": "km/s",
+          "required": false,
+          "minimum": 0,
+          "source_field": "impact_values.m_fIEVp"
+        },
+        {
+          "name": "auto_wave_speed_correction",
+          "label": "波速自动修正",
+          "group": "测线与波速",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "off",
+            "on"
+          ],
+          "choice_labels": {
+            "off": "关闭",
+            "on": "开启"
+          },
+          "source_field": "impact_values.m_bModVpStr"
+        },
+        {
+          "name": "design_thickness_1",
+          "label": "设计厚度 1",
+          "group": "设计厚度",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "minimum": 0,
+          "source_field": "impact_values.m_fDesignThick1"
+        },
+        {
+          "name": "design_thickness_2",
+          "label": "设计厚度 2",
+          "group": "设计厚度",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "minimum": 0,
+          "source_field": "impact_values.m_fDesignThick2"
+        },
+        {
+          "name": "design_thickness_3",
+          "label": "设计厚度 3",
+          "group": "设计厚度",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "minimum": 0,
+          "source_field": "impact_values.m_fDesignThick3"
+        },
+        {
+          "name": "design_thickness_4",
+          "label": "设计厚度 4",
+          "group": "设计厚度",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "minimum": 0,
+          "source_field": "impact_values.m_fDesignThick4"
+        },
+        {
+          "name": "design_thickness_5",
+          "label": "设计厚度 5",
+          "group": "设计厚度",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "minimum": 0,
+          "source_field": "impact_values.m_fDesignThick5"
+        },
+        {
+          "name": "design_thickness_6",
+          "label": "设计厚度 6",
+          "group": "设计厚度",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "minimum": 0,
+          "source_field": "impact_values.m_fDesignThick6"
+        },
+        {
+          "name": "design_thickness_7",
+          "label": "设计厚度 7",
+          "group": "设计厚度",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "minimum": 0,
+          "source_field": "impact_values.m_fDesignThick7"
+        },
+        {
+          "name": "design_thickness_8",
+          "label": "设计厚度 8",
+          "group": "设计厚度",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "minimum": 0,
+          "source_field": "impact_values.m_fDesignThick8"
+        },
+        {
+          "name": "point_distance_1",
+          "label": "测点距离 1",
+          "group": "测点距离",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "source_field": "impact_values.m_fDisPoint1"
+        },
+        {
+          "name": "point_distance_2",
+          "label": "测点距离 2",
+          "group": "测点距离",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "source_field": "impact_values.m_fDisPoint2"
+        },
+        {
+          "name": "point_distance_3",
+          "label": "测点距离 3",
+          "group": "测点距离",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "source_field": "impact_values.m_fDisPoint3"
+        },
+        {
+          "name": "point_distance_4",
+          "label": "测点距离 4",
+          "group": "测点距离",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "source_field": "impact_values.m_fDisPoint4"
+        },
+        {
+          "name": "point_distance_5",
+          "label": "测点距离 5",
+          "group": "测点距离",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "source_field": "impact_values.m_fDisPoint5"
+        },
+        {
+          "name": "point_distance_6",
+          "label": "测点距离 6",
+          "group": "测点距离",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "source_field": "impact_values.m_fDisPoint6"
+        },
+        {
+          "name": "point_distance_7",
+          "label": "测点距离 7",
+          "group": "测点距离",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "source_field": "impact_values.m_fDisPoint7"
+        },
+        {
+          "name": "point_distance_8",
+          "label": "测点距离 8",
+          "group": "测点距离",
+          "kind": "number",
+          "unit": "m",
+          "required": false,
+          "source_field": "impact_values.m_fDisPoint8"
+        },
+        {
+          "name": "image_width",
+          "label": "图像宽度",
+          "kind": "integer",
+          "unit": "像素",
+          "required": false,
+          "minimum": 1,
+          "maximum": 2048,
+          "group": "输出图像"
+        },
+        {
+          "name": "image_height",
+          "label": "图像高度",
+          "kind": "integer",
+          "unit": "像素",
+          "required": false,
+          "minimum": 1,
+          "maximum": 2048,
+          "group": "输出图像"
+        }
+      ],
+      "default_profile": {
+        "version": "iae-full-settings-v1",
+        "parameters": {
+          "analysis_method": "mem",
+          "mem_mode": "auto",
+          "mem_time_min": 0.003,
+          "mem_time_max": 0.5,
+          "mem_time_interval": 0.001,
+          "image_width": 500,
+          "image_height": 500
+        }
+      },
+      "sop_version": "1.3.0",
+      "verification_required": [
+        "原始波形使用采样点和原始幅值。频率单位按 SDK 字段保留，采样时间和幅值的物理单位待确认。",
+        "设计厚度、测点距离等为 SDK 评估配置。工程判定需核对独立实测依据。"
+      ],
+      "sop": [
+        {
+          "id": "input",
+          "title": "核对成对原件",
+          "instruction": "核对同名 BIN 和 OAC3、IAE 文件结构、数据版本及输入摘要。只有一件时保留项目内原件并请用户补齐同名文件。"
+        },
+        {
+          "id": "parameters",
+          "title": "确认参数来源",
+          "instruction": "未指定参数时沿用 SDK 默认分析，宽高默认各 500 像素。用户指定 FFT、FFTms 或 MEM 时分别传 analysis_method=fft、fftms、mem，参数单位为选项。工作台和对话均只覆盖用户指定的字段。采用频谱参数时，其余频谱设置取自 OAC3，并保持原件不变。不要把 OAC3 声明的算法当作 SDK 默认实测值。未指定方法却给出专用参数时，以原件声明的方法校验适用性。 设置项涵盖频谱、波形、评估和输出图像。填写波形参数时，未填的同组参数采用工作台预设。评估参数从临时 OAC3 工作副本传入 SDK，工程原件保持不变。敲击次数由 SDK 保存回读，当前厂商版本未说明其参与计算。"
+        },
+        {
+          "id": "preflight",
+          "title": "预检与提交",
+          "instruction": "固定软件版本、SOP 版本、清单摘要和数据版本。检查入参、项目方法、执行环境和授权。can_submit=true 后按组提交，一组原件对应一个任务。"
+        },
+        {
+          "id": "result",
+          "title": "核对任务和图件",
+          "instruction": "通过任务 ID 查询真实状态。成功后读取 iae_result 的 SDK 图轴、评估配置和测线里程，并提供原始 BMP 与结构化 JSON。区分最后测点与图像边界，文件名里程只用于交叉核对。MEM 与 FFTms 显示 SDK 深度轴，FFT 显示 SDK 频率坐标。设计厚度为配置值。"
+        }
+      ],
+      "recipe_version": "1.2.0",
+      "result_kind": "vendor_image_unreviewed",
+      "requires_companion": true,
+      "parameter_mode": "task",
+      "aliases": [
+        "iae",
+        "冲击回波",
+        "频谱",
+        "等值线",
+        "impact echo",
+        "contour"
+      ],
+      "method_conflicts": {
+        "low_strain": "项目已登记为低应变法。IAE 冲击回波分析适用于登记为冲击回波法的项目。"
+      }
+    }
+  ]
+}

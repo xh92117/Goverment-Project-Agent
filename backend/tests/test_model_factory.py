@@ -27,7 +27,9 @@ def test_openai_model_instances_do_not_share_async_transports(timeout):
     second = factory_module.create_chat_model(app_config=cfg, attach_tracing=False)
     try:
         assert first.root_async_client._client is not second.root_async_client._client
-        expected = DEFAULT_TIMEOUT if timeout is None else Timeout(timeout)
+        expected = Timeout(DEFAULT_TIMEOUT) if timeout is None else Timeout(timeout)
+        if timeout is None:
+            expected.connect = 30.0
         assert first.request_timeout == expected
         assert second.request_timeout == expected
     finally:
@@ -1285,3 +1287,15 @@ def test_runtime_owned_retries_override_sdk_and_thinking_settings(monkeypatch, m
     assert FakeChatModel.captured_kwargs["max_retries"] == (0 if managed else 7)
     assert FakeChatModel.captured_kwargs["extra_body"]["enable_thinking"] is False
     assert model.max_retries == 4
+
+
+def test_explicit_call_parameters_override_config_without_duplicate_keywords(monkeypatch):
+    model = _make_model(max_tokens=32768)
+    model.temperature = 0.9
+    config = _make_app_config([model])
+    _patch_factory(monkeypatch, config)
+    factory_module.create_chat_model(max_tokens=8192, temperature=0, max_retries=5, managed_retries=True)
+    assert FakeChatModel.captured_kwargs["max_tokens"] == 8192
+    assert FakeChatModel.captured_kwargs["temperature"] == 0
+    assert FakeChatModel.captured_kwargs["max_retries"] == 0
+    assert model.max_tokens == 32768

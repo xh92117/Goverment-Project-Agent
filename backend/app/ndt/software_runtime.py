@@ -45,6 +45,13 @@ MAX_OUTPUT = 262144
 TIMEOUT_SECONDS = 30
 
 
+def native_project_method_conflict(recipe_id: str | None, registered_method: str | None) -> str | None:
+    """Compare known recipes against explicit project methods, independent of the SDK family label."""
+    if recipe_id == RECIPE_ID and registered_method == "low_strain":
+        return "项目已登记为低应变法。电杆分析配方不适用于该方法，请为本项目选择适用的配方。"
+    return None
+
+
 class NativeExecutionError(RuntimeError):
     def __init__(self, code: str):
         super().__init__(code)
@@ -72,13 +79,17 @@ def runtime_adapter_version(platform_name: str | None = None) -> str:
     return LINUX_ADAPTER_VERSION if (platform_name or runtime_platform()) == "linux" else WINDOWS_ADAPTER_VERSION
 
 
-def runtime_directory(platform_name: str | None = None) -> Path:
+def runtime_root() -> Path:
     # SDK installations belong to the checkout; user data only holds job copies.
     source_root = Path(__file__).resolve().parents[3]
     root = Path(os.getenv("NDT_SOFTWARE_RUNTIME_ROOT") or source_root / "instrument-sdks").expanduser()
     if not root.is_absolute():
         root = source_root / root
-    return root / "telegraphpole" / (platform_name or runtime_platform() or "unsupported")
+    return root
+
+
+def runtime_directory(platform_name: str | None = None) -> Path:
+    return runtime_root() / "telegraphpole" / (platform_name or runtime_platform() or "unsupported")
 
 
 def digest(path: Path) -> str:
@@ -315,7 +326,7 @@ class PosixProcessGroup:
         return None
 
 
-def execute_vendor(work: Path, raw: Path, metadata: Path, snapshot: dict, stop: threading.Event, parameters: dict | None = None) -> dict:
+def execute_vendor(work: Path, raw: Path, metadata: Path, snapshot: dict, stop: threading.Event, parameters: dict | None = None, *, parent_process_group: bool = False) -> dict:
     """Run one data version in a fresh directory; stop is polled during execution."""
     started = time.monotonic()
     code, result, vendor_json, record_results = None, None, None, []
@@ -353,7 +364,7 @@ def execute_vendor(work: Path, raw: Path, metadata: Path, snapshot: dict, stop: 
             raise NativeExecutionError("input_changed")
         if stop.is_set():
             raise NativeExecutionError("cancelled")
-        job = WindowsJob() if selected == "windows" else PosixProcessGroup()
+        job = WindowsJob() if selected == "windows" else None if parent_process_group else PosixProcessGroup()
         with (work / "stdout.bin").open("wb") as output, (work / "stderr.bin").open("wb") as error:
             executable = "ndt-telegraphpole.exe" if arguments else "demo.exe" if selected == "windows" else "demo"
             command = [str(work / executable), *arguments]
@@ -362,11 +373,12 @@ def execute_vendor(work: Path, raw: Path, metadata: Path, snapshot: dict, stop: 
                 process_options["creationflags"] = subprocess.CREATE_NO_WINDOW
             else:
                 process_options.update(
-                    start_new_session=True,
+                    start_new_session=not parent_process_group,
                     env={"HOME": str(work), "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "LD_LIBRARY_PATH": str(work), "PATH": "/usr/bin:/bin", "TMPDIR": str(work)},
                 )
             process = subprocess.Popen(command, **process_options)
-            job.attach(process)
+            if job:
+                job.attach(process)
             process.stdin.write(b"1\nexit\n")
             process.stdin.close()
             while process.poll() is None:

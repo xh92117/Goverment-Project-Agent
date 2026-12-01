@@ -2,6 +2,7 @@
 
 from typing import Literal
 
+from app.ndt.kb.schemas import LibraryReference
 from app.ndt.schemas import _RequestModel
 
 SECTIONS = {
@@ -30,6 +31,7 @@ SECTIONS = {
 
 class CandidateRequest(_RequestModel):
     kind: Literal["plan", "report"]
+    template_reference: LibraryReference | None = None
 
 
 def candidate_markdown(kind: Literal["plan", "report"]) -> str:

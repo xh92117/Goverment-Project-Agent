@@ -22,6 +22,7 @@ class _RunStream:
     condition: asyncio.Condition = field(default_factory=asyncio.Condition)
     ended: bool = False
     start_offset: int = 0
+    execution: dict | None = None
 
 
 class MemoryStreamBridge(StreamBridge):
@@ -86,9 +87,15 @@ class MemoryStreamBridge(StreamBridge):
 
     async def publish(self, run_id: str, event: str, data: Any) -> None:
         stream = self._get_or_create_stream(run_id)
-        entry = StreamEvent(id=self._next_id(run_id), event=event, data=data)
         async with stream.condition:
-            stream.events.append(entry)
+            if event == "custom" and isinstance(data, dict) and data.get("type") == "execution_trace" and data.get("version") == 1:
+                from deerflow.runtime.serialization import serialize_lc_object
+
+                data = serialize_lc_object(data)
+                previous = {} if data.get("reset") or stream.execution is None else {item["id"]: item for item in stream.execution["entries"]}
+                previous.update({item["id"]: item for item in data["entries"]})
+                stream.execution = {**data, "reset": True, "entries": list(previous.values())}
+            stream.events.append(StreamEvent(id=self._next_id(run_id), event=event, data=data))
             current = self._streams.get(run_id) is stream
             if current:
                 self._retained_events += 1
@@ -114,10 +121,17 @@ class MemoryStreamBridge(StreamBridge):
         *,
         last_event_id: str | None = None,
         heartbeat_interval: float = 15.0,
+        execution_snapshot: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         stream = self._get_or_create_stream(run_id)
         async with stream.condition:
             next_offset = self._resolve_start_offset(stream, last_event_id)
+            snapshot = None
+            if execution_snapshot and stream.execution is not None:
+                snapshot = StreamEvent(id=stream.events[-1].id if stream.events else "", event="custom", data=stream.execution)
+        if snapshot is not None:
+            yield snapshot
+            snapshot = None
 
         while True:
             async with stream.condition:
@@ -128,10 +142,18 @@ class MemoryStreamBridge(StreamBridge):
                         run_id,
                         stream.start_offset,
                     )
-                    next_offset = stream.start_offset
+                    if execution_snapshot and stream.execution is not None:
+                        entry = StreamEvent(id=stream.events[-1].id, event="custom", data=stream.execution)
+                        next_offset = stream.start_offset
+                        # Yield outside the condition; never hold its lock across a consumer await.
+                        snapshot = entry
+                    else:
+                        next_offset = stream.start_offset
 
                 local_index = next_offset - stream.start_offset
-                if 0 <= local_index < len(stream.events):
+                if snapshot is not None:
+                    entry, snapshot = snapshot, None
+                elif 0 <= local_index < len(stream.events):
                     entry = stream.events[local_index]
                     next_offset += 1
                 elif stream.ended:
@@ -148,6 +170,9 @@ class MemoryStreamBridge(StreamBridge):
                 yield END_SENTINEL
                 return
             yield entry
+
+    def subscribe_execution(self, run_id: str, *, last_event_id: str | None = None):
+        return self.subscribe(run_id, last_event_id=last_event_id, execution_snapshot=True)
 
     async def cleanup(self, run_id: str, *, delay: float = 0) -> None:
         target = self._streams.get(run_id)

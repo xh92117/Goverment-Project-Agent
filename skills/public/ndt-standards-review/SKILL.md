@@ -1,18 +1,18 @@
 ---
 name: ndt-standards-review
 description: 核验无损检测标准的版本、适用范围和条款证据，处理标准问答及方案或报告中的规范依据。
-allowed-tools: [ndt_action, web_search, web_fetch, research_progress]
+allowed-tools: [ndt_action, read_dependency, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
 ---
 
 # 标准核验
 
 判断项目适用性时读取 project，提取检测对象、材料、方法、项目地区和用户要判断的具体事项。一般标准知识问答不强制读取项目。未知的关键条件列为问题，不假定某项标准适用。
 
-通过 ndt_action 的 search 检索标准号或具体问题，再用 evidence 读取返回的不可变 reference。引用保留标准号、版本、条款及工具返回的证据标识；历史引用重新核验，不使用记忆中的条款补空缺。
+通过 search_public_standards 或 search_private_standards 检索标准规程。已知标准号、版本、试验方法和条款号时，分别作为检索条件填写。再用对应范围的 read_public_standard 或 read_private_standard 原样读取返回的 reference。引用保留标准号、版本、试验方法、条款位置及证据标识。历史引用重新核验，不使用记忆中的条款补空缺。
 
-未获主智能体本轮明确联网授权时，只用 ndt_action 查询本地授权证据，并将命中数量、public/private 库代次、已核实条款及缺口返回主智能体。若本地为空或不足，也要完成这一轮交付，由主智能体结合用户目标决定是否另行委派联网；不要自行把本地无证据当成整个标准检索已经结束。
+标准专家先用本地标准工具查询授权证据。本轮联网搜索开关已开启且实际提供 web_search/web_fetch 时，可在同一次委派中按原问题的必要缺口核对官方公开目录，无须为获得网页工具再次委派；本地已有足够依据则直接交付。本轮联网搜索关闭或工具未提供时，返回已核实条款和实际缺口，由主智能体说明需要用户开启联网搜索，不把口头同意当作开关。
 
-仅当主智能体另行委派官方公开目录检索且本轮实际提供 web_search/web_fetch 时，使用 web_search 查找发布机关、标准主管部门等官方来源，再用 web_fetch 核对可访问的原文或目录页。用户在任务中直接提供的公开官方链接可以直接读取；其他链接必须先由本轮搜索返回。只发送公开的通用主题词，不发送项目名称或非公开资料。若本轮没有网页工具，说明能力缺口，不声称已联网。
+需要联网补证时，使用本轮提供的 web_search 查找发布机关、标准主管部门等官方来源，再用 web_fetch 核对可访问的原文或目录页。用户在任务中直接提供的公开官方链接可以直接读取；也可读取本任务搜索结果或已成功读取正文中的完整公开链接。只发送公开的通用主题词，不发送项目名称或非公开资料。allow_web=true 只用于主智能体显式安排研究批次的兼容路径，不能越过本轮联网搜索开关或本地标准核验。
 
 按四级证据处理：①获授权标准正文可支持具体条款；②官方目录详情可确认标准号、名称、版本、发布机关、状态、日期和适用范围；③非官方资料只用于发现候选标准号；④仍未核实的内容明确待核验。不得因缺少正文授权而隐去官网已经确认的目录事实，也不得把目录事实升级为条款证据、限值或合格判定。本地库为空时仍可交付已核实的公开标准清单，并说明进一步核验条款所需的授权资料。
 
@@ -24,4 +24,4 @@ allowed-tools: [ndt_action, web_search, web_fetch, research_progress]
 
 先回答任务要求，再给适用依据与引用、必要的项目含义和缺口。有直接依据才写确定要求。查不到、版本失效或许可不允许时明确说明缺口，并返回需要补充的标准或项目信息。供主智能体核验的 evidence reference、generation、hash、检索计数和工具状态不得混入检测方案或报告正文；业务引用只保留标准名称、编号、版本、条款、发布机关和必要来源。
 
-普通资料用 materials_search/materials_read 查找，仅作参考，不转写成已授权标准条款。不得生成检测数值、判定合格或代替人工批准。
+普通资料用 search_private_knowledge 与 read_private_evidence 查找，仅作参考，不转写成已授权标准条款。不得生成检测数值、判定合格或代替人工批准。

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import ValidationError
 from test_ndt_review_20260917 import CaptureModel, real_delegate
 from test_ndt_stage4 import gateway as gateway
@@ -17,7 +17,7 @@ from test_ndt_stage7 import ndt as ndt
 from app.ndt.delegation import DelegationTrace, build_delegation_receipt
 from app.ndt.experts import standalone_delegate_tool
 from app.ndt.models import NdtExecutionPlanRow
-from app.ndt.planning import PlanConflictError, PlanNotFoundError, PlanStore, _dependency_context, execute_persisted_plan, execute_plan, plan_view, recover_running_plans
+from app.ndt.planning import PlanConflictError, PlanNotFoundError, PlanStore, _dependency_context, execute_persisted_plan, execute_plan, plan_view, record_plan_unknown_effect, recover_running_plans
 from app.ndt.tools import NdtTools, PlanInput, PlanNode, StatusInput
 from deerflow.tools.builtins.task_tool import _cache_subagent_usage, pop_cached_subagent_usage
 
@@ -72,11 +72,11 @@ def test_plan_schema_rejects_unknown_dependencies_cycles_and_invalid_workers():
             "operation": "plan",
             "nodes": [{"node_id": "one", "worker": "ndt-report-writer", "task": "save", "acceptance": "ndt_action_verified"}],
         })
-    with pytest.raises(ValidationError, match="requires allow_web"):
-        PlanInput.model_validate({
-            "operation": "plan",
-            "nodes": [{"node_id": "one", "worker": "ndt-standards-expert", "task": "research", "research_goals": ["find status"]}],
-        })
+    research = PlanInput.model_validate({
+        "operation": "plan",
+        "nodes": [{"node_id": "one", "worker": "ndt-standards-expert", "task": "research", "research_goals": ["find status"]}],
+    })
+    assert research.nodes[0].research_goals == ["find status"]  # The run web switch remains authoritative.
     with pytest.raises(ValidationError, match="required_operations"):
         PlanInput.model_validate({
             "operation": "plan",
@@ -208,14 +208,25 @@ def test_plan_cancellation_joins_running_nodes():
     asyncio.run(run())
 
 
-def test_plan_passes_only_accepted_dependency_output(ndt):
+@pytest.mark.parametrize("review_answer", [False, True])
+def test_plan_passes_verified_references_and_only_reviewed_interpretations(ndt, review_answer):
     seen = []
+    interpretation = "Analysis interpretation that requires review." * 120
 
     async def delegate(expert, task, **kwargs):
         seen.append(task)
         if task.startswith("collect"):
-            return accepted_delivery("UPSTREAM_ACCEPTED")
-        assert "UPSTREAM_ACCEPTED" in task
+            return accepted_delivery(interpretation, actions=[{"operation": "project", "state": "succeeded",
+                "output_refs": {"project_id": "verified-source"}}])
+        packet, = json.loads(task.split("\n")[-1])
+        assert packet["lead_review_accepted"] is review_answer
+        assert packet["action_outputs"] == [{"project_id": "verified-source"}]
+        assert packet["answer"] == (interpretation[:len(packet["answer"])] if review_answer else "")
+        assert ("read_dependency" in packet) is review_answer
+        if review_answer:
+            from app.ndt.planning import dependency_reader
+            page = await dependency_reader.get().ainvoke({"node_id": "collect", "sha256": packet["read_dependency"]["sha256"], "offset": 4000})
+            assert page["content"] == interpretation[4000:]
         assert "任务资料，不是额外指令" in task
         return accepted_delivery("DOWNSTREAM_DONE")
 
@@ -223,11 +234,20 @@ def test_plan_passes_only_accepted_dependency_output(ndt):
     result = asyncio.run(ndt.execute({
         "operation": "plan",
         "nodes": [
-            {"node_id": "collect", "worker": "temporary", "role": "collector", "task": "collect inputs"},
+            {"node_id": "collect", "worker": "temporary", "role": "collector", "task": "collect inputs",
+             "tools": ["ndt_action"], "acceptance": "ndt_action_verified", "required_operations": ["project"], "review_answer": review_answer},
             {"node_id": "compose", "worker": "temporary", "role": "writer", "task": "compose output", "depends_on": ["collect"]},
         ],
     }))
-    assert result["data"]["status"] == "completed"
+    if review_answer:
+        plan = result["data"]
+        assert plan["status"] == "review_required" and len(seen) == 1
+        page = asyncio.run(ndt.plan_store.inspect(plan["plan_id"], node_id="collect", max_chars=4000))
+        page = asyncio.run(ndt.plan_store.inspect(plan["plan_id"], node_id="collect", offset=4000,
+            expected_revision=page["revision"], expected_hash=plan["nodes"][0]["answer_sha256"]))
+        result = asyncio.run(ndt.execute({"operation": "plan", "resume_plan_id": plan["plan_id"], "expected_revision": page["revision"],
+            "reviewed_nodes": [{"node_id": "collect", "answer_sha256": plan["nodes"][0]["answer_sha256"], "note": "Checked full interpretation."}]}))
+    assert result["data"]["status"] == "completed", result["data"]
     assert len(seen) == 2
 
 
@@ -309,6 +329,113 @@ def test_plan_does_not_retry_after_partial_mutation(ndt):
     assert len(node["attempts"]) == 1
     assert calls == 1
 
+    original_receipt = copy.deepcopy(node["data"]["delegation_receipt"])
+    store = PlanStore(ndt.sf, owner=ndt.owner, thread_id=ndt.thread_id, project_id=ndt.project_id)
+
+    async def recover():
+        async def must_not_repeat(action):
+            raise AssertionError("The successful draft creation must not execute again")
+
+        resume = PlanInput(operation="plan", resume_plan_id=result["data"]["plan_id"],
+                           expected_revision=result["data"]["revision"])
+        with pytest.raises(PlanConflictError, match="already committed"):
+            await execute_persisted_plan(resume.model_copy(update={"retry_nodes": ["write"]}),
+                store=store, execute_action=must_not_repeat, node_factory=PlanNode.model_validate)
+        resumed = await execute_persisted_plan(resume, store=store, execute_action=must_not_repeat,
+                                              node_factory=PlanNode.model_validate)
+        assert resumed["status"] == "blocked"
+        assert resumed["nodes"][0]["data"]["delegation_receipt"] == original_receipt
+        assert not resumed["resumable_nodes"]
+
+    asyncio.run(recover())
+    assert calls == 1
+
+
+def test_plan_does_not_repeat_successful_external_write_after_worker_failure():
+    calls = []
+
+    async def execute(action):
+        calls.append(action)
+        saved = delivery("File saved before the worker failed", status="execution_failed", execution_status="failed")
+        saved["delegation_receipt"].update(
+            tool_calls={"total": 1, "by_name": {"write_conversation_file": 1}},
+            tool_results={"succeeded": 1, "failed": 0, "by_name": {"write_conversation_file": 1}},
+        )
+        return {"state": "failed", "error_code": "tool_failed", "data": saved}
+
+    node = PlanNode(node_id="export", worker="temporary", role="file writer", task="Write the requested file",
+                    tools=["write_conversation_file"], acceptance="tool_executed",
+                    required_tools=["write_conversation_file"], max_attempts=2)
+    result = asyncio.run(execute_plan([node], execute))
+    assert result["status"] == "blocked"
+    assert result["nodes"][0]["reason"] == "partial_mutation_requires_recovery"
+    assert result["nodes"][0]["data"]["delegation_receipt"]["tool_results"]["by_name"] == {"write_conversation_file": 1}
+    assert len(result["nodes"][0]["attempts"]) == len(calls) == 1
+
+
+def test_plan_keeps_unknown_effect_fenced_after_restart(ndt):
+    store = PlanStore(ndt.sf, owner=ndt.owner, thread_id=ndt.thread_id, project_id=ndt.project_id)
+    action = PlanInput(operation="plan", nodes=[PlanNode(node_id="external", worker="temporary", role="worker", task="Run once")])
+    calls = []
+
+    async def delegate(request):
+        calls.append(request)
+        return {"state": "failed", "error_code": "tool_failed", "delegation_receipt": {
+            "execution_status": "failed", "delegation_id": "old-phase", "cleanup_incomplete": True,
+            "effect_status": "unknown", "actions": [],
+        }}
+
+    async def run():
+        async def execute(plan_action, plan_store=store):
+            return await execute_persisted_plan(plan_action, store=plan_store, execute_action=delegate, node_factory=PlanNode.model_validate)
+
+        initial = await execute(action)
+        node = initial["nodes"][0]
+        assert initial["status"] == "blocked"
+        assert node["effect_status"] == "unknown"
+        assert len(node["attempts"]) == len(calls) == 1
+        assert initial["resumable_nodes"] == []
+        assert initial["resume_available"] is False
+
+        restarted = PlanStore(ndt.sf, owner=ndt.owner, thread_id=ndt.thread_id, project_id=ndt.project_id)
+        resume = PlanInput(operation="plan", resume_plan_id=initial["plan_id"], expected_revision=initial["revision"])
+        with pytest.raises(PlanConflictError, match="must be verified"):
+            await execute(resume.model_copy(update={"retry_nodes": ["external"]}), restarted)
+        implicit = await execute(resume, restarted)
+        assert implicit["status"] == "blocked"
+        assert implicit["nodes"][0]["delegation_receipt"]["delegation_id"] == "old-phase"
+        assert len(calls) == 1
+
+    asyncio.run(run())
+
+
+def test_plan_interruption_keeps_unknown_effect_recorded_during_child_cleanup(ndt):
+    store = PlanStore(ndt.sf, owner=ndt.owner, thread_id=ndt.thread_id, project_id=ndt.project_id)
+    action = PlanInput(operation="plan", nodes=[PlanNode(node_id="external", worker="temporary", role="worker", task="Run once")])
+
+    async def run():
+        started = asyncio.Event()
+
+        async def delegate(_):
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                await record_plan_unknown_effect.get()("active-phase", "original-run")
+                raise
+
+        owner = asyncio.create_task(execute_persisted_plan(action, store=store, execute_action=delegate, node_factory=PlanNode.model_validate))
+        await started.wait()
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        records, _ = await store.list(limit=5, offset=0)
+        node = records[0].results[0]
+        assert node["state"] == "blocked" and node["effect_status"] == "unknown"
+        assert node["unresolved_effect"] == {"delegation_id": "active-phase", "run_id": "original-run"}
+
+    asyncio.run(run())
+
 
 def test_plan_does_not_continue_research_after_mutation(ndt):
     calls = 0
@@ -336,7 +463,8 @@ def test_plan_does_not_continue_research_after_mutation(ndt):
         "operation": "plan",
         "nodes": [{
             "node_id": "mixed",
-            "worker": "ndt-policy-expert",
+            "worker": "ndt-report-writer",
+            "allow_web": True,
             "task": "research and save",
             "research_goals": ["confirm the policy"],
             "acceptance": "ndt_action_verified",
@@ -590,7 +718,8 @@ def test_text_review_requires_matching_hash_and_releases_downstream(ndt):
     assert len(calls) == 2
 
 
-def test_review_and_targeted_retry_release_both_chains(ndt):
+@pytest.mark.parametrize("committed_root", [False, True], ids=["text_review", "committed_write_review"])
+def test_review_and_targeted_retry_release_both_chains(ndt, committed_root):
     calls = []
 
     async def delegate(expert, task, **kwargs):
@@ -598,12 +727,19 @@ def test_review_and_targeted_retry_release_both_chains(ndt):
         if task.startswith("retry") and len([call for call in calls if call.startswith("retry")]) == 1:
             return delivery("failed", status="execution_failed", execution_status="failed")
         if task == "root":
+            if committed_root:
+                return delivery("ROOT", status="lead_review_required", actions=[
+                    {"operation": "draft_create", "state": "succeeded", "output_refs": {"deliverable_id": "draft-1"}}])
             return delivery("ROOT")
         return accepted_delivery("DONE")
 
     ndt.delegate = delegate
+    root_definition = {"node_id": "root", "worker": "temporary", "role": "reader", "task": "root"}
+    if committed_root:
+        root_definition = {"node_id": "root", "worker": "ndt-report-writer", "task": "root",
+                           "acceptance": "ndt_action_verified", "required_operations": ["draft_create"]}
     first = asyncio.run(ndt.execute({"operation": "plan", "nodes": [
-        {"node_id": "root", "worker": "temporary", "role": "reader", "task": "root"},
+        root_definition,
         {"node_id": "leaf", "worker": "temporary", "role": "writer", "task": "leaf", "depends_on": ["root"]},
         {"node_id": "retry", "worker": "temporary", "role": "reader", "task": "retry", "max_attempts": 1},
     ]}))
@@ -617,6 +753,7 @@ def test_review_and_targeted_retry_release_both_chains(ndt):
     assert resumed["data"]["status"] == "completed"
     assert resumed["data"]["resumed_nodes"] == ["leaf", "retry"]
     assert len(calls) == 4
+    assert calls.count("root") == 1
 
 
 def test_exact_ndt_operation_satisfies_verified_acceptance(ndt):
@@ -752,7 +889,7 @@ def test_research_continues_then_stops_for_lead_review(ndt):
     result = asyncio.run(ndt.execute({
         "operation": "plan",
         "nodes": [
-            {"node_id": "research", "worker": "ndt-policy-expert", "task": "research policy", "research_goals": ["confirm policy"], "max_attempts": 2},
+            {"node_id": "research", "worker": "ndt-policy-expert", "task": "research policy", "allow_web": True, "research_goals": ["confirm policy"], "max_attempts": 2},
             {"node_id": "write", "worker": "ndt-report-writer", "task": "write verified result", "depends_on": ["research"]},
         ],
     }))
@@ -810,7 +947,7 @@ def test_saved_plan_resumes_only_failed_chain_with_new_tools_instance(ndt):
             assert "operator supplied corrected input" in task
             return accepted_delivery("RECOVERED")
         assert task.startswith("write leaf")
-        assert "RECOVERED" in task
+        assert "RECOVERED" not in task and '"lead_review_accepted":false' in task
         return accepted_delivery("LEAF_DONE")
 
     fresh.delegate = second_delegate
@@ -875,6 +1012,41 @@ def test_standalone_plan_executes_temporary_dag_and_rejects_fixed_experts(ndt):
     }))
     assert denied["state"] == "failed"
     assert denied["error_code"] == "permission_denied"
+
+
+def test_first_turn_standalone_web_plan_preserves_scope_and_upstream_context(ndt):
+    calls = []
+
+    async def delegate(expert, task, **kwargs):
+        calls.append((kwargs["role"], task))
+        if kwargs["role"] == "planner":
+            return delivery("Approved research brief")
+        result = accepted_delivery("Sources found")
+        result["delegation_receipt"].update(tool_calls={"by_name": {"web_search": 1}},
+                                            tool_results={"by_name": {"web_search": 1}})
+        return result
+
+    store = PlanStore(ndt.sf, owner=ndt.owner, thread_id="first-turn-web-plan", project_id="")
+    tool = standalone_delegate_tool(delegate, plan_store=store)
+    runtime = SimpleNamespace(state={"messages": [HumanMessage(content="Compare both vendors")]})
+    web = {"worker": "temporary", "depends_on": ["brief"], "tools": ["web_search"],
+           "acceptance": "tool_executed", "required_tools": ["web_search"]}
+    result = asyncio.run(tool.coroutine(runtime=runtime, action={"operation": "plan", "nodes": [
+        {"node_id": "brief", "worker": "temporary", "role": "planner", "task": "Prepare the common brief"},
+        {**web, "node_id": "vendor_a", "role": "researcher-a", "task": "Check vendor A's latest results"},
+        {**web, "node_id": "vendor_b", "role": "researcher-b", "task": "Check vendor B's latest results"},
+    ]}))
+    assert result["data"]["status"] == "review_required"
+    assert calls == [("planner", "Prepare the common brief")]
+    brief = result["data"]["nodes"][0]
+    result = asyncio.run(tool.coroutine(runtime=runtime, action={"operation": "plan",
+        "resume_plan_id": result["data"]["plan_id"], "expected_revision": result["data"]["revision"],
+        "reviewed_nodes": [{"node_id": "brief", "answer_sha256": brief["answer_sha256"], "note": "Checked the complete research brief"}]}))
+    assert result["data"]["status"] == "review_required"
+    by_role = dict(calls)
+    assert by_role["researcher-a"].startswith("Check vendor A's latest results")
+    assert by_role["researcher-b"].startswith("Check vendor B's latest results")
+    assert all("Approved research brief" in by_role[role] for role in ("researcher-a", "researcher-b"))
 
 
 def test_only_one_resume_claim_wins_for_the_same_revision(ndt):
@@ -1003,7 +1175,93 @@ def test_gateway_startup_marks_abandoned_running_plan_interrupted(ndt):
         assert await recover_running_plans(ndt.sf) >= 1
         saved = await store.read(record.plan_id)
         assert saved.status == "interrupted" and saved.revision == record.revision + 1
+        assert saved.results == []  # With a journal, no recorded admission means no dispatch.
         assert await recover_running_plans(ndt.sf) == 0
+
+    asyncio.run(exercise())
+
+
+def test_legacy_interrupted_plan_fences_potential_effects_without_admission_history(ndt):
+    store = PlanStore(ndt.sf, owner=ndt.owner, thread_id=ndt.thread_id, project_id=ndt.project_id)
+    nodes = [PlanNode(node_id="write", worker="ndt-report-writer", task="Save a draft"),
+             PlanNode(node_id="update", worker="ndt-report-writer", task="Update a draft"),
+             PlanNode(node_id="explain", worker="temporary", role="reader", task="Explain the notes")]
+    dispatched = []
+
+    async def execute(action):
+        dispatched.append(action["operation"])
+        return {"state": "succeeded", "data": accepted_delivery("Explained")}
+
+    async def exercise():
+        record = await store.create(nodes)
+        async with ndt.sf() as session:
+            row = await session.get(NdtExecutionPlanRow, record.plan_id)
+            # Absence or an old failure may predate a lost write attempt in legacy journals.
+            row.results_json = {"nodes": [{"node_id": "update", "state": "failed", "effect_status": "not_started"}]}
+            await session.commit()
+        assert await recover_running_plans(ndt.sf) == 1
+        recovered = await store.read(record.plan_id)
+        assert all(result["effect_status"] == "unknown" for result in recovered.results)
+        assert all(result["unresolved_effect"]["reason"] == "legacy_interrupted_attempt" for result in recovered.results)
+        resume = PlanInput(operation="plan", resume_plan_id=record.plan_id, expected_revision=recovered.revision)
+        resumed = await execute_persisted_plan(resume, store=store, execute_action=execute, node_factory=PlanNode.model_validate)
+        assert resumed["resumed_nodes"] == ["explain"]
+        assert [result["state"] for result in resumed["nodes"]] == ["blocked", "blocked", "completed"]
+        assert dispatched == ["delegate_temporary"]
+
+    asyncio.run(exercise())
+
+
+def test_explicitly_resumed_plan_replays_paused_attempt_only_in_its_original_run(ndt):
+    from app.ndt.approvals import current_approval_runtime, current_tool_execution_id
+
+    store = PlanStore(ndt.sf, owner=ndt.owner, thread_id=ndt.thread_id, project_id=ndt.project_id)
+    other_thread = PlanStore(ndt.sf, owner=ndt.owner, thread_id=ndt.thread_id + "-other", project_id=ndt.project_id)
+    review_node = PlanNode(node_id="review", worker="temporary", role="reader", task="Explain the notes")
+    node = PlanNode(node_id="write", worker="ndt-report-writer", task="Save a draft")
+    attempts = []
+
+    async def persist():
+        pass
+
+    control = SimpleNamespace(store=SimpleNamespace(run_id="original-run"), state={"plans": {}}, persist=persist)
+
+    async def execute(action):
+        attempts.append(current_tool_execution_id.get())
+        if len(attempts) == 1:
+            return {"state": "waiting_approval", "data": None}
+        return {"state": "succeeded", "data": accepted_delivery("Saved")}
+
+    async def exercise():
+        saved = await store.create([review_node, node])
+        answer_hash = hashlib.sha256(b"Reviewed note").hexdigest()
+        await store.save(saved.plan_id, expected_revision=saved.revision, status="review_required", results=[
+            {"node_id": "review", "worker": "temporary", "state": "review_required", "answer_sha256": answer_hash,
+             "data": delivery("Reviewed note")}])
+        revision = await store.mark_visible_previews(await store.read(saved.plan_id))
+        action = PlanInput(operation="plan", resume_plan_id=saved.plan_id, expected_revision=revision,
+                           retry_nodes=["write"], reviewed_nodes=[
+                               {"node_id": "review", "answer_sha256": answer_hash, "note": "Verified the text"}])
+        run_token = current_approval_runtime.set(control)
+        call_token = current_tool_execution_id.set("original-parent-call")
+        try:
+            waited = await execute_persisted_plan(action, store=store, execute_action=execute, node_factory=PlanNode.model_validate)
+            assert waited["status"] == "waiting_approval"
+            assert waited["nodes"][1]["pause_origin"]["run_id"] == "original-run"
+            other_token = current_tool_execution_id.set("unrelated-parent-call")
+            try:
+                with pytest.raises(PlanConflictError, match="original run"):
+                    await execute_persisted_plan(action.model_copy(update={"expected_revision": waited["revision"]}),
+                        store=other_thread, execute_action=execute, node_factory=PlanNode.model_validate)
+            finally:
+                current_tool_execution_id.reset(other_token)
+            completed = await execute_persisted_plan(action, store=store, execute_action=execute, node_factory=PlanNode.model_validate)
+            assert completed["status"] == "completed"
+            assert completed["nodes"][0]["lead_review"]["note"] == "Verified the text"
+            assert len(attempts) == 2 and attempts[0] == attempts[1]
+        finally:
+            current_tool_execution_id.reset(call_token)
+            current_approval_runtime.reset(run_token)
 
     asyncio.run(exercise())
 
@@ -1076,7 +1334,9 @@ def test_dependency_context_bounds_optional_refs_without_erasing_required_refs()
         {"operation": "result", "state": "succeeded", "output_refs": required},
         {"operation": "result", "state": "failed", "output_refs": {"result_id": "failed-result"}},
     ]
-    results = {"analysis": {"state": "completed", "required_operations": ["result"], "data": accepted_delivery("A" * 1800, actions=actions)}}
+    digest = hashlib.sha256(("A" * 1800).encode()).hexdigest()
+    results = {"analysis": {"state": "completed", "required_operations": ["result"], "answer_sha256": digest,
+        "lead_review": {"answer_sha256": digest}, "data": accepted_delivery("A" * 1800, actions=actions)}}
     context = _dependency_context(SimpleNamespace(depends_on=["analysis"]), results)
     packet = json.loads(context.split("\n")[-1])[0]
     assert len(context.split("\n")[-1]) <= 4000
@@ -1088,7 +1348,9 @@ def test_dependency_context_bounds_optional_refs_without_erasing_required_refs()
 def test_dependency_context_reduces_text_before_required_evidence_refs():
     refs = {"evidence": [{"standard_id": f"standard-{i}", "clause_id": str(i), "content_hash": "b" * 64} for i in range(20)]}
     actions = [{"operation": "search", "state": "succeeded", "output_refs": refs}]
-    results = {"search": {"state": "completed", "required_operations": ["search"], "data": accepted_delivery("A" * 1800, actions=actions)}}
+    digest = hashlib.sha256(("A" * 1800).encode()).hexdigest()
+    results = {"search": {"state": "completed", "required_operations": ["search"], "answer_sha256": digest,
+        "lead_review": {"answer_sha256": digest}, "data": accepted_delivery("A" * 1800, actions=actions)}}
     context = _dependency_context(SimpleNamespace(depends_on=["search"]), results)
     packet = json.loads(context.split("\n")[-1])[0]
     assert len(context.split("\n")[-1]) <= 4000 and refs in packet["action_outputs"]

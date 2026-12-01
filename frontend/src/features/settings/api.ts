@@ -323,7 +323,7 @@ export function listChannels() {
 }
 
 export function restartChannel(name: string) {
-  return apiJson<unknown>(`/api/channels/${encodeURIComponent(name)}/restart`, {
+  return apiJson<{ success: boolean }>(`/api/channels/${encodeURIComponent(name)}/restart`, {
     method: "POST",
   });
 }

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from app.ndt.json_utils import canonical_json_hash
 from app.ndt.kb.corpus_import import CLAUSES, DATABASE_NAME, MANIFEST_NAME, REQUIRES_ACTIVATION, SHA256, _clause_location, _filesystem_path, open_database
-from app.ndt.kb.corpus_query import balanced_terms, broad_order, lexical_scorer, query_terms, source_context, text_support
+from app.ndt.kb.corpus_query import balanced_terms, broad_order, text_support
 from app.ndt.kb.schemas import LibraryReference, StandardsLookup
 
 Authorize = Callable[[dict, str], dict | None]
@@ -258,6 +258,7 @@ def search_corpus(
         raise ValueError("候选收集与原文证据排序不可同时启用")
     from app.ndt.kb.corpus_ranking import _semantic_ranks
     from app.ndt.kb.corpus_versions import select_corpus
+    from deerflow.knowledge.sqlite_index import _lexical_scorer, _query_terms
 
     stats = diagnostics if diagnostics is not None else {}
     stats.pop("query_terms_expanded", None)
@@ -308,18 +309,18 @@ def search_corpus(
             tuple(documents),
         )
         expected_clause = _normalize(request.clause_number) if request.clause_number else None
-        original_terms = query_terms(query)
-        score_text = lexical_scorer(query, original_terms)
+        original_terms = _query_terms(query)
+        score_text = _lexical_scorer(query, original_terms)
         broad = not (required_numbers or request.edition or request.method)
         expanded_query = query
         hybrid_terms = original_terms
         rebalanced = False
         if request.strategy != "keyword" and not selected.get("keyword_only"):
             expanded_query = _expand_hybrid_query(query, request.method)
-            terms = query_terms(expanded_query) if expanded_query != query else original_terms
+            terms = _query_terms(expanded_query) if expanded_query != query else original_terms
             hybrid_terms = balanced_terms(expanded_query, terms)
             rebalanced = hybrid_terms != terms
-        hybrid_score_text = lexical_scorer(query, hybrid_terms) if hybrid_terms != original_terms else None
+        hybrid_score_text = _lexical_scorer(query, hybrid_terms) if hybrid_terms != original_terms else None
         candidates = {}
         lexical = []
         hybrid_lexical = []
@@ -446,6 +447,8 @@ def search_corpus(
                     if access.get("model_excerpt"):
                         start, end = 0, limit
                     else:
+                        from app.ndt.kb.graph import source_context
+
                         excerpt, start = source_context(location["text"], query, limit)
                         end = start + len(excerpt)
                     reference = reference.model_copy(update={"context_start": start, "context_end": end})

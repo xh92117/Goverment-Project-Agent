@@ -8,9 +8,14 @@ import threading
 import time
 from concurrent.futures import Future
 from urllib.parse import urlparse
+from uuid import uuid4
 
+import httpx
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool, Tool
+from pydantic import BaseModel, Field, create_model
+
+from app.ndt.research import canonical_url, reader_marked_truncated, source_withdrawn_response, split_reader_notes, webpage_prose
 
 from deerflow.community.simple_web.tools import _valid_http_url
 from deerflow.config.extensions_config import ExtensionsConfig
@@ -33,6 +38,20 @@ class WebLookupUnavailable(RuntimeError):
     """The server has no configured public web search/fetch capability."""
 
 
+def research_tool_schema(tool):
+    schema = tool.args_schema
+    if tool.name != "web_fetch":
+        return schema
+    description = "Fetch again and charge the request budget to verify time-sensitive information."
+    if isinstance(schema, type) and issubclass(schema, BaseModel):
+        return create_model("FreshWebFetch", __base__=schema,
+                            refresh=(bool, Field(default=False, description=description)))
+    if isinstance(schema, dict):
+        return {**schema, "properties": {**schema.get("properties", {}),
+                "refresh": {"type": "boolean", "default": False, "description": description}}}
+    return schema
+
+
 def isolated_execution_enabled(app_config):
     # LocalSandboxProvider is a host filesystem adapter, not an isolation boundary.
     return app_config.sandbox.use in _ISOLATED_PROVIDERS
@@ -41,9 +60,9 @@ def isolated_execution_enabled(app_config):
 def temporary_tools(app_config, integrations=(), *, conversation_files=False):
     """Server-owned capability catalog; a generated role cannot expand it."""
     forbidden = {
-        "ndt_action", "research_progress", "research_review", "report_source_review", "stage_progress", "ask_clarification", "task", "memory_search", "memory_get",
+        "ndt_action", "research_progress", "research_review", "research_extend", "report_source_review", "stage_progress", "ask_clarification", "task", "memory_search", "memory_get",
         "delegate", "delegate_temporary", "setup_agent", "update_agent", "skill_manage",
-        "read_conversation_file", "write_conversation_file", "read_tool_output", *SANDBOX_TOOL_NAMES,
+        "read_conversation_file", "write_conversation_file", "read_tool_output", "read_knowledge_handoff", *SANDBOX_TOOL_NAMES,
     }
     result = {tool.name: tool for tool in integrations if tool.name not in forbidden}
     if isolated_execution_enabled(app_config):
@@ -81,12 +100,19 @@ def web_tools(app_config):
 def _public_urls(text: str) -> set[str]:
     """Keep actual public URLs, including balanced parentheses in destinations."""
     urls = set()
-    for match in re.findall(r"https?://[^\s<>\"']+", text):
-        url = match.rstrip(".,;:!?]}，。；：！？）】》")
-        excess_closing = max(0, url.count(")") - url.count("("))
-        trailing_closing = len(url) - len(url.rstrip(")"))
-        if removable := min(excess_closing, trailing_closing):
-            url = url[:-removable]
+    # Explicit URL boundaries preserve punctuation belonging to a document's path.
+    pattern = (r'<(?P<angle>https?://[^\s<>]+)>'
+               r'|(?P<quote>["\'\x60])(?P<quoted>https?://[^\s<>]+?)(?P=quote)'
+               r'|\]\((?P<markdown>https?://(?:[^\s()<>]|\([^\s()<>]*\))+)\)'
+               r'|(?P<bare>https?://[^\s<>"\'\x60，。；：！？、）】》」』“”‘’]+)')
+    for match in re.finditer(pattern, text):
+        url = match["angle"] or match["quoted"] or match["markdown"]
+        if url is None:
+            url = match["bare"].rstrip(".,;:!?]}")
+            excess_closing = max(0, url.count(")") - url.count("("))
+            trailing_closing = len(url) - len(url.rstrip(")"))
+            if removable := min(excess_closing, trailing_closing):
+                url = url[:-removable]
         if _valid_http_url(url):
             urls.add(url)
     return urls
@@ -100,7 +126,10 @@ async def _invoke_web_tool(tool, args):
         or implementation is BaseTool.ainvoke and type(tool)._arun is BaseTool._arun
     )
     if not threaded:
-        return await tool.ainvoke(args), False, None
+        try:
+            return await tool.ainvoke(args), False, None
+        except Exception as exc:
+            return None, False, exc
     pending = asyncio.create_task(tool.ainvoke(args))
     cancelled = False
     while not pending.done():
@@ -208,7 +237,7 @@ def _coalesced_web_fetch(fetch, *, audit):
     return invoke
 
 
-def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), audit=None, research=None):
+def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), audit=None, research=None, checkpoint=None):
     """Allow task URLs, search results and links returned by readable fetched pages."""
     if research is not None and audit is None:
         audit = research.audit
@@ -233,6 +262,17 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                     "result_count": 0,
                 }
                 if research:
+                    # A transport outage applies to the index, independently of keywords.
+                    # Reuse only its failure status across this run's authorized workers.
+                    now = time.time()
+                    with research.run.lock:
+                        cooling = any(row.get("engines") == entry["engines"] and 0 <= now - row["provider_failed_at"] < 60
+                                      for peer in research.run.tasks.values() if peer.binding[:3] == research.task.binding[:3]
+                                      for row in peer.searches if "provider_failed_at" in row)
+                    if cooling:
+                        audit["searches"].append({**entry, "status": "blocked", "reason": "provider_cooldown"})
+                        return json.dumps({"status": "blocked", "code": "provider_cooldown", "results": [],
+                            "next_action": "This index recently failed to connect. Read an authorized alternative URL from this task or hand off the gap. Changing keywords uses the same index."})
                     denied = research.take("web_search")
                     if denied:
                         return json.dumps({"status": "blocked", "reason": denied, "results": [], "next_action": "Submit research_progress with gaps and next_strategy; the orchestrator can renew this batch within the run budget."})
@@ -240,16 +280,21 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                 cancelled = False
                 try:
                     if research:
+                        if checkpoint is not None:
+                            checkpoint()
                         await research.run.persist_budget_reservation()
                     result, cancelled, error = await _invoke_web_tool(_tool, kwargs)
                     if error is not None:
                         raise error
                 except Exception as exc:
                     entry.update(status="failed", error_type=type(exc).__name__)
+                    if isinstance(exc, (TimeoutError, ConnectionError, httpx.TransportError)):
+                        entry["provider_failed_at"] = time.time()
                     if audit is not None:
                         audit["searches"].append(entry)
                     if research:
-                        research.task.searches.append(entry)
+                        with research.run.lock:
+                            research.task.searches.append(entry)
                     logger.warning("NDT web search failed engines=%s error=%s", entry["engines"], type(exc).__name__)
                     if cancelled:
                         raise asyncio.CancelledError from exc
@@ -280,7 +325,9 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                         provider=payload.get("provider"),
                     )
                     if research:
-                        from app.ndt.research import canonical_url
+                        if (failed and payload.get("code") == "search_failed" and payload.get("error_type") in {
+                                "TimeoutError", "ConnectError", "ConnectTimeout", "ReadTimeout", "ConnectionError"}):
+                            entry["provider_failed_at"] = time.time()
                         duplicates = 0
                         for item in results:
                             key = canonical_url(item["url"])
@@ -290,6 +337,10 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                         entry.update(duplicate_count=duplicates, new_url_count=len(results) - duplicates)
                         payload["research_feedback"] = {"duplicate_count": duplicates, "new_url_count": len(results) - duplicates,
                                                         "remaining_batch": dict(research.remaining), "note": "New URLs are candidates, not verified evidence. Check relevance; rewrite query or switch an available engine when unproductive."}
+                        if failed:
+                            payload["research_feedback"]["note"] = (
+                                "搜索入口执行失败。任务指定了备用来源时，下一步切换到该来源：已有获准链接就直接读取；"
+                                "若只给出入口名称，在下一次 query 中原样写入其名称或标识及主题。仅改写主题关键词仍在使用同一入口。")
                     result = json.dumps(payload, ensure_ascii=False)
                 except (TypeError, ValueError, KeyError):
                     entry.update(status="failed", reported_error="invalid_search_response")
@@ -297,7 +348,8 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                 if audit is not None:
                     audit["searches"].append(entry)
                 if research:
-                    research.task.searches.append(dict(entry))
+                    with research.run.lock:
+                        research.task.searches.append(dict(entry))
                 logger.info("NDT web search status=%s engines=%s results=%s error=%s", entry["status"], entry["engines"], entry["result_count"], entry.get("reported_error"))
                 if cancelled:
                     raise asyncio.CancelledError
@@ -328,34 +380,54 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                     if research.report or research.closed:
                         return json.dumps({"status": "blocked", "reason": "checkpoint_submitted"})
                     if not refresh:
-                        previous = next((entry for entry in reversed(research.task.fetches)
-                                         if entry.get("url") == url and entry.get("reader_args", {}) == reader_args), None)
-                        if previous and previous.get("code") == "reader_connection_failed" and 0 <= time.time() - previous.get("failed_at", 0) < 60:
-                            if audit is not None:
+                        with research.run.lock:
+                            previous = next((entry for entry in reversed(research.task.fetches)
+                                             if entry.get("url") == url and entry.get("reader_args", {}) == reader_args), {})
+                            source = research.task.cached_source(url, reader_args)
+                            now = time.time()
+                            code = previous.get("code")
+                            failure_current = code == "reader_connection_failed" or (code == "source_withdrawn" and not source)
+                            if failure_current and 0 <= now - previous.get("failed_at", 0) < 60:
                                 audit["fetches"].append({**previous, "cached_failure": True})
-                            return json.dumps({"status": "failed", "code": "reader_connection_failed", "url": url,
-                                               "error": previous.get("reported_error"), "cached_failure": True,
-                                               "next_action": "This URL already failed with the same reader options. Report the blocker or use an available alternative; refresh=true explicitly retries."})
-                    for source in reversed(list(research.task.evidence.values())):
-                        fetched_at = source.get("fetched_at")
-                        ttl = research.run.config.fetch_cache_ttl_seconds
-                        fresh = isinstance(fetched_at, (int, float)) and ttl > 0 and 0 <= time.time() - fetched_at <= ttl
-                        if source["url"] == url and not refresh and fresh and source.get("reader_args", {}) == reader_args:
-                            if research.report or research.closed:
-                                return json.dumps({"status": "blocked", "reason": "checkpoint_submitted"})
-                            audit["fetches"].append({"url": url, "domain": domain, "reader_args": reader_args, "status": "ok", "cached_in_research": True,
-                                                     "truncated": source.get("truncated", False)})
-                            return json.dumps({"status": "ok", **source, "cached_in_research": True}, ensure_ascii=False)
+                                return json.dumps({"status": "failed", "code": code, "url": url,
+                                                   "error": previous.get("reported_error"), "cached_failure": True,
+                                                   "next_action": "This URL already failed with the same reader options. Report the blocker or use an available alternative; refresh=true explicitly retries."})
+                            ttl = research.run.config.fetch_cache_ttl_seconds
+                            fetched_at = source.get("fetched_at") if source else None
+                            if isinstance(fetched_at, (int, float)) and ttl > 0 and 0 <= now - fetched_at <= ttl:
+                                if research.report or research.closed:
+                                    return json.dumps({"status": "blocked", "reason": "checkpoint_submitted"})
+                                audit["fetches"].append({"url": url, "domain": domain, "reader_args": reader_args, "status": "ok", "cached_in_research": True,
+                                                         "truncated": source.get("truncated", False)})
+                                return json.dumps({"status": "ok", **source, "cached_in_research": True}, ensure_ascii=False)
                     denied = research.take("web_fetch")
                     if denied:
                         return json.dumps({"status": "blocked", "reason": denied, "next_action": "Submit research_progress with current evidence, gaps and next_strategy."})
+                    with research.run.lock:
+                        withdrawal_at_start = research.task.withdrawals.get(canonical_url(url), 0)
                 started = time.monotonic()
                 cancelled = False
                 try:
                     if research:
+                        if checkpoint is not None:
+                            checkpoint()
                         await research.run.persist_budget_reservation()
-                    result, cancelled, error = await _invoke_web_tool(_tool, kwargs)
-                    if error is not None:
+                    invocation = kwargs
+                    if research and _tool.response_format == "content_and_artifact":
+                        invocation = {"type": "tool_call", "name": _tool.name, "id": uuid4().hex, "args": kwargs}
+                    result, cancelled, error = await _invoke_web_tool(_tool, invocation)
+                    if isinstance(result, ToolMessage):
+                        artifact = result.artifact
+                        if result.status == "error":
+                            result = {"status": "failed", "error": result.text}
+                        elif isinstance(artifact, dict) and artifact.get("kind") == "web_page":
+                            result = artifact
+                        else:
+                            result = result.content
+                    if (isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 410
+                            and canonical_url(str(error.request.url)) == canonical_url(url)):
+                        result = {"status": "failed", "status_code": 410, "error": "Origin returned HTTP 410 Gone."}
+                    elif error is not None:
                         raise error
                 except asyncio.CancelledError:
                     entry = {"url": url, "domain": domain, "reader_args": reader_args, "status": "cancelled"}
@@ -384,11 +456,17 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                             status = payload.get("status") or ("failed" if payload.get("error") else "completed")
                             content = payload.get("content", "")
                             diagnostics = {key: payload[key] for key in ("error", "provider", "truncated", "code", "next_action") if key in payload}
+                            if isinstance(payload.get("reader_notes"), list):
+                                diagnostics["reader_notes"] = [note for note in payload["reader_notes"] if isinstance(note, str)]
+                            if source_withdrawn_response(payload):
+                                diagnostics["code"] = "source_withdrawn"
                     except (TypeError, ValueError):
                         if isinstance(result, str) and result.startswith(("Fetch request failed:", "Error:", "Invalid URL:")):
                             status = "failed"
                             diagnostics["error"] = result[:500]
-                            if any(marker in result for marker in ("ConnectTimeout", "ConnectError", "provider_cooldown")):
+                            if source_withdrawn_response(diagnostics):
+                                diagnostics["code"] = "source_withdrawn"
+                            elif any(marker in result for marker in ("ConnectTimeout", "ConnectError", "provider_cooldown")):
                                 diagnostics.update(code="reader_connection_failed",
                                                    next_action="The reader connection failed. Check the reported fallback outcome; do not infer anti-bot protection "
                                                                "or retry the same URL. Report the failure or use an available alternative reader.")
@@ -396,23 +474,34 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                                     diagnostics["provider"] = "jina_ai"
                         elif isinstance(result, str):
                             content = result
+                    if diagnostics.get("code") == "source_withdrawn":
+                        status, content = "failed", ""
+                        diagnostics.setdefault("error", "Origin returned HTTP 410 Gone.")
+                        if research:
+                            research.withdraw_source(url)
                     if isinstance(content, str):
-                        # Native readers append notices outside the body limit; keep
-                        # their meaning even when the evidence body is bounded again.
-                        diagnostics["truncated"] = diagnostics.get("truncated") is True or len(content) > 60000 or bool(re.search(
-                            r"(?m)^\[Reader notice: content truncated to \d+ characters\.\]$|^\[truncated\]$", content
-                        ))
+                        notes = diagnostics.get("reader_notes")
+                        if notes is None:
+                            content, notes = split_reader_notes(content)
+                            if notes:
+                                diagnostics["reader_notes"] = notes
+                        diagnostics["truncated"] = diagnostics.get("truncated") is True or len(content) > 60000 or reader_marked_truncated(notes)
                     readable = status in {"ok", "completed"} and isinstance(content, str) and _readable_web_content(content)
-                    if readable:
-                        approved_urls.update(_public_urls(content[:60000]))
                     if research:
                         evidence_id = None
                         if readable:
-                            evidence_id = research.source(url, content[:60000], truncated=diagnostics.get("truncated", False), reader_args=reader_args)
+                            evidence_id = research.source(url, content[:60000], truncated=diagnostics.get("truncated", False),
+                                                          reader_args=reader_args, withdrawal_at_start=withdrawal_at_start,
+                                                          reader_notes=diagnostics.get("reader_notes", []))
+                            if evidence_id is None:
+                                status, content = "failed", ""
+                                diagnostics.update(code="source_withdrawn", error="The source was withdrawn during this read.")
                         elif status in {"ok", "completed"}:
                             status = "unreadable"
                         result = json.dumps({**diagnostics, "status": status, "url": url, "content": content[:60000] if isinstance(content, str) else "", "evidence_id": evidence_id,
                                              "duplicate_of": research.task.evidence[evidence_id].get("duplicate_of") if evidence_id else None}, ensure_ascii=False)
+                    if readable and status in {"ok", "completed"}:
+                        approved_urls.update(_public_urls(content[:60000]))
                     if audit is not None:
                         entry = {"url": url, "domain": domain, "reader_args": reader_args, "status": status, "truncated": diagnostics.get("truncated", False),
                                  "elapsed_ms": int((time.monotonic() - started) * 1000)}
@@ -420,7 +509,7 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                             entry["reported_error"] = str(diagnostics["error"])[:500]
                         if diagnostics.get("code"):
                             entry["code"] = diagnostics["code"]
-                        if diagnostics.get("code") == "reader_connection_failed":
+                        if diagnostics.get("code") in {"reader_connection_failed", "source_withdrawn"}:
                             entry.update(failed_at=time.time(), reader_args=reader_args)
                         audit["fetches"].append(entry)
                         if research:
@@ -433,18 +522,10 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                     if research:
                         research.finish_call()
 
-            from pydantic import BaseModel, Field, create_model
-            fetch_schema = original.args_schema
-            if isinstance(fetch_schema, type) and issubclass(fetch_schema, BaseModel):
-                fetch_schema = create_model("FreshWebFetch", __base__=fetch_schema,
-                    refresh=(bool, Field(default=False, description="Fetch again and charge the request budget; use to verify changing or time-sensitive information.")))
-            elif isinstance(fetch_schema, dict):
-                fetch_schema = {**fetch_schema, "properties": {**fetch_schema.get("properties", {}),
-                    "refresh": {"type": "boolean", "default": False, "description": "Fetch again to verify time-sensitive information."}}}
             scoped.append(StructuredTool(
                 name=original.name,
                 description=original.description + " Fetch exact public URLs from the assignment, this task's web_search results, or its successfully read web_fetch pages.",
-                args_schema=fetch_schema,
+                args_schema=research_tool_schema(original),
                 coroutine=fetch if is_mcp_tool(original) else _coalesced_web_fetch(fetch, audit=audit),
                 metadata=original.metadata,
             ))
@@ -453,20 +534,29 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
     return scoped
 
 
+_CHALLENGE_PROMPT = re.compile(
+    r"(?:verify (?:that )?you are human|(?:please )?complete (?:the )?captcha|"
+    r"(?:请完成|请先完成)(?:以下)?(?:安全|访问)验证(?:后继续(?:访问)?)?|"
+    r"(?:当前正在对访问请求进行人机识别检测[，,]\s*)?向右滑动填充拼图|"
+    r"captcha|安全验证|访问验证|人机识别检测|no content available|no content could be extracted from this page)",
+    re.I,
+)
+
+
 def _readable_web_content(content: str) -> bool:
     """Reject reader error pages without discarding short valid source records."""
-    body = content.split("Markdown Content:", 1)[-1].strip()
-    # Some providers return a title even when extraction has no body.
-    prose = re.sub(r"(?m)^\s*#{1,6}\s+[^\n]*$|^\[Reader notice:[^\n]*\]$", "", body).strip()
+    prose = webpage_prose(content)
     if not prose:
         return False
-    prefix = (content[:1500] + body[:1500]).lower()
-    return not any(marker in prefix for marker in (
-        "verify you are human", "just a moment...", "captcha", "access denied",
-        "403 forbidden", "web 应用防火墙", "人机识别检测", "向右滑动填充拼图",
-        "warning: target url returned error", "请完成安全验证", "访问验证", "安全验证",
-        "no content could be extracted from this page", "*no content available*",
-    ))
+    if re.search(r"(?im)^\s*(?:warning: target url returned error\b|(?:#{1,6}\s+|title:\s*)?(?:403 forbidden|access denied|just a moment\.{3})\s*$)", content[:1500]):
+        return False
+    # A prompt can be quoted in a real procedure. Reject a prompt-only body or
+    # a challenge heading followed by an instruction, not mentions in prose.
+    lines = [re.sub(r"</?(?:html|body|p|div)\b[^>]*>", "", line, flags=re.I).strip(" \t\r*.!。！")
+             for line in prose.splitlines() if line.strip() and not re.match(r"^\s*#{1,6}\s", line)]
+    prompts = [_CHALLENGE_PROMPT.fullmatch(line) for line in lines if line]
+    challenge_heading = re.search(r"(?im)^(?:#{1,6}\s+|title:\s*)(?:captcha|安全验证|访问验证|web 应用防火墙)\s*$", content[:1500])
+    return bool(prompts) and not (all(prompts) or challenge_heading and any(prompts))
 
 
 def external_tools(app_config):

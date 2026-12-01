@@ -1,0 +1,94 @@
+{
+  "schema_version": "ndt-software-package-v2",
+  "software_id": "iae",
+  "method_family": "impact_echo",
+  "name": "IAE 冲击回波",
+  "version": "1.1.0",
+  "adapter_id": "ndt-sdk-cli-v1",
+  "platforms": [
+    "windows"
+  ],
+  "input_extensions": [
+    ".bin",
+    ".oac3"
+  ],
+  "operations": [
+    {
+      "id": "impact-echo-contour",
+      "name": "冲击回波频谱等值线分析",
+      "version": "1.0.0",
+      "input_formats": [
+        "iae-oac3-bin-v1"
+      ],
+      "parameters": [
+        {
+          "name": "image_width",
+          "label": "图像宽度",
+          "kind": "integer",
+          "unit": "像素",
+          "required": false,
+          "minimum": 1,
+          "maximum": 2048
+        },
+        {
+          "name": "image_height",
+          "label": "图像高度",
+          "kind": "integer",
+          "unit": "像素",
+          "required": false,
+          "minimum": 1,
+          "maximum": 2048
+        }
+      ],
+      "default_profile": {
+        "version": "iae-native-defaults-v1",
+        "parameters": {
+          "image_width": 500,
+          "image_height": 500
+        }
+      },
+      "sop_version": "1.0.0",
+      "verification_required": [
+        "OAC3 的采集参数、测点字段和算法声明保留原始来源，实际采用的内部算法及参数优先级待实测确认。",
+        "工程判定需核对可验证的数值、适用依据和独立参考。"
+      ],
+      "sop": [
+        {
+          "id": "input",
+          "title": "核对成对原件",
+          "instruction": "核对同名 BIN 和 OAC3、IAE 文件结构、数据版本及输入摘要。只有一件时保留项目内原件并请用户补齐同名文件。"
+        },
+        {
+          "id": "parameters",
+          "title": "确认参数来源",
+          "instruction": "无用户设置时采用 iae-native-defaults-v1。按用户指定的宽度或高度覆盖相应项，剩余图像尺寸使用默认 500 像素。保留 OAC3 声明和 SDK 实际调用设置。算法、频率和波形设置待授权实跑后开放。"
+        },
+        {
+          "id": "preflight",
+          "title": "预检与提交",
+          "instruction": "固定软件版本、SOP 版本、清单摘要和数据版本。检查入参、项目方法、执行环境和授权。can_submit=true 后按组提交，一组原件对应一个任务。"
+        },
+        {
+          "id": "result",
+          "title": "核对任务和图件",
+          "instruction": "通过任务 ID 查真实状态，成功后读取原始 BMP 和 PNG 预览及参数来源。报告使用已发布的图件。厚度、缺陷与工程判定需相应数值和参考依据。"
+        }
+      ],
+      "recipe_version": "1.0.0",
+      "result_kind": "vendor_image_unreviewed",
+      "requires_companion": true,
+      "parameter_mode": "task",
+      "aliases": [
+        "iae",
+        "冲击回波",
+        "频谱",
+        "等值线",
+        "impact echo",
+        "contour"
+      ],
+      "method_conflicts": {
+        "low_strain": "项目已登记为低应变法。IAE 冲击回波分析适用于登记为冲击回波法的项目。"
+      }
+    }
+  ]
+}

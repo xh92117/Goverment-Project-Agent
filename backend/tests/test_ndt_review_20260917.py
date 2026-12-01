@@ -5,6 +5,7 @@ import importlib
 import json
 import sys
 import threading
+import pytest
 from contextlib import suppress
 from types import SimpleNamespace
 
@@ -39,32 +40,37 @@ class CaptureModel(FakeMessagesListChatModel):
         return super()._generate(messages, *args, **kwargs)
 
 
-def real_delegate(ndt, monkeypatch, model, *, integrations=()):
+def real_delegate(ndt, monkeypatch, model, *, integrations=(), web_search_enabled=None, approval_runtime=None, research_run=None):
     monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
     executor = importlib.import_module("deerflow.subagents.executor")
     for name in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "get_background_task_result", "request_cancel_background_task"):
         monkeypatch.setattr(experts, name, getattr(executor, name))
     monkeypatch.setattr(executor, "create_chat_model", lambda **kwargs: model)
-    cfg = _make_app_config([_make_model("test", supports_thinking=False)])
+    cfg = approval_runtime.app_config if approval_runtime else _make_app_config([_make_model("test", supports_thinking=False)])
     cfg.subagents.max_turns = 64
     if integrations:
         cfg.tools = [ToolConfig(name=tool.name, group="web", use=f"deerflow.community.simple_web.tools:{tool.name}_tool") for tool in integrations]
     prompts = experts.load_expert_prompts(project_root() / "configs/ndt.experts.yaml")
-    delegate = experts.make_delegate(ndt, prompts=prompts, app_config=cfg, model_name="test", middleware=agent.NdtScopeMiddleware, integrations=integrations)
+    delegate = experts.make_delegate(ndt, prompts=prompts, app_config=cfg, model_name="test", middleware=agent.NdtScopeMiddleware, integrations=integrations, web_search_enabled=bool(integrations) if web_search_enabled is None else web_search_enabled, approval_runtime=approval_runtime, research_run=research_run)
     return delegate, executor
 
 
-def test_standards_web_tools_require_orchestrator_authorization(ndt, monkeypatch):
+@pytest.mark.parametrize("scope", ["public", "private"])
+def test_standards_web_tools_require_orchestrator_authorization(ndt, monkeypatch, scope):
     from app.ndt.roles import ORCHESTRATOR_OPERATIONS
     from app.ndt import tools as ndt_tools
 
     assert "allow_web" in json.dumps(ndt.tool(allowed_operations=ORCHESTRATOR_OPERATIONS).args_schema.model_json_schema())
     model = CaptureModel(responses=[
-        AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "search", "search": {"query": "引水隧洞"}}}, "id": "local-search"}]),
+        AIMessage(content="", tool_calls=[{"name": f"search_{scope}_standards", "args": {"search": {"query": "引水隧洞"}}, "id": "local-search"}]),
         AIMessage(content="local results"),
         AIMessage(content="official directory"),
     ])
-    monkeypatch.setattr(ndt_tools, "search_standards", lambda owner, request: {"results": [], "count": 0, "generations": {"public": None, "private": None}})
+    searches = []
+    def standard_search(owner, selected_scope, request):
+        searches.append((owner, selected_scope, request.query))
+        return {"results": [], "count": 0, "generation": None, "legacy_generation": None}
+    monkeypatch.setattr(ndt_tools, "standard_search", standard_search)
     search = StructuredTool.from_function(lambda query: query, name="web_search", description="Search public pages")
     fetch = StructuredTool.from_function(lambda url: url, name="web_fetch", description="Read public pages")
     delegate, _ = real_delegate(ndt, monkeypatch, model, integrations=[search, fetch])
@@ -74,23 +80,47 @@ def test_standards_web_tools_require_orchestrator_authorization(ndt, monkeypatch
     assert local["data"]["standard_search_calls"] == 1
     assert local["data"]["standard_evidence_count"] == 0
     assert local["data"]["evidence_status"] == "no_local_evidence"
-    assert model.bound_names == ["ndt_action"]
+    assert searches == [(ndt.owner, scope, "引水隧洞")]
+    knowledge_names = {
+        "search_public_knowledge", "search_private_knowledge", "read_public_evidence", "read_private_evidence",
+        "search_public_standards", "search_private_standards", "read_public_standard", "read_private_standard",
+    }
+    assert set(model.bound_names) == {"ndt_action", "web_search", "web_fetch", "research_progress"} | knowledge_names
+    trace = asyncio.run(ndt.trace())
+    assert any(row["operation"] == f"search_{scope}_standards" and row["state"] == "succeeded" for row in trace)
     premature = asyncio.run(ndt.execute({"operation": "delegate", "expert": "ndt-standards-expert", "task": "Find official directory", "allow_web": True}))
     assert premature["state"] == "failed" and premature["error_code"] == "permission_denied"
-    online = asyncio.run(ndt.execute({"operation": "delegate", "expert": "ndt-standards-expert", "task": "Find official directory", "allow_web": True, "local_check_action_id": local["action_id"]}))
+    online = asyncio.run(ndt.execute({"operation": "delegate", "expert": "ndt-standards-expert", "task": "Check local evidence", "allow_web": True, "local_check_action_id": local["action_id"]}))
     assert online["state"] == "succeeded"
-    assert set(model.bound_names) == {"ndt_action", "web_search", "web_fetch", "research_progress"}
+    assert set(model.bound_names) == {"ndt_action", "web_search", "web_fetch", "research_progress"} | knowledge_names
     online_plan = asyncio.run(ndt.execute({"operation": "delegate", "expert": "ndt-plan-engineer", "task": "Plan", "allow_web": True}))
     assert online_plan["state"] == "succeeded"
-    assert set(model.bound_names) == {"ndt_action", "web_search", "web_fetch", "research_progress"}
+    assert set(model.bound_names) == {"ndt_action", "web_search", "web_fetch", "research_progress"} | knowledge_names
 
 
-def test_standards_web_authorization_rejects_local_worker_without_search(ndt, monkeypatch):
-    model = CaptureModel(responses=[AIMessage(content="No search performed")])
+def test_standards_web_authorization_does_not_count_generic_knowledge_search(ndt, monkeypatch):
+    from app.ndt import tools as ndt_tools
+    from app.ndt.models import NdtActionRow
+
+    monkeypatch.setattr(ndt_tools, "search_library", lambda *args: {"results": [], "count": 0, "generation": None})
+    model = CaptureModel(responses=[
+        AIMessage(content="", tool_calls=[{"name": "search_public_knowledge", "args": {"search": {"query": "template"}}, "id": "generic-search"}]),
+        AIMessage(content="No standards search performed"),
+    ])
     ndt.delegate, _ = real_delegate(ndt, monkeypatch, model)
     local = asyncio.run(ndt.execute({"operation": "delegate", "expert": "ndt-standards-expert", "task": "Check local standards"}))
     assert local["state"] == "succeeded"
     assert local["data"]["evidence_status"] == "local_search_not_run"
+    assert local["data"]["standard_search_calls"] == 0
+
+    async def retain_pre_split_receipt():
+        async with ndt.sf() as session:
+            row = await session.get(NdtActionRow, local["action_id"])
+            row.references = {**row.references, "standard_search_calls": 1}
+            row.references.pop("standard_search_audit_version", None)
+            await session.commit()
+
+    asyncio.run(retain_pre_split_receipt())
     blocked = asyncio.run(ndt.execute({
         "operation": "delegate", "expert": "ndt-standards-expert", "task": "Search public web",
         "allow_web": True, "local_check_action_id": local["action_id"],
@@ -123,16 +153,16 @@ def test_quality_reviewer_can_page_through_long_draft(ndt, monkeypatch):
 
 def test_cancelled_delegate_joins_child_and_prevents_late_draft(ndt, monkeypatch):
     entered, release = threading.Event(), threading.Event()
-    original = ndt.dispatch
+    original = type(ndt).dispatch
 
-    async def delayed(action, refs, **kwargs):
+    async def delayed(scoped, action, refs, **kwargs):
         if action.operation == "draft_create":
             entered.set()
             while not release.is_set():
                 await asyncio.sleep(0.01)
-        return await original(action, refs, **kwargs)
+        return await original(scoped, action, refs, **kwargs)
 
-    monkeypatch.setattr(ndt, "dispatch", delayed)
+    monkeypatch.setattr(type(ndt), "dispatch", delayed)
     model = CaptureModel(responses=[
         AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "draft_create", "draft": {"kind": "report", "title": "Written after stop", "content": "late content"}, "idempotency_key": "late-save"}}, "id": "save"}], usage_metadata={"input_tokens": 30, "output_tokens": 10, "total_tokens": 40}),
         AIMessage(content="saved"),
@@ -151,7 +181,7 @@ def test_cancelled_delegate_joins_child_and_prevents_late_draft(ndt, monkeypatch
     runtime = SimpleNamespace(config={"callbacks": [recorder]}, tool_call_id="cancel-save")
 
     async def run():
-        task = asyncio.create_task(delegate("ndt-report-writer", "Save a report", runtime=runtime))
+        task = asyncio.create_task(delegate("ndt-report-writer", "Save a report", runtime=runtime, write_operations=["draft_create"]))
         try:
             async with asyncio.timeout(8):
                 while not entered.is_set():

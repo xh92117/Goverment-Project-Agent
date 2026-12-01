@@ -7,58 +7,6 @@ from itertools import zip_longest
 _WORD = re.compile(r"[\u3400-\u9fff]+|[a-z0-9]+")
 _CODE = re.compile(r"[a-z]+\d+[a-z0-9]*")
 _TERM_LIMIT = 80
-_CJK = re.compile(r"[\u4e00-\u9fff]+")
-
-
-def query_terms(query: str) -> list[str]:
-    lower = query.lower()
-    terms = dict.fromkeys(lower.split())
-    for chunk in _CJK.findall(lower):
-        terms[chunk] = None
-        # Short Chinese words must survive the bounded term budget for questions.
-        for length in (2, 3, 4, 8):
-            for start in range(len(chunk) - length + 1):
-                terms[chunk[start:start + length]] = None
-    return list(terms)[:_TERM_LIMIT]
-
-
-def lexical_scorer(query: str, terms: list[str]):
-    phrase = query.lower().strip()
-    weights = [(term, len(term) ** 2) for term in terms]
-    total = sum(weight for _, weight in weights) or 1
-
-    def score(content: str, title: str) -> float:
-        body, heading = content.lower(), title.lower()
-        exact = 2.0 if phrase and phrase in body else 0.0
-        coverage = sum(weight for term, weight in weights if term in body) / total
-        title_coverage = sum(weight for term, weight in weights if term in heading) / total
-        return exact + coverage + 0.25 * title_coverage
-
-    return score
-
-
-def source_context(text: str, query: str, limit: int) -> tuple[str, int]:
-    """Locate a verbatim query passage in an unsplit source."""
-    if len(text) <= limit:
-        return text, 0
-    terms = query_terms(query[:256])
-    paragraphs = re.finditer(r"\S[\s\S]*?(?=\n\s*\n|\Z)", text)
-    best, score = None, 0
-    for paragraph in paragraphs:
-        value = paragraph.group().lower()
-        weight = sum(len(term) ** 2 for term in terms if term in value)
-        if weight > score:
-            best, score = paragraph, weight
-    if best is None:
-        return text[:limit], 0
-    if len(best.group()) <= limit:
-        start = best.start() - (limit - len(best.group())) // 2
-    else:
-        value = best.group().lower()
-        term = max((term for term in terms if term in value), key=len)
-        start = best.start() + value.index(term) - limit // 3
-    start = max(0, min(start, len(text) - limit))
-    return text[start:start + limit], start
 
 
 def _window_terms(window: str) -> list[str]:

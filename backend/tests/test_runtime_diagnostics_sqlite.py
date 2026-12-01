@@ -1,5 +1,6 @@
 """Real temporary SQLite writes and contention expose no SQL or parameters."""
 
+import asyncio
 import json
 import sqlite3
 
@@ -9,6 +10,28 @@ from sqlalchemy.exc import OperationalError
 
 from deerflow.persistence import engine as persistence
 from deerflow.runtime import diagnostics
+
+
+@pytest.mark.anyio
+async def test_concurrent_sqlite_read_then_write_transactions_do_not_lose_updates(tmp_path):
+    await persistence.init_engine('sqlite', url=f"sqlite+aiosqlite:///{tmp_path / 'queued.db'}", sqlite_dir=str(tmp_path))
+    try:
+        engine = persistence.get_engine()
+        async with engine.begin() as connection:
+            await connection.execute(text('CREATE TABLE test_counter (value INTEGER NOT NULL)'))
+            await connection.execute(text('INSERT INTO test_counter VALUES (0)'))
+
+        async def increment():
+            async with engine.begin() as connection:
+                value = (await connection.execute(text('SELECT value FROM test_counter'))).scalar_one()
+                await asyncio.sleep(0.002)  # Force overlapping read/then-write attempts.
+                await connection.execute(text('UPDATE test_counter SET value=:value'), {'value': value + 1})
+
+        await asyncio.gather(*(increment() for _ in range(24)))
+        async with engine.connect() as connection:
+            assert (await connection.execute(text('SELECT value FROM test_counter'))).scalar_one() == 24
+    finally:
+        await persistence.close_engine()
 
 
 @pytest.mark.anyio

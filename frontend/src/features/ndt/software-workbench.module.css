@@ -1,8 +1,45 @@
 .studio {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+  align-items: start;
+  gap: 12px 8px;
   min-width: 0;
   color: var(--c-text);
 }
-.studioHeader,
+.studio::before {
+  grid-area: 1 / 1 / 2 / -1;
+  align-self: stretch;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-md);
+  background: var(--c-surface);
+  content: "";
+}
+.studio > * {
+  grid-column: 1 / -1;
+}
+.studio > .projectSoftwareRow {
+  grid-column: 1;
+  grid-row: 1;
+  padding: 8px 0 8px 10px;
+}
+.studio > .commandActions {
+  grid-column: 2;
+  grid-row: 1;
+  z-index: 1;
+  align-self: end;
+  justify-content: flex-end;
+  padding: 8px 10px 8px 0;
+}
+.commandExport:empty {
+  display: none;
+}
+.commandExport .exportMenu summary {
+  min-height: 32px;
+  padding-block: 4px;
+}
+.commandExport .exportMenu > div {
+  inset-inline: auto 0;
+}
 .datasetBar,
 .resultHeader,
 .dialogHeader {
@@ -11,24 +48,51 @@
   justify-content: space-between;
   gap: 20px;
 }
-.studioHeader {
+.projectSoftwareRow,
+.commandActions {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
   align-items: end;
-  padding-bottom: 24px;
-  border-bottom: 1px solid var(--c-border);
+  gap: 6px 8px;
 }
-.studioHeader h2 {
-  margin: 0 0 6px;
-  font-size: 22px;
-}
-.studioHeader p {
+.studio :is(.projectSoftwareRow, .commandActions) button {
   margin: 0;
-  color: var(--c-muted);
+}
+.studio :is(.projectSoftwareRow, .commandActions) :is(button, select) {
+  min-height: 32px;
+  padding-block: 4px;
+}
+.intake:empty {
+  display: none;
+}
+.intake > [role="alert"],
+.studio > [role="alert"] {
+  margin: 0;
+  color: var(--c-danger);
+  overflow-wrap: anywhere;
 }
 .softwarePicker {
   display: flex;
-  gap: 12px;
+  gap: 8px;
+  align-items: end;
+  flex-wrap: wrap;
 }
-.softwarePicker label,
+.softwarePicker .softwareTrigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+}
+.softwareDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--c-warning);
+}
+.softwareDot[data-ready="true"] {
+  background: var(--c-primary);
+}
 .datasetBar label,
 .parameterFields label {
   display: grid;
@@ -49,27 +113,32 @@
   color: var(--c-text);
   font: inherit;
 }
+.studio :is(.softwarePicker, .softwareFilters, .historyFilters) select {
+  width: auto;
+  max-width: 100%;
+}
+.studio .historyFilters input {
+  width: auto;
+  flex: 0 1 240px;
+}
 .importArea {
   display: flex;
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
-  margin: 20px 0;
+  margin: 0;
 }
-.studio .importArea > button:first-of-type,
 .studio .runButton,
-.parameterDialog .dialogActions button[type="submit"],
-.studio .exportButton {
+.parameterDialog .dialogActions button[type="submit"] {
   border: 1px solid var(--c-primary);
   border-radius: var(--r-sm);
   background: var(--c-primary);
   color: var(--c-primary-contrast);
   font-weight: 600;
 }
-.studio .importArea > button:first-of-type:hover:not(:disabled),
 .studio .runButton:hover:not(:disabled),
 .parameterDialog .dialogActions button[type="submit"]:hover:not(:disabled),
-.studio .exportButton:hover {
+.studio .runButton:focus-visible {
   background: var(--c-primary-2);
 }
 .importArea p[role="alert"] {
@@ -86,55 +155,71 @@
   white-space: nowrap;
 }
 .datasetBar {
-  margin: 20px 0 16px;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 14px;
   color: var(--c-muted);
   font-size: 13px;
 }
-.datasetBar label {
+.datasetBar.datasetBar label {
   color: var(--c-text);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 0;
 }
 .datasetBar select {
-  min-width: 240px;
+  width: auto;
+  max-width: 100%;
+}
+.datasetMetadata {
+  padding-bottom: 2px;
+  overflow-wrap: anywhere;
 }
 .analysisWorkspace {
   display: grid;
-  grid-template-columns: minmax(0, 1.65fr) minmax(320px, 1fr);
-  gap: 0;
-  border: 1px solid var(--c-border);
-  border-radius: var(--r-md);
-  overflow: hidden;
-  background: var(--c-surface);
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
 }
 .wavePane,
 .resultPane {
   min-width: 0;
-  padding: 24px;
+  padding: 14px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-md);
+  background: var(--c-surface);
 }
 .wavePane {
-  border-right: 1px solid var(--c-border);
+  display: grid;
+  gap: 10px;
+  align-content: start;
 }
-.resultPane {
-  background: var(--c-bg-2);
-}
-.resultHeader {
-  align-items: start;
-  margin-bottom: 16px;
-}
-.resultHeader h3 {
-  margin: 0 0 5px;
-  font-size: 18px;
-}
-.resultHeader span {
+.parameterSummary {
   color: var(--c-muted);
   font-size: 12px;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.parameterSummary strong {
+  color: var(--c-text);
+}
+.parameterSummary strong[data-custom="true"],
+.inlineWarning {
+  color: var(--c-warning);
+}
+.resultHeader {
+  margin-bottom: 12px;
+}
+.resultHeader h3 {
+  margin: 0;
+  font-size: 15px;
 }
 .resultHeader button {
   flex: 0 0 auto;
 }
 .runButton {
-  width: 100%;
-  margin-bottom: 18px;
-  padding: 12px 18px;
+  min-height: 32px;
+  padding: 5px 12px;
 }
 .runButton:disabled,
 .dialogActions button:disabled {
@@ -245,27 +330,18 @@
   margin: 0;
   font-variant-numeric: tabular-nums;
 }
-.exportButton {
-  display: inline-block;
-  margin-top: 20px;
-  padding: 10px 16px;
-  text-decoration: none;
-}
-.studio .exportButton {
-  color: var(--c-primary-contrast);
-  text-decoration: none;
-}
 .resultPublish {
   display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  align-items: end;
   gap: 12px;
   margin-top: 20px;
-  padding: 16px;
-  border: 1px solid var(--c-border);
-  border-radius: var(--r-sm);
-  background: var(--c-surface);
+  padding: 14px 0;
+  border-block: 1px solid var(--c-border);
 }
 .resultPublish h4,
 .resultPublish p {
+  grid-column: 1 / -1;
   margin: 0;
 }
 .resultPublish label {
@@ -290,22 +366,134 @@
   gap: 10px;
   flex-wrap: wrap;
 }
-.history {
-  margin-top: 20px;
-  padding: 16px 20px;
+.currentResult > .resultActions {
+  margin-top: 12px;
+}
+.resultTools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+  color: var(--c-muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.exportMenu {
+  position: relative;
+  width: fit-content;
+}
+.exportMenu summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
   border: 1px solid var(--c-border);
   border-radius: var(--r-sm);
+  color: var(--c-text);
+  cursor: pointer;
+  list-style: none;
+}
+.exportMenu summary:hover,
+.exportMenu[open] summary {
+  background: var(--c-surface-2);
+}
+.exportMenu > div {
+  position: absolute;
+  z-index: 1;
+  inset: calc(100% + 4px) auto auto 0;
+  display: grid;
+  min-width: max-content;
+  padding: 4px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-sm);
+  background: var(--c-surface);
+}
+.exportMenu > div :is(a, button) {
+  padding: 7px 9px;
+  border: 0;
+  color: var(--c-text);
+  text-decoration: none;
+  text-align: start;
+  font-size: 13px;
+}
+.exportMenu > div :is(a, button):hover:not(:disabled) {
+  background: var(--c-surface-2);
+}
+.analysisImage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: 10px;
+  margin: 18px 0;
+}
+.analysisImage figcaption {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.analysisImage figcaption span {
+  color: var(--c-muted);
+  font-size: 12px;
+}
+.analysisImage img {
+  max-width: 100%;
+  height: auto;
+  border: 1px solid var(--c-border);
+}
+.analysisImage p {
+  margin: 0;
+}
+.contourRuler {
+  width: 100%;
+}
+.contourRuler canvas {
+  width: 100%;
+  height: auto;
+  vertical-align: top;
+}
+.rulerDownload {
+  color: var(--c-primary);
+  text-underline-offset: 3px;
+  text-decoration: underline;
+}
+.rulerDownload:hover:not(:disabled) {
+  color: var(--c-primary-2);
+}
+.rulerDownload:disabled {
+  color: var(--c-muted);
+  text-decoration: none;
+}
+.history {
+  padding: 12px 14px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-md);
+  background: var(--c-surface);
 }
 .historyItem {
   margin-top: 12px;
-  padding: 12px;
-  border: 1px solid var(--c-border);
-  border-radius: var(--r-sm);
+  padding: 10px 0;
+  border-top: 1px solid var(--c-border);
 }
 .historyItem > summary {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   gap: 12px;
+}
+.historyItem > summary small {
+  display: block;
+  margin-top: 4px;
+  color: var(--c-muted);
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.historyFilters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
 }
 .historyItem > summary span:last-child {
   color: var(--c-muted);
@@ -332,7 +520,9 @@
 .parameterDialog {
   width: min(680px, calc(100% - 32px));
   max-height: calc(100% - 48px);
+  margin: auto;
   padding: 0;
+  overflow: hidden;
   border: 1px solid var(--c-border);
   border-radius: var(--r-lg);
   background: var(--c-surface);
@@ -342,14 +532,69 @@
 .parameterDialog::backdrop {
   background: rgba(0, 0, 0, 0.42);
 }
+.softwareDialog {
+  padding: 18px;
+  overflow: auto;
+}
+.softwareFilters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 16px 0 8px;
+}
+.softwareFilters label {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 8px;
+  border: 1px solid var(--c-border-2);
+  border-radius: var(--r-sm);
+}
+.softwareFilters label input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+}
+.softwareOptions {
+  display: grid;
+  gap: 4px;
+}
+.softwareOptions > button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: start;
+}
+.softwareOptions > button > span {
+  flex: 1;
+  display: grid;
+  gap: 4px;
+}
+.softwareOptions small {
+  color: var(--c-muted);
+  font-variant-numeric: tabular-nums;
+}
 .parameterDialog form {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 48px);
   padding: 24px;
+}
+.parameterBody {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 3px 3px;
+  scrollbar-gutter: stable;
 }
 .dialogHeader h3 {
   margin: 0;
 }
 .parameterChoices {
   display: flex;
+  flex-wrap: wrap;
   gap: 20px;
   padding: 20px 0;
 }
@@ -360,23 +605,45 @@
   margin: 0;
   cursor: pointer;
 }
+.parameterChoices input[type="radio"] {
+  flex: none;
+  width: 1em;
+  height: 1em;
+  margin: 0;
+}
+.parameterGroups {
+  display: grid;
+  gap: 16px;
+}
 .parameterFields {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+  min-width: 0;
+  margin: 0;
+  padding: 12px 14px 14px;
+  gap: 12px 16px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-sm);
+}
+.parameterFields legend {
+  padding: 0 6px;
+  font-weight: 600;
 }
 .parameterFields input,
 .parameterFields select {
   width: 100%;
   min-width: 0;
 }
-.parameterFields p[role="alert"] {
+.parameterFields p {
   grid-column: 1 / -1;
   margin: 0;
+}
+.parameterGroups p[role="alert"] {
   color: var(--c-danger);
 }
 .dialogActions {
   display: flex;
+  flex: none;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 24px;
@@ -385,20 +652,6 @@
 }
 .dialogActions button {
   padding: 10px 16px;
-}
-@media (max-width: 900px) {
-  .studioHeader,
-  .datasetBar {
-    align-items: stretch;
-    flex-direction: column;
-  }
-  .analysisWorkspace {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .wavePane {
-    border-right: 0;
-    border-bottom: 1px solid var(--c-border);
-  }
 }
 .toolbar {
   display: flex;
@@ -542,18 +795,41 @@
   margin: 0;
   scroll-margin-top: 80px;
 }
+.waveformZoom {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.waveform .waveformZoom button {
+  min-height: 32px;
+  margin: 0;
+  padding-block: 4px;
+}
 .waveformControls {
   display: flex;
-  gap: 16px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  margin: 8px 0;
 }
-.waveformControls label {
-  flex: 1;
+.recordControls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
-.waveformControls label:first-child {
-  flex: 0 1 240px;
+.waveform .recordControls label {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 8px;
+  margin: 0;
 }
-.waveformControls .sampleInspector {
-  margin-top: 0;
+.recordControls select {
+  width: 112px;
+  min-width: 0;
+}
+.advancedParameters {
+  margin-inline-start: auto;
 }
 .channelWaveform + .channelWaveform {
   margin-top: 20px;
@@ -562,10 +838,30 @@
   margin: 12px 0 8px;
   font-weight: 600;
 }
+.waveformFrame {
+  position: relative;
+  background: var(--c-surface-2);
+}
+.waveformSeries {
+  --waveform-line: var(--c-primary);
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.channelWaveform[data-channel="0"] .waveformSeries {
+  --waveform-line: var(--c-info);
+}
+.channelWaveform[data-channel="1"] .waveformSeries {
+  --waveform-line: var(--c-warning);
+}
 .waveformPlot {
+  position: relative;
   display: block;
   width: 100%;
-  background: var(--c-surface-2);
+  cursor: crosshair;
+  touch-action: pan-y;
 }
 .waveformPlot text {
   fill: var(--c-muted);
@@ -576,18 +872,6 @@
   stroke: var(--c-border);
   stroke-width: 1;
 }
-.plotLine {
-  fill: none;
-  stroke: var(--c-primary);
-  stroke-width: 1.4;
-  vector-effect: non-scaling-stroke;
-}
-.channelWaveform[data-channel="0"] .plotLine {
-  stroke: var(--c-info);
-}
-.channelWaveform[data-channel="1"] .plotLine {
-  stroke: var(--c-warning);
-}
 .plotPoint {
   fill: var(--c-primary);
 }
@@ -595,13 +879,6 @@
   stroke: var(--c-primary);
   stroke-width: 1;
   stroke-dasharray: 3 4;
-}
-.sampleInspector {
-  margin-top: 12px;
-}
-.sampleInspector input[type="range"] {
-  padding: 0;
-  accent-color: var(--c-primary);
 }
 .sampleValue {
   display: block;

@@ -119,10 +119,14 @@ def test_frontend_and_gateway_healthchecks_are_bounded_and_gate_dependents():
 
 def test_readiness_keeps_process_restart_and_single_gateway_policy():
     assert "--workers 1" in SERVICES["gateway"]["command"]
-    for service in ("gateway", "frontend", "worker", "nginx"):
+    for service in ("gateway", "frontend", "worker", "nginx", "qdrant"):
         assert SERVICES[service]["restart"] == "unless-stopped"
         assert not any("docker.sock" in str(volume) for volume in SERVICES[service].get("volumes", []))
-    assert set(SERVICES) == {"gateway", "frontend", "worker", "nginx", "provisioner"}
+    assert set(SERVICES) == {"gateway", "frontend", "worker", "nginx", "provisioner", "qdrant"}
+    assert not SERVICES["qdrant"].get("ports")
+    assert SERVICES["qdrant"]["networks"] == ["vectors"]
+    assert "qdrant-data:/qdrant/storage" in SERVICES["qdrant"]["volumes"]
+    assert SERVICES["gateway"]["depends_on"]["qdrant"]["condition"] == "service_healthy"
 
 
 def test_probe_endpoints_and_executables_exist_in_production_images():

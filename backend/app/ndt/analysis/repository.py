@@ -3,11 +3,12 @@
 from datetime import UTC, datetime
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 
 from app.ndt.models import NdtAnalysisAttemptRow, NdtAnalysisRequestRow, NdtAnalysisResultRow, NdtArtifactRow, NdtIdempotencyRecordRow
 from app.ndt.repositories import NdtIdempotencyConflict, NdtRepository, NdtRepositoryError
-from app.ndt.software_runtime import RECIPE_ID
+from app.ndt.software_adapters import registered_recipe_ids
+from app.ndt.software_plugin import PROTOCOL
 
 
 def execution_artifact_id(attempt_id: str) -> str:
@@ -15,6 +16,13 @@ def execution_artifact_id(attempt_id: str) -> str:
 
 
 class AnalysisRepository(NdtRepository):
+    @staticmethod
+    def _native_tasks():
+        return or_(
+            NdtAnalysisRequestRow.recipe_id.in_(registered_recipe_ids()),
+            NdtAnalysisRequestRow.validation_snapshot_json["plugin_protocol"].as_string() == PROTOCOL,
+        )
+
     async def replay(self, owner: str, key: str, request_hash: str) -> dict | None:
         async with self._sf() as session:
             record = await session.get(NdtIdempotencyRecordRow, (owner, "ndt.analysis.submit", key))
@@ -33,6 +41,7 @@ class AnalysisRepository(NdtRepository):
                 if claim.record.state == "completed":
                     return claim.record.response_json
                 raise NdtRepositoryError("Analysis submission is still being recovered.")
+            await self._validate_native_project_method(session, owner, project, request["recipe_id"], request["recipe_version"], frozen.get("method_conflicts"))
             row = NdtAnalysisRequestRow(
                 analysis_id=uuid4().hex,
                 owner_user_id=owner,
@@ -59,7 +68,10 @@ class AnalysisRepository(NdtRepository):
     async def claim_next(self, worker_id: str):
         async with self._sf() as session:
             row = await session.scalar(
-                select(NdtAnalysisRequestRow).where(NdtAnalysisRequestRow.state == "queued", NdtAnalysisRequestRow.recipe_id == RECIPE_ID).order_by(NdtAnalysisRequestRow.created_at, NdtAnalysisRequestRow.analysis_id).limit(1)
+                select(NdtAnalysisRequestRow)
+                .where(NdtAnalysisRequestRow.state == "queued", self._native_tasks())
+                .order_by(NdtAnalysisRequestRow.created_at, NdtAnalysisRequestRow.analysis_id)
+                .limit(1)
             )
             if row is None:
                 return None
@@ -82,7 +94,14 @@ class AnalysisRepository(NdtRepository):
         # On Linux the dedicated worker container owns the vendor process;
         # container termination clears its process group before another claim.
         async with self._sf() as session:
-            rows = (await session.scalars(select(NdtAnalysisRequestRow).where(NdtAnalysisRequestRow.recipe_id == RECIPE_ID, NdtAnalysisRequestRow.state.in_(("running", "cancel_requested"))))).all()
+            rows = (
+                await session.scalars(
+                    select(NdtAnalysisRequestRow).where(
+                        self._native_tasks(),
+                        NdtAnalysisRequestRow.state.in_(("running", "cancel_requested")),
+                    )
+                )
+            ).all()
             for row in rows:
                 row.state = "needs_attention"
                 row.revision += 1
@@ -92,7 +111,7 @@ class AnalysisRepository(NdtRepository):
                 )
             await session.commit()
 
-    async def finish(self, request, attempt, *, outcome: str, artifact: dict | None, execution: dict):
+    async def finish(self, request, attempt, *, outcome: str, artifact: dict | None, execution: dict, image_artifacts: list[dict] | None = None):
         async with self._sf() as session:
             row = await session.get(NdtAnalysisRequestRow, request.analysis_id)
             current = await session.get(NdtAnalysisAttemptRow, attempt.attempt_id)
@@ -125,6 +144,16 @@ class AnalysisRepository(NdtRepository):
                 session.add(stored)
                 await session.flush()
                 if outcome == "succeeded":
+                    session.add_all(
+                        NdtArtifactRow(
+                            owner_user_id=row.owner_user_id,
+                            project_id=row.project_id,
+                            artifact_schema_version="ndt-native-image-v1",
+                            state="ready",
+                            **image,
+                        )
+                        for image in image_artifacts or []
+                    )
                     session.add(
                         NdtAnalysisResultRow(
                             result_id=uuid4().hex,
@@ -134,10 +163,10 @@ class AnalysisRepository(NdtRepository):
                             attempt_id=attempt.attempt_id,
                             output_artifact_id=stored.artifact_id,
                             output_sha256=stored.sha256,
-                            metrics_json=execution["vendor_result"],
+                            metrics_json=execution["vendor_result"] if not image_artifacts else {},
                             warnings_json=execution["warnings"],
                             provenance_json=row.validation_snapshot_json,
-                            result_schema_version="ndt-vendor-json-v1",
+                            result_schema_version="ndt-vendor-images-v1" if image_artifacts else "ndt-vendor-json-v1",
                             recipe_version=row.recipe_version,
                             adapter_version=execution["adapter_version"],
                             environment_json={"binary_sha256": execution["binary_sha256"], "platform": execution["platform"]},

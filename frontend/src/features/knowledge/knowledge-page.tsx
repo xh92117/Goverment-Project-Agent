@@ -22,8 +22,6 @@ import {
   UserRoundIcon,
   XIcon,
 } from "lucide-react";
-import Link from "next/link";
-import { useSearchParams } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { AUTH_STATE_QUERY_KEY } from "@/features/auth/auth-gate";
@@ -63,7 +61,7 @@ import { StandardsPanel } from "@/features/ndt/standards-panel";
 import { modelProviderOptions } from "@/features/settings/model-providers";
 import { formatDateTime } from "@/shared/lib/format";
 
-import { StandardsUpdatePage, standardsUpdatePath } from "./standards-update";
+import { LibraryWorkspace } from "./library-workspace";
 
 function downloadBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -186,15 +184,10 @@ const EMPTY_IMAGE_MODEL_FORM: KnowledgeModelCreateRequest = {
 };
 
 export function KnowledgePage() {
-  const params = useSearchParams();
-  return params.get("section") === "standards-update" ? (
-    <StandardsUpdatePage />
-  ) : (
-    <KnowledgeLibraryPage />
-  );
+  return <LibraryWorkspace />;
 }
 
-function KnowledgeLibraryPage() {
+export function LegacyKnowledgePage() {
   const queryClient = useQueryClient();
   const uploadRef = useRef<HTMLInputElement | null>(null);
   const scopeInitializedRef = useRef(false);
@@ -874,12 +867,6 @@ function KnowledgeLibraryPage() {
             scope={knowledgeScope}
             canEdit={canEditKnowledge}
           />
-          {canManagePublic && (
-            <Link className="kb-scope-label" href={standardsUpdatePath}>
-              <ShieldCheckIcon aria-hidden="true" />
-              标准知识库更新
-            </Link>
-          )}
 
           <div className="kb-process">
             <article className="kb-card kb-ingest-card">

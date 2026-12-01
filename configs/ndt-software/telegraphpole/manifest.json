@@ -3,8 +3,10 @@
   "software_id": "telegraphpole",
   "method_family": "elastic_wave",
   "name": "电杆分析",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "adapter_id": "telegraphpole-cli-v1",
+  "skill_name": "ndt-data-validation",
+  "skill_sha256": "4283d7f938ee3cca593e830795ce813a44b3a534ab247d576dbc912912d1c9c4",
   "platforms": [
     "windows",
     "linux"

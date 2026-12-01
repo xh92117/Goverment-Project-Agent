@@ -176,7 +176,7 @@ def _hash_tool_calls(tool_calls: list[dict]) -> str:
     return hashlib.md5(blob.encode()).hexdigest()[:12]
 
 
-_WARNING_MSG = "[LOOP DETECTED] You are repeating the same tool calls. Stop calling tools and produce your final answer now. If you cannot complete the task, summarize what you accomplished so far."
+_WARNING_MSG = "[LOOP DETECTED] You are repeating the same tool calls. Change approach if a different call can make progress. Otherwise deliver the results and remaining gaps."
 
 _TOOL_FREQ_WARNING_MSG = (
     "[LOOP DETECTED] You have called {tool_name} {count} times without producing a final answer. Stop calling tools and produce your final answer now. If you cannot complete the task, summarize what you accomplished so far."
@@ -186,7 +186,7 @@ _HARD_STOP_MSG = "[FORCED STOP] Repeated tool calls exceeded the safety limit. P
 
 _TOOL_FREQ_HARD_STOP_MSG = "[FORCED STOP] Tool {tool_name} called {count} times — exceeded the per-tool safety limit. Producing final answer with results collected so far."
 
-_FAILED_TOOL_WARNING_MSG = "[LOOP DETECTED] The last {count} tool rounds all failed. Stop retrying file or search tools, explain the failure with the available context, and produce your final answer now."
+_FAILED_TOOL_WARNING_MSG = "[LOOP DETECTED] The last {count} tool rounds all failed. Use the errors to choose different parameters, a different tool or source, or ask for missing input. If none can help, deliver what you have and explain the blocker."
 
 _FAILED_TOOL_HARD_STOP_MSG = "[FORCED STOP] {count} consecutive tool rounds failed. Producing a final answer instead of retrying tools."
 

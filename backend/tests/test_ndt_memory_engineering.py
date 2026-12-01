@@ -118,6 +118,43 @@ async def test_epoch_fences_memory_already_in_summary(memory):
 
 
 @pytest.mark.asyncio
+async def test_worker_memory_checks_epoch_on_approval_resume_loop(memory, monkeypatch):
+    from test_ndt_orchestration import config
+    from test_ndt_review_20260917 import CaptureModel
+
+    from app.ndt import agent
+    from app.ndt.approval_store import ApprovalStore
+    from app.ndt.approvals import ApprovalRuntime
+    from deerflow.config.agents_config import AgentConfig
+
+    cfg = config()
+    cfg.memory = memory.config
+    cfg.subagents.approvals.enabled = True
+    owner, project_id, thread_id = memory.policy.owner, memory.policy.project_id, memory.policy.thread_id
+    scope = {"context": {"project_id": project_id, "thread_id": thread_id}}
+    store = ApprovalStore(memory.sf, owner=owner, project_id=project_id, thread_id=thread_id, run_id="report-resume")
+    epoch = await memory.context_epoch()
+    restored = ApprovalRuntime(store, config=scope, app_config=cfg, saved={"ndt_memory_epoch": epoch})
+    monkeypatch.setattr(agent, "get_session_factory", lambda: memory.sf)
+    monkeypatch.setattr(agent, "make_project_store", lambda _: None)
+    monkeypatch.setattr(agent, "load_agent_config", lambda *a, **kw: AgentConfig(name="ndt"))
+    monkeypatch.setattr(agent, "create_chat_model", lambda **kw: CaptureModel(responses=[AIMessage("offline")]))
+    monkeypatch.setattr(agent, "external_tools", lambda _: [])
+    monkeypatch.setattr(agent, "_create_summarization_middleware", lambda **kw: None)
+    agent.make_ndt_agent({"context": {**scope["context"], "__ndt_approval_runtime": restored}}, app_config=cfg)
+
+    async def read_epoch():
+        assert asyncio.get_running_loop() is restored.loop
+        return epoch
+
+    monkeypatch.setattr(memory, "context_epoch", read_epoch)
+    # Checkpoint continuation enters the pending tool before the fresh lead's abefore_agent.
+    worker = MemoryContextMiddleware(memory, parent=restored.review_memory, lead=False)
+    state = await asyncio.to_thread(asyncio.run, worker.abefore_agent({"messages": []}, SimpleNamespace(context={})))
+    assert state == {"ndt_memory_epoch": epoch}
+
+
+@pytest.mark.asyncio
 async def test_time_validity_is_source_bound_and_distinct_from_recorded_time(memory):
     text = "桥梁约束自2026-10-01T00:00:00Z起生效，使用毫米。"
     receipt, claim = await archived_job(memory, text=text)
@@ -432,7 +469,8 @@ async def test_rebuild_changes_only_projection_and_invalidates_cursor(memory):
 
 
 @pytest.mark.asyncio
-async def test_real_agent_tool_cycle_reads_then_wakes(memory):
+@pytest.mark.parametrize("standalone", [False, True])
+async def test_real_agent_tool_cycle_reads_then_wakes(memory, standalone):
     from langchain.agents import create_agent
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import ToolMessage
@@ -441,6 +479,9 @@ async def test_real_agent_tool_cycle_reads_then_wakes(memory):
         def bind_tools(self, tools, **kwargs):
             return self
 
+    if standalone:
+        memory = MemoryService(memory.sf, owner=memory.policy.owner, project_id="", thread_id="s1", config=memory.config)
+        await memory.begin_task("standalone-task", archive_required=True)
     receipt, claim = await archived_job(memory)
     await memory.finish(claim, candidate(receipt))
     async with memory.sf() as session:
@@ -450,13 +491,18 @@ async def test_real_agent_tool_cycle_reads_then_wakes(memory):
         AIMessage(content="", tool_calls=[{"name": "memory_get", "id": "get", "args": {"api_version": "memory.v1", "target_type": "memory", "memory_id": version.memory_id, "revision": 1, "max_output_tokens": 4096}}]),
         AIMessage(content="约束仍是待核验背景。"),
     ])
-    middleware = MemoryContextMiddleware(memory)
-    graph = create_agent(model, tools=middleware.tools, middleware=[middleware], system_prompt="离线测试")
-    result = await graph.ainvoke({"messages": [HumanMessage("读取毫米约束", id="graph-user")]}, context={"thread_id": "t1"})
+    lead = MemoryContextMiddleware(memory)
+    assert not lead.tools
+    worker_memory = MemoryService(memory.sf, owner=memory.policy.owner, project_id=memory.policy.project_id,
+        thread_id=memory.policy.thread_id, config=memory.config, actor="temporary:recall")
+    middleware = MemoryContextMiddleware(worker_memory, parent=lead, lead=False, recall_names={"memory_search", "memory_get"})
+    graph = create_agent(model, tools=[], middleware=[middleware], system_prompt="受托核对记忆约束")
+    result = await graph.ainvoke({"messages": [HumanMessage("读取毫米约束", id="graph-user")]}, context={"thread_id": memory.policy.thread_id})
     reads = [message for message in result["messages"] if isinstance(message, ToolMessage)]
     assert len(reads) == 2
     assert all(json.loads(message.content)["ok"] for message in reads)
     assert result["ndt_memory_refs"][0]["memory_id"] == version.memory_id
+    assert lead.context_refs == result["ndt_memory_refs"]
     async with memory.sf() as session:
         events = (await session.scalars(select(MemoryEventRow).where(MemoryEventRow.event_type == "explicit_injected"))).all()
         assert len(events) == 1
@@ -470,6 +516,52 @@ async def test_read_without_model_send_does_not_wake(memory):
     await memory.call(GetMemoryRequest(api_version="memory.v1", target_type="memory", memory_id=hit["memory_id"], revision=1, max_output_tokens=4096), request_id="read")
     async with memory.sf() as session:
         assert (await session.get(MemoryVersionRow, (memory.scope_id, hit["memory_id"], 1))).awake_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("project_id,thread_id", [("", "s1"), ("p1", "t1")])
+async def test_dispatch_selects_account_and_thread_scoped_worker_memory(memory, monkeypatch, project_id, thread_id):
+    import importlib
+    import sys
+
+    from test_lead_agent_model_resolution import _make_app_config, _make_model
+    from test_ndt_review_20260917 import CaptureModel
+    from app.ndt import experts
+    from app.ndt.agent import NdtScopeMiddleware
+    from app.ndt.tools import NdtTools
+
+    scope = MemoryService(memory.sf, owner=memory.policy.owner, project_id=project_id, thread_id=thread_id, config=memory.config)
+    await scope.begin_task("scoped-reader", archive_required=True)
+    receipt, claim = await archived_job(scope)
+    await scope.finish(claim, candidate(receipt))
+    lead = MemoryContextMiddleware(scope)
+    await lead.abefore_agent({"messages": [HumanMessage("复核本对话原约束", id="original")]}, SimpleNamespace(context={}))
+    cfg = _make_app_config([_make_model("test", supports_thinking=False)]).model_copy(update={"memory": memory.config})
+    model = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": "memory_search", "id": "selected",
+        "args": {"api_version": "memory.v1", "query": "毫米", "max_output_tokens": 4096}}]), AIMessage(content="已读取受托范围内的约束，待主审。")])
+    monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
+    executor = importlib.import_module("deerflow.subagents.executor")
+    for name in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "get_background_task_result", "request_cancel_background_task"):
+        monkeypatch.setattr(experts, name, getattr(executor, name))
+    monkeypatch.setattr(executor, "create_chat_model", lambda **_: model)
+    async def get_project(identifier):
+        async with memory.sf() as session:
+            profile = await session.get(NdtProjectProfileRow, (scope.policy.owner, identifier))
+            if profile is None:
+                raise PermissionError("Project is unavailable")
+            return profile
+
+    datasets = SimpleNamespace(owner=scope.policy.owner, repository=SimpleNamespace(_sf=memory.sf),
+        projects=SimpleNamespace(get_project=get_project))
+    operations = NdtTools(datasets, memory.sf, thread_id=thread_id, project_id=project_id) if project_id else None
+    delegate = experts.make_delegate(operations, prompts={}, app_config=cfg, model_name="test", middleware=NdtScopeMiddleware,
+        owner=scope.policy.owner, thread_id=thread_id, memory_context=lead)
+    assert {"memory_search", "memory_get"} <= set(delegate.available_tools) and not lead.tools
+    result = await delegate("temporary", "读取同一对话约束", role="核对历史资料", tool_names=["memory_search"])
+    assert result["execution_status"] == "completed"
+    assert "memory_search" in model.bound_names and "memory_get" not in model.bound_names
+    reads = [m for sent in model.captured for m in sent if getattr(m, "name", None) == "memory_search"]
+    assert any(json.loads(m.content)["data"]["items"] for m in reads)
 
 
 @pytest.mark.asyncio

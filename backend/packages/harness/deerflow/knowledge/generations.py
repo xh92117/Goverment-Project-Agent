@@ -11,8 +11,10 @@ import json
 import os
 import re
 import sqlite3
+import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,17 @@ from deerflow.knowledge.content_store import load_index_entry_content
 from deerflow.knowledge.schemas import KnowledgeIndexEntry
 from deerflow.knowledge.sqlite_index import sqlite_knowledge_index_path, sync_sqlite_knowledge_index
 from deerflow.utils.time import now_iso
+
+# Bounded I/O concurrency, not an integrity cache: every byte is checked again.
+_verification_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="knowledge-verify")
+
+
+def _matches_digest(item):
+    path, digest = item
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest() == digest
+    except OSError:
+        return False
 
 
 class GenerationConflict(ValueError):
@@ -59,8 +72,10 @@ class KnowledgeGenerations:
                 CREATE TABLE IF NOT EXISTS operations (operation_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, response TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS policies (resource_id TEXT PRIMARY KEY, policy TEXT NOT NULL);
                 """)
+                # Finish initialization before a read-only caller can observe it.
                 connection.commit()
             if readonly:
+                # Mutable catalog: never use immutable=1 or a pinned read transaction.
                 connection.isolation_level = None
                 connection.execute("PRAGMA query_only=ON")
             yield connection
@@ -74,14 +89,14 @@ class KnowledgeGenerations:
         return self.root / generation
 
     def state(self) -> dict[str, Any]:
-        with self.connect() as connection:
+        with self.connect(readonly=True) as connection:
             return dict(connection.execute("SELECT active, revision FROM state WHERE singleton=1").fetchone())
 
     def list(self) -> list[dict[str, Any]]:
-        with self.connect() as connection:
+        with self.connect(readonly=True) as connection:
             return [dict(row) for row in connection.execute("SELECT id, status, created_at, error FROM generations ORDER BY created_at DESC")]
 
-    def build(self, key: str, request_hash: str, builder: Callable[[Path], list[KnowledgeIndexEntry]]) -> dict[str, Any]:
+    def build(self, key: str, request_hash: str, builder: Callable[[Path], list[KnowledgeIndexEntry]], *, allow_empty: bool = False) -> dict[str, Any]:
         generation = f"gen_{uuid.uuid4().hex}"
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -95,7 +110,7 @@ class KnowledgeGenerations:
         try:
             directory.mkdir()
             entries = builder(directory)
-            if not entries or len({entry.index_id for entry in entries}) != len(entries):
+            if (not entries and not allow_empty) or len({entry.index_id for entry in entries}) != len(entries):
                 raise ValueError("Empty or duplicate snapshot entries")
             write_snapshot_file(directory / "index.json", json.dumps([entry.model_dump(mode="json") for entry in entries], ensure_ascii=False).encode())
             # ponytail: use the existing local feature hash index; remote providers
@@ -146,14 +161,20 @@ class KnowledgeGenerations:
 
     def verify(self, generation: str) -> Path:
         directory = self.directory(generation)
-        with self.connect() as connection:
+        with self.connect(readonly=True) as connection:
             record = connection.execute("SELECT status, manifest FROM generations WHERE id=?", (generation,)).fetchone()
         if record is None or record["status"] != "ready":
             raise KeyError(generation)
-        for name, digest in json.loads(record["manifest"]).items():
-            path = directory / name
-            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                raise ValueError("Snapshot integrity check failed")
+        items = [(directory / name, digest) for name, digest in json.loads(record["manifest"]).items()]
+        started = time.perf_counter()
+        valid = all(list(map(_matches_digest, items[:8])))
+        # Fast native disks are cheaper sequentially; slow bind mounts benefit
+        # from overlapping I/O. The sample is part of this full verification.
+        remaining = items[8:]
+        checks = _verification_workers.map(_matches_digest, remaining) if time.perf_counter() - started >= .005 else map(_matches_digest, remaining)
+        # Exhaust the iterator so all reads finish before the caller releases its lease.
+        if not all(list(checks)) or not valid:
+            raise ValueError("Snapshot integrity check failed")
         return directory
 
     def entries(self, generation: str | None = None) -> tuple[str | None, list[KnowledgeIndexEntry]]:
@@ -204,6 +225,6 @@ class KnowledgeGenerations:
         return self.mutate(key, {"operation": "activate", "generation": generation, "expected_version": expected_version}, switch)
 
     def policy(self, resource_id: str) -> dict[str, Any] | None:
-        with self.connect() as connection:
+        with self.connect(readonly=True) as connection:
             row = connection.execute("SELECT policy FROM policies WHERE resource_id=?", (resource_id,)).fetchone()
         return json.loads(row[0]) if row else None

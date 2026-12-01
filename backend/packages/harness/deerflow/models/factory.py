@@ -211,13 +211,19 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
         # must not reuse one another's connections, transports or locks.
         settings = kwargs if "timeout" in kwargs or "request_timeout" in kwargs else model_settings_from_config
         timeout_key = "timeout" if "timeout" in settings else "request_timeout"
-        settings[timeout_key] = Timeout(settings.get(timeout_key, DEFAULT_TIMEOUT))
+        # Proxy CONNECT + TLS can exceed the SDK's 5s connection default.
+        # Keep its read/write/pool limits and every explicit caller timeout;
+        # this changes one attempt's connection budget, never its retry count.
+        timeout = Timeout(settings.get(timeout_key, DEFAULT_TIMEOUT))
+        if timeout_key not in settings:
+            timeout.connect = 30.0
+        settings[timeout_key] = timeout
 
     if managed_retries:
         # Each runtime retry must pass through admission and durable metering.
         kwargs.pop("max_retries", None)
         model_settings_from_config["max_retries"] = 0
-    model_instance = model_class(**kwargs, **model_settings_from_config)
+    model_instance = model_class(**{**model_settings_from_config, **kwargs})
     # Use the resolved configuration name for every caller's usage attribution.
     model_instance.metadata = {**(model_instance.metadata or {}), "deerflow_model_name": name}
 

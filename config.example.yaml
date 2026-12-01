@@ -124,7 +124,7 @@ memory:
     background_concurrency: 2
 summarization:
   enabled: true
-  # NDT uses 80% of its complete input budget, not a message-only threshold.
+  # NDT uses 85% of its complete input budget as the compression threshold.
   trigger: null
   keep:
     type: messages

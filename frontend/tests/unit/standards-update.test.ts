@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AUTH_STATE_QUERY_KEY } from "@/features/auth/auth-gate";
 import type { AuthState } from "@/features/auth/route-policy";
+import { LibraryStandardsUpdate } from "@/features/knowledge/library-standards-update";
 import { StandardsUpdatePage } from "@/features/knowledge/standards-update";
 import {
   readPublishedClause,
@@ -16,7 +17,10 @@ const liveDigest = "a".repeat(64);
 const archivedDigest = "b".repeat(64);
 const stagedDigest = "c".repeat(64);
 
-function renderPage(auth: AuthState) {
+function renderPage(
+  auth: AuthState,
+  page: React.ReactElement = React.createElement(StandardsUpdatePage),
+) {
   const client = new QueryClient();
   client.setQueryData(AUTH_STATE_QUERY_KEY, auth);
   client.setQueryData(["ndt-standards-corpus-versions", adminId, "public"], {
@@ -30,11 +34,7 @@ function renderPage(auth: AuthState) {
     can_rollback_to_empty: true,
   });
   return renderToStaticMarkup(
-    React.createElement(
-      QueryClientProvider,
-      { client },
-      React.createElement(StandardsUpdatePage),
-    ),
+    React.createElement(QueryClientProvider, { client }, page),
   );
 }
 
@@ -57,14 +57,17 @@ describe("public standards updates", () => {
   });
 
   it("offers an administrator separate candidate, live license and rollback controls", () => {
-    const html = renderPage({
-      kind: "authenticated",
-      user: { id: adminId, email: null, system_role: "admin" },
-    });
-    expect(html).toContain("上传标准库迁移包");
+    const html = renderPage(
+      {
+        kind: "authenticated",
+        user: { id: adminId, email: null, system_role: "admin" },
+      },
+      React.createElement(LibraryStandardsUpdate, { owner: adminId }),
+    );
+    expect(html).toContain("上传迁移包");
     expect(html).toContain("已发布版许可");
     expect(html).toContain("查已发布标准");
-    expect(html).toContain("回退已发布版本");
+    expect(html).toContain("确认回退");
     expect(html).toContain(`value="${stagedDigest}"`);
     expect(html).toContain(`value="${archivedDigest}"`);
     expect(html).not.toContain(`value="${liveDigest}"`);
@@ -110,7 +113,9 @@ describe("public standards updates", () => {
 
     expect(request).toHaveBeenNthCalledWith(
       1,
-      expect.stringMatching(/\/api\/ndt\/library\/public\/standards-recall$/),
+      expect.stringMatching(
+        /\/api\/ndt\/library\/public\/standards-corpus\/recall$/,
+      ),
       expect.objectContaining({
         method: "POST",
         body: JSON.stringify({
@@ -126,7 +131,7 @@ describe("public standards updates", () => {
     expect(request).toHaveBeenNthCalledWith(
       2,
       expect.stringMatching(
-        /\/api\/ndt\/library\/public\/standards-recall\/evidence$/,
+        /\/api\/ndt\/library\/public\/standards-corpus\/recall\/evidence$/,
       ),
       expect.objectContaining({
         method: "POST",

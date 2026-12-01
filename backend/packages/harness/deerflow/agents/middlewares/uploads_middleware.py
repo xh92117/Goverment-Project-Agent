@@ -218,7 +218,7 @@ class UploadsMiddleware(AgentMiddleware[UploadsMiddlewareState]):
         last_message_index = len(messages) - 1
         last_message = messages[last_message_index]
 
-        if not isinstance(last_message, HumanMessage):
+        if not isinstance(last_message, HumanMessage) or (self._delegate_only and last_message.name):
             return None
 
         # Resolve uploads directory for existence checks
@@ -269,6 +269,18 @@ class UploadsMiddleware(AgentMiddleware[UploadsMiddlewareState]):
 
         # Create files message and prepend to the last human message content
         files_message = self._create_files_message(new_files, historical_files)
+        if self._delegate_only:
+            # The lead validates goals and approval scope against the authored turn.
+            # Keep the file inventory available to the model as a separate context message.
+            return {
+                "uploaded_files": new_files,
+                "messages": [HumanMessage(
+                    content=files_message,
+                    name="conversation_uploads",
+                    id=f"uploads:{last_message.id}" if last_message.id else None,
+                    additional_kwargs={"hide_from_ui": True},
+                )],
+            }
 
         # Extract original content - handle both string and list formats
         original_content = last_message.content

@@ -7,7 +7,7 @@
 ARG UV_IMAGE=m.daocloud.io/ghcr.io/astral-sh/uv:0.7.20
 ARG PYTHON_IMAGE=m.daocloud.io/docker.io/library/python:3.12-slim-bookworm
 ARG DOCKER_CLI_IMAGE=m.daocloud.io/docker.io/library/docker:cli
-# The TelegraphPole Linux SDK is built against glibc 2.43 and
+# The TelegraphPole and IAE Linux SDKs use glibc 2.43 and
 # GLIBCXX_3.4.32. Keep the Python build stage stable, but run the production
 # gateway on an ABI-compatible distribution.
 ARG RUNTIME_IMAGE=m.daocloud.io/docker.io/library/ubuntu:26.04
@@ -94,7 +94,7 @@ ENV LC_ALL=C.UTF-8
 ENV PYTHONIOENCODING=utf-8
 
 # Install the Ubuntu runtime dependencies needed by the copied CPython 3.12
-# distribution and the Linux TelegraphPole SDK.
+# distribution and the Linux instrument SDKs.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get -o Acquire::Retries=3 update \
     && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
@@ -133,12 +133,16 @@ COPY scripts/import_ndt_standards.py ./scripts/import_ndt_standards.py
 # Copy project-shipped agent templates into the final runtime image
 COPY --from=builder /app/configs ./configs
 COPY --from=builder /app/instrument-sdks ./instrument-sdks
-RUN chmod 0555 /app/instrument-sdks/telegraphpole/linux/demo \
-    && chmod 0444 /app/instrument-sdks/telegraphpole/linux/libTelegraphPole.so \
+RUN chmod 0555 /app/instrument-sdks/telegraphpole/linux/demo /app/instrument-sdks/iae/linux/ndt-iae \
+    && chmod 0444 /app/instrument-sdks/telegraphpole/linux/libTelegraphPole.so /app/instrument-sdks/iae/linux/libIAE_Ana.so.1 \
     && sdk_dir=/app/instrument-sdks/telegraphpole/linux \
     && dependency_report="$(LD_LIBRARY_PATH="$sdk_dir" ldd "$sdk_dir/demo" 2>&1; LD_LIBRARY_PATH="$sdk_dir" ldd "$sdk_dir/libTelegraphPole.so" 2>&1)" \
     && printf '%s\n' "$dependency_report" \
-    && ! printf '%s\n' "$dependency_report" | grep -F 'not found'
+    && ! printf '%s\n' "$dependency_report" | grep -F 'not found' \
+    && iae_runner=/app/instrument-sdks/iae/linux/ndt-iae \
+    && iae_dependencies="$(ldd "$iae_runner" 2>&1)" \
+    && printf '%s\n' "$iae_dependencies" \
+    && ! printf '%s\n' "$iae_dependencies" | grep -F 'not found'
 # Expose Gateway API port.
 EXPOSE 8001
 

@@ -895,3 +895,24 @@
     grid-template-columns: 260px 1fr;
   }
 }
+.embedding-fields {
+  border: 0;
+  padding: 0;
+  margin: 16px 0;
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.embedding-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 16px 0;
+}
+
+.embedding-actions [aria-pressed="true"] {
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}

@@ -1,5 +1,7 @@
 import type { WordFormatOptions } from "@/features/exports/word-format";
-import { apiFetch, apiJson, jsonBody } from "@/shared/api/client";
+import { apiErrorFromResponse, apiFetch, apiJson, jsonBody } from "@/shared/api/client";
+
+import { mergeExecutionTrace, parseExecutionTrace, type ExecutionTrace } from "./execution-trace";
 
 export interface ThreadRecord {
   thread_id: string;
@@ -17,6 +19,7 @@ export interface ChatMessage {
   role?: string;
   content?: unknown;
   additional_kwargs?: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
   event_type?: string;
   category?: string;
   seq?: number;
@@ -24,6 +27,7 @@ export interface ChatMessage {
 }
 
 export interface RunRecord {
+  metadata?: Record<string, unknown>;
   error?: string | null;
   created_at?: string;
   run_id: string;
@@ -32,6 +36,11 @@ export interface RunRecord {
   total_tokens?: number;
   message_count?: number;
   pending_approval?: boolean;
+  can_resume_delivery?: boolean;
+  ndt_business_outcome?: {
+    status: "completed" | "partial" | "blocked" | "waiting_approval" | "waiting_input";
+    goals: { goal_id: string; status: "completed" | "partial" | "gap" }[];
+  } | null;
 }
 
 export interface ContextBudget {
@@ -42,6 +51,7 @@ export interface ContextBudget {
   safety_margin_tokens: number;
   model_name?: string | null;
   summarization_enabled?: boolean;
+  compression_threshold_percent?: number;
 }
 
 export interface ExecutionApproval {
@@ -52,11 +62,16 @@ export interface ExecutionApproval {
   reason: string;
   summary: string;
   operation: string;
+  kind?: "stage" | "budget" | "operation";
+  queued_calls?: Array<{ operation: string; targets: string[] }>;
   resources: string[];
   tools?: string[];
   preview: string;
-  budget?: { phase_model_calls?: number; phase_tool_calls?: number; seconds_remaining?: number };
+  budget?: { phase_model_calls?: number; phase_tool_calls?: number; next_phase_tool_calls?: number; seconds_remaining?: number;
+    used_model_calls?: number; used_tool_calls?: number; remaining_tool_calls?: number; requested_calls?: Record<string, number>;
+    boundary?: "tool_calls" | "model_calls" | "single_step" | null } | null;
   options: Array<{ id: "once" | "phase" | "adjust" | "stop"; label: string; description: string }>;
+  decision?: { option_id: "once" | "phase" | "adjust" | "stop" | "decline"; actor?: "lead" } | null;
 }
 
 export interface RunApprovals {
@@ -65,7 +80,7 @@ export interface RunApprovals {
   approvals: ExecutionApproval[];
 }
 
-export type StreamActionStatus = "running" | "waiting" | "completed" | "unconfirmed" | "error";
+export type StreamActionStatus = "running" | "waiting" | "completed" | "no_results" | "unconfirmed" | "error";
 
 export interface StreamAction {
   id: string;
@@ -74,6 +89,7 @@ export interface StreamAction {
   title: string;
   detail?: string;
   toolName?: string;
+  wait_reason?: "parameters" | "approval";
 }
 
 export interface UploadLimits {
@@ -148,10 +164,18 @@ export function listRuns(threadId: string) {
   );
 }
 
-export function cancelRun(threadId: string, runId: string) {
-  return apiJson<RunRecord>(
+export async function cancelRun(threadId: string, runId: string, signal?: AbortSignal) {
+  const response = await apiFetch(
     `/api/threads/${encodeURIComponent(threadId)}/runs/${encodeURIComponent(runId)}/cancel`,
-    { method: "POST" },
+    { method: "POST", signal },
+  );
+  if (!response.ok) throw await apiErrorFromResponse(response);
+}
+
+export function resumeRunDelivery(threadId: string, runId: string, signal?: AbortSignal) {
+  return apiJson<{ status: string; cursor?: string | null }>(
+    `/api/threads/${encodeURIComponent(threadId)}/runs/${encodeURIComponent(runId)}/resume-delivery`,
+    { method: "POST", signal },
   );
 }
 
@@ -274,6 +298,13 @@ function compactText(value: unknown, maxLength = 120): string | undefined {
     : normalized;
 }
 
+export function isWorkerMessage(metadata: unknown) {
+  const data = asRecord(metadata);
+  const origins = [data?.caller, ...(Array.isArray(data?.tags) ? data.tags : [])];
+  return origins.some((origin) => typeof origin === "string"
+    && (origin.startsWith("subagent:") || origin === "middleware:approval_review"));
+}
+
 export function extractMessageContent(payload: unknown): string | null {
   if (!Array.isArray(payload) || payload.length === 0) return null;
   const message = payload[0];
@@ -324,10 +355,52 @@ const NDT_EXPERT_LABELS: Record<string, string> = {
 };
 
 const TOOL_LABELS: Record<string, string> = {
+  "ndt:project": "读取项目资料",
+  "ndt:datasets": "列出数据集",
+  "ndt:dataset": "读取数据集",
+  "ndt:capabilities": "读取分析能力",
+  "ndt:analyses": "列出分析任务",
+  "ndt:status": "查询分析状态",
+  "ndt:result": "读取分析结果",
+  "ndt:published_results": "读取已发布结果",
+  "ndt:deliverables": "列出项目成果",
+  "ndt:draft_read": "读取草稿正文",
+  "ndt:draft_create": "保存新草稿",
+  "ndt:draft_update": "保存草稿修订",
+  "ndt:search": "检索标准",
+  "ndt:evidence": "读取标准证据",
+  "ndt:materials_search": "检索知识资料",
+  "ndt:materials_read": "读取知识资料",
+  "ndt:software_catalog": "读取软件目录",
+  "ndt:software_sop": "读取软件操作规程",
+  "ndt:software_preflight": "检查分析条件",
+  "ndt:submit": "提交分析任务",
+  "ndt:wait_parameters": "等待补充参数",
+  "ndt:resume": "恢复分析任务",
+  "ndt:analysis_cancel": "取消分析任务",
+  "ndt:analysis_retry": "重试分析任务",
+  "ndt:analysis_delete": "删除分析任务",
+  "ndt:result_publish": "发布分析结果",
+  "ndt:trace": "读取执行记录",
+  "ndt:plan": "执行任务计划",
+  "ndt:delegate": "委派专家",
+  "ndt:delegate_temporary": "委派临时专家",
+  stage_progress: "汇报阶段结果",
   ndt_action: "处理 NDT 项目任务",
+  delegate: "委派专家",
+  delegate_temporary: "委派临时专家",
   web_search: "检索网页",
   web_fetch: "读取网页",
   web_extract: "提取网页字段",
+  research_progress: "整理检索进度",
+  research_review: "复核网页证据",
+  research_extend: "申请网页工具额度",
+  read_knowledge_handoff: "读取已交接证据",
+  search_public_knowledge: "检索公共资料",
+  search_private_knowledge: "检索私有资料",
+  read_public_evidence: "读取公共原文",
+  read_private_evidence: "读取私有原文",
+  read_conversation_file: "读取会话文件",
   knowledge_search: "检索知识库",
   knowledge_search_index: "检索知识库索引",
   knowledge_read_file: "读取知识库文件",
@@ -339,15 +412,18 @@ const TOOL_LABELS: Record<string, string> = {
   present_files: "整理文件",
 };
 
-function toolLabel(toolName?: string) {
+export function toolLabel(toolName?: string) {
   if (!toolName) return "工具调用";
-  return TOOL_LABELS[toolName] ?? toolName.replace(/_/g, " ");
+  return TOOL_LABELS[toolName] ?? TOOL_LABELS[`ndt:${toolName}`] ?? NDT_EXPERT_LABELS[toolName] ?? toolName.replace(/_/g, " ");
 }
 
 function toolTitle(toolName: string | undefined, status: StreamActionStatus) {
   const label = toolLabel(toolName);
   if (status === "running") return `正在${label}`;
   if (status === "error") return `${label}失败`;
+  if (status === "unconfirmed") return `${label}结果未确认`;
+  if (status === "waiting") return `${label}等待处理`;
+  if (status === "no_results") return `${label}完成，0 条结果`;
   return `${label}完成`;
 }
 
@@ -399,6 +475,7 @@ function toolResultDetail(
 ) {
   if (status === "error")
     return compactText(content, 150) ?? "工具执行返回错误";
+  if (status !== "completed") return undefined;
   if (toolName === "web_search") return "已返回网页检索结果";
   if (toolName === "web_fetch") return "已读取网页内容";
   if (toolName === "web_extract") return "已提取网页字段";
@@ -465,38 +542,36 @@ function extractToolResultFromRecord(
     return null;
   const toolName = asString(record.name) ?? asString(nested?.name) ?? undefined;
   const content = "content" in record ? record.content : nested?.content;
+  const envelopeError = record.status === "error" || nested?.status === "error"
+    || [asRecord(record.additional_kwargs)?.error, asRecord(nested?.additional_kwargs)?.error].some(Boolean);
+  const received = decodeToolContent(content);
+  const result = asRecord(received);
+  const wire = record.result_status ?? nested?.result_status;
+  const receipt = envelopeError ? "error" : isResultStatus(wire) ? wire : legacyResultStatus(received);
   if (toolName === "ndt_action") {
-    let result = asRecord(content);
-    if (typeof content === "string") {
-      try {
-        result = asRecord(JSON.parse(content));
-      } catch {
-        /* Leave unknown output unconfirmed. */
-      }
-    }
     const state = asString(result?.state);
     const labels: Record<string, string> = {
       running: "执行中",
       succeeded: "操作成功",
       waiting_parameters: "等待补充参数",
+      waiting_approval: "等待审批",
       blocked: "操作受阻",
       failed: "操作失败",
       interrupted: "操作已中断",
     };
     let status: StreamActionStatus = "unconfirmed";
-    if (state === "running") status = "running";
+    if (receipt === "error") status = "error";
+    else if (state === "running") status = "running";
     else if (state === "succeeded") status = "completed";
     else if (state === "waiting_parameters" || state === "waiting_approval") status = "waiting";
-    else if (["blocked", "failed", "interrupted"].includes(state ?? ""))
-      status = "error";
-    else if (record.status === "error" || nested?.status === "error")
-      status = "error";
     return {
       id: `tool:${toolCallId}`,
       kind: "tool",
       toolName,
       status,
-      title: state ? (labels[state] ?? `操作状态：${state}`) : "操作结果待确认",
+      title: status === "error" ? (state && ["failed", "blocked", "interrupted"].includes(state) ? labels[state]! : "操作失败")
+        : state ? (labels[state] ?? `操作状态：${state}`) : "操作结果待确认",
+      ...(status === "waiting" ? { wait_reason: state === "waiting_parameters" ? "parameters" as const : "approval" as const } : {}),
       detail:
         asString(result?.error_code) ??
         (asRecord(result?.data)?.expert === "temporary"
@@ -506,20 +581,51 @@ function extractToolResultFromRecord(
         undefined,
     };
   }
-  const contentText = compactText(content, 180);
-  const isError =
-    Boolean(asRecord(record.additional_kwargs)?.error) ||
-    Boolean(contentText?.toLowerCase().startsWith("error:")) ||
-    Boolean(contentText?.includes("ToolException"));
-  const status: StreamActionStatus = isError ? "error" : "completed";
   return {
     id: `tool:${toolCallId}`,
     kind: "tool",
-    status,
+    status: receipt,
     toolName,
-    title: toolTitle(toolName, status),
-    detail: toolResultDetail(toolName, content, status),
+    title: toolTitle(toolName, receipt),
+    detail: toolResultDetail(toolName, asString(result?.error) ?? content, receipt),
   };
+}
+
+function isResultStatus(value: unknown): value is StreamActionStatus {
+  return value === "completed" || value === "error" || value === "waiting" || value === "no_results" || value === "unconfirmed";
+}
+
+function decodeToolContent(content: unknown): unknown {
+  if (Array.isArray(content)) {
+    const text = content.map((block) => typeof block === "string" ? block : asString(asRecord(block)?.text) ?? "").join("\n").trim();
+    if (text) return decodeToolContent(text);
+    const media = content.some((block) => {
+      const item = asRecord(block);
+      return item && typeof item.type === "string" && ["image", "image_url", "audio", "file", "resource"].includes(item.type)
+        && [item.image_url, item.data, item.base64, item.resource, item.url, item.source].some(Boolean);
+    });
+    return media ? content : null;
+  }
+  if (typeof content !== "string") return content;
+  try { return JSON.parse(content) as unknown; } catch { return content.trim(); }
+}
+
+// Old saved ToolMessages predate the server's result_status field. Interpret the
+// receipt envelope only; text quoted inside a successful document is user data.
+function legacyResultStatus(value: unknown): StreamActionStatus {
+  if (value == null || value === "" || (Array.isArray(value) && !value.length)) return "unconfirmed";
+  if (typeof value === "string")
+    return /^(?:error|fetch blocked|fetch request failed|invalid url|toolexception):/i.test(value) ? "error" : "completed";
+  const result = asRecord(value);
+  if (!result) return "completed";
+  const states = [result.status, result.state].filter((s) => s !== undefined).map((s) => typeof s === "string" ? s.toLowerCase() : "");
+  if (result.isError === true || result.is_error === true || result.success === false || result.ok === false || result.error
+    || states.some((s) => ["error", "failed", "rejected", "blocked", "denied", "cancelled", "interrupted", "timeout", "timed_out"].includes(s))) return "error";
+  if (states.some((s) => s === "waiting_parameters" || s === "waiting_approval")) return "waiting";
+  const success = ["completed", "done", "ok", "success", "succeeded", "recorded"];
+  if (Array.isArray(result.results) && result.results.length === 0 && states.every((s) => s === "empty" || success.includes(s))) return "no_results";
+  if (states.some((s) => !success.includes(s))) return "unconfirmed";
+  return "results" in result && !result.results ? "unconfirmed" : "completed";
 }
 
 function extractStatusFromRecord(
@@ -589,8 +695,12 @@ export function extractStreamActions(
     const record = asRecord(value);
     if (!record) return;
 
+    const toolResult = extractToolResultFromRecord(record);
+    if (toolResult) {
+      add(toolResult);
+      return;
+    }
     extractToolCallsFromRecord(record).forEach(add);
-    add(extractToolResultFromRecord(record));
     if (eventType === "custom" || eventType === "error")
       add(extractStatusFromRecord(record, eventType));
 
@@ -633,6 +743,7 @@ export async function streamRun({
   threadId,
   content,
   files,
+  attachmentLabels,
   context,
   signal,
   onText,
@@ -643,10 +754,12 @@ export async function streamRun({
   onApprovals,
   onContextBudget,
   onEventId,
+  onExecution,
 }: {
   threadId: string;
   content: string;
   files?: Array<{ filename: string; size: number }>;
+  attachmentLabels?: string[];
   context?: Record<string, unknown>;
   signal?: AbortSignal;
   onText: (chunk: string) => void;
@@ -657,16 +770,23 @@ export async function streamRun({
   onApprovals?: (value: RunApprovals) => void;
   onContextBudget?: (value: ContextBudget) => void;
   onEventId?: (eventId: string) => void;
+  onExecution?: (trace: ExecutionTrace) => void;
 }) {
   const response = await apiFetch(
     resume ? `/api/threads/${encodeURIComponent(threadId)}/runs/${encodeURIComponent(resume.runId)}/stream` : `/api/threads/${encodeURIComponent(threadId)}/runs/stream`,
-    resume ? { signal, headers: resume.cursor ? { "Last-Event-ID": resume.cursor } : {} } : {
+    resume ? { signal, headers: { ...(resume.cursor ? { "Last-Event-ID": resume.cursor } : {}), ...(agentId === "ndt" && onExecution ? { "X-NDT-Execution-Stream": "1" } : {}) } } : {
       method: "POST",
       signal,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(agentId === "ndt" && onExecution ? { "X-NDT-Execution-Stream": "1" } : {}) },
       body: jsonBody({
         assistant_id: agentId,
-        input: { messages: [{ type: "human", content, ...(files?.length ? { additional_kwargs: { files } } : {}) }] },
+        input: { messages: [{
+          type: "human", content,
+          ...((files?.length || attachmentLabels?.length) ? { additional_kwargs: {
+            ...(files?.length ? { files } : {}),
+            ...(attachmentLabels?.length ? { ndt_attachment_labels: attachmentLabels } : {}),
+          } } : {}),
+        }] },
         context,
         stream_mode: ["messages", "updates", "custom"],
         if_not_exists: "create",
@@ -675,7 +795,8 @@ export async function streamRun({
     },
   );
 
-  if (!response.ok || !response.body) {
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  if (!response.body) {
     throw new Error(`流式请求失败：HTTP ${response.status}`);
   }
 
@@ -690,6 +811,7 @@ export async function streamRun({
   const latestActions = new Map<string, StreamAction>();
   let runError: string | null = null;
   const streamedText = new Map<string, string>();
+  let execution: ExecutionTrace | undefined;
 
   function emitAction(action: StreamAction) {
     const signature = `${action.status}:${action.title}:${action.detail ?? ""}:${action.toolName ?? ""}`;
@@ -703,10 +825,10 @@ export async function streamRun({
     const { value, done } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
-    const events = buffer.split("\n\n");
+    const events = buffer.split(/\r\n\r\n|\n\n|\r\r/);
     buffer = events.pop() ?? "";
     for (const event of events) {
-      const lines = event.split("\n");
+      const lines = event.split(/\r\n|\n|\r/);
       const eventType = lines
         .find((line) => line.startsWith("event:"))
         ?.slice(6)
@@ -720,8 +842,18 @@ export async function streamRun({
 
       try {
         const parsed = JSON.parse(raw) as unknown;
+        if (agentId === "ndt" && Array.isArray(parsed) && isWorkerMessage(parsed[1])) continue;
         const eventId = lines.find((line) => line.startsWith("id:"))?.slice(3).trim();
         const custom = asRecord(parsed);
+        if (eventType === "custom" && custom?.type === "execution_trace") {
+          const trace = parseExecutionTrace(parsed);
+          if (onExecution && trace && (!runId || trace.run_id === runId)) {
+            const next = mergeExecutionTrace(execution, trace);
+            if (next !== execution && !signal?.aborted) { execution = next; onExecution(next); }
+            if (eventId && !signal?.aborted) onEventId?.(eventId);
+          }
+          continue;
+        }
         if (eventType === "custom" && custom?.type === "context_budget") {
           const budget = asRecord(custom.budget);
           if (budget && typeof budget.used_tokens === "number" && Number.isFinite(budget.used_tokens)

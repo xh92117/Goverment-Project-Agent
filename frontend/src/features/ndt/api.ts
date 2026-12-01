@@ -1,14 +1,23 @@
 import { apiJson, jsonBody } from "@/shared/api/client";
 
-export type NdtProjectType = "ndt-impact-echo";
+export type NdtProjectType = "ndt" | "ndt-impact-echo";
+export type NdtProjectMethod = "impact_echo" | "low_strain";
 export type NdtProjectStatus = "draft";
 export type NdtDeliverableKind = "plan" | "report";
 export type NdtDeliverableStatus = "draft";
 
-export interface NdtProjectMetadata {
+interface LegacyNdtProjectMetadata {
   schema_version: "1.0.0";
   method: "impact_echo";
 }
+
+export interface NdtProjectRegistration {
+  schema_version: "1.1.0";
+  method: NdtProjectMethod | null;
+  specimen_ids: string[] | null;
+}
+
+export type NdtProjectMetadata = LegacyNdtProjectMetadata | NdtProjectRegistration;
 
 export interface NdtProject {
   project_id: string;
@@ -41,6 +50,8 @@ export interface NdtDeliverableVersion {
   version: number;
   content: string;
   content_hash: string;
+  demo_result_ids?: string[];
+  based_on_version_id?: string | null;
   analysis_result_ids: string[];
   published_result_ids: string[];
   source_plan_version_id: string | null;
@@ -50,6 +61,19 @@ export interface NdtDeliverableVersion {
   published_result_lineage: Record<string, unknown>[];
   revalidation_reasons: string[];
   created_at: string;
+}
+
+type DeliverableVersionIdentity = Pick<NdtDeliverableVersion, "project_id" | "deliverable_id" | "version" | "content_hash">;
+
+export function matchesDeliverableVersion(head: DeliverableVersionIdentity, version: DeliverableVersionIdentity) {
+  return head.project_id === version.project_id && head.deliverable_id === version.deliverable_id
+    && head.version === version.version && head.content_hash === version.content_hash;
+}
+
+export function draftVersionNeedsReadback(saved: DeliverableVersionIdentity, latest: DeliverableVersionIdentity | undefined) {
+  if (latest?.project_id !== saved.project_id || latest.deliverable_id !== saved.deliverable_id)
+    return true;
+  return latest.version < saved.version || (latest.version === saved.version && !matchesDeliverableVersion(saved, latest));
 }
 
 export interface CreateNdtProjectInput {
@@ -145,6 +169,30 @@ export function patchNdtProject(
 
 export function listNdtDeliverables(projectId: string) {
   return apiJson<NdtDeliverable[]>(`${ndtProjectPath(projectId)}/deliverables`);
+}
+
+export interface DocumentPreviewSaveReceipt {
+  deliverable_id: string;
+  version_id: string;
+  version: number;
+  title: string;
+  content_hash: string;
+}
+
+export interface DocumentPreview {
+  preview_id: string;
+  content_hash: string;
+  base_report: DocumentPreviewSaveReceipt | null;
+  base_report_current?: boolean;
+  saved: DocumentPreviewSaveReceipt | null;
+}
+
+export function ndtDocumentPreviewPath(project: string, previewId: string) {
+  return `${ndtProjectPath(project)}/document-previews/${encodeURIComponent(previewId)}`;
+}
+
+export function getNdtDocumentPreview(project: string, thread: string, previewId: string, signal?: AbortSignal) {
+  return apiJson<DocumentPreview>(`${ndtDocumentPreviewPath(project, previewId)}?thread_id=${encodeURIComponent(thread)}`, { signal });
 }
 
 export function createNdtDeliverable(

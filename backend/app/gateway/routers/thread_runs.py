@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from app.gateway.authz import require_permission
 from app.gateway.deps import (
@@ -31,6 +31,8 @@ from app.gateway.deps import (
 from app.gateway.pagination import trim_run_message_page
 from app.gateway.services import sse_consumer, start_run, wait_for_run_completion
 from deerflow.runtime import RunRecord, RunStatus, serialize_channel_values
+from deerflow.runtime.runs.schemas import NDT_BUSINESS_OUTCOME_KEY, NdtBusinessOutcome
+from deerflow.runtime.serialization import public_event_record
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/threads", tags=["runs"])
@@ -84,6 +86,8 @@ class RunResponse(BaseModel):
     middleware_tokens: int = 0
     message_count: int = 0
     pending_approval: bool = False
+    can_resume_delivery: bool = False
+    ndt_business_outcome: NdtBusinessOutcome | None = None
 
 
 class ThreadTokenUsageModelBreakdown(BaseModel):
@@ -118,7 +122,18 @@ def _cancel_conflict_detail(run_id: str, record: RunRecord) -> str:
     return f"Run {run_id} is not cancellable (status: {record.status.value})"
 
 
-def _record_to_response(record: RunRecord) -> RunResponse:
+def _record_to_response(record: RunRecord, *, can_resume_delivery: bool = False) -> RunResponse:
+    outcome = None
+    if record.assistant_id == "ndt" and record.status in (RunStatus.success, RunStatus.waiting_approval):
+        if stored := record.metadata.get(NDT_BUSINESS_OUTCOME_KEY):
+            try:
+                candidate = NdtBusinessOutcome.model_validate(stored)
+                if (candidate.status == "waiting_approval") == (record.status == RunStatus.waiting_approval):
+                    outcome = candidate
+            except ValidationError:
+                pass
+        if outcome is None and record.status == RunStatus.waiting_approval:
+            outcome = NdtBusinessOutcome(status="waiting_approval", goals=[])
     return RunResponse(
         run_id=record.run_id,
         thread_id=record.thread_id,
@@ -139,7 +154,22 @@ def _record_to_response(record: RunRecord) -> RunResponse:
         middleware_tokens=record.middleware_tokens,
         message_count=record.message_count,
         pending_approval=record.status == RunStatus.waiting_approval,
+        can_resume_delivery=can_resume_delivery,
+        ndt_business_outcome=outcome,
     )
+
+
+async def _recoverable_delivery_run(records: list[RunRecord], request: Request) -> str | None:
+    from app.gateway.approval_service import can_resume_delivery
+
+    if records:
+        latest = records[0]
+        if latest.assistant_id == "ndt" and latest.status == RunStatus.error and not any(
+            other.created_at >= latest.created_at or other.status in {RunStatus.pending, RunStatus.running, RunStatus.waiting_approval}
+            or (other.task is not None and not other.task.done()) for other in records[1:]
+        ) and await can_resume_delivery(latest, request):
+            return latest.run_id
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -172,7 +202,7 @@ async def stream_run(thread_id: str, body: RunCreateRequest, request: Request) -
         sse_consumer(bridge, record, request, run_mgr),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
             # LangGraph Platform includes run metadata in this header.
@@ -217,7 +247,8 @@ async def list_runs(thread_id: str, request: Request) -> list[RunResponse]:
     run_mgr = get_run_manager(request)
     user_id = await get_current_user(request)
     records = await run_mgr.list_by_thread(thread_id, user_id=user_id)
-    return [_record_to_response(r) for r in records]
+    recoverable = await _recoverable_delivery_run(records, request)
+    return [_record_to_response(r, can_resume_delivery=r.run_id == recoverable) for r in records]
 
 
 @router.get("/{thread_id}/runs/{run_id}", response_model=RunResponse)
@@ -229,7 +260,12 @@ async def get_run(thread_id: str, run_id: str, request: Request) -> RunResponse:
     record = await run_mgr.get(run_id, user_id=user_id)
     if record is None or record.thread_id != thread_id:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
-    return _record_to_response(record)
+    recoverable = None
+    if record.assistant_id == "ndt" and record.status == RunStatus.error:
+        records = await run_mgr.list_by_thread(thread_id, user_id=user_id)
+        if records and records[0].run_id == run_id:
+            recoverable = await _recoverable_delivery_run(records, request)
+    return _record_to_response(record, can_resume_delivery=run_id == recoverable)
 
 
 @router.post("/{thread_id}/runs/{run_id}/cancel")
@@ -286,7 +322,7 @@ async def join_run(thread_id: str, run_id: str, request: Request) -> StreamingRe
         sse_consumer(bridge, record, request, run_mgr),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
@@ -340,7 +376,7 @@ async def stream_existing_run(
         sse_consumer(bridge, record, request, run_mgr),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
@@ -350,6 +386,20 @@ async def stream_existing_run(
 # ---------------------------------------------------------------------------
 # Messages / Events / Token usage endpoints
 # ---------------------------------------------------------------------------
+
+
+async def _public_history(rows, thread_id, request):
+    # Older journals may identify the worker only as "subagent:temporary".
+    # Determine its role from the authenticated run, including mixed-agent threads.
+    run_ids = {row.get("run_id") for row in rows if str((row.get("metadata") or {}).get("caller", "")).startswith("subagent:")}
+    ndt_runs = {}
+    if run_ids:
+        user = await get_current_user(request)
+        manager = get_run_manager(request)
+        for run_id in run_ids:
+            run = await manager.get(run_id, user_id=user) if run_id else None
+            ndt_runs[run_id] = run is None or run.thread_id != thread_id or run.assistant_id == "ndt"
+    return [public_event_record(row, ndt_run=ndt_runs.get(row.get("run_id"))) for row in rows]
 
 
 @router.get("/{thread_id}/messages")
@@ -363,7 +413,8 @@ async def list_thread_messages(
 ) -> list[dict]:
     """Return displayable messages for a thread across all runs."""
     event_store = get_run_event_store(request)
-    return await event_store.list_messages(thread_id, limit=limit, before_seq=before_seq, after_seq=after_seq)
+    rows = await event_store.list_messages(thread_id, limit=limit, before_seq=before_seq, after_seq=after_seq)
+    return await _public_history(rows, thread_id, request)
 
 
 @router.get("/{thread_id}/runs/{run_id}/messages")
@@ -389,7 +440,7 @@ async def list_run_messages(
         after_seq=after_seq,
     )
     data, has_more = trim_run_message_page(rows, limit=limit, after_seq=after_seq)
-    return {"data": data, "has_more": has_more}
+    return {"data": await _public_history(data, thread_id, request), "has_more": has_more}
 
 
 @router.get("/{thread_id}/runs/{run_id}/events")
@@ -404,7 +455,8 @@ async def list_run_events(
     """Return the full event stream for a run (debug/audit)."""
     event_store = get_run_event_store(request)
     types = event_types.split(",") if event_types else None
-    return await event_store.list_events(thread_id, run_id, event_types=types, limit=limit)
+    rows = await event_store.list_events(thread_id, run_id, event_types=types, limit=limit)
+    return await _public_history(rows, thread_id, request)
 
 
 @router.get("/{thread_id}/token-usage", response_model=ThreadTokenUsageResponse)
@@ -477,8 +529,11 @@ async def decide_approval(thread_id: str, run_id: str, approval_id: str, body: A
             if previous["state"] != "decided" or previous["decision"] != {
                 "option_id": body.option_id, "idempotency_key": body.idempotency_key, "instruction": body.instruction.strip()}:
                 raise ApprovalConflict("该运行已结束，不能继续授权。")
-        if body.option_id != "stop":
+        if body.option_id in {"once", "phase"}:
             await validate_pending_proposal(record, store, approval_id, get_run_context(request))
+            pending = await store.get(approval_id)
+            if pending["state"] == "pending" and body.option_id not in {option["id"] for option in public_approval(pending)["options"]}:
+                raise ApprovalConflict("本次申请需由主智能体重新评估。")
         row = await store.decide(approval_id, **body.model_dump())
     except KeyError as exc:
         raise HTTPException(404, "授权申请不存在。") from exc

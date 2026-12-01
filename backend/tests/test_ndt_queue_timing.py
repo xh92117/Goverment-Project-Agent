@@ -127,6 +127,67 @@ def test_actual_execution_timestamp_starts_after_every_queue(ndt, monkeypatch, q
             module.cleanup_background_task(task_id)
 
 
+@pytest.mark.parametrize("admitted", [True, False], ids=["full_execution_after_queue", "queue_expiry_prevents_start"])
+def test_independent_queue_and_execution_deadlines(ndt, monkeypatch, admitted):
+    _, module = real_delegate(ndt, monkeypatch, CaptureModel(responses=[AIMessage(content="unused")]))
+    entered, release, submitted = (threading.Event() for _ in range(3))
+    calls = []
+    pool = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(module, "_scheduler_pool", pool)
+    monkeypatch.setattr(module, "_process_capacity_gate", module._ProcessSubagentCapacityGate())
+    clock = [100.0]
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    executor = module.SubagentExecutor(
+        SubagentConfig(name="timing", description="Timing", model="test", timeout_seconds=3), [], app_config=app_config())
+
+    def block_loop():
+        entered.set()
+        assert release.wait(5)
+
+    original_submit = module._submit_to_isolated_loop_in_context
+
+    def submit(*args):
+        future = original_submit(*args)
+        wait = future.result
+
+        def wait_for_execution(*args, **kwargs):
+            submitted.set()
+            return wait(*args, **kwargs)
+
+        future.result = wait_for_execution
+        return future
+
+    async def execute(task, result):
+        calls.append(result.execution_started_monotonic)
+        result.try_set_terminal(module.SubagentStatus.COMPLETED, result="delivery")
+        return result
+
+    monkeypatch.setattr(module, "_submit_to_isolated_loop_in_context", submit)
+    monkeypatch.setattr(executor, "_aexecute", execute)
+    module._get_isolated_subagent_loop().call_soon_threadsafe(block_loop)
+    assert entered.wait(5)
+    task_id = executor.execute_async("Deliver", queue_deadline=110 if admitted else 104)
+    result = module.get_background_task_result(task_id)
+    try:
+        assert submitted.wait(5)
+        clock[0] = 105.0
+        if admitted:
+            # Give the scheduler enough time to observe the expired legacy execution window.
+            assert not result.cancel_event.wait(0.2)
+        else:
+            assert result.cancel_event.wait(2)
+        assert result.execution_started_monotonic is None
+        release.set()
+        assert result.execution_finished.wait(5)
+        assert result.status is (module.SubagentStatus.COMPLETED if admitted else module.SubagentStatus.TIMED_OUT)
+        assert result.queue_timed_out is not admitted
+        assert calls == ([105.0] if admitted else [])
+    finally:
+        release.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        module.cleanup_background_task(task_id)
+
+
 class GatedModel(CaptureModel):
     entered: Any = Field(default=None)
     release: Any = Field(default=None)
@@ -230,6 +291,8 @@ def test_real_ndt_receipt_excludes_scheduler_queue_from_execution(ndt, monkeypat
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["full_timing_checkpoint", "legacy_execution_only"])
 def test_restored_stage_accumulates_all_timing_components(ndt, tmp_path, monkeypatch, legacy):
+    from test_ndt_phase_approvals import approval_reviewer
+
     responses = [
         AIMessage(content="", tool_calls=[{"name": "stage_progress", "args": {"outcome": "partial", "summary": "First portion saved", "remaining": ["Complete delivery"]}, "id": "partial"}]),
         AIMessage(content="First portion saved"),
@@ -245,6 +308,7 @@ def test_restored_stage_accumulates_all_timing_components(ndt, tmp_path, monkeyp
         monkeypatch.setenv("AGENT_BASE_DB_PATH", str(tmp_path / "timing-checkpoints.db"))
         store = ApprovalStore(ndt.sf, owner=ndt.owner, thread_id="timing-parent", project_id="", run_id="timing-run")
         control = ApprovalRuntime(store, config={"context": {"thread_id": "timing-parent", "project_id": ""}}, app_config=cfg)
+        control.lead_model = approval_reviewer()
         await control.initialize()
         first = await segment(delegate_for(ndt, cfg, control=control), 100)
         assert first["execution_status"] == "waiting_approval"
@@ -260,6 +324,7 @@ def test_restored_stage_accumulates_all_timing_components(ndt, tmp_path, monkeyp
         row = control.pending()[0]
         await store.decide(row["approval_id"], revision=row["revision"], option_id="phase", idempotency_key="continue-timing")
         restored = ApprovalRuntime(store, config=saved["config"], app_config=cfg, saved=copy.deepcopy(saved["runtime"]))
+        restored.lead_model = control.lead_model
         await restored.refresh()
         second = await segment(delegate_for(ndt, cfg, control=restored), 1000)
         assert second["execution_status"] == "completed"

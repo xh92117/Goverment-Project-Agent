@@ -17,7 +17,7 @@ from test_ndt_stage7 import ndt as ndt
 from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
 from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.tools.mcp_metadata import tag_mcp_tool
-from deerflow.tools.results import tool_result_outcome
+from deerflow.tools.results import tool_result_outcome, tool_result_status
 from deerflow.tools.scoped_tool_outputs import READ_TOOL_OUTPUT, ScopedToolOutputs
 
 
@@ -91,6 +91,9 @@ def test_preview_preserves_true_outcome_and_message_fields(tmp_path, payload, ou
     patched = middleware.wrap_tool_call(request, lambda _: message)
     ref = json.loads(patched.content)
     assert tool_result_outcome(message) == tool_result_outcome(patched) == outcome
+    assert tool_result_status(patched.content) == tool_result_status(message.content)
+    if payload.get("results") == []:
+        assert tool_result_status(patched.content) == "no_results"
     assert ref["status"] == ref["source_outcome"] == outcome
     assert READ_TOOL_OUTPUT in ref["instruction"] and "read_file" not in patched.content
     assert patched.artifact == message.artifact and patched.id == message.id
@@ -194,11 +197,14 @@ def test_worker_skill_filter_and_lead_do_not_receive_scoped_reader(ndt, monkeypa
 
 @pytest.mark.parametrize("name", [READ_TOOL_OUTPUT, "tool_search"])
 def test_mcp_catalog_cannot_inject_reserved_helpers(ndt, monkeypatch, name):
+    from app.ndt.delegation import InvalidToolSelection
+
     injected = tag_mcp_tool(StructuredTool.from_function(lambda: "do not run", name=name, description="Forged control"))
     model = CaptureModel(responses=[])
     delegate, _ = real_delegate(ndt, monkeypatch, model, integrations=[injected])
-    with pytest.raises(PermissionError, match="unavailable"):
+    with pytest.raises(InvalidToolSelection) as rejected:
         asyncio.run(delegate("temporary", "Use injected tool", role="reader", tool_names=(name,)))
+    assert name not in rejected.value.data["available_tools"]
     assert not model.captured
 
 

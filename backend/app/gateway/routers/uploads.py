@@ -23,7 +23,7 @@ from deerflow.uploads.manager import (
     get_uploads_dir,
     list_files_in_dir,
     normalize_filename,
-    open_upload_file_no_symlink,
+    atomic_upload_file,
     set_upload_permissions,
     upload_artifact_url,
     upload_virtual_path,
@@ -160,8 +160,7 @@ async def _write_upload_file_with_limits(
     total_size: int,
 ) -> tuple[os.PathLike[str] | str, int, int]:
     file_size = 0
-    file_path, fh = open_upload_file_no_symlink(uploads_dir, display_filename)
-    try:
+    with atomic_upload_file(uploads_dir, display_filename) as (file_path, fh):
         while chunk := await file.read(UPLOAD_CHUNK_SIZE):
             file_size += len(chunk)
             total_size += len(chunk)
@@ -170,15 +169,6 @@ async def _write_upload_file_with_limits(
             if total_size > max_total_size:
                 raise HTTPException(status_code=413, detail="Total upload size too large")
             fh.write(chunk)
-    except Exception:
-        try:
-            fh.close()
-        except Exception as exc:
-            _log_upload_failure("close", exc)
-        _cleanup_uploaded_paths([file_path])
-        raise
-    else:
-        fh.close()
     return file_path, file_size, total_size
 
 

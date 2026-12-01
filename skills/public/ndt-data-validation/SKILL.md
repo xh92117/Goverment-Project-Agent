@@ -1,16 +1,16 @@
 ---
 name: ndt-data-validation
-description: 用于弹性波检测软件的数据核验、单份或批量分析与结果复核；按所选软件加载专用 SOP，其他检测方法使用各自技能。
-allowed-tools: [ndt_action, web_search, web_fetch, research_progress]
+description: 供现有数据分析师绑定使用，按电杆软件登记的版本化 SOP 核验数据、提交单份或批量分析并复核结果。
+allowed-tools: [ndt_action, read_dependency, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
 ---
 
-# 弹性波检测软件分析
+# 电杆软件分析
 
-本技能供不同厂商、仪器和检测对象的弹性波分析软件共用。只规定共同流程；文件组合、参数、单位、特征点、平台和输出含义由所选软件的版本化 SOP 与接口定义。不能把一个软件的限制推广到整个弹性波类别，也不能把技能适用等同于软件已接入。
+本技能由电杆软件登记。文件组合、参数、单位、特征点、平台和输出含义以电杆软件当前操作的版本化 SOP 与接口为准。
 
 ## 选择软件与 SOP
 
-按需读取 project、datasets 和 capabilities，再用 software_catalog 核对软件的 method_family、输入格式、操作与实际运行能力。method_family=elastic_wave 的软件共用本技能；未标明类别时先核实，不因扩展名或软件名称相似就认定适用。非弹性波方法交回主智能体选择相应技能；尚无技能时说明需另行编写与绑定，不在本技能中追加其他方法的流程。
+收到本技能后核对电杆软件标识、项目登记、数据格式与实际运行能力。method_family 用于筛选候选项。任务目标与电杆操作不匹配时，回报具体冲突和目录中的合适候选。
 
 固定 software_id、software_version、package_sha256、operation_id，用 software_sop 读取本次操作的专用 SOP。只加载所选软件的相关步骤；版本冲突时刷新目录重新核对，不继续使用旧 SOP。软件登记本身不授予执行能力。
 
@@ -34,6 +34,6 @@ allowed-tools: [ndt_action, web_search, web_fetch, research_progress]
 
 succeeded 后用 result 读取已保存结果、警示和来源。程序成功不等于工程数值已验收；按对应软件 SOP 解释字段，未确认含义或单位时保留原字段与原值，不猜测、不换算。检查结果对应的数据、参数及软件版本，结合有依据的适用条件区分原始输出与已复核指标。
 
-分析结果默认只保留在数据分析中心。只有用户明确确认目标项目和推送意图后，才调用 result_publish 将已接纳结果发布为项目检测结果；不得把分析成功自动等同于已确认推送。需要删除终态分析记录时先读取最新 revision，再调用 analysis_delete；已发布到成果中心的不可变快照仍保留供报告追溯。
+分析结果默认只保留在数据分析中心。只有用户明确确认目标项目和推送意图后，才调用 result_publish 将已接纳结果发布为项目检测结果；不得把分析成功自动等同于已确认推送。数据专家无删除权限；需要删除终态分析记录时，将请求交回主智能体，提示用户在数据分析中心确认删除，不尝试用其他工具绕过。已发布到成果中心的不可变快照仍保留供报告追溯。
 
 向主智能体交付数据版本、校验与能力状态、实际任务/结果引用、已确认的含义及待复核事项。内部 ID、哈希、软件操作码和运行状态仅用于执行与追溯；如结果随后用于方案或报告，不得把这些内部字段写入业务正文。没有已核验的工程依据，就不作工程合格结论；服务没有提供的结果不补造。

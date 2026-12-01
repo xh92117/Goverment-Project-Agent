@@ -199,6 +199,8 @@ htmlcov/
 /docs/**
 !/docs/ndt/
 !/docs/ndt/standards-library-operations.md
+!/docs/ndt/iae-sdk-integration-plan.md
+!/docs/ndt/sdk-cli-plugins.md
 !/docs/ndt/memory-tool-contract-v1.schema.json
 !/docs/reference/
 !/docs/reference/harness/
@@ -208,6 +210,8 @@ htmlcov/
 # Shared public protocol fixture loaded by distributed backend tests.
 !/contracts/
 /contracts/**
+!/contracts/ndt/
+!/contracts/ndt/expert-handoff.schema.json
 !/contracts/subagent_status_contract.json
 
 # Portable offline acceptance instructions and empty templates only.
@@ -220,3 +224,6 @@ htmlcov/
 !/docs/ndt/acceptance-2026-10-15/planning-reviews.example.json
 !/docs/ndt/acceptance-2026-10-15/research-reviews.example.json
 !/docs/ndt/acceptance-2026-10-15/sdk-inputs.template.json
+
+# Server-private embedding connections may contain provider credentials.
+**/embedding-models.sqlite3*

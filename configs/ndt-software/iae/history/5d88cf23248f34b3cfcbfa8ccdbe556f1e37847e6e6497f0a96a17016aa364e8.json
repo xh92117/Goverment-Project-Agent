@@ -1,0 +1,230 @@
+{
+  "schema_version": "ndt-software-package-v2",
+  "software_id": "iae",
+  "method_family": "impact_echo",
+  "name": "IAE 冲击回波",
+  "version": "1.2.0",
+  "adapter_id": "ndt-sdk-cli-v1",
+  "platforms": [
+    "windows"
+  ],
+  "input_extensions": [
+    ".bin",
+    ".oac3"
+  ],
+  "operations": [
+    {
+      "id": "impact-echo-contour",
+      "name": "冲击回波频谱等值线分析",
+      "version": "1.1.0",
+      "input_formats": [
+        "iae-oac3-bin-v1"
+      ],
+      "parameters": [
+        {
+          "name": "analysis_method",
+          "label": "信号分析方法",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "fft",
+            "fftms",
+            "mem"
+          ],
+          "choice_labels": {
+            "fft": "FFT",
+            "fftms": "FFTms",
+            "mem": "MEM",
+            "sdk_default": "SDK 默认"
+          }
+        },
+        {
+          "name": "fft_type",
+          "label": "FFT 频谱类型",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "amplitude",
+            "power"
+          ],
+          "choice_labels": {
+            "amplitude": "振幅频谱",
+            "power": "功率频谱"
+          },
+          "source_field": "spectrum_values.m_iFFTType",
+          "applies_when": {
+            "analysis_method": [
+              "fft",
+              "fftms"
+            ]
+          }
+        },
+        {
+          "name": "frequency_start",
+          "label": "频谱起始频率",
+          "kind": "number",
+          "unit": "SDK 频率单位",
+          "required": false,
+          "minimum": 0,
+          "source_field": "spectrum_values.fxStart",
+          "applies_when": {
+            "analysis_method": [
+              "fft",
+              "fftms"
+            ]
+          }
+        },
+        {
+          "name": "frequency_end",
+          "label": "频谱截止频率",
+          "kind": "number",
+          "unit": "SDK 频率单位",
+          "required": false,
+          "minimum": 0,
+          "source_field": "spectrum_values.fxFinal",
+          "applies_when": {
+            "analysis_method": [
+              "fft",
+              "fftms"
+            ]
+          }
+        },
+        {
+          "name": "mem_mode",
+          "label": "MEM 模式",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "auto",
+            "stability",
+            "resolution"
+          ],
+          "choice_labels": {
+            "auto": "自动最优化",
+            "stability": "增强稳定性",
+            "resolution": "增强分辨力"
+          },
+          "source_field": "spectrum_values.m_iMEMMode",
+          "applies_when": {
+            "analysis_method": [
+              "mem"
+            ]
+          }
+        },
+        {
+          "name": "mem_time_min",
+          "label": "MEM 最短时间",
+          "kind": "number",
+          "unit": "ms",
+          "required": false,
+          "minimum": 0,
+          "source_field": "spectrum_values.fTmin",
+          "applies_when": {
+            "analysis_method": [
+              "mem"
+            ]
+          }
+        },
+        {
+          "name": "mem_time_max",
+          "label": "MEM 最长时间",
+          "kind": "number",
+          "unit": "ms",
+          "required": false,
+          "minimum": 0,
+          "source_field": "spectrum_values.fTmax",
+          "applies_when": {
+            "analysis_method": [
+              "mem"
+            ]
+          }
+        },
+        {
+          "name": "mem_time_interval",
+          "label": "MEM 时间间隔",
+          "kind": "number",
+          "unit": "ms",
+          "required": false,
+          "minimum": 0,
+          "source_field": "spectrum_values.fTint",
+          "applies_when": {
+            "analysis_method": [
+              "mem"
+            ]
+          }
+        },
+        {
+          "name": "image_width",
+          "label": "图像宽度",
+          "kind": "integer",
+          "unit": "像素",
+          "required": false,
+          "minimum": 1,
+          "maximum": 2048
+        },
+        {
+          "name": "image_height",
+          "label": "图像高度",
+          "kind": "integer",
+          "unit": "像素",
+          "required": false,
+          "minimum": 1,
+          "maximum": 2048
+        }
+      ],
+      "default_profile": {
+        "version": "iae-spectrum-v1",
+        "parameters": {
+          "analysis_method": "sdk_default",
+          "image_width": 500,
+          "image_height": 500
+        }
+      },
+      "sop_version": "1.1.0",
+      "verification_required": [
+        "原始波形使用采样点和原始幅值。频率单位按 SDK 字段保留，采样时间和幅值的物理单位待确认。",
+        "工程判定需核对可验证的数值、适用依据和独立参考。"
+      ],
+      "sop": [
+        {
+          "id": "input",
+          "title": "核对成对原件",
+          "instruction": "核对同名 BIN 和 OAC3、IAE 文件结构、数据版本及输入摘要。只有一件时保留项目内原件并请用户补齐同名文件。"
+        },
+        {
+          "id": "parameters",
+          "title": "确认参数来源",
+          "instruction": "未指定参数时沿用 SDK 默认分析，宽高默认各 500 像素。用户指定 FFT、FFTms 或 MEM 时分别传 analysis_method=fft、fftms、mem，参数单位为选项。工作台和对话均只覆盖用户指定的字段。采用频谱参数时，其余频谱设置取自 OAC3，并保持原件不变。不要把 OAC3 声明的算法当作 SDK 默认实测值。未指定方法却给出专用参数时，以原件声明的方法校验适用性。"
+        },
+        {
+          "id": "preflight",
+          "title": "预检与提交",
+          "instruction": "固定软件版本、SOP 版本、清单摘要和数据版本。检查入参、项目方法、执行环境和授权。can_submit=true 后按组提交，一组原件对应一个任务。"
+        },
+        {
+          "id": "result",
+          "title": "核对任务和图件",
+          "instruction": "通过任务 ID 查真实状态，成功后读取原始 BMP 和 PNG 预览及参数来源。报告使用已发布的图件。厚度、缺陷与工程判定需相应数值和参考依据。"
+        }
+      ],
+      "recipe_version": "1.1.0",
+      "result_kind": "vendor_image_unreviewed",
+      "requires_companion": true,
+      "parameter_mode": "task",
+      "aliases": [
+        "iae",
+        "冲击回波",
+        "频谱",
+        "等值线",
+        "impact echo",
+        "contour"
+      ],
+      "method_conflicts": {
+        "low_strain": "项目已登记为低应变法。IAE 冲击回波分析适用于登记为冲击回波法的项目。"
+      }
+    }
+  ]
+}

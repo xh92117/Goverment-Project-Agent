@@ -27,6 +27,7 @@ from app.gateway.routers import (
     ndt_projects,
     ndt_library,
     ndt_standards,
+    ndt_library,
     runs,
     settings,
     skills,
@@ -185,6 +186,8 @@ async def _runtime_diagnostics_history(app: FastAPI) -> AsyncGenerator[None, Non
         except Exception:
             pass
     app.state.runtime_diagnostics_history = history
+    from app.ndt.kb.library import recover_library_jobs
+    await asyncio.to_thread(recover_library_jobs)
     try:
         yield
     finally:
@@ -196,6 +199,37 @@ async def _runtime_diagnostics_history(app: FastAPI) -> AsyncGenerator[None, Non
                     logger.warning("Runtime diagnostic history shutdown failed")
                 except Exception:
                     pass
+
+
+@asynccontextmanager
+async def _knowledge_connections():
+    from app.ndt.kb.embedding_models import warm_active_connections
+    from deerflow.knowledge.embeddings import close_transport_clients, maintain_warm_connections
+    stop = asyncio.Event()
+    async def maintain():
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=10)
+            except TimeoutError:
+                try:
+                    await asyncio.to_thread(maintain_warm_connections)
+                except Exception:
+                    logger.warning("Knowledge keepwarm unavailable")
+    maintenance = None
+    try:
+        try:
+            warmed = await asyncio.to_thread(warm_active_connections)
+            logger.info("Knowledge connection warmup attempted=%s connected=%s failed=%s",
+                        warmed["attempted"], warmed["connected"], warmed["failed"])
+        except Exception:
+            logger.warning("Knowledge connection warmup unavailable; using on-demand initialization")
+        maintenance = asyncio.create_task(maintain())
+        yield
+    finally:
+        stop.set()
+        if maintenance is not None:
+            await maintenance
+        await asyncio.to_thread(close_transport_clients)
 
 
 @asynccontextmanager
@@ -226,7 +260,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         validate_internal_auth_configuration((startup_config.model_extra or {}).get("channels"))
         from app.ndt.configuration import validate_ndt_assets
 
-        await asyncio.to_thread(validate_ndt_assets, startup_config)
+        unavailable_experts = {}
+        await asyncio.to_thread(validate_ndt_assets, startup_config, unavailable=unavailable_experts)
+        for reason in unavailable_experts.values():
+            logger.warning("NDT expert unavailable: %s", reason)
         apply_logging_level(startup_config.log_level)
         logger.info("Configuration loaded successfully")
     except Exception as e:
@@ -256,7 +293,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.warning("tiktoken warm-up skipped", exc_info=True)
 
     # Initialize LangGraph runtime components (StreamBridge, RunManager, checkpointer, store)
-    async with _runtime_diagnostics_history(app), langgraph_runtime(app, startup_config):
+    async with _runtime_diagnostics_history(app), _knowledge_connections(), langgraph_runtime(app, startup_config):
         logger.info("LangGraph runtime initialised")
 
         if config.enable_local_auth:
@@ -475,6 +512,7 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     # from the legacy project's generic filesystem metadata.
     app.include_router(ndt_projects.router)
     app.include_router(ndt_datasets.router)
+    app.include_router(ndt_datasets.demo_router)
     app.include_router(ndt_analysis.router)
     app.include_router(ndt_standards.router)
     app.include_router(ndt_library.router)

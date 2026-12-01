@@ -13,9 +13,10 @@ import logging
 import re
 from collections.abc import Mapping
 from typing import Any
+from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage
 from langchain_core.messages.utils import convert_to_messages
 
 from app.gateway.deps import get_run_context, get_run_manager, get_stream_bridge
@@ -112,8 +113,44 @@ def normalize_input(raw_input: dict[str, Any] | None) -> dict[str, Any]:
                     ) from exc
             else:
                 converted.append(msg)
-        return {**raw_input, "messages": converted}
+        from app.ndt.roles import PUBLIC_STANDARDS_LOOKUP
+
+        # Only the tool executor can issue a public-standards delivery receipt.
+        return {**raw_input, "messages": [
+            message.model_copy(update={"artifact": None})
+            if isinstance(message, ToolMessage) and message.artifact == PUBLIC_STANDARDS_LOOKUP else message
+            for message in converted
+        ]}
     return raw_input
+
+
+def _normalize_ndt_input(raw_input: dict[str, Any] | None) -> dict[str, Any]:
+    if not raw_input or raw_input.keys() != {"messages"}:
+        raise HTTPException(400, "NDT 运行只接受当前用户消息。")
+    messages = raw_input["messages"]
+    if not isinstance(messages, list) or len(messages) != 1:
+        raise HTTPException(400, "NDT 每次运行需要一条新的用户消息。")
+    message = normalize_input(raw_input)["messages"][0]
+    if not isinstance(message, HumanMessage) or message.name:
+        raise HTTPException(400, "NDT 对话历史由服务端读取，请只发送当前用户消息。")
+    # Assign a fresh ID so a submitted message cannot replace checkpoint history.
+    attachments = {"files": message.additional_kwargs["files"]} if "files" in message.additional_kwargs else {}
+    return {"messages": [HumanMessage(content=message.content, id=str(uuid4()), additional_kwargs=attachments)]}
+
+
+_NDT_GRAPH_CONTROLS = {
+    "checkpoint", "checkpoint_id", "checkpoint_map", "checkpoint_ns", "thread_ts",
+    "interrupt_before", "interrupt_after", "run_id",
+}
+
+
+def _reject_ndt_graph_controls(body: Any) -> None:
+    if any(getattr(body, key, None) is not None for key in ("command", "checkpoint", "checkpoint_id", "interrupt_before", "interrupt_after")):
+        raise HTTPException(400, "NDT 恢复必须通过阶段授权接口。")
+    config = body.config or {}
+    for options in (config, config.get("configurable"), config.get("context"), getattr(body, "context", None)):
+        if isinstance(options, Mapping) and any(key in _NDT_GRAPH_CONTROLS or key.startswith("__") for key in options):
+            raise HTTPException(400, "NDT 检查点和运行内部状态由服务端管理。")
 
 
 _DEFAULT_ASSISTANT_ID = "lead_agent"
@@ -146,6 +183,10 @@ _CONTEXT_CONFIGURABLE_KEYS: frozenset[str] = frozenset(
         "execution_mode",
         "project_id",
         "ndt_mode",
+        "ndt_web_search_enabled",
+        "ndt_auto_approve_tools",
+        "ndt_document_preview",
+        "ndt_preview_source",
         "ndt_dataset_attachments",
         "project_name",
         "applicant_id",
@@ -176,12 +217,18 @@ def apply_execution_mode_budget(config: dict[str, Any], app_config: Any | None) 
     server configuration. A caller may still explicitly disable subagents for
     one run, while ``subagents.enabled=false`` remains a global kill switch.
     """
-    for key in ("subagent_enabled", "thinking_enabled", "is_plan_mode"):
+    for key in ("subagent_enabled", "thinking_enabled", "is_plan_mode", "ndt_web_search_enabled", "ndt_document_preview", "ndt_auto_approve_tools"):
         value = _runtime_container_value(config, key)
         if value is not None and not isinstance(value, bool):
             raise HTTPException(status_code=400, detail=f"{key} must be a boolean")
     mode = normalize_execution_mode(_runtime_container_value(config, "execution_mode") or DEFAULT_EXECUTION_MODE)
     _write_runtime_container_value(config, "execution_mode", mode)
+    preview_only = _runtime_container_value(config, "ndt_document_preview") is True
+    _write_runtime_container_value(config, "ndt_document_preview", preview_only)
+    _write_runtime_container_value(config, "ndt_web_search_enabled", not preview_only and _runtime_container_value(config, "ndt_web_search_enabled") is True)
+    tool_approval_mode = _runtime_container_value(config, "ndt_auto_approve_tools")
+    if tool_approval_mode is not None:
+        _write_runtime_container_value(config, "ndt_auto_approve_tools", tool_approval_mode)
 
     if app_config is None:
         return
@@ -364,21 +411,29 @@ def build_run_config(
 # ---------------------------------------------------------------------------
 
 
-async def validate_ndt_run(thread_id, existing, assistant_id, config, metadata):
-    """Keep durable NDT conversations on their original project and factory."""
+async def ndt_bound_project(thread_id: str) -> str | None:
     from app.ndt.models import NdtAgentThreadRow
     from deerflow.persistence.engine import get_session_factory
     from deerflow.runtime.user_context import get_effective_user_id
 
-    saved = (existing or {}).get("metadata") or {}
-    bound_project = None
     sf = get_session_factory()
     if sf is not None:
         async with sf() as session:
             binding = await session.get(NdtAgentThreadRow, (get_effective_user_id(), thread_id))
             if binding is not None:
-                bound_project = binding.project_id
-    is_ndt = bool(bound_project or (existing or {}).get("assistant_id") == "ndt" or saved.get("source") == "ndt-workbench")
+                return binding.project_id
+    return None
+
+
+def is_ndt_thread(record: Mapping[str, Any] | None) -> bool:
+    return record is not None and (record.get("assistant_id") == "ndt" or (record.get("metadata") or {}).get("source") == "ndt-workbench")
+
+
+async def validate_ndt_run(thread_id, existing, assistant_id, config, metadata):
+    """Keep durable NDT conversations on their original project and factory."""
+    saved = (existing or {}).get("metadata") or {}
+    bound_project = await ndt_bound_project(thread_id)
+    is_ndt = bound_project is not None or is_ndt_thread(existing)
     requested = _runtime_container_value(config, "agent_name")
     wants_ndt = assistant_id == "ndt" or requested == "ndt"
     if is_ndt and (assistant_id not in (None, "ndt") or requested not in (None, "ndt")):
@@ -389,7 +444,7 @@ async def validate_ndt_run(thread_id, existing, assistant_id, config, metadata):
         return
     target = config.setdefault("context" if "context" in config else "configurable", {})
     target["agent_name"] = "ndt"
-    for key, expected in (("project_id", bound_project or saved.get("project_id")), ("ndt_mode", saved.get("ndt_mode"))):
+    for key, expected in (("project_id", bound_project if bound_project is not None else saved.get("project_id")), ("ndt_mode", saved.get("ndt_mode"))):
         provided = _runtime_container_value(config, key)
         if expected is not None and (provided not in (None, expected) or (metadata or {}).get(key, expected) != expected):
             raise HTTPException(409, f"NDT conversation {key} cannot be changed.")
@@ -399,6 +454,32 @@ async def validate_ndt_run(thread_id, existing, assistant_id, config, metadata):
         raise HTTPException(400, "NDT requires a selected project or explicit standalone scope.")
     if target.get("ndt_mode", "general") not in {"general", "qa", "plan", "analysis", "report"}:
         raise HTTPException(400, "Unknown NDT mode.")
+    if _runtime_container_value(config, "ndt_document_preview") is True and not target.get("project_id"):
+        raise HTTPException(400, "报告正文预览需要项目范围。")
+    from app.ndt.document_previews import REPORT_PREVIEW_SOURCE_KEY, ReportPreviewSource, load_report_preview_source
+
+    source_data = _runtime_container_value(config, REPORT_PREVIEW_SOURCE_KEY)
+    recorded_source = (metadata or {}).get(REPORT_PREVIEW_SOURCE_KEY)
+    if recorded_source is not None and recorded_source != source_data:
+        raise HTTPException(409, "报告预览来源与运行所绑定的版本不一致。")
+    if source_data is not None:
+        if (_runtime_container_value(config, "ndt_document_preview") is not True
+                or not target.get("project_id") or target.get("ndt_mode") != "report"):
+            raise HTTPException(400, "报告来源版本只适用于项目报告预览。")
+        from app.gateway.routers.ndt_projects import get_ndt_service
+        from app.ndt.services import NdtNotFoundError
+
+        try:
+            source = ReportPreviewSource.model_validate(source_data)
+        except ValueError as exc:
+            raise HTTPException(422, "报告来源无效，请在成果中心重新选择已保存的版本。") from exc
+        if (previous := saved.get(REPORT_PREVIEW_SOURCE_KEY)) is not None and previous != source.model_dump(mode="json"):
+            raise HTTPException(409, "此对话绑定了另一报告版本，请从成果中心另起预览。")
+        try:
+            await load_report_preview_source(get_ndt_service(), target["project_id"], source)
+        except NdtNotFoundError as exc:
+            raise HTTPException(404, "当前项目中找不到所选报告版本。") from exc
+        _write_runtime_container_value(config, REPORT_PREVIEW_SOURCE_KEY, source.model_dump(mode="json"))
     attachment_data = _runtime_container_value(config, "ndt_dataset_attachments")
     if attachment_data is not None:
         if not target.get("project_id"):
@@ -452,11 +533,13 @@ async def start_run(
     assistant_id = "ndt" if _runtime_container_value(config, "agent_name") == "ndt" else body.assistant_id
     thread_metadata = dict(body.metadata or {})
     if assistant_id == "ndt":
+        _reject_ndt_graph_controls(body)
+        graph_input = _normalize_ndt_input(body.input)
         thread_metadata.update(source="ndt-workbench", project_id=_runtime_container_value(config, "project_id"), ndt_mode=_runtime_container_value(config, "ndt_mode") or "qa")
-
-    graph_input = normalize_input(body.input)
-    if assistant_id == "ndt" and getattr(body, "command", None):
-        raise HTTPException(400, "NDT 恢复必须通过阶段授权接口。")
+        if preview_source := _runtime_container_value(config, "ndt_preview_source"):
+            thread_metadata["ndt_preview_source"] = preview_source
+    else:
+        graph_input = normalize_input(body.input)
     disconnect = DisconnectMode.cancel if body.on_disconnect == "cancel" else DisconnectMode.continue_
 
     body_context = getattr(body, "context", None) or {}
@@ -484,7 +567,8 @@ async def start_run(
             thread_id,
             assistant_id,
             on_disconnect=disconnect,
-            metadata=body.metadata or {},
+            metadata={**(body.metadata or {}), **({key: _runtime_container_value(config, key)
+                for key in ("ndt_web_search_enabled", "ndt_auto_approve_tools", "ndt_document_preview", "ndt_preview_source")} if assistant_id == "ndt" else {})},
             kwargs={"input": body.input, "config": body.config},
             multitask_strategy=body.multitask_strategy,
             model_name=model_name,
@@ -512,7 +596,8 @@ async def start_run(
 
     stream_modes = normalize_stream_modes(body.stream_mode)
 
-    if assistant_id == "ndt" and run_ctx.app_config.subagents.approvals.enabled:
+    if assistant_id == "ndt" and (run_ctx.app_config.subagents.approvals.enabled
+            or _runtime_container_value(config, "ndt_auto_approve_tools") is not None):
         from app.gateway.approval_service import prepare_controller
         try:
             run_ctx = await prepare_controller(record, config, run_ctx)
@@ -557,8 +642,9 @@ async def sse_consumer(
     - ``continue``: let the task run; events are discarded.
     """
     last_event_id = request.headers.get("Last-Event-ID")
+    subscribe = bridge.subscribe_execution if request.headers.get("X-NDT-Execution-Stream") == "1" else bridge.subscribe
     try:
-        async for entry in bridge.subscribe(record.run_id, last_event_id=last_event_id):
+        async for entry in subscribe(record.run_id, last_event_id=last_event_id):
             if await request.is_disconnected():
                 break
 

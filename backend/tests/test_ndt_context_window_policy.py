@@ -1,4 +1,4 @@
-"""Offline checks for the 272k window and full-request 80% compaction boundary."""
+"""Offline checks for the 272k window and full-request 85% compaction boundary."""
 from types import SimpleNamespace
 
 import pytest
@@ -30,7 +30,7 @@ def test_ndt_factory_does_not_resolve_legacy_fraction_on_unknown_summary_model(m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("used,compact", [(200166, False), (200167, True)])
+@pytest.mark.parametrize("used,compact", [(212676, False), (212677, True)])
 async def test_complete_input_boundary_replaces_legacy_trigger(used, compact):
     model = OfflineModel(responses=[AIMessage("old constraints preserved")])
     limits = MemoryEngineeringConfig()
@@ -48,7 +48,9 @@ async def test_complete_input_boundary_replaces_legacy_trigger(used, compact):
     from langchain_core.messages import SystemMessage
     overhead = context_budget(model, limits, messages, SystemMessage(prompt))["used_tokens"]
     messages[0].content = "x" * (used - overhead)
-    assert context_budget(model, limits, messages, SystemMessage(prompt))["used_tokens"] == used
+    budget = context_budget(model, limits, messages, SystemMessage(prompt))
+    assert budget["used_tokens"] == used
+    assert budget["compression_threshold_percent"] == 85
     update = await summary.abefore_model({"messages": messages}, SimpleNamespace(context={}))
     if compact:
         assert update and current in update["messages"]
@@ -75,7 +77,7 @@ def test_injection_allowance_is_included_in_pressure_check():
     messages = [HumanMessage("request")]
     used = context_budget(model, limits, messages, SystemMessage("rules"))["used_tokens"]
     summary = SimpleNamespace()
-    bind_input_budget(summary, model, limits, "rules", [], injection_allowance=200166-used)
+    bind_input_budget(summary, model, limits, "rules", [], injection_allowance=212676-used)
     assert not summary.input_budget_check(messages)
-    bind_input_budget(summary, model, limits, "rules", [], injection_allowance=200167-used)
+    bind_input_budget(summary, model, limits, "rules", [], injection_allowance=212677-used)
     assert summary.input_budget_check(messages)

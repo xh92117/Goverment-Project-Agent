@@ -11,14 +11,15 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
-from langchain_core.messages import AIMessage, HumanMessage
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 
-def _make_model(**kwargs):
+def _make_model(model="deepseek-reasoner", **kwargs):
     from deerflow.models.patched_deepseek import PatchedChatDeepSeek
 
     return PatchedChatDeepSeek(
-        model="deepseek-reasoner",
+        model=model,
         api_key="test-key",
         **kwargs,
     )
@@ -81,6 +82,53 @@ def _make_payload_message(role: str, content: str | None = None, tool_calls: lis
     if tool_calls is not None:
         msg["tool_calls"] = tool_calls
     return msg
+
+
+@pytest.mark.parametrize("choice", ["required", "lookup"])
+@pytest.mark.parametrize("explicit_thinking", [False, True])
+def test_forced_tool_choice_disables_thinking_only_for_that_request(choice, explicit_thinking):
+    tool = {"type": "function", "function": {"name": "lookup", "parameters": {}}}
+    extra_body = {"provider_option": "kept"}
+    if explicit_thinking:
+        extra_body["thinking"] = {"type": "enabled"}
+    model = _make_model("deepseek-v4-pro", extra_body=extra_body)
+    messages = [HumanMessage(content="Look up the answer")]
+    forced = model.bind_tools([tool], tool_choice=choice)
+    forced_payload = model._get_request_payload(messages, **forced.kwargs)
+
+    assert forced_payload["tool_choice"] == (choice if choice == "required" else {
+        "type": "function", "function": {"name": "lookup"},
+    })
+    assert forced_payload["extra_body"] == {"provider_option": "kept", "thinking": {"type": "disabled"}}
+
+    for other_choice in (None, "auto", "none"):
+        bound = model.bind_tools([tool], tool_choice=other_choice)
+        fallback_payload = model._get_request_payload(messages, **bound.kwargs)
+        assert fallback_payload.get("tool_choice") == other_choice
+        assert fallback_payload["extra_body"] == extra_body
+        assert (fallback_payload["extra_body"].get("thinking") == {"type": "enabled"}) == explicit_thinking
+
+
+@pytest.mark.parametrize("model_name, extra_body, expected_reasoning", [
+    ("deepseek-v4-pro", None, ""),
+    ("deepseek-v4-pro", {"thinking": {"type": "disabled"}}, None),
+    ("deepseek-chat", None, None),
+])
+def test_thinking_tool_request_replays_reasoning_after_a_non_thinking_call(model_name, extra_body, expected_reasoning):
+    tool = {"type": "function", "function": {"name": "lookup", "parameters": {}}}
+    model = _make_model(model_name, extra_body=extra_body)
+    messages = [
+        HumanMessage(content="Look up the answer"),
+        AIMessage(content="Planning the lookup", additional_kwargs={"reasoning_content": "Prior reasoning"}),
+        AIMessage(content="", tool_calls=[{"name": "lookup", "args": {}, "id": "lookup-1"}]),
+        ToolMessage(content="42", tool_call_id="lookup-1"),
+    ]
+    automatic = model.bind_tools([tool], tool_choice="auto")
+    payload = model._get_request_payload(messages, **automatic.kwargs)
+    assert payload.get("extra_body") == extra_body
+    assert payload["messages"][1]["reasoning_content"] == "Prior reasoning"
+    assert payload["messages"][2].get("reasoning_content") == expected_reasoning
+    assert payload["messages"][3]["tool_call_id"] == "lookup-1"
 
 
 def test_reasoning_content_injected_into_assistant_message():

@@ -1,0 +1,115 @@
+{
+  "schema_version": "ndt-software-package-v1",
+  "software_id": "telegraphpole",
+  "method_family": "elastic_wave",
+  "name": "电杆分析",
+  "version": "1.4.0",
+  "adapter_id": "telegraphpole-cli-v1",
+  "platforms": [
+    "windows",
+    "linux"
+  ],
+  "input_extensions": [
+    ".bin",
+    ".oac3"
+  ],
+  "operations": [
+    {
+      "id": "analyze-original",
+      "name": "电杆分析",
+      "version": "1.1.0",
+      "input_formats": [
+        "telegraphpole-oac3-bin-v1"
+      ],
+      "parameters": [
+        {
+          "name": "pole_mode",
+          "label": "杆长模式",
+          "kind": "choice",
+          "unit": "选项",
+          "required": false,
+          "choices": [
+            "0",
+            "1"
+          ],
+          "choice_labels": {
+            "0": "杆长已知",
+            "1": "杆长未知"
+          }
+        },
+        {
+          "name": "design_length",
+          "label": "设计杆长",
+          "kind": "number",
+          "unit": "原文件长度单位",
+          "required": false,
+          "minimum": 0.0,
+          "maximum": 1000000.0,
+          "source_field": "fHDesign"
+        },
+        {
+          "name": "exposed_length",
+          "label": "外露杆长",
+          "kind": "number",
+          "unit": "原文件长度单位",
+          "required": false,
+          "minimum": 0.0,
+          "maximum": 1000000.0,
+          "source_field": "fHOutLen"
+        },
+        {
+          "name": "mark_height",
+          "label": "3 米标记距地高度",
+          "kind": "number",
+          "unit": "原文件长度单位",
+          "required": false,
+          "minimum": 0.0,
+          "maximum": 1000000.0,
+          "source_field": "fHMark3"
+        }
+      ],
+      "sop_version": "1.4.0",
+      "verification_required": [
+        "厂商原始结果的字段单位和数值准确性需复核，不据此作工程合格判定。",
+        "此操作保留 OAC3 已有特征点，未验证原始无标记数据的自动识别。"
+      ],
+      "sop": [
+        {
+          "id": "scope",
+          "title": "确认分析范围",
+          "instruction": "这是弹性波检测类别下的电杆软件专用操作，使用已登记且二进制摘要匹配的 Windows 或 Linux SDK。此操作返回厂商原始 JSON，不提供工程合格判定；不可把本 SOP 的文件格式、字段和平台限制套用到其他弹性波软件。"
+        },
+        {
+          "id": "input",
+          "title": "核对成对原件",
+          "instruction": "读取 dataset 摘要并固定版本、BIN hash 和 input_manifest_sha256；必须有同名 BIN/OAC3。结构校验通过仅证明声明的记录与文件大小吻合，不证明采样单位或工程有效性。"
+        },
+        {
+          "id": "parameters",
+          "title": "确认分析参数",
+          "instruction": "优先遵循工作台固定的参数来源：saved 使用每组已保存的 dataset.parameters，空参数组沿用 OAC3；original 明确使用 OAC3 原参数；override 使用本次统一参数。没有工作台选择时默认优先已保存参数，用户明确要求原文件参数时才发送空参数。修改参数须完整提供 pole_mode（0 已知、1 未知）、design_length、exposed_length、mark_height，长度沿用原文件单位，不推测缺项。可信参数程序通过实际验收后才允许调用 SetPoleInfo；预检受阻时不得静默退回原值分析。保留原始文件与已有特征点。"
+        },
+        {
+          "id": "preflight",
+          "title": "检查执行条件",
+          "instruction": "调用 software_preflight，逐项核对输入、运行环境及验收阻塞项。can_submit=false 时返回具体原因，不尝试宿主命令、不猜测配方，也不创建虚假执行任务。"
+        },
+        {
+          "id": "run",
+          "title": "提交与跟踪",
+          "instruction": "can_submit=true 且任务要求执行时，使用目录中的 recipe_id/recipe_version，以及软件版本、包 hash、数据版本和双文件摘要调用 submit；幂等键在不确定失败时复用。用 status 查询真实状态，analysis_cancel 请求取消后须等待 cancelled；失败或取消可用 analysis_retry 创建新任务。"
+        },
+        {
+          "id": "result",
+          "title": "核查软件结果",
+          "instruction": "succeeded 只表示此版本 SDK 返回且保存了符合格式的原始结果。用 result 读取保存的厂商字段、警示与溯源；保留 Fcu/fB/fL/finclination 等原字段名和数值，单位未经确认不得推断物理含义、换算或声称数值已验收。读取不到结果时不得生成检测数值。"
+        },
+        {
+          "id": "deliver",
+          "title": "交付与复核",
+          "instruction": "交付任务或预检结果、数据及 SOP 版本、已核实项和未决项；工程合格判定及正式报告仍需相应证据和人工复核。"
+        }
+      ]
+    }
+  ]
+}

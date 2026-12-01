@@ -6,7 +6,7 @@
 
 - [Windows 基础运行版：真实模型、六类专家、默认 NDT 入口](stages/runtime-report.md)。用户确认业务材料可后补，先运行智能体；阶段 11 的生产/完整业务验收限制仍保留。
 
-- [执行计划 v2.1.1（v2.1.0 基线的后置软件修订）](../NDT_AGENT_REFACTOR_EXECUTION_PLAN.md)
+- [执行计划 v2.3.0：电杆与 IAE 插件迁移、工作台和对话 hook](../NDT_AGENT_REFACTOR_EXECUTION_PLAN.md#检测软件平台基线)
 - [模块图与 ADR-0001](architecture.md)
 - [材料调查与 U01–U07](materials.md)
 - [冻结输入清单](baseline-inputs.json)
@@ -99,3 +99,5 @@ python scripts/ndt_baseline.py backend --label auth-rerun --auth true --tests te
 完成现有能力的权限回归和逐项验收缺口汇总，见 [阶段 11 报告](stages/11-report.md)。
 真实软件、标准 Golden、正式成果与故障矩阵仍被上游材料阻塞，阶段 11 未通过，不能进入阶段 12。
 真实浏览器回归使用 `scripts/ndt_stage9_smoke.py --label stage11`，独立保存本阶段日志。
+
+检测软件插件的部署、回退与验收见 [检测软件 CLI 插件](sdk-cli-plugins.md)。

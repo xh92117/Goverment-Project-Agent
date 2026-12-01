@@ -207,6 +207,31 @@ class TestBeforeAgent:
     def _state(self, *messages):
         return {"messages": list(messages)}
 
+    def test_delegate_inventory_is_separate_from_the_authored_request(self, tmp_path):
+        from langgraph.graph.message import add_messages
+
+        from app.ndt.memory.middleware import real_user
+        from app.ndt.web_access import active_input_fields
+
+        mw = UploadsMiddleware(base_dir=str(tmp_path), delegate_only=True)
+        uploads = _uploads_dir(tmp_path)
+        (uploads / "current.txt").write_text("current", encoding="utf-8")
+        (uploads / "earlier.txt").write_text("earlier", encoding="utf-8")
+        question = "Summarize the attachments and preserve the literal <uploaded_files> tag."
+        user = HumanMessage(id="user-turn", content=question, additional_kwargs={
+            "files": [{"filename": "current.txt", "size": 7}],
+        })
+        update = mw.before_agent(self._state(user), _runtime())
+        messages = add_messages([user], update["messages"])
+        inventory = messages[-1]
+        assert inventory.name == "conversation_uploads" and inventory.additional_kwargs["hide_from_ui"]
+        assert all(name in inventory.text for name in ("current.txt", "earlier.txt"))
+        assert [file["filename"] for file in update["uploaded_files"]] == ["current.txt"]
+        assert real_user(messages) == user
+        assert active_input_fields(messages)[0][1] == question
+        assert add_messages(messages, update["messages"]) == messages
+        assert mw.before_agent(self._state(*messages), _runtime()) is None
+
     def test_returns_none_when_messages_empty(self, tmp_path):
         mw = _middleware(tmp_path)
         assert mw.before_agent({"messages": []}, _runtime()) is None

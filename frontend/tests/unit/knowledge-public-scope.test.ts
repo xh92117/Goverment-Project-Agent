@@ -7,6 +7,7 @@ import {
   canReadPublicKnowledge,
   defaultKnowledgeScope,
 } from "@/features/knowledge/knowledge-access";
+import { librarySection } from "@/features/knowledge/library-navigation";
 
 describe("knowledge public scope", () => {
   const pageSource = readFileSync(
@@ -60,7 +61,15 @@ describe("knowledge public scope", () => {
     ).toBe("private");
   });
 
-  it("renders public scope for readers while retaining admin-only management", () => {
+  it("opens the document list by default and preserves explicit tool links", () => {
+    expect(librarySection(null).id).toBe("documents");
+    expect(librarySection("build").id).toBe("documents");
+    for (const section of ["overview", "graph", "recall", "maintenance"]) {
+      expect(librarySection(section).id).toBe(section);
+    }
+  });
+
+  it("retains admin-only public controls in the legacy page", () => {
     expect(pageSource).toContain("canReadPublic");
     expect(pageSource).toContain("canManagePublic");
     expect(pageSource).toContain('role="tablist"');

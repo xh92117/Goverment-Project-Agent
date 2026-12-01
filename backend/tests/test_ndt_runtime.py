@@ -24,7 +24,12 @@ from deerflow.runtime.user_context import reset_current_user, set_current_user
 
 class ExpertModel(FakeMessagesListChatModel):
     def bind_tools(self, tools, **kwargs):
-        assert {tool.name for tool in tools} <= {"ndt_action"}
+        assert {tool.name for tool in tools} == {
+            "ndt_action", "search_public_knowledge", "search_private_knowledge",
+            "read_public_evidence", "read_private_evidence",
+            "search_public_standards", "search_private_standards",
+            "read_public_standard", "read_private_standard",
+        }
         return self
 
 
@@ -86,9 +91,11 @@ def test_modes_and_server_delegation_switch(ndt, monkeypatch, enabled, mode, lab
     graph = agent.make_ndt_agent({"context": {"project_id": "ndt-project", "thread_id": "thread-a", "ndt_mode": mode, "subagent_enabled": True}}, app_config=app_config)
     assert label in graph["system_prompt"]
     assert ("ndt-plan-engineer" in graph["system_prompt"]) is enabled
-    assert {tool.name for tool in graph["tools"]} == {"ndt_action", "ask_clarification"}
+    assert {tool.name for tool in graph["tools"]} == {"ndt_action", "ask_clarification", "read_knowledge_handoff"}
     summary = next(item for item in graph["middleware"] if isinstance(item, AgentBaseSummarizationMiddleware))
     research = next(item for item in graph["middleware"] if isinstance(item, ResearchMiddleware))
     assert summary._summary_model.bound is summary_model
     assert summary._async_model_call.__self__ is research.run
     assert callable(summary.input_budget_check)
+    scope = next(item for item in graph["middleware"] if isinstance(item, agent.NdtScopeMiddleware))
+    assert scope.may_summarize is summary.input_budget_check

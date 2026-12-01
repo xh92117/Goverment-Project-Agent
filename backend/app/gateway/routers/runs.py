@@ -19,6 +19,7 @@ from app.gateway.pagination import trim_run_message_page
 from app.gateway.routers.thread_runs import RunCreateRequest
 from app.gateway.services import sse_consumer, start_run, wait_for_run_completion
 from deerflow.runtime import serialize_channel_values
+from deerflow.runtime.serialization import public_event_record
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/runs", tags=["runs"])
@@ -60,7 +61,7 @@ async def stateless_stream(body: RunCreateRequest, request: Request) -> Streamin
         sse_consumer(bridge, record, request, run_mgr),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
             "Content-Location": f"/api/threads/{thread_id}/runs/{record.run_id}",
@@ -143,4 +144,4 @@ async def run_messages(
         after_seq=after_seq,
     )
     data, has_more = trim_run_message_page(rows, limit=limit, after_seq=after_seq)
-    return {"data": data, "has_more": has_more}
+    return {"data": [public_event_record(row, ndt_run=run.get("assistant_id") == "ndt") for row in data], "has_more": has_more}

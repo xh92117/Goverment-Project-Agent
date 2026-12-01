@@ -1168,7 +1168,7 @@ class DeerFlowClient:
         """
         from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS, convert_file_to_markdown
         from deerflow.sandbox.sandbox_provider import get_sandbox_provider
-        from deerflow.uploads.manager import open_upload_file_no_symlink, set_upload_permissions
+        from deerflow.uploads.manager import atomic_upload_file, set_upload_permissions
 
         # Validate all files upfront to avoid partial uploads.
         resolved_files = []
@@ -1212,10 +1212,8 @@ class DeerFlowClient:
                 dest = uploads_dir / dest_name
                 if dest.exists() and src_path.samefile(dest):
                     raise shutil.SameFileError("Source and upload destination are the same file")
-                with src_path.open("rb") as source_stream:
-                    dest, upload_stream = open_upload_file_no_symlink(uploads_dir, dest_name)
-                    with upload_stream:
-                        shutil.copyfileobj(source_stream, upload_stream)
+                with src_path.open("rb") as source_stream, atomic_upload_file(uploads_dir, dest_name) as (dest, upload_stream):
+                    shutil.copyfileobj(source_stream, upload_stream)
                 set_upload_permissions(dest, group_id=upload_group_id)
 
                 info: dict[str, Any] = {

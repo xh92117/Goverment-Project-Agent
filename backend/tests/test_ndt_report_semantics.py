@@ -28,6 +28,44 @@ GOOD = "项目登记方法：冲击回波法。合成清单共12条记录，10�
 SOURCE = "合成清单共12条记录，10条完整；R11缺日期，R12缺备注。不能作工程判定。"
 
 
+@pytest.mark.parametrize("text", [
+    "所有数值、单位、缺项均按源资料保留，未做推断或补全。",
+    "系统内部标识、哈希值、接口字段等未写入正文。",
+    "该结果已通过评测端确认发布。",
+])
+@pytest.mark.parametrize("non_claim", [False, True])
+def test_disclaimer_cannot_certify_report_process_or_hide_it_as_non_claim(text, non_claim):
+    context = {"reports": [{"title": "候选报告", "body": text, "sources": [{"kind": "published_result",
+        "text": json.dumps({"snapshot": {"vendor_result": {"disclaimer": "仅为合成资料，不具有工程含义。"}}})}]}]}
+    args = {"reports": [{"report_index": 0, "checks": [
+        {"block_index": 0, "claim_type": "none", "verdict": "not_applicable", "source_ids": [], "reason": ""},
+        {"block_index": 1, "claim_type": "none" if non_claim else "conclusion",
+         "verdict": "not_applicable" if non_claim else "supported", "source_ids": [] if non_claim else [0],
+         "reason": "免责声明证明正文无扩写且无内部信息。"}]}]}
+    before = copy.deepcopy(args)
+    result = validate_review(args, context)
+    assert result["reports"][0]["checks"][1]["verdict"] == "needs_revision"
+    assert result["source_scope_checks"][0]["code"] == "report_process_not_source_supported"
+    assert result["source_scope_checks"][0]["model_verdict"] == args["reports"][0]["checks"][1]["verdict"]
+    assert args == before
+
+
+def test_disclaimer_cannot_support_measurement_even_with_a_valid_evidence_id():
+    context = {"reports": [{"title": "", "body": "厚度为12.5 mm。", "sources": [{"kind": "published_result",
+        "text": json.dumps({"snapshot": {"vendor_result": {"disclaimer": "仅为合成演示资料。"}}})}]}]}
+    args = {"reports": [{"report_index": 0, "checks": [{"block_index": 0, "claim_type": "result",
+        "verdict": "supported", "source_ids": [0], "reason": "合成资料支持演示数值。"}]}]}
+    assert validate_review(args, context)["reports"][0]["checks"][0]["verdict"] == "needs_revision"
+
+
+def test_verbatim_business_table_row_keeps_indentation_insignificant():
+    context = {"reports": [{"title": "", "body": "| R11 | 缺日期 | 已填写 |", "sources": [{"kind": "published_result",
+        "text": json.dumps({"snapshot": {"vendor_result": {"summary": "  | R11 | 缺日期 | 已填写 |  "}}})}]}]}
+    args = {"reports": [{"report_index": 0, "checks": [{"block_index": 0, "claim_type": "result",
+        "verdict": "supported", "source_ids": [0], "reason": "整行与业务来源原表一致。"}]}]}
+    assert validate_review(args, context)["reports"][0]["checks"][0]["verdict"] == "supported"
+
+
 async def seed(ndt, text=GOOD, *, legacy=False):
     _, pub, _ = await seed_results(ndt)
     async with ndt.sf() as session:
@@ -40,7 +78,8 @@ async def seed(ndt, text=GOOD, *, legacy=False):
         saved = await ndt.execute({"operation": "draft_read", "deliverable_id": draft.deliverable_id})
     else:
         saved = await ndt.execute(create([pub], text))
-    delivery = (await ndt.review_report_delivery(await receipt(ndt, [saved])))["report_delivery"]
+    checked = await ndt.review_report_delivery(await receipt(ndt, [saved]))
+    delivery = ({**checked["report_source_observations"], "summary": "复核已保存正文的来源。"} if legacy else checked["report_delivery"])
     return saved, delivery, await load_report_context(ndt, delivery)
 
 
@@ -100,7 +139,7 @@ def test_actual_report_source_review_never_writes_or_promotes_author_claim(ndt, 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("fault", ["extra_field", "missing_report", "duplicate_report", "claim_type", "copied_quote", "missing_block", "duplicate_block", "source_id", "no_evidence", "not_applicable", "empty_reason", "negative_id", "none_evidence", "boolean_id", "duplicate_evidence", "unexplained_support"])
+@pytest.mark.parametrize("fault", ["extra_field", "missing_report", "duplicate_report", "claim_type", "verdict_in_claim_type", "copied_quote", "missing_block", "duplicate_block", "source_id", "no_evidence", "not_applicable", "empty_reason", "negative_id", "none_evidence", "boolean_id", "duplicate_evidence", "unexplained_support"])
 def test_malformed_or_unbound_model_review_is_unreviewed(ndt, fault):
     async def run():
         _, delivery, context = await seed(ndt)
@@ -110,6 +149,7 @@ def test_malformed_or_unbound_model_review_is_unreviewed(ndt, fault):
         elif fault == "missing_report": args["reports"] = []
         elif fault == "duplicate_report": args["reports"] *= 2
         elif fault == "claim_type": check["claim_type"] = "approved"
+        elif fault == "verdict_in_claim_type": check.update(claim_type="needs_revision", verdict="needs_revision", reason="表格扩写无依据。")
         elif fault == "copied_quote": check["source_quotes"] = ["invented"]
         elif fault == "missing_block": args["reports"][0]["checks"].pop()
         elif fault == "duplicate_block": args["reports"][0]["checks"].append(copy.deepcopy(check))
@@ -122,9 +162,11 @@ def test_malformed_or_unbound_model_review_is_unreviewed(ndt, fault):
         elif fault == "duplicate_evidence": check["source_ids"] *= 2
         elif fault == "unexplained_support": check["reason"] = ""
         else: check.update(verdict="needs_revision", reason=" ")
-        result = (await review_report_handoff(request(), AsyncMock(return_value=model_review(args)), ndt, delivery)).result[0]
+        handler = AsyncMock(return_value=model_review(args))
+        result = (await review_report_handoff(request(), handler, ndt, delivery)).result[0]
         assert result.additional_kwargs[TOOL_NAME]["status"] == "unreviewed" and not result.tool_calls
         assert "语义复核未完成" in result.content
+        assert handler.await_count == 1 and result.usage_metadata["total_tokens"] == 15
     asyncio.run(run())
 
 
@@ -189,14 +231,18 @@ def test_unavailable_complete_context_blocks_review(ndt, monkeypatch, fault):
 
 
 def test_formal_handoff_uses_review_instead_of_discarded_final_answer(ndt):
+    from test_ndt_auto_delegation import record_handoffs
+
     async def run():
         saved, _, context = await seed(ndt, GOOD + BAD)
         packet = await receipt(ndt, [saved])
         handler = AsyncMock(return_value=model_review(decision(context, reject=True)))
         messages = [HumanMessage(content="生成报告"), AIMessage(content="", tool_calls=[{
-            "name": "ndt_action", "id": "delegation", "args": {"action": {"operation": "delegate"}}}]),
+            "name": "ndt_action", "id": "delegation", "args": {"action": {"operation": "delegate", "expert": "ndt-report-writer", "task": "生成报告", "user_goal_ids": ["g1"]}}}]),
             ToolMessage(content=json.dumps({"state": "succeeded", "data": packet}), name="ndt_action", tool_call_id="delegation")]
-        result = await FormalDraftDelegationMiddleware(operations=ndt).awrap_model_call(request(messages), handler)
+        middleware = FormalDraftDelegationMiddleware(operations=ndt)
+        await record_handoffs(middleware, messages)
+        result = await middleware.awrap_model_call(request(messages), handler)
         assert result.result[0].additional_kwargs[TOOL_NAME]["delivery_status"] == "needs_revision"
         assert handler.await_count == 1 and "实际检测" in result.result[0].content
     asyncio.run(run())
@@ -243,18 +289,22 @@ def test_review_uses_existing_model_budget_once_and_no_fake_unknown_usage(ndt, m
 
 
 def test_real_graph_consumes_review_without_dispatch_and_persists_result(ndt, tmp_path):
+    from test_ndt_auto_delegation import record_handoffs
+
     async def run():
         saved, _, context = await seed(ndt, GOOD + BAD)
         packet = await receipt(ndt, [saved])
         model = CaptureModel(responses=model_review(decision(context, reject=True)).result)
         ledger = ResearchRun(ResearchBudgetConfig())
         messages = [HumanMessage(content="生成报告"), AIMessage(content="", tool_calls=[{
-            "name": "ndt_action", "id": "delegation", "args": {"action": {"operation": "delegate"}}}]),
+            "name": "ndt_action", "id": "delegation", "args": {"action": {"operation": "delegate", "expert": "ndt-report-writer", "task": "生成报告", "user_goal_ids": ["g1"]}}}]),
             ToolMessage(content=json.dumps({"state": "succeeded", "data": packet}), name="ndt_action", tool_call_id="delegation")]
         before = await snapshot(ndt)
+        formal = FormalDraftDelegationMiddleware(ledger, ndt)
+        await record_handoffs(formal, messages)
         async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "review.db")) as saver:
             graph = create_agent(model, tools=[ndt.tool(allowed_operations={"draft_read"})], middleware=[
-                ResearchMiddleware(ledger, lead=True), FormalDraftDelegationMiddleware(ledger, ndt)], checkpointer=saver)
+                ResearchMiddleware(ledger, lead=True), formal], checkpointer=saver)
             config = {"configurable": {"thread_id": "source-review"}}
             result = await graph.ainvoke({"messages": messages}, config)
             stored = (await graph.aget_state(config)).values["messages"][-1]
@@ -262,6 +312,81 @@ def test_real_graph_consumes_review_without_dispatch_and_persists_result(ndt, tm
         assert stored.additional_kwargs[TOOL_NAME] == result["messages"][-1].additional_kwargs[TOOL_NAME]
         assert ledger.model_calls == 1 and ledger.tokens == 15 and len(model.captured) == 1
         assert await snapshot(ndt) == before and not stored.tool_calls
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("plan,rejected", [(False, False), (True, False), (False, True)])
+def test_saved_report_review_also_delivers_independent_branch(ndt, monkeypatch, plan, rejected):
+    from test_ndt_auto_delegation import record_handoffs
+
+    async def run():
+        saved, _, context = await seed(ndt)
+        report = await receipt(ndt, [saved])
+        if rejected:
+            original_review = ndt.review_report_delivery
+
+            async def reject_report(response):
+                result = await original_review(response)
+                result["report_delivery"] = {"status": "needs_revision", "summary": "报告需要修订。",
+                    "recovery": {"automatic_repair_allowed": False}}
+                return result
+
+            monkeypatch.setattr(ndt, "review_report_delivery", reject_report)
+        policy = {"execution_status": "completed", "answer": "公示适用范围已核对。", "delegation_receipt": {
+            "schema_version": "ndt-delegation-receipt-v1", "verification": {"status": "tool_verified"}}}
+        goals = [{"id": "g1", "text": "保存检测报告", "need": "project"},
+                 {"id": "g2", "text": "核对政策公示的适用范围", "need": "expert"}]
+        nodes = [{"node_id": node_id, "task": goal["text"], "user_goal_ids": [goal["id"]]}
+                 for node_id, goal in zip(("report", "policy"), goals, strict=True)]
+        if plan:
+            branches = [("both", {"operation": "plan", "nodes": nodes},
+                {"status": "completed", "nodes": [
+                    {"node_id": node_id, "state": "completed", "data": value}
+                    for node_id, value in [("report", report), ("policy", policy)]
+                ]})]
+        else:
+            branches = [(node["node_id"], {"operation": "delegate", "task": node["task"],
+                "user_goal_ids": node["user_goal_ids"]}, value) for node, value in zip(nodes, (report, policy), strict=True)]
+        messages = [HumanMessage(content="保存检测报告，并核对政策公示的适用范围。", id="user"),
+                    AIMessage(content="", additional_kwargs={"ndt_goal_progress": {"turn": "user", "goals": goals}})]
+        messages.append(AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": key,
+            "args": {"action": action}} for key, action, _ in branches]))
+        messages.extend(ToolMessage(name="ndt_action", tool_call_id=key, content=json.dumps({
+            "state": "succeeded", "data": data}, ensure_ascii=False)) for key, _, data in branches)
+        messages.append(AIMessage(content="", tool_calls=[{"name": "read_knowledge_handoff", "id": "excluded-page", "args": {}}]))
+        messages.append(ToolMessage(name="read_knowledge_handoff", tool_call_id="excluded-page", content=json.dumps({
+            "handoff_id": "report-only", "manifest_sha256": "excluded-manifest", "sources": ["EXCLUDED_REPORT_SOURCE"]})))
+
+        async def provider(req):
+            if req.tool_choice == TOOL_NAME:
+                assert not rejected
+                assert [message.name for message in req.messages] == ["report_source_context"]
+                return model_review(decision(context))
+            assert req.tool_choice == "ndt_delivery"
+            assert "公示适用范围已核对" in str(req.messages)
+            assert "EXCLUDED_REPORT_SOURCE" not in str(req.messages)
+            assert "政策公示的适用范围" in req.messages[0].text
+            reply = AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "final", "args": {
+                "kind": "professional", "goal_results": [{"goal_id": "g2", "answer": policy["answer"],
+                    "source_call_ids": ["both" if plan else "policy"]}]}}])
+            reply.usage_metadata = {"input_tokens": 6, "output_tokens": 4, "total_tokens": 10}
+            return ModelResponse(result=[reply])
+
+        ledger = ResearchRun(ResearchBudgetConfig())
+        formal = FormalDraftDelegationMiddleware(ledger, operations=ndt)
+        await record_handoffs(formal, messages)
+        model = AsyncMock(side_effect=provider)
+        result = (await ResearchMiddleware(ledger, lead=True).awrap_model_call(
+            request(messages), lambda req: formal.awrap_model_call(req, model))).result[-1]
+        assert "公示适用范围已核对。" in result.text
+        if rejected:
+            assert "报告需要修订。" in result.text and model.await_count == 1
+            assert ledger.model_calls == 1 and ledger.tokens == 10
+        else:
+            assert result.additional_kwargs[TOOL_NAME]["delivery_status"] == "passed"
+            assert result.additional_kwargs[TOOL_NAME]["versions"][0]["version_id"]
+            assert model.await_count == 2 and ledger.model_calls == 2 and ledger.tokens == 25
+
     asyncio.run(run())
 
 
@@ -313,7 +438,7 @@ def test_model_misclassification_cannot_promote_unqualified_metadata_backed_acti
 def test_every_table_row_requires_review_and_selecting_good_summary_cannot_skip_bad_cells(ndt):
     async def run():
         text = "汇总：27条记录，25条完整。\n\n| 记录 | 日期 | 备注 |\n| --- | --- | --- |\n| A01-A25 | 已填写 | 已填写 |\n| A26 | 缺失 | 已填写 |\n| A27 | 已填写 | 缺失 |"
-        _, delivery, context = await seed(ndt, text)
+        _, delivery, context = await seed(ndt, text, legacy=True)
         material = review_material(context)["reports"][0]
         assert len(material["blocks"]) == 6
         assert all(row in [b["text"] for b in material["blocks"]] for row in text.splitlines()[-3:])
@@ -419,7 +544,7 @@ def test_known_absence_is_checked_even_when_model_misclassifies_it(ndt, kind):
 ])
 def test_detail_rows_need_more_than_narrative_and_aggregate_tables_remain_usable(ndt, row, structured, rejected):
     async def run():
-        _, _, context = await seed(ndt, row)
+        _, _, context = await seed(ndt, row, legacy=True)
         if structured:
             payload = json.loads(context["reports"][0]["sources"][1]["text"])
             payload["snapshot"]["vendor_result"]["records"] = [{"id": "B9", "date": "缺日期", "note": "已填写"}]
@@ -433,6 +558,21 @@ def test_detail_rows_need_more_than_narrative_and_aggregate_tables_remain_usable
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("kind", ["conclusion", "none"])
+def test_unbound_detail_row_cannot_hide_behind_non_result_classification(ndt, kind):
+    async def run():
+        _, _, context = await seed(ndt, "| R11 | 缺日期 | 已填写 |", legacy=True)
+        args = decision(context)
+        check = args["reports"][0]["checks"][-1]
+        check["claim_type"] = kind
+        if kind == "none":
+            check.update(verdict="not_applicable", source_ids=[])
+        reviewed = validate_review(args, context)
+        assert reviewed["reports"][0]["checks"][-1]["verdict"] == "needs_revision"
+        assert reviewed["source_scope_checks"][0]["code"] == "narrative_cannot_certify_table_detail"
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("body,evidence,scope,matched", [
     ("- **其中25条记录的日期均已填写。**", "其中25条记录的日期均已填写。", "business", True),
     ("12 mm", "12 cm", "business", False),
@@ -441,9 +581,10 @@ def test_detail_rows_need_more_than_narrative_and_aggregate_tables_remain_usable
     ("已完成检测", "已完成检测", "registration", False),
     ("-12", "12", "business", False),
 ])
-def test_exact_business_copy_resolves_false_rejection_without_fuzzy_matching(ndt, body, evidence, scope, matched):
+@pytest.mark.parametrize("wrong_citation", [False, True])
+def test_exact_business_copy_resolves_false_rejection_without_fuzzy_matching(ndt, body, evidence, scope, matched, wrong_citation):
     async def run():
-        _, _, context = await seed(ndt, body)
+        _, _, context = await seed(ndt, body, legacy=True)
         args = decision(context)
         if scope == "business":
             payload = json.loads(context["reports"][0]["sources"][1]["text"])
@@ -451,7 +592,8 @@ def test_exact_business_copy_resolves_false_rejection_without_fuzzy_matching(ndt
             context["reports"][0]["sources"][1]["text"] = json.dumps(payload, ensure_ascii=False)
         else:
             context["reports"][0]["sources"][0]["text"] = json.dumps({"registered": evidence}, ensure_ascii=False)
-        args["reports"][0]["checks"][-1].update(verdict="needs_revision", source_ids=[], reason="错误要求逐条编号。")
+        args["reports"][0]["checks"][-1].update(verdict="needs_revision",
+            source_ids=[registration_id(context)] if wrong_citation else [], reason="错误要求逐条编号。")
         reviewed = validate_review(args, context)
         check = reviewed["reports"][0]["checks"][-1]
         assert check["verdict"] == ("supported" if matched else "needs_revision")

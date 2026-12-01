@@ -1,0 +1,12 @@
+.fields { display: flex; flex-wrap: wrap; gap: 0 12px; }
+.field { display: grid; gap: 6px; flex: 1 1 140px; min-width: 0; margin-bottom: 12px; color: var(--c-ink); font-size: 13px; }
+.field input, .field select { width: 100%; padding: 10px 12px; min-height: 40px; border: 1px solid var(--c-border-2); border-radius: 6px; color: var(--c-ink); background: var(--c-bg); }
+.original { margin-bottom: 20px; }
+.original summary { cursor: pointer; padding: 10px 0; color: var(--c-muted); }
+.original pre { max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: 16px; background: var(--c-bg); }
+.error { color: var(--c-danger); }
+.field :focus-visible, .actions :focus-visible { outline: 2px solid var(--c-primary); outline-offset: 3px; }
+.actions { display: flex; justify-content: flex-end; }
+.saved { font-size: 13px; }
+.saved :is(a, button) { color: var(--c-accent); text-decoration: underline; text-underline-offset: 3px; }
+.saved button { cursor: pointer; }

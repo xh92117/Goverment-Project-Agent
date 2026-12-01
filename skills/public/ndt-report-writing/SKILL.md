@@ -1,14 +1,14 @@
 ---
 name: ndt-report-writing
 description: 将已确认项目事实、标准证据和现有检测结果编排为可追溯的报告草稿，处理草稿保存与版本更新。
-allowed-tools: [ndt_action, web_search, web_fetch, research_progress]
+allowed-tools: [ndt_action, read_dependency, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
 ---
 
 # 报告草稿
 
-按任务读取 project、deliverables/draft_read、datasets、analyses/status/result 和普通资料；标准依据用 search/evidence 核验。建立事实和来源对应，用户提供的现场信息注明来源与确认状态，未读取的成果、用户描述或项目记忆不能写成已确认检测结果。
+按任务读取 project、deliverables/draft_read、datasets/dataset、published_results 和普通资料。标准依据用 search_public_standards/search_private_standards 与对应的 read_public_standard/read_private_standard 核验。建立事实和来源对应，用户提供的现场信息注明来源与确认状态，未读取的成果、用户描述或项目记忆不能写成已确认检测结果。
 
-检测报告只从 published_results 选择用户已确认并推送到当前项目的检测结果，使用 draft_create/draft_update 的 published_result_ids 固定到具体报告版本。必要时再用 result 核对来源分析，但不得把尚未发布的 SDK 输出直接导入报告。published_result_ids、dataset_id、analysis_id、result_id、哈希、schema、recipe、operation、adapter、platform、工具状态和检索状态只用于工具调用、版本关联与审计，不写入报告正文或附录。软件名称和版本只有在业务报告确有该栏目且信息已确认时才用可读名称填写，不输出安装包、二进制或适配器哈希。
+检测报告只从 published_results 选择用户已确认并推送到当前项目的检测结果，使用 draft_create/draft_update 的 published_result_ids 固定到具体报告版本。报告专家不能查询分析任务或原始计算结果；发布快照不足以核对来源时，交回主智能体委派数据专家处理，保留报告中已有的可用事实与缺口。不得把尚未发布的 SDK 输出直接导入报告。published_result_ids、dataset_id、analysis_id、result_id、哈希、schema、recipe、operation、adapter、platform、工具状态和检索状态只用于工具调用、版本关联与审计，不写入报告正文或附录。软件名称和版本只有在业务报告确有该栏目且信息已确认时才用可读名称填写，不输出安装包、二进制或适配器哈希。
 
 published_result_ids 必须逐项使用 published_results 返回的 published_result_id；source_result_id、result 返回的 result_id 及 analysis_id 均不能替代。列表为空时说明尚未发布，返回未保存的空结构或缺口说明；待用户确认发布后再保存报告，不得自行发布，也不得改填 analysis_result_ids 绕过发布要求。invalid_result_reference 或 report_validation_failed 且 effect_status=not_started 表示本次未保存，可根据实际查询结果纠正参数；未知结果仍须先核验，不能自动重放。
 
@@ -17,6 +17,8 @@ published_result_ids 必须逐项使用 published_results 返回的 published_re
 更新已有报告时，先清理正文和附录中已经出现的内部字段、原始 JSON、工具过程和重复的技术追溯清单，再插入业务数据；不能只在旧内容后追加一份新结果。
 
 保存前逐段检查正文、标题和附录，只保留业务事实与必要限制，不记录生成报告的工具过程：
+
+- 不写“评测端确认发布”“系统内部标识未写入正文”“所有数值均按源资料保留、未做推断或补全”等编制过程或自检保证。这些不能由合成免责声明证明，应在交接说明中按实际检查结果说明；不要把整改要求改写成正文中的合规声明。
 
 - 方法已确认是冲击回波法时，写“冲击回波法”，不附 `impact_echo`；`elastic_wave` 等类别也须按已确认含义使用业务名称，未知时不能猜测方法。
 - 不写“本次没有运行 SDK”或软件调用过程。若来源明确未提供工程计算结果，可写“未提供工程计算结果，不能据此作工程判定”；不能仅凭软件未运行推断数据缺失，更不能改成已经验证。
@@ -47,3 +49,5 @@ published_result_ids 必须逐项使用 published_results 返回的 published_re
 向主智能体返回草稿、来源清单和复核重点；来源清单中的内部资源标识仅供主智能体核验，不得混入草稿正文。质量复核只能形成修改意见；正式批准和定稿由已认证的人类通过业务入口完成。
 
 保存、读取和交接返回的 report_review/report_delivery 来自实际保存版本的全文复核，不采信“正文已清理”等自述。needs_revision 时遵守 recovery 分流：await_publication 等待用户确认发布；review_sources 先核对来源，不能靠改写正文补齐来源；verify_saved_state 先核实保存状态，禁止重放写入。这些情况停止本轮自动处理，不继续委派其他专家或申请发布以消除缺口。revise_body/correct_references 只修订实际指出的问题，reread_version 先读取当前版本；写入仍须授权及 expected_version 校验，两次失败写入后停止自动修订。不能宣称报告通过；检查通过仅表示发布引用、来源状态、正文摘要及已识别内部字段检查通过，不能代替业务内容、数值单位、标准适用性与工程结论的人工复核。不要为消除复核失败自动重复保存同一内容。
+
+保存前若返回 `unsupported_table_detail`，按 `grounding_feedback.table_lines` 定位正文问题行，将自行展开的编号明细恢复为来源原有的汇总/缺项文字；不要通过改编号写法绕过检查，不要只将未知栏位改成已填写。若已有来源支持的汇总段和缺项原句，原样保留，只删除无依据的明细表，不得把已知缺项编号及其对应关系概括成“部分记录缺少字段”。其他事实与业务限制保留，继续遵守原保存审批、版本校验和两次失败上限。已有对应结构化记录也须逐格核对，前置检查通过不代表语义正确。

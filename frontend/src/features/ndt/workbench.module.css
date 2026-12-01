@@ -85,6 +85,26 @@
   opacity: 0.55;
   cursor: not-allowed;
 }
+.controlRow {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.workbench .controlRow > label {
+  flex: 1 1 160px;
+  min-width: 0;
+  max-width: var(--control-field-width, 220px);
+  margin: 0;
+}
+.workbench .controlRow :is(select, button) {
+  height: 40px;
+  margin: 0;
+  padding: 7px 12px;
+}
+.draftCreate {
+  margin-bottom: 16px;
+}
 .workbench :is(button, input, select, textarea, summary, a):focus-visible {
   outline: 2px solid var(--c-accent);
   outline-offset: 3px;

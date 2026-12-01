@@ -25,7 +25,7 @@ describe("active thread run store", () => {
   beforeEach(() => {
     clearThreadRun("thread-1");
     vi.clearAllMocks();
-    cancelRunMock.mockResolvedValue({ run_id: "run-stop", thread_id: "thread-1", status: "cancelled" });
+    cancelRunMock.mockResolvedValue(undefined);
   });
 
   it("keeps receiving stream output after the page unsubscribes", async () => {

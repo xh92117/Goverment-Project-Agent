@@ -20,7 +20,9 @@ _IMPLEMENTATION_DETAILS = re.compile(
     r"(?<![A-Za-z0-9_-])(?:impact_echo|elastic_wave|sdk|web_search|web_fetch|"
     r"draft_create|draft_update|research_review)(?![A-Za-z0-9_-])|"
     r"(?:标准检索|网页搜索|网页抓取|网页读取|联网搜索)工具|工具(?:调用|返回)|[主子]智能体|"
-    r"软件开发工具包",
+    r"软件开发工具包|评测端|系统内部(?:标识|字段)|"
+    r"(?:所有|全部)(?:数值|数据|单位|缺项|[、，]){1,12}均按(?:源|来源)资料(?:原样)?保留|"
+    r"未做(?:任何)?推断或补全",
     re.IGNORECASE,
 )
 
@@ -56,6 +58,42 @@ def activity_grounding_feedback(phrases):
             "只有来源确实支持时才写相应资料未提供。修订仍须保存授权与版本校验。"}
 
 
+def unsupported_table_rows(content, business_results):
+    """Screen known identifier rows against record-shaped sources, not semantics."""
+    records, source_lines = set(), set()
+
+    def visit(value):
+        if isinstance(value, dict):
+            # ponytail: exact scalar identifiers in a business object only. A
+            # match permits semantic review; it does not certify the other cells.
+            records.update(v for k, v in value.items() if isinstance(v, str)
+                           and k not in {"text", "summary", "description", "warnings", "disclaimer", "provenance"})
+            for key, child in value.items():
+                if key not in {"warnings", "disclaimer", "provenance"}:
+                    visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+        elif isinstance(value, str):
+            source_lines.update(line.strip() for line in value.splitlines())
+
+    for result in business_results:
+        visit(result)
+    return [number for number, line in enumerate(content.splitlines(), 1)
+            if line.strip().startswith("|") and line.strip() not in source_lines
+            and any(re.match(r"[A-Za-z]{1,8}\d", cell.strip().strip("*`"))
+                    and cell.strip().strip("*`") not in records for cell in line.strip().strip("|").split("|"))]
+
+
+def table_grounding_feedback(lines):
+    return {"table_lines": lines[:12], "truncated": len(lines) > 12,
+            "instruction": "这些正文表格行缺少对应的结构化记录依据。删除自行展开的编号/编号范围及其他栏位推断，"
+            "改为来源原有粒度的汇总和缺项文字；不得把缺日期反推为备注已填写，也不能补造完整记录编号。"
+            "若正文已有来源支持的汇总段及缺项原句，直接保留这些原句，只删除无依据的明细表。"
+            "不得连同已知缺项记录编号一起删除，或概括成‘部分记录缺少字段’而丢失具体编号和缺项对应关系。"
+            "保留原有数量、明确缺项、限制及合成性质，不改写其余事实。行号从1开始；修订仍须保存授权与版本校验。"}
+
+
 def report_body_issues(content: str, internal_values=()) -> list[str]:
     """Scan the full body; return fixed issue codes, never copied sensitive text."""
     issues = []
@@ -87,7 +125,8 @@ def report_wording_feedback(content: str, *, title: str = "") -> dict:
             break
     return {"matches": matches, "truncated": truncated,
             "instruction": "按位置只修订含命中短语的表述，不重新起草其余内容。行号从1开始，start/end为字段内字符偏移。"
-                "软件运行和工具调用过程即使来自来源警告，也只留在交接说明，不写入报告。"
+                "软件运行、工具调用、评测过程和正文自检保证即使来自来源警告，也只留在交接说明，不写入报告。"
+                "不要追加‘内部标识未写入’‘所有数值均按来源保留’等自我证明来代替修订。"
                 "同句含合成、未复核或结果缺失等业务限制时，保留来源明确支持的部分；"
                 "不能把未运行软件改成未开展检测或未提供结果，不能将登记方法改成已实施。"
                 "保持数值、单位、编号、缺项及来源含义，检查全文后按原流程申请保存；不要换同义词继续描述运行过程。"
@@ -136,7 +175,7 @@ def report_recovery(reviews: list[dict], *, repair_attempts: int = 0) -> dict:
         instruction = ("已发布结果缺少完整来源信息；请先核对来源记录并确认应采用的结果。修改正文不能补齐来源。"
                        if "published_lineage_incomplete" in reasons or "published_lineage_unavailable" in codes else
                        "项目资料、来源数据、方案或证据已变化；请先确认应采用的当前版本，再更新报告引用。本轮不重复保存旧内容。")
-    elif codes <= {"internal_fields_in_body", "internal_identifiers_in_body", "implementation_details_in_body", "unsupported_activity_claim", "invalid_result_reference", "saved_version_changed"}:
+    elif codes <= {"internal_fields_in_body", "internal_identifiers_in_body", "implementation_details_in_body", "unsupported_activity_claim", "unsupported_table_detail", "invalid_result_reference", "saved_version_changed"}:
         automatic = repair_attempts < 2
         if not automatic:
             route, instruction = "repair_limit", "本轮修订仍未通过检查，已停止自动重试。请核对具体问题后再继续，避免重复保存与授权。"
@@ -148,6 +187,8 @@ def report_recovery(reviews: list[dict], *, repair_attempts: int = 0) -> dict:
             route, instruction = "revise_body", "按来源核对完整正文和标题，改用已确认的业务名称，删除实现术语与工具过程描述；保留数值、单位、缺项、合成资料和未复核声明，不推断缺失事实。修订仍须保存授权与版本校验。"
         elif "unsupported_activity_claim" in codes:
             route, instruction = "revise_body", "按 grounding_feedback 删除无来源支撑的活动否定，保留来源明确的事实和限制；不能由资料缺失推断活动未实施。修订仍须授权与版本校验。"
+        elif "unsupported_table_detail" in codes:
+            route, instruction = "revise_body", "按 grounding_feedback 将无对应记录的明细表恢复为来源原有粒度的文字；不要补造编号或其他单元格状态。修订仍须授权与版本校验。"
         else:
             route, instruction = "revise_body", "读取完整正文，清理已识别内部字段或标识后再保存修订版；修订仍遵守当前版本与保存授权。"
     else:
@@ -171,6 +212,8 @@ def report_delivery_summary(reviews: list[dict]) -> str:
             lines.append("报告仍含实现术语或工具过程描述，需改为已确认的业务表述并保留事实与限制。")
         if "unsupported_activity_claim" in codes:
             lines.append("报告把资料缺失或合成性质扩写为实际活动未实施，缺少相应来源，需要修订。")
+        if "unsupported_table_detail" in codes:
+            lines.append("报告明细表缺少对应记录依据，需恢复来源原有的信息粒度后再保存。")
         if codes & {"content_hash_mismatch", "source_revalidation_required", "saved_version_changed", "report_review_unavailable"}:
             lines.append("保存版本或来源核验未通过，需重新读取核对。")
         if "report_effect_unknown" in codes:

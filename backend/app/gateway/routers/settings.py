@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from app.gateway.env_file import env_path_for_config, read_env_file, write_env_values
+from app.ndt.kb.embedding_models import EmbeddingUpdate
 from app.gateway.routers.models import _load_raw_config, _require_admin_user, _write_raw_config
 from deerflow.config.app_config import AppConfig, reload_app_config
 from deerflow.config.paths import get_paths
@@ -26,6 +27,36 @@ from deerflow.workspace_paths import (
 )
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
+
+
+@router.get("/embedding")
+async def embedding_settings(request: Request):
+    from app.ndt.kb.embedding_models import settings
+    from app.gateway.routers.ndt_standards import _run
+    await _require_admin_user(request)
+    return await _run(settings)
+
+
+@router.put("/embedding")
+async def update_embedding_settings(request: Request, body: EmbeddingUpdate):
+    from app.ndt.kb.embedding_models import save
+    from app.gateway.routers.ndt_standards import _run
+    await _require_admin_user(request)
+    return await _run(save, body)
+
+
+class EmbeddingTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    profile: str = Field(pattern=r"^emb_[a-f0-9]{32}$")
+    request_id: str = Field(min_length=1, max_length=100)
+
+
+@router.post("/embedding/test")
+async def test_embedding_settings(request: Request, body: EmbeddingTestRequest):
+    from app.ndt.kb.embedding_models import test_connection
+    from app.gateway.routers.ndt_standards import _run
+    await _require_admin_user(request)
+    return await _run(test_connection, body.profile, body.request_id)
 
 _MASKED_VALUE = "***"
 _MINERU_ENV_KEYS = {

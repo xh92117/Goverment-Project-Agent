@@ -74,3 +74,7 @@ class StreamBridge(abc.ABC):
 
     async def close(self) -> None:
         """Release backend resources.  Default is a no-op."""
+
+    def subscribe_execution(self, run_id: str, *, last_event_id: str | None = None):
+        """Opt-in display snapshots; other bridge implementations retain v1 SSE."""
+        return self.subscribe(run_id, last_event_id=last_event_id)

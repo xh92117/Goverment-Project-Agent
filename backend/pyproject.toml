@@ -12,7 +12,7 @@ dependencies = [
     "beautifulsoup4>=4.12.3",
     "html5lib>=1.1",
     "fastapi>=0.115.0",
-    "httpx>=0.28.0",
+    "httpx[http2]>=0.28.0",
     "python-multipart>=0.0.27",
     "sse-starlette>=2.1.0",
     "uvicorn[standard]>=0.34.0",
@@ -20,7 +20,10 @@ dependencies = [
     "bcrypt>=4.0.0",
     "pyjwt>=2.9.0",
     "email-validator>=2.0.0",
+    "pymupdf>=1.26,<2",
+    "cryptography>=46,<47",
     "numpy>=2,<3",
+    "pillow>=12,<13",
 ]
 
 [project.optional-dependencies]
@@ -29,6 +32,9 @@ channels = [
     "dingtalk-stream>=0.24.3",
     "lark-oapi>=1.4.0",
     "wecom-aibot-python-sdk>=0.1.6",
+]
+knowledge-models = [
+    "sentence-transformers>=5,<6",
 ]
 
 [dependency-groups]

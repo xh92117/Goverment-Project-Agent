@@ -26,6 +26,72 @@ from app.ndt.models import NdtPublishedAnalysisResultRow
 from app.ndt.delegation import DelegationTrace
 from app.ndt.repositories import NdtIdempotencyConflict, NdtInvalidResultReference, NdtReportValidationError
 from app.ndt.schemas import NdtDeliverablePatchRequest
+from app.ndt.reports import report_recovery, unsupported_table_rows
+
+
+@pytest.mark.parametrize("vendor,body,blocked", [
+    ({"summary": "12条记录，10条完整；R11缺日期，R12缺备注。"}, "| R1-R10 | 已填写 | 已填写 |\n| R11 | 缺少 | 已填写 |\n| R12 | 已填写 | 缺少 |", True),
+    ({"summary": "R11缺日期。"}, "| **R11** | 缺少 | 已填写 |", True),
+    ({"records": [{"id": "R12", "date": "已填写"}]}, "| R11 | 缺少 | 已填写 |", True),
+    ({"warnings": {"id": "R11"}, "provenance": {"id": "R11"}, "summary": "R11"}, "| R11 | 缺少 | 已填写 |", True),
+    ({"records": [{"id": "R11", "date": "缺少", "note": "已填写"}]}, "| R11 | 缺少 | 已填写 |", False),
+    ({"summary": "| R11 | 缺少 | 已填写 |"}, "| R11 | 缺少 | 已填写 |", False),
+    ({"summary": "12条记录，10条完整。"}, "| 总记录数 | 12 |\n| 完整记录数 | 10 |", False),
+    ({"summary": "12条记录，10条完整；R11缺日期。"}, "12条记录，10条完整；R11缺日期。", False),
+])
+def test_table_granularity_preflight_and_transaction(ndt, vendor, body, blocked):
+    async def run():
+        _, published, _ = await seed_results(ndt)
+        async with ndt.sf() as session:
+            row = await session.get(NdtPublishedAnalysisResultRow, published)
+            row.snapshot_json = {**row.snapshot_json, "vendor_result": vendor}
+            await session.commit()
+        action = create([published], body)
+        before = await snapshot(ndt)
+        error = await ndt.preflight_report(action)
+        assert await snapshot(ndt) == before
+        result = await ndt.execute(action)
+        if blocked:
+            assert "unsupported_table_detail" in error.issues
+            assert result["effect_status"] == "not_started"
+            assert result["data"]["grounding_feedback"] == error.grounding_feedback
+            assert error.grounding_feedback["table_lines"] == list(range(1, len(body.splitlines()) + 1))
+            assert await snapshot(ndt) == before
+            reviews = [{"status": "needs_revision", "issues": error.issues}]
+            assert report_recovery(reviews)["route"] == "revise_body"
+            assert report_recovery(reviews, repair_attempts=2)["route"] == "repair_limit"
+        else:
+            assert error is None and result["state"] == "succeeded"
+    asyncio.run(run())
+
+
+def test_table_scan_covers_full_body_and_feedback_is_bounded():
+    from app.ndt.reports import table_grounding_feedback
+    body = "前言\n" * 1000 + "\n".join(f"| R{i} | 已填写 |" for i in range(20))
+    lines = unsupported_table_rows(body, [{"summary": "20条记录完整。"}])
+    assert lines == list(range(1001, 1021))
+    assert table_grounding_feedback(lines)["table_lines"] == lines[:12]
+    assert table_grounding_feedback(lines)["truncated"] is True
+
+
+def test_legacy_table_update_rechecks_inherited_body_before_new_version(ndt):
+    from app.ndt.schemas import NdtDeliverableCreateRequest
+
+    async def run():
+        _, published, _ = await seed_results(ndt)
+        saved = await ndt.datasets.projects.create_deliverable(ndt.project_id,
+            NdtDeliverableCreateRequest(**create([published], "| R1-R10 | 已填写 | 已填写 |")["draft"]),
+            idempotency_key="legacy-table")
+        action = {"operation": "draft_update", "deliverable_id": saved.deliverable_id,
+                  "draft": {"expected_version": 1, "title": "修订报告"}, "idempotency_key": "table-update"}
+        before = await snapshot(ndt)
+        assert "unsupported_table_detail" in (await ndt.preflight_report(action)).issues
+        rejected = await ndt.execute(action)
+        assert rejected["effect_status"] == "not_started" and await snapshot(ndt) == before
+        action["draft"]["content"] = "请使用者按已确认来源补充检测结果。"
+        action["idempotency_key"] = "table-corrected"
+        assert (await ndt.execute(action))["data"]["version"] == 2
+    asyncio.run(run())
 
 
 def request(tool, action, call_id="write"):
@@ -65,13 +131,13 @@ def test_information_gaps_are_not_claims_that_activity_did_not_occur(ndt, text):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("fault", ["publication", "body", "reference", "wording", "grounding"])
+@pytest.mark.parametrize("fault", ["publication", "body", "reference", "wording", "grounding", "table"])
 def test_rejection_precedes_approval_and_is_audited_once(ndt, tmp_path, monkeypatch, fault):
     async def run():
         accepted, published, _ = await seed_results(ndt)
         action = create([] if fault == "publication" else [accepted if fault == "reference" else published],
                         "source_kind: private" if fault == "body" else "本次没有运行检测软件" if fault == "wording" else
-                        "未开展实际检测活动。" if fault == "grounding" else "检测报告")
+                        "未开展实际检测活动。" if fault == "grounding" else "| R1-R10 | 已填写 | 已填写 |" if fault == "table" else "检测报告")
         engine, store, control = await setup(tmp_path)
         tool = ndt.tool(allowed_operations={"draft_create"})
         child = await control.child(key="writer", assignment="保存报告", tools=[tool.name], operations=ndt)
@@ -103,9 +169,9 @@ def test_rejection_precedes_approval_and_is_audited_once(ndt, tmp_path, monkeypa
                 assert feedback["matches"][0]["text"] == "没有运行检测软件"
                 assert delivery["reviews"][0]["wording_feedback"] == feedback
                 assert trace.snapshot()[0]["output_refs"]["report_rejection"]["wording_feedback"] == feedback
-            if fault == "grounding":
+            if fault in {"grounding", "table"}:
                 feedback = data["data"]["grounding_feedback"]
-                assert feedback["phrases"] == ["未开展实际检测活动"]
+                assert feedback.get("phrases") == ["未开展实际检测活动"] if fault == "grounding" else feedback["table_lines"] == [1]
                 assert delivery["reviews"][0]["grounding_feedback"] == feedback
                 assert trace.snapshot()[0]["output_refs"]["report_rejection"]["grounding_feedback"] == feedback
                 assert delivery["recovery"]["route"] == "revise_body"

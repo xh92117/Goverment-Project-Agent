@@ -11,7 +11,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
-from test_ndt_phase_approvals import setup
+from test_ndt_phase_approvals import approval_reviewer, setup
 from test_ndt_review_20260917 import CaptureModel
 
 from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime, checkpoint_resume_input, digest, policy_digest
@@ -57,43 +57,22 @@ def test_adjust_discards_parallel_queued_calls_and_survives_restart(tmp_path, re
                 assert row["proposal"]["reason_code"] == reason
                 await store.decide(row["approval_id"], revision=row["revision"], option_id="adjust",
                                    idempotency_key="adjust-queue", instruction="Do not request any more sources.")
-                await control.refresh()
-                result = await graph.ainvoke(await checkpoint_resume_input(graph, config), config)
-                assert result.get("__interrupt__") and effects == []
-                replacement = control.pending()[0]
-                assert await child.saved(graph, config)
                 await control.finish_segment()
                 saved = await store.snapshot()
-
-            # Close the checkpoint connection before restoring the paused graph.
-            # Its middleware topology stays identical across the restart.
             async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "queue-graph.db")) as saver:
                 if restart:
                     control = ApprovalRuntime(store, config=saved["config"], app_config=control.app_config, saved=saved["runtime"])
                     await control.refresh()
                     child = await control.child(key="adjust-queue", assignment="Find sources", tools=[tool.name])
-                    child.configure_execution_window(100)
-                    model = CaptureModel(responses=[AIMessage(content="No new sources requested.")])
-                graph = create_agent(model=model, tools=[tool], middleware=[ApprovalMiddleware(control, child=child), ExpireAfterModel()], checkpointer=saver)
-                await store.decide(replacement["approval_id"], revision=replacement["revision"], option_id="phase",
-                                   idempotency_key="accept-new-strategy")
-                await control.refresh()
-                result = await graph.ainvoke(await checkpoint_resume_input(graph, config), config)
-                assert not result.get("__interrupt__") and effects == []
-                assert len(child.info["cancelled_tool_calls"]) == 3
-                if restart:
-                    saved = await store.snapshot()
-                    control = ApprovalRuntime(store, config=saved["config"], app_config=control.app_config, saved=saved["runtime"])
-                    await control.refresh()
-                    child = await control.child(key="adjust-queue", assignment="Find sources", tools=[tool.name])
-                    child.configure_execution_window(100)
-                    # Fresh provider messages repeat the original tool call IDs;
-                    # durable cancelled receipts suppress their handlers.
-                    model = CaptureModel(responses=[AIMessage(content="", tool_calls=calls), AIMessage(content="done")])
                     graph = create_agent(model=model, tools=[tool], middleware=[ApprovalMiddleware(control, child=child), ExpireAfterModel()], checkpointer=saver)
-                    result = await graph.ainvoke({"messages": [HumanMessage(content="Replay the prior queued calls.")]}, config)
-                    assert not result.get("__interrupt__")
-                    assert effects == []
+                else:
+                    await control.refresh()
+                    graph = create_agent(model=model, tools=[tool], middleware=[ApprovalMiddleware(control, child=child), ExpireAfterModel()], checkpointer=saver)
+                result = await graph.ainvoke(await checkpoint_resume_input(graph, config), config)
+                assert not result.get("__interrupt__") and effects == [] and not control.pending()
+                assert len(model.captured) == 1
+                assert child.info["returned_to_lead"] == row["approval_id"] and "instruction" not in child.info
+                assert control.state["lead_feedback"][row["approval_id"]]["feedback"] == "Do not request any more sources."
                 for call in calls:
                     receipt = await store.receipt(digest([store.run_id, child.phase_id, call["id"]]))
                     assert receipt["state"] == "completed"
@@ -121,30 +100,20 @@ def test_model_phase_time_adjustment_applies_after_restart(tmp_path):
                 assert original["proposal"]["reason_code"] == "phase_time"
                 await store.decide(original["approval_id"], revision=original["revision"], option_id="adjust",
                                    idempotency_key="model-adjust", instruction="Only list the unresolved questions.")
-                await control.refresh()
-                paused = await graph.ainvoke(await checkpoint_resume_input(graph, config), config)
-                assert paused.get("__interrupt__") and model.captured == []
-                replacement = control.pending()[0]
-                assert await child.saved(graph, config)
+                await child.saved(graph, config)
                 await control.finish_segment()
                 saved = await store.snapshot()
 
             control = ApprovalRuntime(store, config=saved["config"], app_config=control.app_config, saved=saved["runtime"])
             await control.refresh()
             child = await control.child(key="model-window", assignment="Find sources", tools=["web_search"])
-            child.configure_execution_window(100)
-            model = CaptureModel(responses=[AIMessage(content="done")])
             async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "model-window.db")) as saver:
                 graph = create_agent(model=model, tools=[], middleware=[ApprovalMiddleware(control, child=child)], checkpointer=saver)
-                await store.decide(replacement["approval_id"], revision=replacement["revision"], option_id="phase",
-                                   idempotency_key="model-new-phase")
-                await control.refresh()
                 result = await graph.ainvoke(await checkpoint_resume_input(graph, config), config)
-                assert not result.get("__interrupt__")
-                assert child.info.get("instruction") == "Only list the unresolved questions."
-                assert replacement["approval_id"] in child.info["applied_stage_approvals"]
-                assert any("Only list the unresolved questions." in str(message.content)
-                           for message in model.captured[-1])
+                assert not result.get("__interrupt__") and model.captured == []
+                assert child.info["stage"] == 1
+                assert control.state["lead_feedback"][original["approval_id"]]["feedback"] == "Only list the unresolved questions."
+                assert "instruction" not in child.info
         finally:
             await engine.dispose()
 
@@ -179,6 +148,7 @@ def test_stage_binding_change_after_restart_requires_new_approval(tmp_path, chan
             else:
                 changed_tools.append("web_fetch")
             control = ApprovalRuntime(store, config=saved["config"], app_config=changed_config, saved=saved["runtime"])
+            control.lead_model = approval_reviewer()
             await control.refresh()
             child = await control.child(key="binding-window", assignment="Find sources", tools=changed_tools)
             child.configure_execution_window(100)
@@ -233,70 +203,31 @@ def test_adjusted_queue_binding_change_keeps_instruction_and_cancellation_after_
                 graph = create_agent(model=model, tools=[tool], middleware=[ApprovalMiddleware(control, child=child)], checkpointer=saver)
                 paused = await graph.ainvoke({"messages": [HumanMessage(content="Find sources")]}, config)
                 assert paused.get("__interrupt__") and effects == []
-                for index, instruction in enumerate(["Use existing material only.", latest]):
-                    row = control.pending()[0]
-                    await store.decide(row["approval_id"], revision=row["revision"], option_id="adjust",
-                                       idempotency_key=f"binding-adjust-{index}", instruction=instruction)
-                    await control.refresh()
-                    paused = await graph.ainvoke(await checkpoint_resume_input(graph, config), config)
-                    assert paused.get("__interrupt__") and effects == []
-                approved = control.pending()[0]
-                await store.decide(approved["approval_id"], revision=approved["revision"], option_id="phase",
-                                   idempotency_key="approve-adjusted-old-binding")
-                assert await child.saved(graph, config)
+                row = control.pending()[0]
+                await store.decide(row["approval_id"], revision=row["revision"], option_id="adjust",
+                                   idempotency_key="binding-adjust", instruction=latest)
                 await control.finish_segment()
                 saved = await store.snapshot()
 
             changed_config = control.app_config.model_copy(deep=True)
             changed_tools = [tool.name]
             if changed_scope == "policy":
-                changed_config.subagents.approvals.max_tool_calls_per_phase += 2
+                changed_config.subagents.approvals.max_model_calls_per_phase += 10
             else:
                 changed_tools.append("web_fetch")
             control = ApprovalRuntime(store, config=saved["config"], app_config=changed_config, saved=saved["runtime"])
+            control.lead_model = approval_reviewer()
             await control.refresh()
             child = await control.child(key="adjusted-binding", assignment="Find sources", tools=changed_tools)
-            child.configure_execution_window(100)
-            model = CaptureModel(responses=[AIMessage(content="done")])
             async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "adjusted-binding.db")) as saver:
                 graph = create_agent(model=model, tools=[tool], middleware=[ApprovalMiddleware(control, child=child)], checkpointer=saver)
-                paused = await graph.ainvoke(await checkpoint_resume_input(graph, config), config)
-                assert paused.get("__interrupt__") and effects == [] and model.captured == []
-                replacement = control.pending()[0]
-                assert (await store.get(approved["approval_id"]))["state"] == "decided"
-                assert approved["approval_id"] not in child.info.get("applied_stage_approvals", [])
-                assert replacement["proposal"]["binding"]["policy_hash"] == policy_digest(changed_config)
-                assert replacement["proposal"]["binding"]["tools"] == changed_tools
-                assert replacement["proposal"]["arguments"]["instruction"] == latest
-                assert latest in replacement["proposal"]["summary"]
-                cancelled = [digest([store.run_id, child.phase_id, call["id"]]) for call in calls]
-                assert await child.saved(graph, config)
-                await control.finish_segment()
-                saved = await store.snapshot()
-                marker = saved["runtime"]["children"][child.phase_id]["stage_approval_id"]
-                assert (await store.get(marker))["state"] == "decided"
-
-            # Durable decisions retain their history. Replaying the saved
-            # original marker must find the same current-binding replacement.
-            control = ApprovalRuntime(store, config=saved["config"], app_config=changed_config, saved=saved["runtime"])
-            await control.refresh()
-            child = await control.child(key="adjusted-binding", assignment="Find sources", tools=changed_tools)
-            child.configure_execution_window(100)
-            model = CaptureModel(responses=[AIMessage(content="done")])
-            async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "adjusted-binding.db")) as saver:
-                graph = create_agent(model=model, tools=[tool], middleware=[ApprovalMiddleware(control, child=child)], checkpointer=saver)
-                await store.decide(replacement["approval_id"], revision=replacement["revision"], option_id="phase",
-                                   idempotency_key="approve-adjusted-current-binding")
-                await control.refresh()
                 result = await graph.ainvoke(await checkpoint_resume_input(graph, config), config)
                 assert not result.get("__interrupt__") and effects == []
-                assert child.info["instruction"] == latest
-                assert child.info["applied_stage_approvals"] == [replacement["approval_id"]]
-                assert set(cancelled) <= set(child.info["cancelled_tool_calls"])
-                assert any(latest in str(message.content) for message in model.captured[-1])
-                for call_id in cancelled:
-                    receipt = await store.receipt(call_id)
-                    assert receipt["state"] == "completed"
+                assert control.state["lead_feedback"][row["approval_id"]]["feedback"] == latest
+                assert not control.pending() and not child.info.get("applied_stage_approvals")
+                assert all(latest not in str(message) for message in model.captured)
+                for call in calls:
+                    receipt = await store.receipt(digest([store.run_id, child.phase_id, call["id"]]))
                     assert json.loads(receipt["response"]["content"])["effect_status"] == "not_started"
         finally:
             await engine.dispose()
@@ -349,6 +280,7 @@ def test_shared_stage_resolve_rechecks_policy_for_other_resume_entries(tmp_path,
             changed_config = control.app_config.model_copy(deep=True)
             changed_config.subagents.approvals.max_model_calls_per_phase += 10
             control = ApprovalRuntime(store, config=saved["config"], app_config=changed_config, saved=saved["runtime"])
+            control.lead_model = approval_reviewer()
             await control.refresh()
             child = await control.child(key="other-stage-entry", assignment="Find sources", tools=["web_search"])
             child.configure_execution_window(100)
@@ -375,44 +307,21 @@ def test_shared_stage_resolve_rechecks_policy_for_other_resume_entries(tmp_path,
 def test_repeated_adjustments_keep_latest_instruction_and_cancel_original(tmp_path):
     async def run():
         engine, store, control = await setup(tmp_path)
-        child = await control.child(key="repeat", assignment="Find sources", tools=["web_search"])
-        child.info["stage_tool_calls"] = control.app_config.subagents.approvals.max_tool_calls_per_phase
-        effects = []
-
-        async def search(query: str):
-            """Read a synthetic source."""
-            effects.append(query)
-            return {"results": [query]}
-
-        tool = StructuredTool.from_function(coroutine=search, name="web_search")
-        call = {"name": tool.name, "args": {"query": "old"}, "id": "original"}
-        model = CaptureModel(responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="done")])
+        instructions = ["Use existing material only.", "Only list the unresolved questions."]
+        requests = []
         try:
-            async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "repeat.db")) as saver:
-                graph = create_agent(model=model, tools=[tool], middleware=[ApprovalMiddleware(control, child=child)], checkpointer=saver)
-                config = {"configurable": child.checkpoint_config()}
-                await graph.ainvoke({"messages": [HumanMessage(content="Find sources")]}, config)
-                for index, instruction in enumerate(["Use existing material only.", "Only list the unresolved questions."]):
-                    row = control.pending()[0]
-                    await store.decide(row["approval_id"], revision=row["revision"], option_id="adjust",
-                                       idempotency_key=f"adjust-{index}", instruction=instruction)
-                    await control.refresh()
-                    result = await graph.ainvoke(await checkpoint_resume_input(graph, config), config)
-                    assert result.get("__interrupt__") and effects == []
-                row = control.pending()[0]
-                await store.decide(row["approval_id"], revision=row["revision"], option_id="phase", idempotency_key="accept-final")
+            for index, instruction in enumerate(instructions):
+                child = await control.child(key=f"lead-dispatch-{index}", assignment=f"Investigate remaining step {index}", tools=[])
+                row = await ApprovalMiddleware(control, child=child)._stage_proposal("no_result")
+                requests.append(row)
+                await store.decide(row["approval_id"], revision=row["revision"], option_id="adjust",
+                                   idempotency_key=f"adjust-{index}", instruction=instruction)
                 await control.refresh()
-                result = await graph.ainvoke(await checkpoint_resume_input(graph, config), config)
-                assert not result.get("__interrupt__")
-                assert effects == []
-                assert child.info["instruction"] == "Only list the unresolved questions."
-                assert any("Only list the unresolved questions." in str(message.content)
-                           for message in model.captured[-1])
-                call_id = digest([store.run_id, child.phase_id, call["id"]])
-                assert call_id in child.info["cancelled_tool_calls"]
-                receipt = await store.receipt(call_id)
-                assert receipt["state"] == "completed"
-                assert json.loads(receipt["response"]["content"])["effect_status"] == "not_started"
+                assert await control.resolve(row) == "return_to_lead"
+                assert "instruction" not in child.info and child.info["stage"] == 1
+            assert len({row["phase_id"] for row in requests}) == 2
+            assert [control.state["lead_feedback"][row["approval_id"]]["feedback"] for row in requests] == instructions
+            assert not control.pending()
         finally:
             await engine.dispose()
 

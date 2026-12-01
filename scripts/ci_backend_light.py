@@ -35,6 +35,12 @@ LIGHTWEIGHT_TESTS = [
     "tests/test_docker_sandbox_mode_detection.py",
     "tests/test_detect_uv_extras.py",
     "tests/test_ndt_baseline.py",
+    # Vendor-independent catalog and expert SOP lookup, with no installed adapter.
+    "tests/test_ndt_software.py::test_multiple_packages_share_contract_without_enabling_execution",
+    "tests/test_ndt_software.py::test_expert_loads_selected_sop_and_records_version",
+    "tests/test_ndt_software.py::test_selected_adapters_share_the_project_queue",
+    "tests/test_ndt_software.py::test_electric_pole_legacy_package_resolves_by_original_hash",
+    "tests/test_ndt_software.py::test_queued_electric_pole_job_keeps_legacy_recipe_and_output",
     "tests/test_ndt_snapshot_content.py",
     "tests/test_ndt_standards_corpus_publication.py",
     "tests/test_ndt_standards_corpus_api.py",
@@ -86,6 +92,9 @@ LIGHTWEIGHT_TESTS = [
     "tests/test_ndt_auto_delegation.py",
     "tests/test_ndt_action_recovery.py",
     "tests/test_ndt_orchestration.py",
+    "tests/test_ndt_standalone.py",
+    "tests/test_ndt_cold_recall.py",
+    "tests/test_ndt_embedding_stability.py",
     "tests/test_ndt_execution_plan.py",
     "tests/test_ndt_stage7.py",
     # Keep the complete October 12 P0 regression set in the clone/CI gate.
@@ -164,7 +173,7 @@ def main() -> int:
         for extra in ("mcp", "documents", "search", "channels", "acp", "sandbox-kubernetes"):
             command.extend(["--extra", extra])
         command.extend(["python", "-m", "pytest", *LIGHTWEIGHT_TESTS, "-q", "--tb=short", f"--junitxml={report}"])
-        print(f"Running {len(LIGHTWEIGHT_TESTS)} offline backend regression modules with disposable state", flush=True)
+        print(f"Running {len(LIGHTWEIGHT_TESTS)} offline backend regression selections with disposable state", flush=True)
         status = subprocess.call(command, cwd=backend_dir, env=env)
         if status:
             return status

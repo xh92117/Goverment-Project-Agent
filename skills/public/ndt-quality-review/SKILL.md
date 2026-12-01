@@ -1,7 +1,7 @@
 ---
 name: ndt-quality-review
 description: 独立复核无损检测方案或报告的事实、证据、单位、数值来源和完整性，输出分级问题与修订建议。
-allowed-tools: [ndt_action, web_search, web_fetch, research_progress]
+allowed-tools: [ndt_action, read_dependency, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
 ---
 
 # 质量复核

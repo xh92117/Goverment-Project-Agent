@@ -1,0 +1,64 @@
+.timeline { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.trace {
+  border: 1px solid var(--c-border);
+  border-radius: 8px;
+  color: var(--c-ink-2);
+  font-size: 13px;
+}
+.trace > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 10px;
+  cursor: pointer;
+}
+.trace > summary::-webkit-details-marker { display: none; }
+.trace > summary:hover { color: var(--c-ink); }
+.trace > summary:focus-visible { outline: 2px solid var(--c-accent); outline-offset: 2px; }
+.trace[open] > summary > .disclosure { transform: rotate(90deg); }
+.compact {
+  border-color: transparent;
+  border-radius: var(--r-md);
+  background: var(--c-bg-2);
+  font-size: 12px;
+}
+.compact > summary { min-height: 36px; padding: 6px 12px; border-radius: inherit; }
+.compact > summary:hover { background: var(--c-surface-2); }
+.compact .traceIcon { color: var(--c-muted); }
+.compact:is([data-running="true"], [data-complete="true"]) .traceIcon { color: var(--c-primary); }
+.compact[data-waiting="true"] .traceIcon { color: var(--c-warning); }
+.compact[data-running="true"] .traceIcon { animation: spin 0.9s linear infinite; }
+.traceCount { margin-inline-start: auto; color: var(--c-muted); font-variant-numeric: tabular-nums; }
+.traceSteps { display: grid; gap: 14px; padding: 10px; border-top: 1px solid var(--c-border); }
+.step { min-width: 0; }
+.line, .task > summary { display: flex; align-items: center; gap: 8px; color: var(--c-text); font-size: 13px; }
+.label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.status { display: inline-flex; align-items: center; gap: 4px; color: var(--c-muted); font-size: 12px; flex-shrink: 0; }
+.status[data-status="running"] > svg { animation: spin 1.5s linear infinite; }
+.time { color: var(--c-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.detail { margin: 6px 0 0 23px; color: var(--c-muted); font-size: 12px; overflow-wrap: anywhere; }
+.output { margin: 8px 0 0 23px; min-width: 0; }
+.output > summary { cursor: pointer; color: var(--c-muted); font-size: 12px; padding: 4px 0; }
+.reasoning { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--c-ink-2); font-size: 13px; line-height: 1.7; padding: 8px 0; }
+.task { border: 1px solid var(--c-border); border-radius: 12px; padding: 12px; }
+.task > summary { cursor: pointer; }
+.disclosure { flex-shrink: 0; color: var(--c-muted); }
+.task[open] > summary > .disclosure { transform: rotate(90deg); }
+.children { display: flex; flex-direction: column; gap: 14px; margin: 14px 0 0 8px; }
+.compact .traceSteps { gap: 10px; padding: 11px 12px; }
+.compact .task { border: 0; padding: 4px 0 0; }
+.compact .children {
+  gap: 10px;
+  margin: 9px 0 0 7px;
+  padding-inline-start: 12px;
+  border-inline-start: 1px solid var(--c-border-2);
+}
+.compact .status[data-status="waiting"] { color: var(--c-warning); }
+.compact .status[data-status="error"] { color: var(--c-danger); }
+.task summary:focus-visible, .output summary:focus-visible { outline: 2px solid var(--c-accent); outline-offset: 3px; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .status[data-status="running"] > svg,
+  .compact[data-running="true"] .traceIcon { animation: none; }
+}

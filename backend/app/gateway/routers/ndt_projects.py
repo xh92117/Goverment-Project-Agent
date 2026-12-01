@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.gateway.docx_export import build_markdown_docx, docx_media_type
 from app.gateway.project_store import make_project_store
 from app.ndt.deliverables import CandidateRequest
+from app.ndt.document_previews import DocumentPreviewResponse, DocumentPreviewSaveReceipt, SaveDocumentPreviewRequest
 from app.ndt.repositories import NdtIdempotencyConflict, NdtRepository, NdtRepositoryError
 from app.ndt.schemas import (
     NdtDeliverableCreateRequest,
@@ -105,12 +106,28 @@ async def update_ndt_expert_skills(expert_name: str, body: ExpertSkillsUpdate, r
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@router.get("/projects/{project_id}/deliverable-templates")
+async def list_ndt_deliverable_templates(project_id: str, kind: Literal["plan", "report"]):
+    try:
+        return await get_ndt_service().list_deliverable_templates(project_id, kind)
+    except (NdtNotFoundError, NdtConflictError, NdtRepositoryError) as exc:
+        _raise_domain_error(exc)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(422, "模板目录暂不可用，请重新读取") from exc
+
+
 @router.post("/projects/{project_id}/deliverables/candidate")
 async def create_ndt_candidate(project_id: str, body: CandidateRequest, idempotency_key: IdempotencyKey):
     try:
-        return await get_ndt_service().create_candidate(project_id, body.kind, idempotency_key=idempotency_key)
+        return await get_ndt_service().create_candidate(project_id, body.kind, idempotency_key=idempotency_key, template_reference=body.template_reference)
     except (NdtNotFoundError, NdtConflictError, NdtRepositoryError) as exc:
         _raise_domain_error(exc)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(422, "模板引用无效或字段契约不匹配") from exc
 
 
 @router.get("/deliverables/{deliverable_id}/versions/{version_id}/export")
@@ -168,6 +185,23 @@ async def create_ndt_deliverable(
     try:
         return await get_ndt_service().create_deliverable(project_id, body, idempotency_key=idempotency_key)
     except (NdtNotFoundError, NdtConflictError, NdtIdempotencyConflict, NdtRepositoryError) as exc:
+        _raise_domain_error(exc)
+
+
+@router.get("/projects/{project_id}/document-previews/{preview_id}", response_model=DocumentPreviewResponse)
+async def get_ndt_document_preview(project_id: str, preview_id: str, thread_id: str) -> DocumentPreviewResponse:
+    try:
+        return await get_ndt_service().get_document_preview(project_id, thread_id, preview_id)
+    except (NdtNotFoundError, NdtConflictError, NdtRepositoryError) as exc:
+        _raise_domain_error(exc)
+
+
+@router.post("/projects/{project_id}/document-previews/{preview_id}/save", response_model=DocumentPreviewSaveReceipt)
+async def save_ndt_document_preview(project_id: str, preview_id: str, body: SaveDocumentPreviewRequest,
+                                    idempotency_key: IdempotencyKey) -> DocumentPreviewSaveReceipt:
+    try:
+        return await get_ndt_service().save_document_preview(project_id, preview_id, body, idempotency_key=idempotency_key)
+    except (NdtNotFoundError, NdtConflictError, NdtRepositoryError) as exc:
         _raise_domain_error(exc)
 
 

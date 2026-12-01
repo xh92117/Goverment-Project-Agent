@@ -44,3 +44,5 @@ Makefile text eol=lf
 
 # Preserve vendor SDK distributions byte-for-byte (including sample metadata).
 /instrument-sdks/telegraphpole/** -text -eol
+/instrument-sdks/iae/windows-data/** -text -eol
+/instrument-sdks/iae/linux/** -text -eol

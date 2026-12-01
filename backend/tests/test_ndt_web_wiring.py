@@ -18,12 +18,13 @@ from app.ndt import experts
 from app.ndt.configuration import validate_ndt_assets
 from app.ndt.roles import EXPERT_SKILLS, bound_expert_names, migrate_search_skills
 from app.ndt.tools import PlanNode
+from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS
 from deerflow.skills.parser import parse_skill_file
 from deerflow.skills.tool_policy import filter_tools_by_skill_allowed_tools
 from deerflow.skills.types import SkillCategory
 
 
-OPTIONAL_WEB_EXPERTS = ["ndt-plan-engineer", "ndt-data-analyst", "ndt-report-writer", "ndt-quality-reviewer"]
+OPTIONAL_WEB_EXPERTS = ["ndt-policy-expert", "ndt-plan-engineer", "ndt-data-analyst", "ndt-report-writer", "ndt-quality-reviewer"]
 
 
 def public_tools():
@@ -38,7 +39,7 @@ def test_all_fixed_experts_have_web_configuration_and_legacy_skills_migrate():
     bindings = validate_ndt_assets(config)
     assert set(bindings) == set(EXPERT_SKILLS)
     for name, binding in bindings.items():
-        assert set(binding.tools) == {"ndt_action", "web_search", "web_fetch"}
+        assert set(binding.tools) == {"ndt_action", "web_search", "web_fetch"} | KNOWLEDGE_OPERATIONS
         assert binding.skills == [EXPERT_SKILLS[name], "web-research"]
     assert set(bound_expert_names(config, "web-research")) == set(EXPERT_SKILLS)
     assert bound_expert_names(config, "agent-reach") == []
@@ -61,14 +62,14 @@ def test_fixed_web_tools_are_enabled_only_for_authorized_task(ndt, monkeypatch, 
     async def run():
         local = await ndt.execute({"operation": "delegate", "expert": expert_name, "task": "Use project data"})
         assert local["state"] == "succeeded"
-        assert model.bound_names == ["ndt_action"]
+        assert set(model.bound_names) == {"ndt_action", "web_search", "web_fetch", "research_progress"} | KNOWLEDGE_OPERATIONS
         assert "research" not in local["data"]
         online = await ndt.execute({
             "operation": "delegate", "expert": expert_name, "task": "Check public source",
             "allow_web": True, "web_research_depth": "focused", "research_goals": ["Verify public source"],
         })
         assert online["state"] == "succeeded"
-        assert set(model.bound_names) == {"ndt_action", "web_search", "web_fetch", "research_progress"}
+        assert set(model.bound_names) == {"ndt_action", "web_search", "web_fetch", "research_progress"} | KNOWLEDGE_OPERATIONS
         assert "research" in online["data"]
         record = next(row for row in await ndt.trace() if row["action_id"] == online["action_id"])
         assert record["references"]["allow_web"] is True
@@ -81,19 +82,19 @@ def test_fixed_web_tools_are_enabled_only_for_authorized_task(ndt, monkeypatch, 
         assert "draft_create" not in schema and "submit" not in schema
 
 
-def test_policy_expert_keeps_default_web_access(ndt, monkeypatch):
+def test_policy_expert_explicit_false_does_not_start_web_research(ndt, monkeypatch):
     model = CaptureModel(responses=[AIMessage(content="policy source needed")])
     ndt.delegate, _ = real_delegate(ndt, monkeypatch, model, integrations=public_tools())
-    result = asyncio.run(ndt.execute({"operation": "delegate", "expert": "ndt-policy-expert", "task": "Check policy"}))
+    result = asyncio.run(ndt.execute({"operation": "delegate", "expert": "ndt-policy-expert", "task": "Local permission check", "allow_web": False}))
     assert result["state"] == "succeeded"
-    assert set(model.bound_names) == {"ndt_action", "web_search", "web_fetch", "research_progress"}
+    assert set(model.bound_names) == {"ndt_action", "web_search", "web_fetch", "research_progress"} | KNOWLEDGE_OPERATIONS
+    assert not result["data"].get("research") and not result["data"].get("web_audit")
 
 
 @pytest.mark.parametrize("expert_name", ["ndt-standards-expert", *OPTIONAL_WEB_EXPERTS])
-def test_fixed_plan_research_requires_authorization(expert_name):
+def test_fixed_plan_research_options_do_not_require_an_individual_grant(expert_name):
     node = {"node_id": "lookup", "worker": expert_name, "task": "Check public source", "research_goals": ["Verify source"], "web_research_depth": "focused"}
-    with pytest.raises(ValidationError, match="requires allow_web"):
-        PlanNode.model_validate(node)
+    assert PlanNode.model_validate(node).allow_web is False
     assert PlanNode.model_validate({**node, "allow_web": True}).allow_web
 
 

@@ -161,6 +161,31 @@ async def test_v2_backfills_fixed_sources_and_daily_reservations_once(memory):
 
 
 @pytest.mark.asyncio
+async def test_context_preview_reports_missing_chat_model_after_scope_validation(memory, monkeypatch):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from app.gateway.routers import memory_engineering as routes
+    from app.ndt import agent
+    from deerflow.config.app_config import AppConfig
+
+    config = AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, memory=memory.config)
+    monkeypatch.setattr(routes, "get_session_factory", lambda: memory.sf)
+    monkeypatch.setattr(routes, "get_app_config", lambda: config)
+    monkeypatch.setattr(agent, "get_session_factory", lambda: memory.sf)
+    monkeypatch.setattr(agent, "load_agent_config", lambda *args, **kwargs: SimpleNamespace(model=None))
+    app = FastAPI()
+    app.include_router(routes.router)
+    async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client:
+        url = "/api/memory/engineering/context"
+        missing = await client.post(url, json={"project_id": "p1", "draft": "当前输入"})
+        assert missing.status_code == 503
+        assert missing.json()["detail"]["code"] == "NO_CHAT_MODEL"
+        assert (await client.post(url, json={"project_id": "p1", "model_name": "removed"})).status_code == 422
+        assert (await client.post(url, json={"project_id": "foreign"})).status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_preview_reads_current_checkpoint_without_mutating_tasks_and_checks_owner(memory, monkeypatch):
     from fastapi import FastAPI
     from httpx import ASGITransport, AsyncClient
@@ -168,7 +193,7 @@ async def test_preview_reads_current_checkpoint_without_mutating_tasks_and_check
     from app.ndt import agent
     model = SimpleNamespace(model_name="offline-unknown", profile={})
     from deerflow.config.summarization_config import SummarizationConfig
-    config = SimpleNamespace(memory=memory.config, summarization=SummarizationConfig(enabled=True), get_model_config=lambda name: None)
+    config = SimpleNamespace(models=[model], memory=memory.config, summarization=SummarizationConfig(enabled=True), get_model_config=lambda name: None)
     monkeypatch.setattr(routes, "get_session_factory", lambda: memory.sf)
     monkeypatch.setattr(routes, "get_app_config", lambda: config)
     monkeypatch.setattr(agent, "make_ndt_agent", lambda *args, **kwargs: (model, "实际系统规则", []))

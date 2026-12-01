@@ -42,6 +42,7 @@ class Rollback(StrictModel):
 
 
 class ContextPreview(StrictModel):
+    ndt_web_search_enabled: bool = False
     thread_id: str = Field(default="", max_length=255)
     project_id: str = Field(default="", max_length=255)
     mode: Literal["general", "qa", "plan", "analysis", "report"] = "general"
@@ -95,13 +96,16 @@ async def preview_context(body: ContextPreview, request: Request):
     config = get_app_config()
     if body.model_name and config.get_model_config(body.model_name) is None:
         raise HTTPException(422, "所选模型已不可用，请重新选择。")
+    if not config.models:
+        raise HTTPException(503, {"code": "NO_CHAT_MODEL", "message": "未配置对话模型。"})
     checkpointer = getattr(request.app.state, "checkpointer", None)
     checkpoint = await checkpointer.aget_tuple({"configurable": {"thread_id": thread_id}}) if body.thread_id and checkpointer else None
     if body.thread_id and checkpointer is None:
         raise HTTPException(503, "上下文暂不可读取。")
     messages = convert_to_messages(checkpoint.checkpoint.get("channel_values", {}).get("messages", [])) if checkpoint else []
     model, prompt, tools = make_ndt_agent({"configurable": {"thread_id": thread_id, "project_id": body.project_id,
-        "ndt_mode": body.mode, **({"model_name": body.model_name} if body.model_name else {})}}, app_config=config, context_only=True)
+        "ndt_mode": body.mode, "ndt_web_search_enabled": body.ndt_web_search_enabled,
+        **({"model_name": body.model_name} if body.model_name else {})}}, app_config=config, context_only=True)
     if body.draft:
         messages.append(HumanMessage(body.draft))
     budget = context_budget(model, user_memory_config(config.memory, owner).engineering, messages, SystemMessage(prompt), tools)

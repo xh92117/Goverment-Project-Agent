@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from langchain_core.messages import AIMessage, AIMessageChunk
+from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langgraph.checkpoint.base import empty_checkpoint
 
 if TYPE_CHECKING:
@@ -37,12 +37,35 @@ from deerflow.tracing import inject_langfuse_metadata, resolve_trace_environment
 
 from .manager import RunManager, RunRecord
 from .naming import resolve_root_run_name
-from .schemas import RunStatus
+from .schemas import RunStatus, ndt_business_outcome
 
 logger = logging.getLogger(__name__)
 
+
+class FinalResponseError(RuntimeError):
+    """Completed work exists, but the final response failed server validation."""
+
+
 # Valid stream_mode values for LangGraph's graph.astream()
 _VALID_LG_MODES = {"values", "updates", "checkpoints", "tasks", "debug", "messages", "custom"}
+_VALIDATED_DELIVERY_KEYS = (
+    "ndt_delivery", "ndt_delivery_validated", "delegation_delivery_gated",
+    "knowledge_review_stopped", "report_delivery_gated", "web_search_disabled", "ndt_report_recovery_stopped",
+)
+
+
+def _ndt_delivery_outcome(message: AIMessage) -> dict | None:
+    extra = message.additional_kwargs
+    if message.name == "ask_clarification":
+        return {"status": "waiting_input", "goals": []}
+    if isinstance(delivery := extra.get("ndt_delivery"), dict) and (outcome := ndt_business_outcome(delivery)):
+        return outcome
+    if extra.get("ndt_report_recovery_stopped") or extra.get("web_search_disabled"):
+        return {"status": "blocked", "goals": []}
+    if isinstance(review := extra.get("report_source_review"), dict) and review.get("delivery_status") in {"passed", "needs_revision"}:
+        status = "completed" if review["delivery_status"] == "passed" else "blocked"
+        return {"status": status, "goals": []}
+    return None
 
 
 def _build_runtime_context(
@@ -75,19 +98,24 @@ def _build_runtime_context(
     return runtime_ctx
 
 
+def _safe_research_message(message: Any) -> bool:
+    return getattr(message, "name", None) == "ask_clarification" or any(message.additional_kwargs.get(key) for key in
+               ("research_delivery_gated", "deerflow_error_fallback", "safety_termination", "refusal", "loop_termination",
+                *_VALIDATED_DELIVERY_KEYS))
+
+
 def _guard_research_stream_chunk(mode: str, chunk: Any, guard: dict[str, Any]) -> Any | None:
     """Suppress provisional AI events and remove their IDs from later snapshots."""
     suppressed = guard["message_ids"]
     if not guard["suppress"] and not suppressed:
         return chunk
 
-    def safe_message(message: Any) -> bool:
-        return any(message.additional_kwargs.get(key) for key in
-                   ("research_delivery_gated", "deerflow_error_fallback", "safety_termination", "refusal", "loop_termination"))
-
     def raw_ai(value: Any) -> list[Any]:
         if isinstance(value, (AIMessage, AIMessageChunk)):
-            return [] if safe_message(value) else [value]
+            if _safe_research_message(value):
+                suppressed.discard(value.id)
+                return []
+            return [value]
         if isinstance(value, dict):
             return [message for item in value.values() for message in raw_ai(item)]
         if isinstance(value, (list, tuple)):
@@ -103,10 +131,10 @@ def _guard_research_stream_chunk(mode: str, chunk: Any, guard: dict[str, Any]) -
         messages = chunk["messages"]
         if guard["suppress"] and messages and isinstance(messages[-1], (AIMessage, AIMessageChunk)):
             latest = messages[-1]
-            if not safe_message(latest) and latest.id:
+            if not _safe_research_message(latest) and latest.id:
                 suppressed.add(latest.id)
         visible = [message for message in messages if getattr(message, "id", None) not in suppressed
-                   or (isinstance(message, (AIMessage, AIMessageChunk)) and safe_message(message))]
+                   or (isinstance(message, (AIMessage, AIMessageChunk)) and _safe_research_message(message))]
         if len(visible) != len(messages):
             return {**chunk, "messages": visible}
     return chunk
@@ -192,8 +220,44 @@ async def run_agent(
     pre_run_snapshot: dict[str, Any] | None = None
     snapshot_capture_failed = False
     llm_error_fallback_message: str | None = None
+    last_delivery_message: AIMessage | ToolMessage | None = None
+    graph_interrupted = False
+    initial_root_state_seen = False
+    historical_message_ids: set[str] = set()
+    checkpoint_message_ids: set[str] = set()
+    published_answer_ids: set[str | None] = set()
+    settled_execution_status = None
+
+    def observe_delivery(mode: str, chunk: Any) -> None:
+        nonlocal last_delivery_message, graph_interrupted, initial_root_state_seen
+        if not isinstance(chunk, dict):
+            return
+        graph_interrupted = graph_interrupted or "__interrupt__" in chunk
+        if mode == "values" and isinstance(chunk.get("messages"), list):
+            if not initial_root_state_seen:
+                historical_message_ids.update(message.id for message in chunk["messages"] if getattr(message, "id", None))
+                initial_root_state_seen = True
+            latest = chunk["messages"][-1] if chunk["messages"] else None
+            last_delivery_message = (latest if isinstance(latest, (AIMessage, ToolMessage))
+                                     and latest.id not in checkpoint_message_ids else None)
 
     journal = None
+    execution_trace = None
+
+    async def settle_execution(status: RunStatus) -> None:
+        nonlocal settled_execution_status
+        if ctx.execution_controller is not None:
+            if journal is not None:
+                ctx.execution_controller.journal_state = journal.resume_state()
+            await ctx.execution_controller.settle(status.value)
+            settled_execution_status = status
+
+    async def settle_ndt(status: RunStatus, outcome: dict | None = None) -> None:
+        await settle_execution(status)
+        # A fresh page loads the answer from persisted history, not the live SSE.
+        if journal is not None:
+            await journal.flush()
+        await run_manager.set_status(run_id, status, ndt_business_outcome=outcome)
 
     # Track whether "events" was requested but skipped
     if "events" in requested_modes:
@@ -216,6 +280,7 @@ async def run_agent(
                 run_id=run_id,
                 thread_id=thread_id,
                 event_store=event_store,
+                ndt_run=record.assistant_id == "ndt",
                 track_token_usage=getattr(run_events_config, "track_token_usage", True),
                 progress_reporter=lambda snapshot: run_manager.update_run_progress(run_id, **snapshot),
                 initial_state=ctx.execution_controller.journal_state if ctx.execution_controller is not None else None,
@@ -223,6 +288,8 @@ async def run_agent(
             user_message = _extract_human_message(graph_input)
             if user_message is not None:
                 journal.record_user_message(user_message)
+                # Display events must never precede their owning user turn.
+                await journal.flush()
 
         # 1. Mark running
         await run_manager.set_status(run_id, RunStatus.running)
@@ -241,6 +308,9 @@ async def run_agent(
                         "metadata": copy.deepcopy(getattr(ckpt_tuple, "metadata", {})),
                         "pending_writes": copy.deepcopy(getattr(ckpt_tuple, "pending_writes", []) or []),
                     }
+                    if record.assistant_id == "ndt":
+                        previous = pre_run_snapshot["checkpoint"].get("channel_values", {}).get("messages") or []
+                        checkpoint_message_ids.update(message.id for message in previous if getattr(message, "id", None))
             except Exception:
                 snapshot_capture_failed = True
                 logger.warning("Could not capture pre-run checkpoint snapshot for run %s", run_id, exc_info=True)
@@ -275,6 +345,15 @@ async def run_agent(
         if journal is not None:
             runtime_ctx["__run_journal"] = journal
         research_stream_guard = runtime_ctx["__research_stream_guard"]
+        if record.assistant_id == "ndt":
+            from deerflow.runtime.execution_trace import ExecutionTrace
+            execution_trace = ExecutionTrace(bridge, event_store, thread_id, run_id)
+            await execution_trace.restore()
+            attach_trace = getattr(ctx.execution_controller, "attach_execution_trace", None)
+            if attach_trace is not None:
+                attach_trace(execution_trace)
+            runtime_ctx["__execution_trace"] = execution_trace
+            config.setdefault("callbacks", []).append(execution_trace.callback(guard=research_stream_guard))
         if journal is not None:
             journal.set_research_stream_guard(research_stream_guard)
         _install_runtime_context(config, runtime_ctx)
@@ -348,6 +427,10 @@ async def run_agent(
                 lg_modes.append(m)
         if not lg_modes:
             lg_modes = ["values"]
+        # Observe this segment's final root message even for clients requesting
+        # only token deltas. Historical/child answers cannot satisfy delivery.
+        internal_modes = {"values", "updates"} - set(lg_modes) if record.assistant_id == "ndt" else set()
+        lg_modes.extend(sorted(internal_modes))
 
         # Deduplicate while preserving order
         seen: set[str] = set()
@@ -368,11 +451,17 @@ async def run_agent(
                 if record.abort_event.is_set():
                     logger.info("Run %s abort requested — stopping", run_id)
                     break
-                llm_error_fallback_message = llm_error_fallback_message or _extract_llm_error_fallback_message(chunk)
+                if record.assistant_id != "ndt" or single_mode in {"messages", "updates"}:
+                    llm_error_fallback_message = llm_error_fallback_message or _extract_llm_error_fallback_message(chunk)
+                observe_delivery(single_mode, chunk)
                 chunk = _guard_research_stream_chunk(single_mode, chunk, research_stream_guard)
                 if chunk is None:
                     continue
                 sse_event = _lg_mode_to_sse_event(single_mode)
+                if execution_trace is not None:
+                    execution_trace.observe_main(single_mode, chunk, research_stream_guard)
+                if single_mode == "messages" and isinstance(chunk, (tuple, list)) and chunk and isinstance(chunk[0], AIMessage) and chunk[0].text.strip():
+                    published_answer_ids.add(chunk[0].id)
                 await bridge.publish(run_id, sse_event, serialize(chunk, mode=single_mode))
         else:
             # Multiple modes or subgraphs: astream yields tuples
@@ -390,18 +479,44 @@ async def run_agent(
                 if mode is None:
                     continue
 
-                llm_error_fallback_message = llm_error_fallback_message or _extract_llm_error_fallback_message(chunk)
+                root_chunk = not (stream_subgraphs and isinstance(item, tuple) and len(item) == 3 and item[0])
+                if record.assistant_id == "ndt" and not root_chunk:
+                    continue
+                # NDT values include previous turns and resumed segments. Only
+                # newly emitted root messages/updates may fail this segment.
+                if record.assistant_id != "ndt" or (root_chunk and mode in {"messages", "updates"}):
+                    llm_error_fallback_message = llm_error_fallback_message or _extract_llm_error_fallback_message(
+                        chunk, ignored_message_ids=historical_message_ids if record.assistant_id == "ndt" else None)
+                if root_chunk:
+                    observe_delivery(mode, chunk)
                 chunk = _guard_research_stream_chunk(mode, chunk, research_stream_guard)
                 if chunk is None:
                     continue
                 sse_event = _lg_mode_to_sse_event(mode)
-                await bridge.publish(run_id, sse_event, serialize(chunk, mode=mode))
+                if execution_trace is not None:
+                    execution_trace.observe_main(mode, chunk, research_stream_guard)
+                if mode not in internal_modes:
+                    if mode == "messages" and isinstance(chunk, (tuple, list)) and chunk and isinstance(chunk[0], AIMessage) and chunk[0].text.strip():
+                        published_answer_ids.add(chunk[0].id)
+                    await bridge.publish(run_id, sse_event, serialize(chunk, mode=mode))
 
         waiting_approval = False
         if ctx.execution_controller is not None:
             if journal is not None:
                 ctx.execution_controller.journal_state = journal.resume_state()
             waiting_approval = await ctx.execution_controller.finish_segment()
+
+        if (isinstance(last_delivery_message, AIMessage)
+                and (last_delivery_message.name == "ask_clarification" or any(
+                    last_delivery_message.additional_kwargs.get(key) for key in _VALIDATED_DELIVERY_KEYS))
+                and last_delivery_message.text.strip()):
+            if journal is not None and not last_delivery_message.additional_kwargs.get("ndt_report_recovery_recorded"):
+                try:
+                    journal.record_assistant_message(last_delivery_message.text, caller="middleware:validated_delivery")
+                except Exception:
+                    logger.exception("Failed to journal validated delivery for %s", run_id)
+            if requested_modes & {"messages", "messages-tuple"} and last_delivery_message.id not in published_answer_ids:
+                await bridge.publish(run_id, "messages", serialize((last_delivery_message, {}), mode="messages"))
 
         # 8. Final status
         if record.abort_event.is_set():
@@ -423,16 +538,45 @@ async def run_agent(
             else:
                 await run_manager.set_status(run_id, RunStatus.interrupted)
         elif waiting_approval:
-            await run_manager.set_status(run_id, RunStatus.waiting_approval)
+            if record.assistant_id == "ndt":
+                await settle_ndt(RunStatus.waiting_approval)
+            else:
+                await run_manager.set_status(run_id, RunStatus.waiting_approval)
             await ctx.execution_controller.notify()
+        elif graph_interrupted:
+            await run_manager.set_status(run_id, RunStatus.interrupted)
         elif llm_error_fallback_message or (journal is not None and journal.had_llm_error_fallback):
             error_msg = llm_error_fallback_message
             if error_msg is None and journal is not None:
                 error_msg = journal.llm_error_fallback_message
             error_msg = error_msg or "LLM provider failed after retries"
             await run_manager.set_status(run_id, RunStatus.error, error=error_msg)
+        elif (record.assistant_id == "ndt" and isinstance(last_delivery_message, AIMessage)
+              and last_delivery_message.additional_kwargs.get("ndt_delivery_failed")):
+            await run_manager.set_status(run_id, RunStatus.error, error=last_delivery_message.text)
+        elif record.assistant_id == "ndt" and not (
+            isinstance(last_delivery_message, AIMessage)
+            and not last_delivery_message.tool_calls
+            and last_delivery_message.text.strip()
+            and (last_delivery_message.id not in research_stream_guard["message_ids"] or _safe_research_message(last_delivery_message))
+        ):
+            text = "本轮未生成最终答复，任务尚未完成。已执行的操作不会自动重试；请先查看执行记录及成果区，再继续原任务。"
+            fallback = AIMessage(content=text, id=f"{run_id}:missing-delivery", additional_kwargs={"deerflow_error_fallback": True})
+            if journal is not None:
+                try:
+                    journal.record_assistant_message(text, caller="middleware:missing_delivery")
+                except Exception:
+                    logger.exception("Failed to journal missing-delivery notice for %s", run_id)
+            if execution_trace is not None:
+                execution_trace.observe_main("updates", {"delivery": {"messages": [fallback]}})
+            await bridge.publish(run_id, "messages", serialize((fallback, {}), mode="messages"))
+            await run_manager.set_status(run_id, RunStatus.error, error="Final answer was not generated")
         else:
-            await run_manager.set_status(run_id, RunStatus.success)
+            if record.assistant_id == "ndt":
+                assert isinstance(last_delivery_message, AIMessage)
+                await settle_ndt(RunStatus.success, _ndt_delivery_outcome(last_delivery_message))
+            else:
+                await run_manager.set_status(run_id, RunStatus.success)
 
     except asyncio.CancelledError:
         action = record.abort_action
@@ -454,6 +598,18 @@ async def run_agent(
             await run_manager.set_status(run_id, RunStatus.interrupted)
             logger.info("Run %s was cancelled", run_id)
 
+    except FinalResponseError as exc:
+        await run_manager.set_status(run_id, RunStatus.error, error="Final response validation failed")
+        notice = AIMessage(content=str(exc), id=f"{run_id}:invalid-delivery",
+                           additional_kwargs={"deerflow_error_fallback": True, "ndt_delivery_failed": True})
+        if journal is not None:
+            try:
+                journal.record_assistant_message(notice.text, caller="middleware:invalid_delivery")
+            except Exception:
+                logger.exception("Failed to journal invalid-delivery notice for %s", run_id)
+        if execution_trace is not None:
+            execution_trace.observe_main("updates", {"delivery": {"messages": [notice]}})
+        await bridge.publish(run_id, "messages", serialize((notice, {}), mode="messages"))
     except Exception as exc:
         error_msg = f"{exc}"
         logger.exception("Run %s failed: %s", run_id, error_msg)
@@ -468,14 +624,17 @@ async def run_agent(
         )
 
     finally:
-        if ctx.execution_controller is not None:
+        if ctx.execution_controller is not None and settled_execution_status != record.status:
             try:
-                if journal is not None:
-                    ctx.execution_controller.journal_state = journal.resume_state()
-                await ctx.execution_controller.settle(record.status.value)
+                await settle_execution(record.status)
             except Exception:
                 logger.exception("Failed to persist execution snapshot for %s", run_id)
                 await run_manager.set_status(run_id, RunStatus.error, error="Execution snapshot persistence failed")
+        if execution_trace is not None:
+            try:
+                await execution_trace.finish(record.status.value)
+            except Exception:
+                logger.exception("Failed to settle execution trace for %s", run_id)
         # Flush any buffered journal events and persist completion data
         if journal is not None:
             try:
@@ -484,9 +643,7 @@ async def run_agent(
                 logger.warning("Failed to flush journal for run %s", run_id, exc_info=True)
 
             try:
-                # Persist token usage + convenience fields to RunStore
-                completion = journal.get_completion_data()
-                await run_manager.update_run_completion(run_id, status=record.status.value, **completion)
+                await run_manager.update_run_completion(run_id, status=record.status.value, **journal.get_completion_data())
             except Exception:
                 logger.warning("Failed to persist run completion for %s (non-fatal)", run_id, exc_info=True)
 
@@ -670,12 +827,16 @@ def _try_extract_from_message(obj: Any) -> str | None:
     return None
 
 
-def _extract_llm_error_fallback_message(value: Any) -> str | None:
+def _extract_llm_error_fallback_message(value: Any, *, ignored_message_ids: set[str] | None = None) -> str | None:
     """Find LLM fallback markers in streamed LangGraph chunks.
 
     Error fallback messages returned by model-call middleware are not guaranteed
     to pass through LLM end callbacks, but they do appear in graph state chunks.
     """
+    def is_historical(obj: Any) -> bool:
+        identity = obj.get("id") if isinstance(obj, dict) else getattr(obj, "id", None)
+        return isinstance(identity, str) and identity in (ignored_message_ids or ())
+
     # Fast path: large state chunks produced by stream_mode="values" have a
     # top-level "messages" list. Scanning only that list avoids expensive deep
     # recursion into large state dicts.
@@ -683,6 +844,8 @@ def _extract_llm_error_fallback_message(value: Any) -> str | None:
         messages = value.get("messages")
         if isinstance(messages, (list, tuple)):
             for msg in messages:
+                if is_historical(msg):
+                    continue
                 result = _try_extract_from_message(msg)
                 if result is not None:
                     return result
@@ -698,6 +861,8 @@ def _extract_llm_error_fallback_message(value: Any) -> str | None:
     seen: set[int] = set()
 
     def walk(obj: Any) -> str | None:
+        if is_historical(obj):
+            return None
         oid = id(obj)
         if oid in seen:
             return None

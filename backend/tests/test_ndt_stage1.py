@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import event, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
@@ -23,6 +24,7 @@ from app.ndt.models import (
     NdtDeliverableRow,
 )
 from app.ndt.repositories import NdtRepository, NdtRepositoryError
+from app.ndt.schemas import NdtProjectCreateRequest, project_registered_inputs
 from app.ndt.services import NdtProjectService
 from deerflow.config.paths import Paths
 
@@ -95,6 +97,71 @@ def _project_body(name: str = "冲击回波项目") -> dict:
         "project_id": "ndt-project",
         "metadata": {"schema_version": "1.0.0", "method": "impact_echo"},
     }
+
+
+def test_project_registration_provenance_uses_schema_and_explicit_inputs():
+    legacy = NdtProjectCreateRequest.model_validate(_project_body())
+    assert legacy.metadata.model_dump() == _project_body()["metadata"]
+    assert project_registered_inputs(legacy.metadata)["method"] == {"value": "impact_echo", "origin": "legacy"}
+
+    pending = {"schema_version": "1.1.0", "method": None}
+    request = NdtProjectCreateRequest.model_validate({**_project_body(), "metadata": pending})
+    assert project_registered_inputs(request.metadata) == {
+        "method": {"value": None, "origin": "unset"},
+        "specimen_ids": {"values": None, "origin": "unset"},
+    }
+    declared = {**pending, "method": "low_strain", "specimen_ids": ["DEMO-P01", "DEMO-P02"]}
+    request = NdtProjectCreateRequest.model_validate({**_project_body(), "metadata": declared})
+    assert project_registered_inputs(request.metadata) == {
+        "method": {"value": "low_strain", "origin": "confirmed"},
+        "specimen_ids": {"values": ["DEMO-P01", "DEMO-P02"], "origin": "confirmed"},
+    }
+    for invalid in (
+        {**declared, "specimen_ids": ["DUP", "DUP"]},
+        {**declared, "specimen_ids": ["  "]},
+        {**declared, "method_origin": "confirmed"},
+        {**declared, "method": "vendor_software"},
+    ):
+        with pytest.raises(ValidationError):
+            NdtProjectCreateRequest.model_validate({**_project_body(), "metadata": invalid})
+
+
+def test_project_registration_versions_and_generic_mutation_guard(gateway, monkeypatch):
+    monkeypatch.setenv("NDT_LEGACY_ENABLED", "true")
+    client = gateway.client
+    projects_url = "/api/ndt/projects"
+    url = projects_url + "/ndt-project"
+    registration = {"schema_version": "1.1.0", "method": "low_strain", "specimen_ids": ["DEMO-P01"]}
+    created = client.post(projects_url, json={**_project_body(), "metadata": registration}, headers={"Idempotency-Key": "low-strain"})
+    assert created.status_code == 200, created.text
+    assert created.json()["type"] == "ndt"
+    assert created.json()["metadata"] == registration
+    assert client.patch("/api/projects/ndt-project", json={"name": "Bypass"}).status_code == 409
+    forged = client.post("/api/projects", json={"name": "Bypass", "project_id": "bypass", "type": "ndt"})
+    assert forged.status_code == 409
+
+    draft = client.post(url + "/deliverables", json={"kind": "plan", "title": "Plan", "content": "draft"}, headers={"Idempotency-Key": "registered-plan"})
+    assert draft.status_code == 200, draft.text
+    versions_url = f'/api/ndt/deliverables/{draft.json()["deliverable_id"]}/versions'
+    before = client.get(versions_url).json()[0]
+    assert before["project_facts_snapshot"]["registered_inputs"]["specimen_ids"]["values"] == ["DEMO-P01"]
+
+    patched = client.patch(url, json={"metadata": {**registration, "method": None}, "expected_version": 1}, headers={"Idempotency-Key": "set-pending"})
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["type"] == "ndt"
+    assert patched.json()["metadata"]["method"] is None
+    assert client.get(versions_url).json()[0]["project_facts_snapshot"] == before["project_facts_snapshot"]
+    downgrade = client.patch(url, json={"metadata": _project_body()["metadata"], "expected_version": 2}, headers={"Idempotency-Key": "old-client"})
+    assert downgrade.status_code == 409
+
+    gateway.current_owner["id"] = "owner-b"
+    assert client.get(url).status_code == 404
+    legacy = client.post(projects_url, json=_project_body(), headers={"Idempotency-Key": "legacy-project"})
+    assert legacy.status_code == 200, legacy.text
+    upgraded = client.patch(url, json={"metadata": registration, "expected_version": 1}, headers={"Idempotency-Key": "confirm-legacy"})
+    assert upgraded.status_code == 200, upgraded.text
+    assert upgraded.json()["type"] == "ndt-impact-echo"
+    assert upgraded.json()["metadata"] == registration
 
 
 def test_ndt_http_owner_matrix_bypass_and_concurrency(gateway: _GatewayFixture, monkeypatch):

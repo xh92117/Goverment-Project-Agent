@@ -336,6 +336,7 @@ async def test_real_tool_exception_releases_capture_and_next_call_keeps_own_usag
 
 def test_actual_ndt_approval_resume_delivers_cumulative_usage_but_journal_only_new_records(ndt, monkeypatch, tmp_path):
     from test_ndt_orchestration import config as app_config
+    from test_ndt_phase_approvals import approval_reviewer
     from test_ndt_review_20260917 import real_delegate
 
     from app.ndt import agent
@@ -365,11 +366,14 @@ def test_actual_ndt_approval_resume_delivers_cumulative_usage_but_journal_only_n
         store = ApprovalStore(ndt.sf, owner=ndt.owner, thread_id="usage-parent", project_id="", run_id="usage-run")
         control = ApprovalRuntime(store, config={"context": {"thread_id": "usage-parent", "project_id": ""}}, app_config=cfg)
         await control.initialize()
+        goal = "Read synthetic reference"
         parent = OfflineModel(responses=[AIMessage(id="parent-dispatch", content="", usage_metadata=tokens(1, 1),
                                                    tool_calls=[{"name": "ndt_action", "id": "parent-child", "args": {"action": {
                                                        "operation": "delegate_temporary", "role": "reference reader",
-                                                       "task": "Read synthetic fixture reference", "tools": [tool.name]}}}]),
-                                         AIMessage(id="parent-final", content="Finished fixture", usage_metadata=tokens(2, 1))])
+                                                       "task": goal, "tools": [tool.name]}}}]),
+                                         AIMessage(id="parent-final", content="", usage_metadata=tokens(2, 1), tool_calls=[{
+                                             "name": "ndt_delivery", "id": "delivery", "args": {"kind": "professional",
+                                             "answer": "Synthetic reference read", "source_call_ids": ["parent-child"]}}])])
         monkeypatch.setattr(agent, "get_session_factory", lambda: ndt.sf)
         monkeypatch.setattr(agent, "create_chat_model", lambda **kwargs: parent)
         monkeypatch.setattr("deerflow.agents.runtime.create_chat_model", lambda **kwargs: OfflineModel(responses=[AIMessage(content="offline summary")]))
@@ -381,12 +385,14 @@ def test_actual_ndt_approval_resume_delivers_cumulative_usage_but_journal_only_n
         parent_database = str(tmp_path / "parent-checkpoints.db")
 
         def parent_graph(approval_runtime):
-            return agent.make_ndt_agent({"context": {"thread_id": "usage-parent", "project_id": "", "__ndt_approval_runtime": approval_runtime}}, app_config=cfg)
+            graph = agent.make_ndt_agent({"context": {"thread_id": "usage-parent", "project_id": "", "__ndt_approval_runtime": approval_runtime}}, app_config=cfg)
+            approval_runtime.lead_model = approval_reviewer()
+            return graph
 
         async with AsyncSqliteSaver.from_conn_string(parent_database) as saver:
             actual = parent_graph(control)
             actual.checkpointer = saver
-            paused = await actual.ainvoke({"messages": [HumanMessage(content="Read synthetic reference")]}, config)
+            paused = await actual.ainvoke({"messages": [HumanMessage(content=goal)]}, config)
             assert paused["__interrupt__"] and reads == []
             assert not any(isinstance(message, ToolMessage) and message.tool_call_id == "parent-child" for message in paused["messages"])
             child = next(iter(control.state["children"].values()))

@@ -1,15 +1,16 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 
 import { createId } from "@/shared/lib/ids";
 
 import { importDataset, type Dataset } from "./datasets-api";
-import { importDatasetPair } from "./software-api";
+import { importDatasetPair, resumeDatasetPair } from "./software-api";
 
 export interface ConversationUpload {
   key: string;
   file: File;
   companion?: File;
+  previous?: Dataset;
   dataset?: Dataset;
   error?: string;
 }
@@ -73,21 +74,54 @@ export function useConversationUploads(owner: string, project: string) {
   const client = useQueryClient();
   const [uploads, setUploads] = useState<ConversationUpload[]>([]);
   const [uploading, setUploading] = useState(false);
+  const sent = useRef(new Map<string, Dataset[]>());
+  function remember(thread: string, items: ConversationUpload[]) {
+    const key = JSON.stringify([owner, project, thread]);
+    const consumed = new Set(items.map((item) => item.previous?.dataset_id));
+    const previous = (sent.current.get(key) ?? []).filter((item) => !consumed.has(item.dataset_id));
+    const loose = items.flatMap(({ dataset }) => dataset && !dataset.companion && /\.(bin|oac3)$/i.test(dataset.filename) ? [dataset] : []);
+    sent.current.set(key, [...new Map([...loose, ...previous].map((item) => [item.dataset_id, item])).values()].slice(0, 100));
+  }
+
+  function prepare(files: File[], thread: string | undefined) {
+    const added = groupConversationFiles(files);
+    const used = new Set<string>();
+    const earlier = sent.current.get(JSON.stringify([owner, project, thread])) ?? [];
+    const available = [...uploads.flatMap((row) => row.dataset ? [row.dataset] : []), ...earlier];
+    for (const item of added) {
+      const name = /^(.*)\.(bin|oac3)$/i.exec(item.file.name);
+      if (item.companion || !name) continue;
+      const extension = name[2]?.toLowerCase() === "bin" ? "oac3" : "bin";
+      const candidates = [...new Map(available.filter((row) => {
+        const previous = /^(.*)\.(bin|oac3)$/i.exec(row.filename);
+        return !row.companion && previous?.[1] === name[1] && previous?.[2]?.toLowerCase() === extension && !used.has(row.dataset_id);
+      }).map((row) => [row.dataset_id, row])).values()];
+      if (candidates.length === 1) {
+        item.previous = candidates[0];
+        used.add(candidates[0]!.dataset_id);
+      }
+    }
+    const retained = uploads.filter((row) => !row.dataset || !used.has(row.dataset.dataset_id));
+    if (retained.length + added.length > 100)
+      throw new Error("每条消息最多附加 100 组检测数据。");
+    setUploads([...retained, ...added]);
+    return added;
+  }
+
   async function upload(items: ConversationUpload[], signal: AbortSignal) {
     setUploading(true);
     try {
       for (const item of items) {
         if (signal.aborted) return;
         try {
-          const dataset = item.companion
-            ? await importDatasetPair(
-                project,
-                item.file,
-                item.companion,
-                item.key,
-                signal,
-              )
-            : await importDataset(project, item.file, item.key, signal);
+          let dataset: Dataset;
+          if (item.previous) {
+            dataset = await resumeDatasetPair(project, item.previous, item.file, item.key, signal);
+          } else if (item.companion) {
+            dataset = await importDatasetPair(project, item.file, item.companion, item.key, signal);
+          } else {
+            dataset = await importDataset(project, item.file, item.key, signal);
+          }
           if (!signal.aborted)
             setUploads((rows) =>
               rows.map((row) =>
@@ -117,5 +151,5 @@ export function useConversationUploads(owner: string, project: string) {
     setUploads([]);
     setUploading(false);
   }, []);
-  return { uploads, setUploads, uploading, upload, clear };
+  return { uploads, setUploads, uploading, upload, clear, prepare, remember };
 }

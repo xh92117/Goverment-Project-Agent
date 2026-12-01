@@ -115,3 +115,28 @@ def test_compiled_agent_keeps_all_task_ids_and_reports_excess_calls():
     assert [message.tool_call_id for message in tool_messages] == ["t1", "t2", "t3", "t4"]
     assert [message.status for message in tool_messages] == ["success", "success", "error", "error"]
     assert executed == ["work t1", "work t2"]
+
+
+def test_ndt_budget_counts_only_dispatch_and_allows_deferred_work_on_the_next_model_turn():
+    from app.ndt.agent import _dispatches_worker
+
+    executed = []
+
+    def ndt_action(action: dict):
+        executed.append(action)
+        return "done"
+
+    def call(identity, operation, **args):
+        return {"name": "ndt_action", "args": {"action": {"operation": operation, **args}}, "id": identity}
+
+    calls = [call("inspect", "plan", list_saved=True), call("one", "delegate"), call("two", "delegate_temporary"),
+             call("three", "plan", resume_plan_id="saved"), call("four", "delegate")]
+    deferred = [call("later-plan", "plan", resume_plan_id="saved"), call("later-worker", "delegate")]
+    model = FakeToolCallingModel(responses=[AIMessage(content="", tool_calls=calls), AIMessage(content="", tool_calls=deferred), AIMessage(content="done")])
+    graph = create_agent(model, tools=[StructuredTool.from_function(ndt_action, description="Scoped NDT operation")],
+        middleware=[SubagentLimitMiddleware(2, is_delegation=_dispatches_worker)])
+    result = asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "按目标分工"}]}))
+    receipts = {m.tool_call_id: m for m in result["messages"] if isinstance(m, ToolMessage)}
+    assert {k for k, m in receipts.items() if m.status == "error"} == {"three", "four"}
+    assert all(json.loads(receipts[k].content)["error_code"] == "subagent_response_limit" for k in ("three", "four"))
+    assert len(executed) == 5 and any(action.get("resume_plan_id") == "saved" for action in executed)

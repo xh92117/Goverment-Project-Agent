@@ -5,10 +5,11 @@ from __future__ import annotations
 import os
 import sqlite3
 import unicodedata
+from typing import Literal
 
 from pydantic import Field
 
-from app.ndt.kb.schemas import EvidenceRead, EvidenceRef, LibraryReference, StandardsLookup, StandardsSearch, StrictModel
+from app.ndt.kb.schemas import EvidenceRead, EvidenceRef, StandardsLookup, StandardsSearch, StrictModel
 from app.ndt.kb.service import StandardsService
 from deerflow.config import get_app_config
 from deerflow.knowledge.schemas import KnowledgeIndexSearchRequest
@@ -42,9 +43,9 @@ def standard_number_aliases(number: str, edition: str) -> set[str]:
     if not (len(year) == 4 and year.isascii() and year.isdecimal()):
         return {normalized}
     suffix = "-" + year
-    if normalized.endswith(suffix):
-        return {normalized, normalized.removesuffix(suffix)}
-    if len(normalized) >= 5 and normalized[-5] == "-" and normalized[-4:].isdigit():
+    if normalized.endswith((suffix, ":" + year)):
+        return {normalized, normalized[:-5], normalized[:-5] + suffix}
+    if len(normalized) >= 5 and normalized[-5] in "-:" and normalized[-4:].isdigit():
         return {normalized}
     return {normalized, normalized + suffix}
 
@@ -54,12 +55,19 @@ def evidence_reference(service: StandardsService, generation: str, entry) -> Evi
     return EvidenceRef(scope=service.scope, generation=generation, clause_id=entry.index_id, **{key: metadata[key] for key in ("standard_id", "source_sha256", "content_sha256")})
 
 
-def read_evidence(owner: str, request: EvidenceRead) -> dict:
+def read_evidence(owner: str, request: EvidenceRead, *, source_type: Literal["general", "standard"] | None = None) -> dict:
     reference = request.reference
-    if isinstance(reference, LibraryReference):
-        from app.ndt.kb.corpus_store import CorpusLibrary
-
-        return CorpusLibrary(owner).read(reference, purpose=request.purpose)
+    if reference.schema_version == "ndt-material-v1":
+        from app.ndt.kb.runtime import read_material
+        if source_type == "standard":
+            raise PermissionError("此引用不是标准规程正文")
+        return read_material(owner, reference)
+    if reference.schema_version == "ndt-library-v2":
+        from app.ndt.kb.library import LibraryService
+        return LibraryService(owner, reference.scope).read(reference, purpose=request.purpose, source_type=source_type)
+    if source_type == "general":
+        from app.ndt.kb.library import StandardReferenceRequiresDedicatedTool
+        raise StandardReferenceRequiresDedicatedTool(reference.scope)
     service = StandardsService(owner=owner, scope=reference.scope)
     result = service.read_clause(reference.clause_id, reference.generation, purpose=request.purpose)
     if any(result["metadata"][key] != getattr(reference, key) for key in ("standard_id", "source_sha256", "content_sha256")):
@@ -73,8 +81,27 @@ def read_evidence(owner: str, request: EvidenceRead) -> dict:
     return {**result, "reference": reference.model_dump(), "current_status": current, "warnings": warnings}
 
 
+def read_evidence_batch(owner: str, requests: list[EvidenceRead]) -> list[dict]:
+    """Share only immutable snapshot verification within this call, never policy results."""
+    from app.ndt.kb.library import LibraryService
+    groups = {}
+    results = [None] * len(requests)
+    for index, request in enumerate(requests):
+        if request.reference.schema_version == "ndt-library-v2":
+            groups.setdefault((request.reference.scope, request.purpose), []).append((index, request.reference))
+        else:
+            results[index] = read_evidence(owner, request)
+    for (scope, purpose), items in groups.items():
+        values = LibraryService(owner, scope).read_many([ref for _, ref in items], purpose=purpose)
+        for (index, _), value in zip(items, values, strict=True):
+            results[index] = value
+    return results
+
+
 def _matches(metadata: dict, status: dict, request: StandardsSearch, exact_number: str | None) -> bool:
-    for actual, expected in ((metadata["standard_number"], exact_number), (metadata["edition"], request.edition), (metadata.get("number") or "", request.clause_number)):
+    if exact_number is not None and normalize_number(exact_number) not in standard_number_aliases(metadata["standard_number"], metadata["edition"]):
+        return False
+    for actual, expected in ((metadata["edition"], request.edition), (metadata.get("number") or "", request.clause_number)):
         if expected is not None and normalize_number(actual) != normalize_number(expected):
             return False
     if metadata["method"] != request.method or status["status"] not in request.statuses:
@@ -92,7 +119,10 @@ def _matches(metadata: dict, status: dict, request: StandardsSearch, exact_numbe
     return True
 
 
-def search_standards(owner: str, request: StandardsSearch, *, config: RetrievalConfig | None = None) -> dict:
+def search_standards(
+    owner: str, request: StandardsSearch, *, config: RetrievalConfig | None = None, keyword_only=False,
+    include_corpus=True,
+) -> dict:
     config = config or RetrievalConfig.from_environment()
     if not config.enabled:
         raise PermissionError("NDT retrieval is disabled")
@@ -111,10 +141,11 @@ def search_standards(owner: str, request: StandardsSearch, *, config: RetrievalC
     # exact private match cannot trigger fuzzy public matches (or vice versa).
     exact_number = request.standard_number or next(
         (
-            entry.metadata["ndt"]["standard_number"]
+            request.query
             for _, _, entries in snapshots
             for entry in entries
-            if entry.document_type == "ndt_standard" and normalize_number(entry.metadata["ndt"]["standard_number"]) == normalize_number(request.query)
+            if entry.document_type == "ndt_standard" and normalize_number(request.query) in standard_number_aliases(
+                entry.metadata["ndt"]["standard_number"], entry.metadata["ndt"]["edition"])
         ),
         None,
     )
@@ -134,7 +165,8 @@ def search_standards(owner: str, request: StandardsSearch, *, config: RetrievalC
         if not eligible:
             continue
         query = "" if exact_number and normalize_number(request.query) == normalize_number(exact_number) else request.query
-        search = KnowledgeIndexSearchRequest(query=query, limit=request.limit, search_mode="hybrid", entry_types=["section"], semantic_weight=config.semantic_weight)
+        search = KnowledgeIndexSearchRequest(query=query, limit=request.limit, search_mode="keyword" if keyword_only else "hybrid",
+                                             entry_types=["section"], semantic_weight=config.semantic_weight)
         try:
             candidates = search_sqlite_knowledge_index_candidates(search, root=service.store.directory(generation), readonly=True, allowed_index_ids=set(eligible))
         except sqlite3.Error:
@@ -146,9 +178,11 @@ def search_standards(owner: str, request: StandardsSearch, *, config: RetrievalC
             if candidate.entry.index_id not in eligible:
                 continue
             lexical, _ = _score_index_entry(candidate.entry, query, content=candidate.content_text)
-            semantic = candidate.semantic_score or (_score_index_entry_semantic(candidate.entry, query, content=candidate.content_text) if query else 0)
-            if semantic <= get_app_config().knowledge_retrieval.semantic_min_similarity:
-                semantic = 0
+            semantic = 0
+            if not keyword_only and query:
+                semantic = candidate.semantic_score or _score_index_entry_semantic(candidate.entry, query, content=candidate.content_text)
+                if semantic <= get_app_config().knowledge_retrieval.semantic_min_similarity:
+                    semantic = 0
             if query and lexical <= 0 and semantic <= 0:
                 continue
             score = lexical + semantic * config.semantic_weight
@@ -168,7 +202,7 @@ def search_standards(owner: str, request: StandardsSearch, *, config: RetrievalC
         results.append({"score": score, **evidence})
         if len(results) == request.limit:
             break
-    if request.scope != "private" and not (request.generation or request.structures or request.regions):
+    if include_corpus and request.scope != "private" and not (request.generation or request.structures or request.regions):
         from app.ndt.kb.corpus_store import CorpusLibrary
 
         fields = request.model_dump(include={"query", "standard_number", "edition", "clause_number", "statuses", "valid_on", "limit"})

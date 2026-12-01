@@ -142,6 +142,39 @@ class NdtDatasetVersionRow(NdtBase):
     )
 
 
+class NdtDemoResultRow(NdtBase):
+    """Immutable teaching calculation, separate from SDK and published results."""
+
+    __tablename__ = "ndt_demo_results"
+
+    result_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    dataset_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    dataset_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_plan_version_id: Mapped[str | None] = mapped_column(String(64))
+    content_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    snapshot: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["owner_user_id", "project_id", "dataset_id", "dataset_version"],
+            ["ndt_dataset_versions.owner_user_id", "ndt_dataset_versions.project_id", "ndt_dataset_versions.dataset_id", "ndt_dataset_versions.revision"],
+            ondelete="RESTRICT",
+            name="fk_ndt_demo_results_dataset_version",
+        ),
+        ForeignKeyConstraint(
+            ["owner_user_id", "project_id", "source_plan_version_id"],
+            ["ndt_deliverable_versions.owner_user_id", "ndt_deliverable_versions.project_id", "ndt_deliverable_versions.deliverable_version_id"],
+            ondelete="RESTRICT",
+            name="fk_ndt_demo_results_plan_version",
+        ),
+        UniqueConstraint("owner_user_id", "project_id", "result_id", name="uq_ndt_demo_results_owner_project_id"),
+        Index("ix_ndt_demo_results_owner_project_created", "owner_user_id", "project_id", "created_at"),
+    )
+
+
 class NdtAnalysisRequestRow(NdtBase):
     """The sole durable analysis task record; worker execution comes later."""
 
@@ -377,6 +410,30 @@ class NdtDeliverableRow(NdtBase):
         ),
         UniqueConstraint("owner_user_id", "project_id", "deliverable_id", name="uq_ndt_deliverables_owner_project_id"),
         Index("ix_ndt_deliverables_owner_project", "owner_user_id", "project_id"),
+    )
+
+
+class NdtDocumentPreviewRow(NdtBase):
+    """Accepted report preview and its optional confirmed save receipt."""
+
+    __tablename__ = "ndt_document_previews"
+    preview_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    thread_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    references_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    saved_json: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["owner_user_id", "project_id"],
+            ["ndt_project_profiles.owner_user_id", "ndt_project_profiles.project_id"],
+            ondelete="RESTRICT",
+            name="fk_ndt_document_previews_project",
+        ),
+        Index("ix_ndt_document_previews_scope", "owner_user_id", "project_id", "thread_id"),
     )
 
 
@@ -654,6 +711,12 @@ class NdtExecutionPlanRow(NdtBase):
     """Durable bounded plan state; stores deliveries and receipts, never hidden reasoning."""
 
     __tablename__ = "ndt_execution_plans"
+
+    @classmethod
+    def visible_to(cls, *, owner, project_id, thread_id):
+        scope = (cls.owner_user_id == owner, cls.project_id == project_id)
+        return scope if project_id else (*scope, cls.thread_id == thread_id)
+
     plan_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
     thread_id: Mapped[str] = mapped_column(String(255), nullable=False)

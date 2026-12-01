@@ -392,10 +392,7 @@ def _fetch_direct(url: str, max_chars: int, extra: dict[str, Any]) -> str:
                 response.raise_for_status()
                 body = read_response_text(response, require_text=False)
                 break
-    text = simple_web._clean_text(body)
-    if len(text) > max_chars:
-        return text[:max_chars].rstrip() + "\n\n[truncated]"
-    return text
+    return simple_web._direct_page_text(body, current_url, response.headers.get("content-type", ""), max_chars)
 
 
 @tool("web_fetch", parse_docstring=True)

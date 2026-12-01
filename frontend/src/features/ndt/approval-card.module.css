@@ -1,0 +1,81 @@
+.card {
+  display: grid;
+  gap: 12px;
+  margin: 12px 0 18px;
+  padding: 16px 18px;
+  border: 1px solid var(--c-border-2);
+  border-radius: var(--r-lg);
+  background: var(--c-surface);
+  color: var(--c-ink);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.heading svg { flex: 0 0 auto; color: var(--c-warning); }
+.heading h2 { margin: 0; flex: 1; color: var(--c-ink); font-size: 14px; font-weight: 650; }
+.heading > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--c-warning);
+  font-size: 12px;
+}
+.heading > span::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  content: "";
+}
+.card form { display: grid; gap: 12px; }
+.card p, .card ul { margin: 0; }
+.card ul { padding-inline-start: 18px; }
+.reason { display: grid; gap: 5px; }
+.summary { color: var(--c-ink-2); }
+.metadata, .options { grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); }
+.metadata {
+  display: grid;
+  gap: 8px 16px;
+  padding-block: 9px;
+  border-block: 1px solid var(--c-border);
+}
+.metadata strong { display: block; color: var(--c-muted); font-size: 11px; font-weight: 550; }
+.metadata :is(p, ul) { color: var(--c-ink); font-size: 12px; font-weight: 550; }
+.card form > label { display: grid; gap: 6px; }
+.card select, .card textarea {
+  min-width: 0;
+  width: 100%;
+  padding: 8px;
+  border: 1px solid var(--c-border-2);
+  border-radius: 6px;
+  background: var(--c-surface);
+  color: var(--c-ink);
+  font: inherit;
+}
+.card textarea { min-height: 80px; resize: vertical; }
+.card summary { cursor: pointer; }
+.options { display: grid; min-width: 0; gap: 8px; margin: 0; padding: 0; border: 0; }
+.options legend { margin-block-end: 4px; font-weight: 600; }
+.options label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid var(--c-border-2);
+  border-radius: var(--r-sm);
+  background: var(--c-surface);
+  cursor: pointer;
+}
+.options label:hover { border-color: var(--c-accent); }
+.options label:has(:checked) { background: var(--c-primary-50); border-color: var(--c-accent); }
+.options label:has(:disabled) { opacity: 0.65; cursor: not-allowed; }
+.options input { flex: 0 0 auto; margin-top: 4px; accent-color: var(--c-accent); }
+.options small { display: block; color: var(--c-muted); }
+.preview { max-height: 220px; overflow: auto; white-space: pre-wrap; }
+.card footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.card > button { justify-self: start; }
+.card button { min-height: 34px; padding: 6px 10px; cursor: pointer; }
+.card button:disabled { cursor: not-allowed; }
+.card :focus-visible, .card:focus-visible { outline: 2px solid var(--c-accent); outline-offset: 2px; }
+.card [role="alert"] { color: var(--c-danger); }

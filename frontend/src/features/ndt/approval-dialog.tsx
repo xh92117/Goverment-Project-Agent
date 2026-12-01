@@ -1,51 +1,76 @@
 "use client";
 
-import { X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { ShieldCheck } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
 
-import type { ExecutionApproval } from "@/features/chat/api";
+import { toolLabel, type ExecutionApproval } from "@/features/chat/api";
+import { ApiError } from "@/shared/api/client";
 import { createId } from "@/shared/lib/ids";
 
 import { useApprovalNotification } from "./approval-notifications";
 
-import styles from "./agentic.module.css";
+import shell from "./agentic.module.css";
+import styles from "./approval-card.module.css";
+
+const approvalTitles = { stage: "确认任务续行", budget: "确认追加工具额度", operation: "确认执行操作" };
 
 export function ApprovalDialog({
-  approval,
+  approval: first,
+  pending = [],
   count,
   onDecision,
+  disabled = false,
 }: {
   approval: ExecutionApproval;
+  pending?: ExecutionApproval[];
   count: number;
+  disabled?: boolean;
   onDecision: (
     option: string,
     instruction: string,
     key: string,
+    approval?: ExecutionApproval,
   ) => Promise<void>;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const [option, setOption] = useState("");
+  const [selected, setSelected] = useState("");
+  const approval = pending.find((item) => item.approval_id === selected) ?? first;
+  const budget = approval.budget;
+  const requested = Object.entries(budget?.requested_calls ?? {});
+  const stage = approval.kind === "stage";
+  const limit = stage ? budget?.next_phase_tool_calls ?? budget?.phase_tool_calls : budget?.remaining_tool_calls;
+  const queued = approval.queued_calls ?? [];
+  const card = useRef<HTMLElement>(null);
+  const heading = useId();
+  const [expanded, setExpanded] = useState(true);
+  const currentRevision = `${approval.approval_id}:${approval.revision}`;
+  const [choice, setChoice] = useState<{ revision: string; option: string } | null>(null);
+  const option = choice?.revision === currentRevision ? choice.option : "";
   const [instruction, setInstruction] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
-  const retry = useRef<{ input: string; key: string } | null>(null);
-  const active = useRef(approval.approval_id);
-  active.current = approval.approval_id;
+  const sending = useRef(false);
+  const retry = useRef(new Map<string, string>());
+  const active = useRef(currentRevision);
+  active.current = currentRevision;
   useApprovalNotification(approval, () => {
-    if (dialog.current && !dialog.current.open) dialog.current.showModal();
+    setExpanded(true);
+    card.current?.focus({ preventScroll: true });
+    card.current?.scrollIntoView({ block: "nearest" });
   });
   useEffect(() => {
-    setOption("");
+    setChoice(null);
     setInstruction("");
     setError("");
-    retry.current = null;
-    const node = dialog.current;
-    node?.showModal();
-    return () => node?.close();
+    setExpanded(true);
   }, [approval.approval_id, approval.revision]);
 
+  function toggleExpanded(next: boolean) {
+    setExpanded(next);
+    card.current?.focus({ preventScroll: true });
+  }
+
   async function confirm() {
-    if (submitting || !option || (option === "adjust" && !instruction.trim()))
+    if (disabled || sending.current || !option || (option === "adjust" && !instruction.trim()))
       return;
     const value = option === "adjust" ? instruction.trim() : "";
     const input = JSON.stringify([
@@ -54,95 +79,91 @@ export function ApprovalDialog({
       option,
       value,
     ]);
+    sending.current = true;
     setSubmitting(true);
     setError("");
     try {
-      if (retry.current?.input !== input)
-        retry.current = { input, key: createId() };
-      await onDecision(option, value, retry.current.key);
-      if (active.current === approval.approval_id) dialog.current?.close();
+      const key = retry.current.get(input) ?? createId();
+      retry.current.set(input, key);
+      await onDecision(option, value, key, approval);
     } catch (caught) {
-      setError(`${String(caught)}。提交结果尚未确认，可用原选项重试。`);
+      if (active.current !== currentRevision) return;
+      setError(caught instanceof ApiError && caught.status === 409
+        ? "这项申请已更新，请核对最新范围后重新选择。"
+        : `${String(caught)}。提交结果尚未确认，可用原选项重试。`);
     } finally {
+      sending.current = false;
       setSubmitting(false);
     }
   }
 
   return (
-    <>
-      <div className={styles.approvalCard} role="status">
-        <strong>等待你的授权{count > 1 ? `（还有 ${count} 项）` : ""}</strong>
-        <span>{approval.reason}</span>
-        <button type="button" onClick={() => dialog.current?.showModal()}>
-          查看并选择
-        </button>
-      </div>
-      <dialog
-        ref={dialog}
-        className={styles.dialog}
-        aria-labelledby="approval-title"
-        onCancel={(event) => {
-          if (submitting) event.preventDefault();
-        }}
-      >
+    <section ref={card} tabIndex={-1} className={styles.card} aria-labelledby={heading}>
+      <header className={styles.heading}>
+        <ShieldCheck size={18} aria-hidden="true" />
+        <h2 id={heading}>{approvalTitles[approval.kind ?? "operation"]}{count > 1 ? `（${count} 项待处理）` : ""}</h2>
+        <span role="status">等待授权</span>
+      </header>
+      {!expanded ? (
+        <button type="button" onClick={() => toggleExpanded(true)}>查看并选择</button>
+      ) : (
         <form
           onSubmit={(event) => {
             event.preventDefault();
             void confirm();
           }}
         >
-          <header>
-            <h2 id="approval-title">确认下一阶段</h2>
-            <button
-              type="button"
-              disabled={submitting}
-              aria-label="关闭授权窗口"
-              onClick={() => dialog.current?.close()}
-            >
-              <X size={18} />
-            </button>
-          </header>
-          <p>{approval.reason}</p>
-          {approval.summary && (
-            <details>
-              <summary>查看任务进展</summary>
-              <p>{approval.summary}</p>
-            </details>
-          )}
-          <div>
-            <strong>待执行操作</strong>
-            <p>{approval.operation}</p>
+          {pending.length > 1 && <label>待处理申请
+            <select value={approval.approval_id} disabled={submitting || disabled} onChange={(event) => setSelected(event.target.value)}>
+              {pending.map((item, index) => <option key={item.approval_id} value={item.approval_id}>
+                {index + 1}. {item.operation} · {item.resources.join("、")}
+              </option>)}
+            </select>
+          </label>}
+          <div className={styles.reason}>
+            <p>{approval.reason}</p>
+            {approval.summary && approval.summary !== approval.reason && (
+              <p className={styles.summary}>{approval.summary}</p>
+            )}
           </div>
-          {!!approval.resources.length && (
+          <div className={styles.metadata}>
             <div>
-              <strong>资源范围</strong>
-              <ul>
-                {approval.resources.map((resource, index) => (
-                  <li key={index}>{resource}</li>
-                ))}
-              </ul>
+              <strong>{queued.length > 1 ? "本轮提出的操作" : "待执行操作"}</strong>
+              {queued.length ? <ul>{queued.map((call, index) => <li key={index}>
+                {[toolLabel(call.operation), ...call.targets].join(" · ")}
+              </li>)}</ul> : <p>{approval.operation}</p>}
             </div>
-          )}
+            {!!approval.resources.length && <div>
+              <strong>资源范围</strong>
+              <ul>{approval.resources.map((resource, index) => <li key={index}>{resource}</li>)}</ul>
+            </div>}
+          </div>
+          {stage && !!approval.tools?.length && <p><strong>可用工具</strong>　{approval.tools.map(toolLabel).join("、")}</p>}
+          {budget?.used_tool_calls != null && budget.phase_tool_calls != null && <p>本阶段已用 {budget.used_tool_calls} / {budget.phase_tool_calls} 次工具调用</p>}
+          {budget?.boundary === "model_calls" && <p>本阶段已用 {budget.used_model_calls} / {budget.phase_model_calls} 次模型调用</p>}
+          {requested.length > 0 && <p><strong>本次追加</strong>　{requested.map(([name, amount]) => `${toolLabel(name)} ${amount} 次`).join("、")}</p>}
           {approval.preview && (
             <details>
               <summary>查看操作内容</summary>
-              <pre className={styles.approvalPreview}>{approval.preview}</pre>
+              <pre className={styles.preview}>{approval.preview}</pre>
             </details>
           )}
-          <fieldset className={styles.approvalOptions} disabled={submitting}>
+          <fieldset className={styles.options} disabled={submitting || disabled}>
             <legend>选择执行方式</legend>
             {approval.options.map((item) => (
               <label key={item.id}>
                 <input
                   type="radio"
-                  name="approval-option"
+                  name={heading}
                   value={item.id}
                   checked={option === item.id}
-                  onChange={() => setOption(item.id)}
+                  onChange={() => setChoice({ revision: currentRevision, option: item.id })}
                 />
                 <span>
                   <strong>{item.label}</strong>
-                  <small>{item.description}</small>
+                  <small>{item.id === "phase" && limit != null
+                    ? `在上述范围内最多${stage ? "再执行" : "执行"} ${limit} 次工具操作。${stage && budget?.phase_model_calls ? `模型调用上限为 ${budget.phase_model_calls} 次。` : ""}`
+                    : item.description}</small>
                 </span>
               </label>
             ))}
@@ -153,7 +174,7 @@ export function ApprovalDialog({
               <textarea
                 value={instruction}
                 maxLength={4000}
-                disabled={submitting}
+                disabled={submitting || disabled}
                 required
                 onChange={(event) => setInstruction(event.target.value)}
               />
@@ -164,14 +185,15 @@ export function ApprovalDialog({
             <button
               type="button"
               disabled={submitting}
-              onClick={() => dialog.current?.close()}
+              onClick={() => toggleExpanded(false)}
             >
               暂不处理
             </button>
             <button
-              className={styles.primaryButton}
+              className={shell.primaryButton}
               disabled={
                 submitting ||
+                disabled ||
                 !option ||
                 (option === "adjust" && !instruction.trim())
               }
@@ -180,7 +202,7 @@ export function ApprovalDialog({
             </button>
           </footer>
         </form>
-      </dialog>
-    </>
+      )}
+    </section>
   );
 }

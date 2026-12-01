@@ -1,6 +1,8 @@
 import type { StreamAction } from "@/features/chat/api";
 import type { LocalMessage } from "@/features/chat/message-utils";
 
+import { executionText, hasCompleteExecutionAnswer, mergeExecutionTrace, type ExecutionTrace } from "./execution-trace";
+
 export interface ChatTurn {
   id: string;
   user?: LocalMessage;
@@ -18,10 +20,13 @@ function mergeActions(actions: StreamAction[]) {
 
 function combineAssistant(messages: LocalMessage[]): LocalMessage | undefined {
   if (messages.length === 0) return undefined;
+  const execution = messages.reduce<ExecutionTrace | undefined>((trace, message) =>
+    message.execution ? mergeExecutionTrace(trace, message.execution) : trace, undefined);
   return {
     id: messages.map((message) => message.id).join(":"),
     role: "assistant",
-    content: messages
+    execution,
+    content: execution && hasCompleteExecutionAnswer(execution) ? executionText(execution) : messages
       .map((message) => message.content)
       .filter((content) => content.trim())
       .join("\n\n"),

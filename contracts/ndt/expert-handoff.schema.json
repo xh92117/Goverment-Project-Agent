@@ -1,0 +1,1069 @@
+{
+  "$defs": {
+    "Action": {
+      "additionalProperties": false,
+      "properties": {
+        "action_id": {
+          "title": "Action Id",
+          "type": "string"
+        },
+        "operation": {
+          "title": "Operation",
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "running",
+            "succeeded",
+            "failed",
+            "blocked",
+            "interrupted",
+            "waiting_parameters",
+            "waiting_approval"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "error_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error Code"
+        }
+      },
+      "required": [
+        "action_id",
+        "operation",
+        "state"
+      ],
+      "title": "Action",
+      "type": "object"
+    },
+    "Analysis": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "analysis",
+          "default": "analysis",
+          "title": "Kind",
+          "type": "string"
+        },
+        "target_id": {
+          "title": "Target Id",
+          "type": "string"
+        },
+        "action_id": {
+          "title": "Action Id",
+          "type": "string"
+        },
+        "dataset_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dataset Id"
+        },
+        "dataset_version": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dataset Version"
+        },
+        "analysis_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Analysis Id"
+        },
+        "result_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Result Id"
+        },
+        "output_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Output Sha256"
+        },
+        "published_result_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Published Result Id"
+        }
+      },
+      "required": [
+        "target_id",
+        "action_id"
+      ],
+      "title": "Analysis",
+      "type": "object"
+    },
+    "Citation": {
+      "additionalProperties": false,
+      "properties": {
+        "source_id": {
+          "title": "Source Id",
+          "type": "string"
+        },
+        "source_call_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Call Id"
+        },
+        "quote": {
+          "title": "Quote",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_id",
+        "quote"
+      ],
+      "title": "Citation",
+      "type": "object"
+    },
+    "Claim": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "claim",
+          "default": "claim",
+          "title": "Kind",
+          "type": "string"
+        },
+        "target_id": {
+          "description": "对结论及其引文绑定生成的稳定标识，用于逐项复核。",
+          "title": "Target Id",
+          "type": "string"
+        },
+        "statement": {
+          "title": "Statement",
+          "type": "string"
+        },
+        "citations": {
+          "items": {
+            "$ref": "#/$defs/Citation"
+          },
+          "minItems": 1,
+          "title": "Citations",
+          "type": "array"
+        },
+        "limitations": {
+          "default": "",
+          "title": "Limitations",
+          "type": "string"
+        },
+        "research_goal_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Research Goal Id"
+        }
+      },
+      "required": [
+        "target_id",
+        "statement",
+        "citations"
+      ],
+      "title": "Claim",
+      "type": "object"
+    },
+    "DemoResult": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "demo_result",
+          "default": "demo_result",
+          "title": "Kind",
+          "type": "string"
+        },
+        "target_id": {
+          "title": "Target Id",
+          "type": "string"
+        },
+        "action_id": {
+          "title": "Action Id",
+          "type": "string"
+        },
+        "content_sha256": {
+          "title": "Content Sha256",
+          "type": "string"
+        },
+        "dataset_id": {
+          "title": "Dataset Id",
+          "type": "string"
+        },
+        "dataset_version": {
+          "title": "Dataset Version",
+          "type": "integer"
+        },
+        "raw_sha256": {
+          "title": "Raw Sha256",
+          "type": "string"
+        },
+        "source_plan_version_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Plan Version Id"
+        }
+      },
+      "required": [
+        "target_id",
+        "action_id",
+        "content_sha256",
+        "dataset_id",
+        "dataset_version",
+        "raw_sha256"
+      ],
+      "title": "DemoResult",
+      "type": "object"
+    },
+    "Document": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "document",
+          "default": "document",
+          "title": "Kind",
+          "type": "string"
+        },
+        "target_id": {
+          "description": "项目库返回的不可变 version_id，和成果编号 deliverable_id 共同定位被交接的版本。",
+          "title": "Target Id",
+          "type": "string"
+        },
+        "action_id": {
+          "title": "Action Id",
+          "type": "string"
+        },
+        "deliverable_id": {
+          "title": "Deliverable Id",
+          "type": "string"
+        },
+        "deliverable_kind": {
+          "enum": [
+            "plan",
+            "report"
+          ],
+          "title": "Deliverable Kind",
+          "type": "string"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Title"
+        },
+        "version": {
+          "exclusiveMinimum": 0,
+          "title": "Version",
+          "type": "integer"
+        },
+        "content_hash": {
+          "title": "Content Hash",
+          "type": "string"
+        }
+      },
+      "required": [
+        "target_id",
+        "action_id",
+        "deliverable_id",
+        "deliverable_kind",
+        "version",
+        "content_hash"
+      ],
+      "title": "Document",
+      "type": "object"
+    },
+    "EvidenceRef": {
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "ndt-evidence-v1",
+          "default": "ndt-evidence-v1",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "private",
+            "public"
+          ],
+          "title": "Scope",
+          "type": "string"
+        },
+        "generation": {
+          "pattern": "^gen_[a-f0-9]{32}$",
+          "title": "Generation",
+          "type": "string"
+        },
+        "standard_id": {
+          "pattern": "^std_[a-f0-9]{32}$",
+          "title": "Standard Id",
+          "type": "string"
+        },
+        "clause_id": {
+          "pattern": "^std_[a-f0-9]{32}_\\d+_\\d+$",
+          "title": "Clause Id",
+          "type": "string"
+        },
+        "source_sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Source Sha256",
+          "type": "string"
+        },
+        "content_sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Content Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "scope",
+        "generation",
+        "standard_id",
+        "clause_id",
+        "source_sha256",
+        "content_sha256"
+      ],
+      "title": "EvidenceRef",
+      "type": "object"
+    },
+    "Finding": {
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "verdict": {
+            "const": "changes_required"
+          }
+        }
+      },
+      "properties": {
+        "target_id": {
+          "description": "上游 targets 中的 target_id，或本次成功独立读取的版本号标识 version_id。",
+          "maxLength": 250,
+          "minLength": 1,
+          "title": "Target Id",
+          "type": "string"
+        },
+        "verdict": {
+          "enum": [
+            "accepted",
+            "changes_required",
+            "insufficient_evidence"
+          ],
+          "title": "Verdict",
+          "type": "string"
+        },
+        "reason": {
+          "description": "说明该对象所见的事实、发现的问题或缺少的依据。",
+          "maxLength": 1000,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Reason",
+          "type": "string"
+        },
+        "required_change": {
+          "default": "",
+          "description": "changes_required 时必须写出可执行的修改要求。",
+          "maxLength": 1000,
+          "title": "Required Change",
+          "type": "string"
+        }
+      },
+      "required": [
+        "target_id",
+        "verdict",
+        "reason"
+      ],
+      "then": {
+        "properties": {
+          "required_change": {
+            "pattern": "\\S"
+          }
+        },
+        "required": [
+          "required_change"
+        ]
+      },
+      "title": "Finding",
+      "type": "object"
+    },
+    "KnowledgeManifest": {
+      "additionalProperties": false,
+      "properties": {
+        "handoff_id": {
+          "title": "Handoff Id",
+          "type": "string"
+        },
+        "manifest_sha256": {
+          "title": "Manifest Sha256",
+          "type": "string"
+        },
+        "page_count": {
+          "title": "Page Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "handoff_id",
+        "manifest_sha256",
+        "page_count"
+      ],
+      "title": "KnowledgeManifest",
+      "type": "object"
+    },
+    "LibraryReference": {
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "ndt-library-v2",
+          "default": "ndt-library-v2",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "private",
+            "public"
+          ],
+          "title": "Scope",
+          "type": "string"
+        },
+        "owner": {
+          "title": "Owner",
+          "type": "string"
+        },
+        "generation": {
+          "pattern": "^gen_[a-f0-9]{32}$",
+          "title": "Generation",
+          "type": "string"
+        },
+        "document_id": {
+          "pattern": "^doc_[a-f0-9]{32}$",
+          "title": "Document Id",
+          "type": "string"
+        },
+        "revision": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Revision",
+          "type": "string"
+        },
+        "anchor": {
+          "maxLength": 250,
+          "minLength": 1,
+          "title": "Anchor",
+          "type": "string"
+        },
+        "source_sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Source Sha256",
+          "type": "string"
+        },
+        "content_sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Content Sha256",
+          "type": "string"
+        },
+        "context_start": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Context Start"
+        },
+        "context_end": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Context End"
+        }
+      },
+      "required": [
+        "scope",
+        "owner",
+        "generation",
+        "document_id",
+        "revision",
+        "anchor",
+        "source_sha256",
+        "content_sha256"
+      ],
+      "title": "LibraryReference",
+      "type": "object"
+    },
+    "MaterialReference": {
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "ndt-material-v1",
+          "default": "ndt-material-v1",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "private",
+            "public"
+          ],
+          "title": "Scope",
+          "type": "string"
+        },
+        "owner": {
+          "title": "Owner",
+          "type": "string"
+        },
+        "file_path": {
+          "maxLength": 1000,
+          "minLength": 1,
+          "title": "File Path",
+          "type": "string"
+        },
+        "content_sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Content Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "scope",
+        "owner",
+        "file_path",
+        "content_sha256"
+      ],
+      "title": "MaterialReference",
+      "type": "object"
+    },
+    "QualityReview": {
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "accepted",
+            "changes_required",
+            "insufficient_evidence"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "upstream_delegation_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Upstream Delegation Ids",
+          "type": "array"
+        },
+        "findings": {
+          "items": {
+            "$ref": "#/$defs/Finding"
+          },
+          "title": "Findings",
+          "type": "array"
+        },
+        "remaining_target_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Remaining Target Ids",
+          "type": "array"
+        },
+        "unverified_target_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Unverified Target Ids",
+          "type": "array"
+        },
+        "target_labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Target Labels",
+          "type": "object"
+        },
+        "document_sections": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ReviewSection"
+          },
+          "title": "Document Sections",
+          "type": "object"
+        }
+      },
+      "required": [
+        "status",
+        "upstream_delegation_ids",
+        "findings",
+        "remaining_target_ids",
+        "unverified_target_ids",
+        "target_labels"
+      ],
+      "title": "QualityReview",
+      "type": "object"
+    },
+    "ReviewSection": {
+      "additionalProperties": false,
+      "properties": {
+        "heading": {
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Heading",
+          "type": "string"
+        },
+        "total": {
+          "minimum": 0,
+          "title": "Total",
+          "type": "integer"
+        },
+        "start": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Start"
+        },
+        "end": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "End"
+        },
+        "issue": {
+          "anyOf": [
+            {
+              "enum": [
+                "missing",
+                "ambiguous"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Issue"
+        }
+      },
+      "required": [
+        "heading",
+        "total"
+      ],
+      "title": "ReviewSection",
+      "type": "object"
+    },
+    "Source": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "source",
+          "default": "source",
+          "title": "Kind",
+          "type": "string"
+        },
+        "target_id": {
+          "description": "本地原文使用完整版本化引用的 SHA-256。网页使用已读取正文的 evidence_id。",
+          "title": "Target Id",
+          "type": "string"
+        },
+        "reference": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EvidenceRef"
+            },
+            {
+              "$ref": "#/$defs/LibraryReference"
+            },
+            {
+              "$ref": "#/$defs/MaterialReference"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reference"
+        },
+        "url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Url"
+        },
+        "content_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Content Hash"
+        },
+        "standard_number": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Standard Number"
+        },
+        "edition": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Edition"
+        },
+        "clause": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Clause"
+        }
+      },
+      "required": [
+        "target_id"
+      ],
+      "title": "Source",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "ndt-expert-handoff-v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "delegation_id": {
+      "title": "Delegation Id",
+      "type": "string"
+    },
+    "expert": {
+      "enum": [
+        "ndt-standards-expert",
+        "ndt-policy-expert",
+        "ndt-plan-engineer",
+        "ndt-data-analyst",
+        "ndt-report-writer",
+        "ndt-quality-reviewer"
+      ],
+      "title": "Expert",
+      "type": "string"
+    },
+    "task_fingerprint": {
+      "description": "由服务端按派工内容、角色、权限和运行范围生成的任务指纹。",
+      "title": "Task Fingerprint",
+      "type": "string"
+    },
+    "node_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Node Id"
+    },
+    "user_goal_ids": {
+      "description": "原始用户目标编号。历史或显式工具调用无目标编号时为空。",
+      "items": {
+        "type": "string"
+      },
+      "title": "User Goal Ids",
+      "type": "array"
+    },
+    "execution_status": {
+      "enum": [
+        "completed",
+        "failed",
+        "not_started",
+        "waiting_approval"
+      ],
+      "title": "Execution Status",
+      "type": "string"
+    },
+    "action_verification": {
+      "enum": [
+        "tool_verified",
+        "unverified_text",
+        "lead_review_required",
+        "action_failed",
+        "action_incomplete",
+        "execution_failed",
+        "waiting_approval"
+      ],
+      "title": "Action Verification",
+      "type": "string"
+    },
+    "effect_status": {
+      "anyOf": [
+        {
+          "enum": [
+            "unknown",
+            "not_started"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Effect Status"
+    },
+    "reported_outcome": {
+      "enum": [
+        "complete",
+        "partial",
+        "blocked",
+        "stopped",
+        "unreported"
+      ],
+      "title": "Reported Outcome",
+      "type": "string"
+    },
+    "summary": {
+      "title": "Summary",
+      "type": "string"
+    },
+    "summary_truncated": {
+      "title": "Summary Truncated",
+      "type": "boolean"
+    },
+    "summary_access": {
+      "default": "available",
+      "enum": [
+        "available",
+        "withheld",
+        "via_reviewed_answer"
+      ],
+      "title": "Summary Access",
+      "type": "string"
+    },
+    "answer_sha256": {
+      "description": "兼容答复字段 answer 的完整 UTF-8 SHA-256，摘要截短时仍指向完整答复。",
+      "title": "Answer Sha256",
+      "type": "string"
+    },
+    "remaining": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Remaining",
+      "type": "array"
+    },
+    "actions": {
+      "items": {
+        "$ref": "#/$defs/Action"
+      },
+      "title": "Actions",
+      "type": "array"
+    },
+    "targets": {
+      "items": {
+        "discriminator": {
+          "mapping": {
+            "analysis": "#/$defs/Analysis",
+            "claim": "#/$defs/Claim",
+            "demo_result": "#/$defs/DemoResult",
+            "document": "#/$defs/Document",
+            "source": "#/$defs/Source"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/$defs/Document"
+          },
+          {
+            "$ref": "#/$defs/Analysis"
+          },
+          {
+            "$ref": "#/$defs/DemoResult"
+          },
+          {
+            "$ref": "#/$defs/Source"
+          },
+          {
+            "$ref": "#/$defs/Claim"
+          }
+        ]
+      },
+      "title": "Targets",
+      "type": "array"
+    },
+    "knowledge_manifest": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/KnowledgeManifest"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "research_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Research Id"
+    },
+    "quality_review": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/QualityReview"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    }
+  },
+  "required": [
+    "schema_version",
+    "delegation_id",
+    "expert",
+    "task_fingerprint",
+    "user_goal_ids",
+    "execution_status",
+    "action_verification",
+    "reported_outcome",
+    "summary",
+    "summary_truncated",
+    "answer_sha256",
+    "remaining",
+    "actions",
+    "targets"
+  ],
+  "title": "ExpertHandoff",
+  "type": "object"
+}

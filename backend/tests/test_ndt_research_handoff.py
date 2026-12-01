@@ -240,7 +240,8 @@ def test_compiled_graph_hands_off_before_exhaustion_and_streams_citation_update(
                 content="",
                 tool_calls=[{"name": "ndt_action", "id": "delegate", "args": {"action": {"operation": "delegate_temporary", "role": "researcher", "task": "Check scope", "tools": ["web_search", "web_fetch"], "research_goals": ["scope"]}}}],
             ),
-            AIMessage(content="已确认适用范围。", id="final-answer"),
+            AIMessage(content="", id="final-answer", tool_calls=[{"name": "ndt_delivery", "id": "delivery", "args": {
+                "kind": "professional", "answer": "已确认适用范围。", "source_call_ids": ["delegate"]}}]),
         ]
     )
     ledger = ResearchRun(ResearchBudgetConfig(max_model_calls=max_model_calls))
@@ -251,7 +252,7 @@ def test_compiled_graph_hands_off_before_exhaustion_and_streams_citation_update(
     monkeypatch.setattr(agent, "get_session_factory", lambda: ndt.sf)
     monkeypatch.setattr(agent, "load_agent_config", lambda *a, **k: AgentConfig(name="ndt"))
     monkeypatch.setattr(agent, "external_tools", lambda _: selected)
-    graph = agent.make_ndt_agent({"context": {"project_id": "", "thread_id": "handoff-test"}}, app_config=config())
+    graph = agent.make_ndt_agent({"context": {"project_id": "", "thread_id": "handoff-test", "ndt_web_search_enabled": True, "ndt_mode": "qa"}}, app_config=config())
 
     async def check():
         events = [event async for event in graph.astream({"messages": [HumanMessage(content="scope")]}, config={"recursion_limit": 100}, stream_mode=["messages", "updates", "values"])]

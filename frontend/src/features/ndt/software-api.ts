@@ -3,11 +3,20 @@ import { apiJson, jsonBody } from "@/shared/api/client";
 import type { Dataset } from "./datasets-api";
 import { projectPath, type Analysis } from "./workbench-api";
 
+interface SoftwareRuntime {
+  state: string;
+  can_execute: boolean;
+  blockers: string[];
+  warnings?: string[];
+  parameter_blockers?: string[];
+}
+
 export interface SoftwareOperation {
   id: string;
   name: string;
   version: string;
   input_formats: string[];
+  default_profile?: { version: string; parameters: Record<string, number | string> } | null;
   parameters: Array<{
     name: string;
     label: string;
@@ -19,15 +28,23 @@ export interface SoftwareOperation {
     choices: string[];
     choice_labels: Record<string, string>;
     source_field: string | null;
+    group?: string | null;
+    preset?: number | string | null;
+    applies_when?: Record<string, string[]>;
   }>;
   sop_version: string;
   verification_required: string[];
   recipe_id: string | null;
   recipe_version: string | null;
+  result_kind?: "vendor_image_unreviewed" | "vendor_json_unreviewed" | null;
+  requires_companion?: boolean;
+  parameter_mode?: "saved" | "task";
+  runtime?: SoftwareRuntime | null;
 }
 
 export interface SoftwarePackage {
   software_id: string;
+  skill_name?: string | null;
   method_family: string;
   name: string;
   version: string;
@@ -35,13 +52,21 @@ export interface SoftwarePackage {
   platforms: string[];
   input_extensions: string[];
   operations: SoftwareOperation[];
-  runtime: {
-    state: string;
-    can_execute: boolean;
-    blockers: string[];
-    warnings?: string[];
-    parameter_blockers?: string[];
-  };
+  runtime: SoftwareRuntime;
+}
+
+export function analysisMatchesOperation(
+  analysis: Analysis,
+  software: SoftwarePackage,
+  operation: SoftwareOperation,
+  dataset: Dataset,
+) {
+  return analysis.dataset_id === dataset.dataset_id &&
+    analysis.dataset_version === dataset.version &&
+    analysis.recipe_id === operation.recipe_id &&
+    analysis.recipe_version === operation.recipe_version &&
+    (!analysis.software_id || analysis.software_id === software.software_id) &&
+    (!analysis.operation_id || analysis.operation_id === operation.id);
 }
 
 export interface PreflightResult {
@@ -63,6 +88,26 @@ export function listSoftware(project: string, signal?: AbortSignal) {
   return apiJson<SoftwarePackage[]>(`${projectPath(project)}/software`, {
     signal,
   });
+}
+
+export function matchSoftware(project: string, dataset: Dataset, softwareId?: string, operationId?: string, signal?: AbortSignal) {
+  return apiJson<{ candidates: Array<{ software_id: string; operation_id: string; blockers: string[] }>; needs_choice: boolean }>(
+    `${projectPath(project)}/software/match`,
+    {
+      method: "POST",
+      signal,
+      body: jsonBody({
+        software_id: softwareId ?? null,
+        operation_id: operationId ?? null,
+        inputs: [{
+          dataset_id: dataset.dataset_id,
+          dataset_version: dataset.version,
+          raw_sha256: dataset.raw_sha256,
+          input_manifest_sha256: dataset.input_manifest_sha256 ?? null,
+        }],
+      }),
+    },
+  );
 }
 
 export function preflightSoftware(
@@ -101,11 +146,25 @@ export function importDatasetPair(
   metadata: File,
   key: string,
   signal?: AbortSignal,
+  softwareId?: string,
 ) {
   const body = new FormData();
   body.append("bin", binary);
   body.append("metadata", metadata);
-  return apiJson<Dataset>(`${projectPath(project)}/datasets/pair`, {
+  const selection = softwareId ? `?${new URLSearchParams({ software_id: softwareId })}` : "";
+  return apiJson<Dataset>(`${projectPath(project)}/datasets/pair${selection}`, {
+    method: "POST",
+    headers: { "Idempotency-Key": key },
+    body,
+    signal,
+  });
+}
+
+export function resumeDatasetPair(project: string, previous: Dataset, file: File, key: string, signal?: AbortSignal) {
+  const body = new FormData();
+  body.append(/\.oac3$/i.test(file.name) ? "metadata" : "bin", file);
+  const query = new URLSearchParams({ resume_dataset_id: previous.dataset_id, resume_version: String(previous.version) });
+  return apiJson<Dataset>(`${projectPath(project)}/datasets/pair?${query}`, {
     method: "POST",
     headers: { "Idempotency-Key": key },
     body,

@@ -1,7 +1,7 @@
 import { apiJson, jsonBody } from "@/shared/api/client";
 
 const standardsCorpusPath = "/api/ndt/library/public/standards-corpus";
-const standardsRecallPath = "/api/ndt/library/public/standards-recall";
+const standardsRecallPath = `${standardsCorpusPath}/recall`;
 
 export interface StandardsSearchInput {
   query: string;

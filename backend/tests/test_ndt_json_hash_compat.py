@@ -15,13 +15,15 @@ from test_ndt_memory_engineering import memory as memory
 from test_ndt_stage1 import gateway as gateway
 
 from app.ndt.approval_store import ApprovalConflict, ApprovalStore
-from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime, digest as approval_digest
+from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime
+from app.ndt.approvals import digest as approval_digest
 from app.ndt.delegation import delegation_fingerprint
 from app.ndt.kb.schemas import StandardImport
 from app.ndt.kb.service import StandardsService, _json_bytes
 from app.ndt.memory.contracts import GetArchiveRequest
 from app.ndt.memory.models import MemoryArchiveRow
-from app.ndt.memory.service import MemoryService, canonical, digest as memory_digest
+from app.ndt.memory.service import MemoryService, canonical
+from app.ndt.memory.service import digest as memory_digest
 from app.ndt.migrations import ensure_schema
 from app.ndt.models import NdtIdempotencyRecordRow
 from app.ndt.services import _request_hash
@@ -93,6 +95,7 @@ def test_pre_convergence_approval_hashes_replay_after_database_reopen(tmp_path):
         await ensure_schema(engine)
         sf = async_sessionmaker(engine, expire_on_commit=False)
         store = ApprovalStore(sf, owner=owner, thread_id="thread", project_id="", run_id="run")
+        await ApprovalRuntime(store, config={}, app_config=get_app_config()).initialize()
         call = {"name": "read_file", "id": "old-call", "args": {"filename": "中.txt", "offset": 0}}
         arguments_hash = legacy_hash(call["args"])
         call_id = legacy_hash(["run", "lead", "old-call"])

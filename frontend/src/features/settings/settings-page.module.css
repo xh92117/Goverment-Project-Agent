@@ -1,0 +1,134 @@
+.settings.settings {
+  overflow: auto;
+  background: var(--c-bg);
+}
+
+.heading {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 22px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.settings .stage {
+  width: 100%;
+  max-width: 1160px;
+  height: auto;
+  margin-inline: auto;
+  padding: 18px clamp(12px, 2.5vw, 28px);
+  grid-template-columns: minmax(0, 172px) minmax(0, 1fr);
+  align-items: start;
+  gap: 18px;
+  overflow: visible;
+}
+
+.settings :is(.navigation, .content) {
+  min-width: 0;
+}
+
+.settings .content {
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-md);
+  background: var(--c-surface);
+  padding: 16px 18px;
+}
+
+.settings .navigation {
+  padding: 0;
+  border: 0;
+}
+
+.navigation button[aria-current="page"] {
+  background: var(--c-primary-soft);
+  color: var(--c-primary);
+}
+
+.panelTitle {
+  margin: 0 0 14px;
+  font-size: 18px;
+  font-weight: 650;
+}
+
+.content :global(.provider-list) {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.pending {
+  color: var(--c-warning);
+}
+
+.content .channelStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.channelStatus::before {
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: 50%;
+  background: var(--c-muted);
+  content: "";
+}
+
+.channelStatus[data-running="true"]::before {
+  background: var(--c-primary);
+}
+
+.content :global(.embedding-actions) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-block: 10px;
+}
+
+.content :global(.embedding-actions) button[aria-pressed] {
+  min-height: 30px;
+}
+
+.content :global(.embedding-actions) button[aria-pressed="true"] {
+  background: var(--c-primary-soft);
+  color: var(--c-primary);
+  font-weight: 600;
+}
+
+.navigation button:focus-visible,
+.storageDetails summary:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 2px;
+}
+
+.storageDetails {
+  margin-block-end: 20px;
+  padding-block: 10px;
+  border-block: 1px solid var(--c-border);
+}
+
+.storageDetails summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.storageDetails dl {
+  display: grid;
+  gap: 8px;
+  margin-block-start: 10px;
+}
+
+.storageDetails dl > div {
+  display: grid;
+  grid-template-columns: minmax(7em, auto) 1fr;
+  gap: 10px;
+}
+
+.storageDetails dd {
+  margin: 0;
+  color: var(--c-ink-2);
+  font-family: var(--font-mono, monospace);
+  overflow-wrap: anywhere;
+}

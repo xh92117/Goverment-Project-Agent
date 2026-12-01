@@ -22,6 +22,7 @@ from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 from app.gateway.authz import require_permission
 from app.gateway.deps import get_checkpointer, get_run_event_store
+from app.gateway.services import is_ndt_thread, ndt_bound_project
 from app.gateway.utils import sanitize_log_param
 from deerflow.config.paths import Paths, get_paths
 from deerflow.runtime import serialize_channel_values
@@ -387,10 +388,12 @@ async def patch_thread(thread_id: str, body: ThreadPatchRequest, request: Reques
         raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
 
     saved = record.get("metadata") or {}
-    if record.get("assistant_id") == "ndt" or saved.get("source") == "ndt-workbench":
+    if is_ndt_thread(record) or await ndt_bound_project(thread_id) is not None:
         for key in ("project_id", "source", "ndt_mode"):
             if key in body.metadata and body.metadata[key] != saved.get(key):
                 raise HTTPException(409, f"NDT conversation {key} cannot be changed.")
+    elif body.metadata.get("source") == "ndt-workbench":
+        raise HTTPException(409, "Start a new NDT conversation for this project.")
 
     # ``body.metadata`` already stripped by ``ThreadPatchRequest._strip_reserved``.
     try:
@@ -533,9 +536,17 @@ async def update_thread_state(thread_id: str, body: ThreadStateUpdateRequest, re
     change immediately in both sqlite and memory backends.
     """
     from app.gateway.deps import get_thread_store
-
     checkpointer = get_checkpointer(request)
     thread_store = get_thread_store(request)
+    user_id = get_effective_user_id()
+    thread_record = await thread_store.get(thread_id, user_id=user_id)
+    protected = is_ndt_thread(thread_record) or await ndt_bound_project(thread_id) is not None
+    title = None
+    if protected:
+        if (not body.values or body.values.keys() != {"title"} or not isinstance(body.values["title"], str)
+                or any(value is not None for value in (body.checkpoint_id, body.checkpoint, body.as_node))):
+            raise HTTPException(409, "NDT 对话检查点由服务端管理。")
+        title = body.values["title"]
 
     # checkpoint_ns must be present in the config for aput — default to ""
     # (the root graph namespace).  checkpoint_id is optional; omitting it
@@ -562,6 +573,14 @@ async def update_thread_state(thread_id: str, body: ThreadStateUpdateRequest, re
     checkpoint: dict[str, Any] = dict(getattr(checkpoint_tuple, "checkpoint", {}) or {})
     metadata: dict[str, Any] = dict(getattr(checkpoint_tuple, "metadata", {}) or {})
     channel_values: dict[str, Any] = dict(checkpoint.get("channel_values", {}))
+
+    if protected:
+        # A title edit must not change the checkpoint identity used by a paused run.
+        await thread_store.update_metadata(thread_id, {"title": title}, user_id=user_id)
+        channel_values["title"] = title
+        return ThreadStateResponse(values=serialize_channel_values(channel_values), metadata=metadata,
+            checkpoint_id=checkpoint_tuple.config.get("configurable", {}).get("checkpoint_id"),
+            created_at=coerce_iso(metadata.get("created_at", "")))
 
     if body.values:
         channel_values.update(body.values)

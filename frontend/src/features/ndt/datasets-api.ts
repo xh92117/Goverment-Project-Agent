@@ -3,6 +3,9 @@ import { apiJson, jsonBody } from "@/shared/api/client";
 import { projectPath } from "./workbench-api";
 
 export type WaveformKind = "bin-oac-f32le-v1" | "waveform-csv-v1";
+export const TELEGRAPHPOLE_INPUT_FORMAT = "telegraphpole-oac3-bin-v1";
+export const IAE_INPUT_FORMAT = "iae-oac3-bin-v1";
+
 export interface Dataset {
   dataset_id: string;
   project_id: string;
@@ -11,7 +14,11 @@ export interface Dataset {
   size_bytes: number;
   filename: string;
   version: number;
-  source_format: "unconfirmed" | WaveformKind | "telegraphpole-oac3-bin-v1";
+  source_format:
+    | "unconfirmed"
+    | WaveformKind
+    | typeof TELEGRAPHPOLE_INPUT_FORMAT
+    | typeof IAE_INPUT_FORMAT;
   companion?: {
     artifact_id: string;
     filename: string;
@@ -20,13 +27,14 @@ export interface Dataset {
   } | null;
   input_manifest_sha256?: string | null;
   software_metadata?: {
+    [field: string]: unknown;
     records: number;
     points_per_record: number;
     channels: number;
     declared_sample_clock: number;
     sample_clock_unit: null;
-    pole_values: Record<string, number>;
-    has_points: boolean;
+    pole_values?: Record<string, number>;
+    has_points?: boolean;
     validation_scope: string;
   };
   parameters: Record<
@@ -84,7 +92,7 @@ export function getRawPreview(
     version: String(dataset.version),
     record: String(record),
     channel: String(channel),
-    limit: "1024",
+    limit: String(dataset.software_metadata?.points_per_record ?? 8192),
   });
   return apiJson<RawDatasetPreview>(
     `${datasetPath(project, dataset.dataset_id)}/raw-preview?${query}`,

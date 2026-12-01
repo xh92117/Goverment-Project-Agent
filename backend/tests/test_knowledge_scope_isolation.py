@@ -140,6 +140,7 @@ def test_regular_user_agent_tools_read_public_and_own_private_knowledge(tmp_path
 def test_knowledge_api_searches_selected_scope_and_reads_public_for_no_auth_admin(tmp_path, monkeypatch):
     from app.gateway.routers import knowledge
 
+    monkeypatch.setenv("GATEWAY_ENABLE_LOCAL_AUTH", "false")
     public_root = _configure_roots(tmp_path, monkeypatch)
     knowledge_storage.create_knowledge_index_entry(_entry("public guide", "public.md"), user_id=None)
     knowledge_storage.create_knowledge_index_entry(_entry("alice evidence", "alice.md"), user_id="alice")

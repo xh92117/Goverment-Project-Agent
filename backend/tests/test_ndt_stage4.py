@@ -295,7 +295,7 @@ def test_expand_only_upgrade_from_phase1(tmp_path):
     from sqlalchemy.ext.asyncio import async_sessionmaker
     from test_ndt_stage1 import _engine
 
-    from app.ndt.migrations import upgrade_schema
+    from app.ndt.migrations import SCHEMA_REVISION, upgrade_schema
     from app.ndt.models import NdtActionRow, NdtAgentThreadRow, NdtBase, NdtDatasetVersionRow, NdtDeliverableReviewRow, NdtDeliverableVersionPlanRow, NdtExecutionPlanRow, NdtSchemaRevisionRow
 
     async def run():
@@ -314,6 +314,7 @@ def test_expand_only_upgrade_from_phase1(tmp_path):
                 await conn.run_sync(lambda connection: NdtBase.metadata.create_all(connection, tables=old_tables))
                 await conn.execute(NdtSchemaRevisionRow.__table__.insert().values(revision="ndt-phase-1"))
             result = await upgrade_schema(engine)
+            assert result.revision_recorded
             assert result.created_tables == (
                 "ndt_agent_actions",
                 "ndt_agent_threads",
@@ -324,8 +325,9 @@ def test_expand_only_upgrade_from_phase1(tmp_path):
             )
             factory = async_sessionmaker(engine)
             async with factory() as session:
-                assert set(await session.scalars(select(NdtSchemaRevisionRow.revision))) == {"ndt-phase-1", "ndt-phase-12-approvals"}
-            assert not (await upgrade_schema(engine)).created_tables
+                assert set(await session.scalars(select(NdtSchemaRevisionRow.revision))) == {"ndt-phase-1", SCHEMA_REVISION}
+            replay = await upgrade_schema(engine)
+            assert not replay.created_tables and not replay.revision_recorded
         finally:
             await engine.dispose()
 

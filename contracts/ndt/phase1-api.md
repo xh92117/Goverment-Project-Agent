@@ -31,13 +31,25 @@ using a different request returns `409`. Version-sensitive writes also require
 }
 ```
 
+The workbench now sends metadata schema `1.1.0`. Set `method` to `impact_echo`,
+`low_strain`, or `null` when the method is pending. Optional `specimen_ids`
+records distinct user-supplied IDs. Use `null` for an unspecified specimen set.
+Project registration supplies planning context. Native analysis still selects
+software and validates compatible formats independently.
+
 `GET /api/ndt/projects/{project_id}` reads one project. `PATCH` accepts
-`expected_version` plus at least one of `name` or the same validated
-`metadata` object. Responses always expose `type: "ndt-impact-echo"`,
-`status: "draft"`, `version`, and timestamps. NDT metadata is persisted in
-application tables; it is not the legacy `/api/projects` `metadata` field.
-The legacy Project API cannot create the reserved NDT type and rejects generic
-PATCH/DELETE for an NDT Project, so those paths cannot bypass version checks.
+`expected_version` plus at least one of `name` or `metadata`. A metadata patch
+replaces the registration. A legacy project can upgrade to `1.1.0` through this
+versioned patch, retaining its project identity and previous snapshots. New
+`1.1.0` projects use `type: "ndt"`. Legacy `1.0.0` requests retain
+`type: "ndt-impact-echo"`. All responses expose `status: "draft"`, `version`,
+and timestamps. Project metadata lives in the NDT application tables. Both NDT
+types require the versioned gateway for creation, updates, and deletion.
+
+The project tool projects `registered_inputs` with `legacy`, `confirmed`, or
+`unset` origins. New drafts snapshot the explicit registration with the project
+revision. Registration describes inputs supplied to the project and carries no
+claim about completed inspections or native and published results.
 
 ## Deliverable draft and immutable versions
 

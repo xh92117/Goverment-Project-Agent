@@ -4,34 +4,40 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ChatMessage, RunRecord, StreamAction, streamRun } from "@/features/chat/api";
 import type * as ChatModule from "@/features/chat/api";
+import type { ExecutionTrace } from "@/features/chat/execution-trace";
 import { NdtConversation } from "@/features/ndt/conversation";
 import type * as ClientModule from "@/shared/api/client";
 
 const mocks = vi.hoisted(() => ({
   useState: vi.fn(), useRef: vi.fn(), useEffect: vi.fn(),
   apiJson: vi.fn(), streamRun: vi.fn(), clear: vi.fn(), invalidate: vi.fn(),
+  searchParams: vi.fn(),
   MessageList: () => null, ApprovalDialog: () => null,
 }));
 vi.mock("react", async (original) => ({ ...await original<typeof ReactModule>(),
   useState: mocks.useState, useRef: mocks.useRef, useEffect: mocks.useEffect,
 }));
-vi.mock("@tanstack/react-query", () => ({
-  useIsMutating: () => 0,
-  useQuery: () => ({ data: undefined, isPending: false }),
-  useQueryClient: () => ({ invalidateQueries: mocks.invalidate }),
-}));
-vi.mock("next/navigation", () => ({ useSearchParams: () => new URLSearchParams() }));
+vi.mock("@tanstack/react-query", () => {
+  const client = { invalidateQueries: mocks.invalidate };
+  return {
+    useIsMutating: () => 0,
+    useQuery: () => ({ data: undefined, isPending: false }),
+    useQueryClient: () => client,
+  };
+});
+vi.mock("next/navigation", () => ({ useSearchParams: () => mocks.searchParams() ?? new URLSearchParams() }));
 vi.mock("next/link", () => ({ default: () => null }));
 vi.mock("@/features/ndt/agentic-shell", () => ({
   useNdtWorkspace: () => ({ user: { id: "owner" }, href: () => "/workspace/ndt", newChat: vi.fn() }),
 }));
 vi.mock("@/features/ndt/conversation-attachments", () => ({
-  useConversationUploads: () => ({ uploads: [], clear: mocks.clear, uploading: false }),
+  useConversationUploads: () => ({ uploads: [], clear: mocks.clear, remember: vi.fn(), uploading: false }),
 }));
 vi.mock("@/features/chat/message-view", () => ({ MessageList: mocks.MessageList }));
 vi.mock("@/features/ndt/approval-dialog", () => ({ ApprovalDialog: mocks.ApprovalDialog }));
 vi.mock("@/features/ndt/context-progress", () => ({ ContextProgress: () => null }));
-vi.mock("@/features/ndt/workbench", () => ({ modes: { analysis: "检测分析", general: "独立对话", plan: "检测方案" } }));
+vi.mock("@/features/ndt/document-draft-dialog", () => ({ DocumentDraftDialog: () => null }));
+vi.mock("@/features/ndt/workbench", () => ({ modes: { analysis: "检测分析", general: "独立对话", plan: "检测方案", report: "检测报告" } }));
 vi.mock("@/features/settings/api", () => ({ loadModels: vi.fn() }));
 vi.mock("@/features/chat/api", async (original) => ({
   ...await original<typeof ChatModule>(), streamRun: mocks.streamRun,
@@ -48,7 +54,7 @@ class ConversationDriver {
   dirty = true;
   pending: Array<() => void> = [];
   tree: ReactNode;
-  props: Parameters<typeof NdtConversation>[0] = { project: "project", mode: "analysis", initialThread: "thread" };
+  props: Omit<Parameters<typeof NdtConversation>[0], "renderSidePanel"> = { project: "project", mode: "analysis", initialThread: "thread" };
 
   constructor() {
     mocks.useState.mockImplementation((initial: unknown) => {
@@ -83,7 +89,7 @@ class ConversationDriver {
   }
   renderOnce() {
     this.dirty = false; this.index = 0;
-    this.tree = NdtConversation(this.props);
+    this.tree = NdtConversation({ ...this.props, renderSidePanel: (contextProgress) => contextProgress });
     this.pending.splice(0).forEach((effect) => effect());
   }
   find(match: (element: ReactElement<Record<string, unknown>>) => boolean) {
@@ -100,7 +106,7 @@ class ConversationDriver {
     return found.props;
   }
   get messages() {
-    return this.find((element) => element.type === mocks.MessageList).messages as Array<{ content: string; actions?: StreamAction[] }>;
+    return this.find((element) => element.type === mocks.MessageList).messages as Array<{ content: string; actions?: StreamAction[]; execution?: ExecutionTrace }>;
   }
   get outputBytes() {
     return this.find((element) => "outputBytes" in element.props).outputBytes;
@@ -144,6 +150,7 @@ beforeEach(async () => {
     history: { replaceState: vi.fn(), pushState: vi.fn() },
   }));
   connections = []; runs = [active()]; journal = []; failPoll = false;
+  mocks.searchParams.mockReturnValue(new URLSearchParams());
   mocks.apiJson.mockImplementation(async (path: string) => {
     if (path.endsWith("/runs")) {
       if (failPoll) throw new Error("status unavailable");
@@ -171,6 +178,155 @@ afterEach(async () => {
 });
 
 describe("NDT original-run stream recovery", () => {
+  it("offers an explicit final-answer retry for the authorized run and follows its cursor", async () => {
+    const original = mocks.apiJson.getMockImplementation()!;
+    mocks.apiJson.mockImplementation((path: string, init?: RequestInit) => {
+      if (path.endsWith("/resume-delivery")) {
+        runs = [active()];
+        return Promise.resolve({ status: "running", cursor: "original-cursor" });
+      }
+      return original(path, init);
+    });
+    journal = [{ run_id: "run", type: "human", content: "保留原问题", seq: 1 }];
+    runs = [{ ...active("run", "error"), can_resume_delivery: false }];
+    await advance(3000);
+    expect(() => driver.find((element) => element.props.children === "重试生成最终答复")).toThrow("Expected component element");
+    runs[0] = { ...runs[0]!, can_resume_delivery: true };
+    await advance(3000);
+    expect(mocks.apiJson.mock.calls.filter(([, options]) => options?.method === "POST")).toHaveLength(0);
+    const button = driver.find((element) => element.type === "button" && element.props.children === "重试生成最终答复");
+    (button.onClick as () => void)();
+    await settle();
+    expect(mocks.apiJson.mock.calls.filter(([, options]) => options?.method === "POST").map(([path]) => path))
+      .toEqual(["/api/threads/thread/runs/run/resume-delivery"]);
+    expect(currentConnection().options.resume).toEqual({ runId: "run", cursor: "original-cursor" });
+    expect(driver.messages.map((message) => message.content).filter((text) => text === "保留原问题")).toHaveLength(1);
+  });
+
+  it("does not offer final-answer recovery for a terminal run without server eligibility", async () => {
+    runs = [{ ...active("run", "error"), can_resume_delivery: false }];
+    await advance(3000);
+    expect(() => driver.find((element) => element.props.children === "重试生成最终答复")).toThrow("Expected component element");
+    expect(mocks.apiJson.mock.calls.filter(([, options]) => options?.method === "POST")).toHaveLength(0);
+  });
+
+  it("does not expose or prefill project report preview in standalone report mode", async () => {
+    mocks.searchParams.mockReturnValue(new URLSearchParams({ project: "", document_preview: "true", source_draft: "old-project-draft" }));
+    driver.props = { project: "", mode: "report", initialThread: "" };
+    driver.dirty = true; driver.render(); await settle();
+    expect(() => driver.find((element) => element.props["aria-label"] === "仅生成报告正文")).toThrow("Expected component element");
+    expect(driver.find((element) => element.props["aria-label"] === "发送给 NDT 助手").value).toBe("");
+  });
+  it("prefills an explicit same-project document preview without sending and clears the source on a scope change", async () => {
+    mocks.searchParams.mockReturnValue(new URLSearchParams({ project: "project", document_preview: "true", source_draft: "selected-draft" }));
+    const count = connections.length;
+    driver.props = { project: "project", mode: "report", initialThread: "" };
+    driver.dirty = true; driver.render(); await settle();
+    expect(driver.find((element) => element.props["aria-label"] === "仅生成报告正文").checked).toBe(true);
+    expect(driver.find((element) => element.props["aria-label"] === "发送给 NDT 助手").value).toContain('成果引用："selected-draft"');
+    expect(connections).toHaveLength(count);
+    expect(mocks.apiJson.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+    driver.props = { project: "another-project", mode: "report", initialThread: "" };
+    driver.dirty = true; driver.render(); await settle();
+    expect(driver.find((element) => element.props["aria-label"] === "仅生成报告正文").checked).toBe(false);
+    expect(driver.find((element) => element.props["aria-label"] === "发送给 NDT 助手").value).toBe("");
+  });
+  it("prefills the scoped analysis reference without selecting a mode or sending", async () => {
+    mocks.searchParams.mockReturnValue(new URLSearchParams({ project: "project", inspect_analysis: "iae-task_1" }));
+    const count = connections.length;
+    driver.props = { project: "project", mode: "analysis", initialThread: "" };
+    driver.dirty = true; driver.render(); await settle();
+    expect(driver.find((element) => element.props["aria-label"] === "发送给 NDT 助手").value).toContain("iae-task_1");
+    expect(() => driver.find((element) => element.props["aria-label"] === "切换工作模式")).toThrow("Expected component element");
+    expect(connections).toHaveLength(count);
+  });
+
+  it("sends explicit report preview from the same analysis thread without changing its binding", async () => {
+    runs = [active("run", "success")];
+    await advance(3000); currentConnection().close(); await settle();
+    const toggle = driver.find((element) => element.props["aria-label"] === "仅生成报告正文");
+    expect(toggle.checked).toBe(false);
+    (driver.find((element) => element.props["aria-label"] === "联网搜索").onClick as () => void)();
+    await settle();
+    expect(driver.find((element) => element.props["aria-label"] === "联网搜索")["aria-pressed"]).toBe(true);
+    (toggle.onChange as (event: { target: { checked: boolean } }) => void)({ target: { checked: true } });
+    await settle();
+    const globe = driver.find((element) => element.props["aria-label"] === "联网搜索");
+    expect(globe["aria-pressed"]).toBe(false);
+    expect(globe.disabled).toBe(true);
+    expect(driver.find((element) => "outputBytes" in element.props).webSearchEnabled).toBe(false);
+    (driver.find((element) => element.props["aria-label"] === "发送给 NDT 助手").onChange as
+      (event: { target: { value: string } }) => void)({ target: { value: "仅预览报告" } });
+    await settle();
+    (driver.find((element) => element.type === "form" && !!element.props.className).onSubmit as
+      (event: { preventDefault: () => void }) => void)({ preventDefault: vi.fn() });
+    await settle();
+    expect(currentConnection().options.threadId).toBe("thread");
+    expect(currentConnection().options.context).toMatchObject({
+      ndt_mode: "analysis", ndt_document_preview: true, ndt_web_search_enabled: false,
+    });
+    expect(connections.filter((connection) => connection.options.resume).every((connection) => connection.options.context === undefined)).toBe(true);
+  });
+  it("restores the original preview intent from the run of an analysis thread", async () => {
+    runs = [{ ...active(), metadata: { ndt_document_preview: true, ndt_web_search_enabled: true } }];
+    await advance(3000);
+    const toggle = driver.find((element) => element.props["aria-label"] === "仅生成报告正文");
+    expect(toggle.checked).toBe(true);
+    expect(toggle.disabled).toBe(true);
+    expect(driver.find((element) => element.props["aria-label"] === "联网搜索")["aria-pressed"]).toBe(false);
+    expect(currentConnection().options.resume).toEqual({ runId: "run" });
+  });
+  it("restores the active run's web switch and locks it during execution", async () => {
+    runs = [{ ...active(), metadata: { ndt_web_search_enabled: true, ndt_auto_approve_tools: true } }];
+    await advance(3000);
+    const toggle = driver.find((element) => element.props["aria-label"] === "联网搜索");
+    expect(toggle["aria-pressed"]).toBe(true);
+    expect(toggle.disabled).toBe(true);
+    const approval = driver.find((element) => element.props["aria-label"] === "自动审批工具额度");
+    expect(approval.checked).toBe(true);
+    expect(approval.disabled).toBe(true);
+    driver.props = { project: "", mode: "general", initialThread: "" };
+    driver.dirty = true; driver.render(); await settle();
+    expect(driver.find((element) => element.props["aria-label"] === "自动审批工具额度").checked).toBe(false);
+  });
+  it("sends the selected web state as a run option and keeps resume requests unchanged", async () => {
+    runs = [active("run", "success")];
+    await advance(3000); currentConnection().close(); await settle();
+    const toggle = driver.find((element) => element.props["aria-label"] === "联网搜索");
+    expect(toggle["aria-pressed"]).toBe(false);
+    const approval = driver.find((element) => element.props["aria-label"] === "自动审批工具额度");
+    expect(approval.checked).toBe(false);
+    (approval.onChange as (event: { target: { checked: boolean } }) => void)({ target: { checked: true } });
+    (toggle.onClick as () => void)(); await settle();
+    (driver.find((element) => element.props["aria-label"] === "发送给 NDT 助手").onChange as
+      (event: { target: { value: string } }) => void)({ target: { value: "查询公开资料" } });
+    await settle();
+    (driver.find((element) => element.type === "form" && !!element.props.className).onSubmit as
+      (event: { preventDefault: () => void }) => void)({ preventDefault: vi.fn() });
+    await settle();
+    expect(currentConnection().options.context?.ndt_web_search_enabled).toBe(true);
+    expect(currentConnection().options.context?.ndt_auto_approve_tools).toBe(true);
+    expect(currentConnection().options.context?.ndt_document_preview).toBe(false);
+    expect(connections.filter((connection) => connection.options.resume).every((connection) => connection.options.context === undefined)).toBe(true);
+  });
+  it("displays execution before EOF and replaces missing history from a reconnect snapshot", async () => {
+    const snapshot = (revision: number, text: string): ExecutionTrace => ({
+      type: "execution_trace", version: 1, run_id: "run", revision, reset: true,
+      entries: [{ id: "answer", kind: "answer", actor_id: "lead", actor_label: "主智能体", order: 0,
+        title: "回答", status: "running", started_at: 1, text }],
+    });
+    const first = currentConnection();
+    first.options.onExecution?.(snapshot(10, "中断前的内容")); await settle();
+    expect(driver.messages.at(-1)?.execution?.revision).toBe(10);
+    first.fail(new Error("connection lost")); await settle(); await advance(3000);
+    currentConnection().options.onExecution?.(snapshot(40, "中断前的内容与断线期间的内容")); await settle();
+    currentConnection().options.onExecution?.(snapshot(11, "过期回放")); await settle();
+    expect(driver.messages.at(-1)?.content).toBe("中断前的内容与断线期间的内容");
+    driver.props = { project: "other", mode: "analysis", initialThread: "other-thread" }; driver.dirty = true; driver.render();
+    first.options.onExecution?.(snapshot(99, "上一范围迟到数据")); await settle();
+    expect(driver.messages.some((message) => message.execution?.revision === 99)).toBe(false);
+    expect(mocks.apiJson.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+  });
   it("flushes clean EOF and rejoins the same GET run without duplicating replayed text", async () => {
     const first = currentConnection();
     progress(first, 0, "检测检测 \n");
@@ -276,9 +432,45 @@ describe("NDT original-run stream recovery", () => {
     await onDecision("continue", "", "decision-key"); await settle();
     expect(currentConnection().options.resume).toEqual({ runId: "run", cursor: "1000-6" });
     runs = [active("run")]; currentConnection().close(); await settle();
+    expect(mocks.invalidate).toHaveBeenCalledWith({ queryKey: ["ndt", "owner", "project", "deliverables"] });
     expect(currentConnection().options.resume).toEqual({ runId: "run" });
     expect(connections.every((connection) => connection.options.resume?.runId === "run")).toBe(true);
     expect(mocks.apiJson.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+  it("applies the selected parallel decision and leaves the other request pending", async () => {
+    const second = { ...pendingApproval, approval_id: "approval-b", revision: 3 };
+    const paused: ExecutionTrace = { type: "execution_trace", version: 1, run_id: "run", revision: 10, reset: true, entries: [] };
+    paused.entries = ["approval", "approval-b"].map((id, order) => ({
+      id: `approval:${id}`, order, kind: "tool", actor_id: id, actor_label: "执行审批",
+      title: "审批：保存草稿", status: "waiting", started_at: 1,
+    }));
+    journal = [{ seq: 1, run_id: "run", event_type: "execution.trace", content: paused }];
+    const original = mocks.apiJson.getMockImplementation()!;
+    let decided = false;
+    mocks.apiJson.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path.endsWith("/decision")) { decided = true; return { status: "waiting_approval" }; }
+      if (path.endsWith("/approvals")) return { run_id: "run", approvals: [
+        pendingApproval, { ...second, state: decided ? "decided" : "pending", decision: decided ? { option_id: "once" } : null },
+      ] };
+      return original(path, init);
+    });
+    runs = [active("run", "waiting_approval")]; await advance(3000);
+    expect(driver.messages.flatMap((message) => message.execution?.entries ?? [])
+      .find((entry) => entry.id === "approval:approval")?.status).toBe("waiting");
+    const onDecision = driver.find((element) => element.type === mocks.ApprovalDialog).onDecision as
+      (option: string, instruction: string, key: string, selected: typeof pendingApproval) => Promise<void>;
+    await expect(onDecision("once", "", "old", { ...second, revision: 2 })).rejects.toThrow("已更新");
+    await onDecision("once", "", "second-only", second); await settle();
+    const decision = mocks.apiJson.mock.calls.find(([path]) => path.endsWith("/decision"));
+    expect(decision?.[0]).toContain("/approvals/approval-b/decision");
+    expect(JSON.parse(decision?.[1].body)).toMatchObject({ revision: 3, idempotency_key: "second-only" });
+    const entries = driver.messages.flatMap((message) => message.execution?.entries ?? []);
+    expect(entries.find((entry) => entry.id === "approval:approval-b")?.status).toBe("completed");
+    expect(entries.find((entry) => entry.id === "approval:approval-b")?.detail).toBe("已授权本次操作");
+    expect(entries.find((entry) => entry.id === "approval:approval")?.status).toBe("waiting");
+    expect(driver.find((element) => element.type === mocks.ApprovalDialog).approval).toEqual(pendingApproval);
+    expect(connections).toHaveLength(1);
+    expect(paused.entries.every((entry) => entry.status === "waiting")).toBe(true);
   });
   it("recovers initial-send EOF through a GET without repeating the send", async () => {
     runs = [active("run", "success")];
@@ -306,6 +498,7 @@ describe("NDT original-run stream recovery", () => {
     await advance(3000);
     expect(first.options.signal?.aborted).toBe(true);
     expect(driver.messages.map((item) => item.content)).toEqual(["尾块及来源"]);
+    expect(mocks.invalidate).toHaveBeenCalledWith({ queryKey: ["ndt", "owner", "project", "deliverables"] });
     first.close(); await settle(); await advance(60000);
     expect(connections).toHaveLength(1);
     expect(vi.getTimerCount()).toBe(0);

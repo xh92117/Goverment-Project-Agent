@@ -38,11 +38,36 @@ async def agent_probe(client, sessions):
             names -= memory_tools
         has_stage_progress = "stage_progress" in names
         names.discard("stage_progress")
+        has_delivery = "ndt_delivery" in names
+        names.discard("ndt_delivery")
         is_parent = names == {"ndt_action", "ask_clarification"}
         messages = body["messages"]
         tool_messages = [message for message in messages if message["role"] == "tool"]
         file_mode = "STANDALONE_FILE_SMOKE" in json.dumps(messages, ensure_ascii=False)
-        if has_stage_progress and (not names or (tool_messages and (not file_mode or len(tool_messages) >= 2))):
+        user_task = next((m["content"] for m in reversed(messages) if m["role"] == "user" and not m.get("name")), "")
+
+        def invoke(name, call_id, arguments):
+            return {"tool_calls": [{"index": 0, "id": call_id, "type": "function", "function": {
+                "name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}}]}, "tool_calls"
+
+        def delivered(text):
+            if not has_delivery:
+                return {"content": text}, "stop"
+            source_ids = [tool_messages[-1]["tool_call_id"]]
+            return invoke("ndt_delivery", "lead-delivery", {"kind": "professional", "answer": text,
+                "source_call_ids": source_ids, "goal_results": [{"goal_id": "g1", "status": "completed",
+                    "answer": text, "source_call_ids": source_ids}]})
+
+        if names == {"review_child_request"}:
+            proposal = json.loads(messages[-1]["content"])
+            assert proposal["operation"] == "write_conversation_file" and file_mode, proposal["operation"]
+            delta, finish = invoke("review_child_request", "lead-approval-review", {
+                "decision": "present", "summary": "已核对本次文件交付的任务范围，请确认写入会话文件。"})
+        elif messages[-1].get("name") == "goal_intake":
+            assert has_delivery and user_task
+            delta, finish = invoke("ndt_delivery", "lead-intake", {"kind": "route",
+                "routes": [{"task": user_task, "need": "expert" if file_mode else "project"}]})
+        elif has_stage_progress and (not names or (tool_messages and (not file_mode or len(tool_messages) >= 2))):
             summary = "文件已处理，请在会话文件区下载。" if file_mode else "合成模型流程检查完成。"
             if file_mode:
                 assert "/mnt/user-data/outputs/" in tool_messages[-1]["content"]
@@ -64,17 +89,18 @@ async def agent_probe(client, sessions):
                 finish = "tool_calls"
             else:
                 assert "/mnt/user-data/outputs/" in tool_messages[-1]["content"], tool_messages[-1]
-                delta, finish = {"content": "文件已处理，请在会话文件区下载。"}, "stop"
+                delta, finish = delivered("文件已处理，请在会话文件区下载。")
         elif file_mode and is_parent:
             if tool_messages:
                 value = json.loads(tool_messages[-1]["content"])
                 assert value["data"]["expert"] == "temporary" and value["data"]["execution_status"] == "completed", value
                 file_deliveries.append(value)
-                delta, finish = {"content": "文件已处理，请在会话文件区下载。"}, "stop"
+                delta, finish = delivered("文件已处理，请在会话文件区下载。")
             else:
                 assert "<uploaded_files>" in json.dumps(messages, ensure_ascii=False), messages
-                delta = {"tool_calls": [{"index": 0, "id": "file-delegate", "type": "function", "function": {"name": "ndt_action", "arguments": json.dumps({"action": {"operation": "delegate_temporary", "role": "会话文本处理", "task": "STANDALONE_FILE_SMOKE 读取 input.csv 并生成 answer.md", "tools": ["read_conversation_file", "write_conversation_file"]}}, ensure_ascii=False)}}]}
-                finish = "tool_calls"
+                delta, finish = invoke("ndt_action", "file-delegate", {"action": {"operation": "delegate_temporary",
+                    "role": "会话文本处理", "task": user_task, "user_goal_ids": ["g1"],
+                    "tools": ["read_conversation_file", "write_conversation_file"]}})
         elif tool_messages:
             assert is_parent or names == {"ndt_action"}
             value = json.loads(tool_messages[-1]["content"])
@@ -86,7 +112,7 @@ async def agent_probe(client, sessions):
             else:
                 assert value["data"]["project_id"] == "agent-only-a"
                 child_results.append(value)
-            delta, finish = {"content": "合成模型流程检查完成。"}, "stop"
+            delta, finish = delivered("合成模型流程检查完成。") if is_parent else ({"content": "合成模型流程检查完成。"}, "stop")
         else:
             assert is_parent or names == {"ndt_action"}
             delta = {
@@ -97,7 +123,8 @@ async def agent_probe(client, sessions):
                         "type": "function",
                         "function": {
                             "name": "ndt_action",
-                            "arguments": json.dumps({"action": {"operation": "delegate_temporary", "role": "项目背景整理人员", "task": "读取本项目背景并返回简短总结", "tools": ["ndt_action"]} if is_parent else {"operation": "project"}}),
+                            "arguments": json.dumps({"action": {"operation": "delegate_temporary", "role": "项目背景整理人员",
+                                "task": user_task, "user_goal_ids": ["g1"], "tools": ["ndt_action"]} if is_parent else {"operation": "project"}}),
                         },
                     }
                 ]
@@ -304,6 +331,7 @@ async def conversation_file_probe(client, sessions, post, origin, file_deliverie
     approvals_path = base + f"/runs/{run['run_id']}/approvals"
     approvals = (await client.get(approvals_path)).json()
     proposal = next(row for row in approvals["approvals"] if row["state"] == "pending")
+    assert proposal["summary"] == "已核对本次文件交付的任务范围，请确认写入会话文件。", proposal
     # Ordinary messages cannot substitute for selecting an approval option.
     denied = await client.post(base + "/runs", json={"assistant_id": "ndt", "input": {"messages": [{"type": "human", "content": "continue"}]},
               "context": {"project_id": "", "ndt_mode": "general"}}, headers={"Origin": origin, "X-CSRF-Token": client.cookies.get("csrf_token", "")})

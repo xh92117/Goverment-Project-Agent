@@ -15,7 +15,8 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.persistence.run.model import RunRow
-from deerflow.runtime.runs.store.base import TERMINAL_TOKEN_USAGE_STATUSES, TOKEN_USAGE_BY_MODEL_KEY, RunStore, aggregate_token_usage, usage_metadata
+from deerflow.runtime.runs.schemas import NDT_BUSINESS_OUTCOME_KEY
+from deerflow.runtime.runs.store.base import TERMINAL_TOKEN_USAGE_STATUSES, TOKEN_USAGE_BY_MODEL_KEY, RunStore, aggregate_token_usage, merge_run_metadata, usage_metadata
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_user_id
 from deerflow.utils.time import coerce_iso
 
@@ -160,14 +161,26 @@ class RunRepository(RunStore):
             result = await session.execute(stmt)
             return [self._row_to_dict(r) for r in result.scalars()]
 
-    async def update_status(self, run_id, status, *, error=None) -> bool:
+    async def update_status(self, run_id, status, *, error=None, metadata_updates=None) -> bool:
         values: dict[str, Any] = {"status": status, "updated_at": datetime.now(UTC)}
         if error is not None:
             values["error"] = error
+        target = update(RunRow).where(RunRow.run_id == run_id)
         async with self._sf() as session:
-            result = await session.execute(update(RunRow).where(RunRow.run_id == run_id).values(**values))
+            if metadata_updates:
+                # The first UPDATE locks the row before reading its metadata.
+                # Both fields become visible on the same commit.
+                row = (await session.execute(target.values(**values).returning(RunRow.metadata_json))).first()
+                if row is None:
+                    return False
+                metadata = merge_run_metadata(row.metadata_json, metadata_updates)
+                await session.execute(target.values(metadata_json=metadata))
+                updated = True
+            else:
+                result = await session.execute(target.values(**values))
+                updated = result.rowcount != 0
             await session.commit()
-            return result.rowcount != 0
+            return updated
 
     async def update_model_name(self, run_id, model_name):
         async with self._sf() as session:
@@ -235,6 +248,7 @@ class RunRepository(RunStore):
         subagent_tokens: int = 0,
         middleware_tokens: int = 0,
         token_usage_by_model: dict | None = None,
+        ndt_business_outcome: dict | None = None,
         message_count: int = 0,
         last_ai_message: str | None = None,
         first_human_message: str | None = None,
@@ -268,6 +282,8 @@ class RunRepository(RunStore):
                 return False
             values["metadata_json"] = usage_metadata(row.metadata_json, token_usage_by_model,
                 {"input_tokens": total_input_tokens, "output_tokens": total_output_tokens, "total_tokens": total_tokens})
+            if ndt_business_outcome is not None:
+                values["metadata_json"][NDT_BUSINESS_OUTCOME_KEY] = ndt_business_outcome
             result = await session.execute(update(RunRow).where(RunRow.run_id == run_id).values(**values))
             await session.commit()
             return result.rowcount != 0

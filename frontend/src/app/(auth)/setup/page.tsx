@@ -51,12 +51,7 @@ export default function SetupPage() {
 
   return (
     <AuthGate surface="setup">
-      <AuthPageShell
-        admin
-        eyebrow="首次部署 · 管理员设置"
-        title="创建系统管理员"
-        description="创建首位管理员账号。"
-      >
+      <AuthPageShell title="创建系统管理员">
         <div className="auth-admin-notice">
           <ShieldCheckIcon aria-hidden="true" />
           <span><strong>仅首次部署可执行</strong>系统只允许通过此页面创建第一位管理员。</span>

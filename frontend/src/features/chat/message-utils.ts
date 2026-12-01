@@ -1,11 +1,15 @@
 import { isRawKnowledgePayload } from "@/features/chat/api";
 import type { ChatMessage, StreamAction } from "@/features/chat/api";
 
+import type { ExecutionTrace } from "./execution-trace";
+
 export type LocalMessage = {
   id: string;
   role: "user" | "assistant";
   content: string;
+  attachmentLabels?: string[];
   actions?: StreamAction[];
+  execution?: ExecutionTrace;
 };
 
 export type AssistantCitation = {
@@ -118,7 +122,9 @@ function normalizeOutsideFencedCode(content: string, normalize: (value: string) 
 function normalizeGeneratedMarkdownProse(content: string) {
   return content
     .replace(/"{2,}/g, '" "')
-    .replace(/([^\n#])(?=#{1,6}\s*[\u4e00-\u9fffA-Za-z0-9])/g, "$1\n\n")
+    // Repair glued section headings without promoting quoted titles, inline
+    // code openers or ordinary URL fragments into Markdown headings.
+    .replace(/([^\s#"'“‘`])(?=#{2,6}\s*[\u4e00-\u9fffA-Za-z0-9])/g, "$1\n\n")
     .replace(/(^|\n)(#{1,6})([^\s#])/g, "$1$2 $3")
     .replace(/(^|\n)##\s*(\d+\.\d+)/g, "$1### $2")
     .replace(/(^|\n)(#{1,6}\s+[^\n>]{1,100})>\s*/g, "$1$2\n\n> ")

@@ -1,14 +1,23 @@
 "use client";
 
 import { Component, type MouseEvent, type ReactNode, useRef } from "react";
-import { Streamdown } from "streamdown";
+import remarkGfm from "remark-gfm";
+import { defaultRemarkPlugins, Streamdown } from "streamdown";
 
 import { writeClipboardText } from "@/shared/lib/clipboard";
+
+// A single tilde denotes a numeric range in source excerpts; ~~ still strikes text.
+const remarkPlugins = Object.values({
+  ...defaultRemarkPlugins,
+  gfm: [remarkGfm, { singleTilde: false }] as [typeof remarkGfm, { singleTilde: boolean }],
+});
 
 type MarkdownRendererProps = {
   content: string;
   isStreaming?: boolean;
+  completeDocument?: boolean;
   onCopied?: () => void;
+  showControls?: boolean;
 };
 
 type MarkdownRenderErrorBoundaryProps = {
@@ -72,7 +81,7 @@ function tableToMarkdown(table: HTMLTableElement) {
   return [head, separator, ...body].map((row) => `| ${row.join(" | ")} |`).join("\n");
 }
 
-export function MarkdownRenderer({ content, isStreaming = false, onCopied }: MarkdownRendererProps) {
+export function MarkdownRenderer({ content, isStreaming = false, completeDocument = false, onCopied, showControls = true }: MarkdownRendererProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   function handleClickCapture(event: MouseEvent<HTMLDivElement>) {
@@ -98,10 +107,12 @@ export function MarkdownRenderer({ content, isStreaming = false, onCopied }: Mar
     <MarkdownRenderErrorBoundary content={content}>
       <div ref={rootRef} className="markdown-renderer" onClickCapture={handleClickCapture}>
         <Streamdown
+          key={completeDocument ? "document" : "conversation"}
           className="markdown-stream"
-          controls={!isStreaming}
+          remarkPlugins={remarkPlugins}
+          controls={showControls && !isStreaming}
           isAnimating={isStreaming}
-          parseIncompleteMarkdown
+          parseIncompleteMarkdown={!completeDocument}
         >
           {content}
         </Streamdown>

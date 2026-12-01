@@ -58,7 +58,7 @@ def test_status_change_resets_checkpoint_before_summary_and_allows_historical_re
     summarization = AgentBaseSummarizationMiddleware(model=summary_model, trigger=("messages", 6), keep=("messages", 2), token_counter=lambda messages: len(messages))
     graph = create_agent(
         model=model,
-        tools=[ndt.tool(allowed_operations=READ_ONLY_OPERATIONS)],
+        tools=[ndt.tool(allowed_operations=READ_ONLY_OPERATIONS, legacy_compatibility=True)],
         middleware=[NdtScopeMiddleware(ndt), summarization],
         state_schema=NdtState,
         checkpointer=InMemorySaver(),

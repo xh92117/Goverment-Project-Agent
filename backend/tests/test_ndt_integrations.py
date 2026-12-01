@@ -17,6 +17,7 @@ from test_ndt_stage7 import ndt as ndt
 
 from app.ndt import agent, integrations
 from app.ndt.experts import expert_configs
+from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS
 from deerflow.agents.memory.project import ProjectMemoryStorage, create_empty_project_memory
 from deerflow.agents.memory.summarization_hook import memory_flush_hook
 from deerflow.agents.memory.updater import MemoryUpdater
@@ -40,9 +41,7 @@ def test_external_tools_and_research_experts_use_explicit_configuration(monkeypa
     assert {tool.name for tool in integrations.external_tools(config)} == {"web_search", "web_fetch"}
     prompts = yaml.safe_load((project_root() / "configs/ndt.experts.yaml").read_text(encoding="utf-8"))
     experts = expert_configs(prompts, config)
-    assert set(experts["ndt-policy-expert"].tools) == {"ndt_action", "web_search", "web_fetch"}
-    assert set(experts["ndt-standards-expert"].tools) == {"ndt_action", "web_search", "web_fetch"}
-    assert all(set(expert.tools) == {"ndt_action", "web_search", "web_fetch"} for expert in experts.values())
+    assert all(set(expert.tools) == {"ndt_action", "web_search", "web_fetch"} | KNOWLEDGE_OPERATIONS for expert in experts.values())
     fake = StructuredTool.from_function(lambda query: query, name="policy_lookup", description="Test MCP tool")
     monkeypatch.setattr(ExtensionsConfig, "from_file", lambda: SimpleNamespace(get_enabled_mcp_servers=lambda: {"policy": object()}))
     monkeypatch.setattr(integrations, "get_cached_mcp_tools", lambda: [fake])
@@ -81,7 +80,7 @@ def test_compiled_ndt_reads_only_own_project_and_queues_scoped_memory(ndt, monke
 
     class Model(FakeMessagesListChatModel):
         def bind_tools(self, tools, **kwargs):
-            assert {tool.name for tool in tools} == {"ndt_action", "ask_clarification"}
+            assert {tool.name for tool in tools} == {"ndt_action", "ask_clarification", "ndt_delivery"}
             return self
 
     model = Model(responses=[AIMessage(content="", tool_calls=[{"name": "web_search", "args": {"query": "public policy"}, "id": "online"}]), AIMessage(content="assistant-only measurement 999")])
@@ -107,7 +106,8 @@ def test_compiled_ndt_reads_only_own_project_and_queues_scoped_memory(ndt, monke
     result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="user site constraint")]}, context={"project_id": "other-project", "user_id": "owner-b"}))
     combined = " ".join(str(message.content) for message in result["messages"])
     assert "own constraint" in combined and "official public source" not in combined
-    assert any(getattr(message, "status", None) == "error" for message in result["messages"])
+    assert any(getattr(message, "status", None) == "error" or
+               message.additional_kwargs.get("delegation_delivery_gated") for message in result["messages"])
     assert "other owner secret" not in combined and "other project secret" not in combined
     kwargs = queue.add.call_args.kwargs
     assert (kwargs["agent_name"], kwargs["project_id"], kwargs["user_id"]) == ("ndt", "ndt-project", "owner-a")
@@ -149,6 +149,7 @@ def test_summary_memory_keeps_scope_and_refuses_missing_project(monkeypatch):
 
 def test_web_reader_url_and_irrelevant_results(monkeypatch):
     from contextlib import contextmanager
+    import socket
 
     import httpx
 
@@ -158,6 +159,10 @@ def test_web_reader_url_and_irrelevant_results(monkeypatch):
     config = Mock()
     config.get_tool_config.return_value = None
     monkeypatch.setattr(tools, "get_app_config", lambda: config)
+    def resolve(host, port, *args, **kwargs):
+        assert host == "www.gov.cn"
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", port))]
+    monkeypatch.setattr(tools.socket, "getaddrinfo", resolve)
     client = Mock()
     client.__enter__ = Mock(return_value=client)
     client.__exit__ = Mock(return_value=False)

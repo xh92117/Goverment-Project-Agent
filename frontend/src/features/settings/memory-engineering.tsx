@@ -196,9 +196,6 @@ export function MemoryEngineering() {
               }
             />
           </label>
-          {!config.data.enabled && config.data.injection_enabled && (
-            <p role="status">仅召回已有记忆，本轮不会新增记忆。</p>
-          )}
           {controls.map(({ key, label }) => (
             <label className="provider-row" key={key}>
               <span>{label}</span>
@@ -233,7 +230,7 @@ export function MemoryEngineering() {
         </div>
       )}
       {scopes.data && !scopes.data.items.length && (
-        <p>开始一次启用归档的对话后，可在这里查看保存和整理状态。</p>
+        <p>暂无可查看的记忆</p>
       )}
       {selectedScope && (
         <>
@@ -350,7 +347,7 @@ function ScopeStatus({
             开始增量整理
           </button>
           {!status.data.jobs.length && (
-            <p>原文保存后，后台整理任务会显示在这里。</p>
+            <p>暂无整理任务</p>
           )}
           {status.data.jobs.map((job, index) => (
             <details key={job.job_id}>
@@ -362,10 +359,8 @@ function ScopeStatus({
                 <p>{reasons[job.reason] ?? "需要重新核验来源或处理条件"}</p>
               )}
               <p>
-                已尝试 {job.attempts} 次；
-                {job.usage.some((usage) => usage.tokens === null)
-                  ? "部分模型用量未知"
-                  : "模型用量已记录"}
+                已尝试 {job.attempts} 次
+                {job.usage.some((usage) => usage.tokens === null) && "；部分模型用量未知"}
               </p>
               {job.candidate?.candidates.map((candidate, candidateIndex) => (
                 <div key={candidateIndex}>

@@ -4,6 +4,11 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+PairSoftwareId = Literal["telegraphpole", "iae"]
+PairSourceFormat = Literal["telegraphpole-oac3-bin-v1", "iae-oac3-bin-v1"]
+PairValidatorVersion = Literal["telegraphpole-structure-v1", "iae-structure-v1"]
+MAX_RAW_PREVIEW_POINTS = 8192
+
 
 class ParameterSource(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False, str_strip_whitespace=True)
@@ -59,12 +64,12 @@ class DatasetResponse(BaseModel):
     raw_sha256: str
     size_bytes: int
     filename: str
-    source_format: Literal["unconfirmed", "bin-oac-f32le-v1", "waveform-csv-v1", "telegraphpole-oac3-bin-v1"] = "unconfirmed"
+    source_format: Literal["unconfirmed", "bin-oac-f32le-v1", "waveform-csv-v1"] | PairSourceFormat = "unconfirmed"
     method: Literal["impact_echo"] = "impact_echo"
     version: int
     parameters: dict[str, ParameterSource]
     validation_status: Literal["valid", "invalid", "needs_parameters"]
-    validator_version: Literal["raw-intake-v1", "waveform-v1", "telegraphpole-structure-v1"] = "raw-intake-v1"
+    validator_version: Literal["raw-intake-v1", "waveform-v1"] | PairValidatorVersion = "raw-intake-v1"
     companion: DatasetCompanion | None = None
     input_manifest_sha256: str | None = None
     software_metadata: dict = Field(default_factory=dict)
@@ -95,7 +100,7 @@ class RawDatasetPreview(BaseModel):
     records: int
     channels: int
     points_per_record: int
-    points: list[RawPreviewPoint] = Field(max_length=2048)
+    points: list[RawPreviewPoint] = Field(max_length=MAX_RAW_PREVIEW_POINTS)
     amplitude_unit: None = None
     sample_interval_unit: None = None
     reduction: Literal["min-max"] = "min-max"

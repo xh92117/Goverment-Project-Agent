@@ -155,9 +155,11 @@ def test_internal_channels_cannot_read_server_diagnostics(monkeypatch, auth_enab
 
 
 def test_context_observations_do_not_export_model_or_prompt(registry):
-    emit_context_budget({"used_tokens": 81, "input_limit": 100, "count_method": "byte_upper_bound", "model_name": "private-model"})
+    emit_context_budget({"used_tokens": 84, "input_limit": 100, "count_method": "byte_upper_bound", "model_name": "private-model"})
+    assert registry.snapshot()["metrics"]["context.pressure"]["sum"] == 0
+    emit_context_budget({"used_tokens": 85, "input_limit": 100, "count_method": "byte_upper_bound"})
     values = registry.snapshot()["metrics"]
-    assert values["context.input_used"]["last"] == 81
+    assert values["context.input_used"]["last"] == 85
     assert values["context.pressure"]["sum"] == 1
     assert values["context.over_limit"]["sum"] == 0
     emit_context_budget({"used_tokens": 101, "input_limit": 100, "count_method": "model_estimate"})

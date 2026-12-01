@@ -90,10 +90,69 @@ def test_non_weather_fallback_becomes_research_evidence(monkeypatch):
         tool = search_scoped_web_tools([jina.web_fetch_tool], task=URL, research=current)[0]
         result = json.loads(await tool.ainvoke({"url": URL}))
         assert result["evidence_id"] in current.task.evidence
-        assert "source=public_direct" in result["content"]
+        assert result["content"] == "The current service status is available, updated today."
+        assert any("source=public_direct" in note for note in result["reader_notes"])
+        cached = json.loads(await tool.ainvoke({"url": URL}))
+        assert (cached["content"], cached["reader_notes"]) == (result["content"], result["reader_notes"])
         assert current.run.used["web_fetch"] == 1
     asyncio.run(check())
     current.close()
+
+
+@pytest.mark.parametrize(("base_tag", "directory"), [
+    ("", "/catalog/v2/"),
+    ('<base href="../editions/">', "/catalog/editions/"),
+])
+def test_direct_index_can_follow_real_href_behind_shortened_label(monkeypatch, base_tag, directory):
+    host = "https://news.example.com"
+    detail = host + directory + "notice_(v2).html?lang=en&view=full"
+    shortened = host + directory + "notice_(v2).htm"
+    unseen = host + directory + "other.html"
+    html = (f"<html><head>{base_tag}</head><body><p>Current notices</p>"
+            f'<a href="notice_(v2).html?lang=en&amp;view=full">Read <span>{shortened}</span> in the archive</a>'
+            '<footer><a href="other.html">Older notice</a></footer></body></html>')
+    body = "The public counter opens at nine on weekdays."
+    requests = []
+
+    async def unavailable_reader(*args, **kwargs):
+        return "Error: Reader unavailable"
+
+    @contextmanager
+    def stream(self, method, url):
+        requests.append(url)
+        if url == URL:
+            response = httpx.Response(302, headers={"location": "/catalog/v2/index.html"})
+        elif url == host + "/catalog/v2/index.html":
+            response = httpx.Response(200, headers={"content-type": "text/html"}, stream=httpx.ByteStream(html.encode()))
+        else:
+            assert url == detail
+            response = httpx.Response(200, headers={"content-type": "text/plain"}, stream=httpx.ByteStream(body.encode()))
+        response.request = httpx.Request(method, url)
+        try:
+            yield response
+        finally:
+            response.close()
+
+    monkeypatch.setattr(jina_client.JinaClient, "crawl", unavailable_reader)
+    monkeypatch.setattr(httpx.Client, "stream", stream)
+    current = batch(ResearchRun(ResearchBudgetConfig()))
+
+    async def check():
+        tool = search_scoped_web_tools([jina.web_fetch_tool], task=URL, research=current)[0]
+        assert "Fetch blocked" in await tool.ainvoke({"url": detail})
+        index = json.loads(await tool.ainvoke({"url": URL}))
+        assert index["evidence_id"] and detail in index["content"]
+        assert "Read" in index["content"] and "in the archive" in index["content"]
+        assert "Fetch blocked" in await tool.ainvoke({"url": shortened})
+        assert "Fetch blocked" in await tool.ainvoke({"url": unseen})
+        result = json.loads(await tool.ainvoke({"url": detail}))
+        assert result["evidence_id"] and body in result["content"]
+        assert requests == [URL, host + "/catalog/v2/index.html", detail]
+
+    try:
+        asyncio.run(check())
+    finally:
+        current.close()
 
 
 def test_failed_url_is_not_refetched_without_refresh_and_survives_restore():

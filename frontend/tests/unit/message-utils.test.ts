@@ -3,6 +3,13 @@ import { describe, expect, it } from "vitest";
 import { normalizeAssistantMarkdown, prepareAssistantContent } from "@/features/chat/message-utils";
 
 describe("normalizeAssistantMarkdown", () => {
+  it.each([
+    '仅正文第一行标题改为“# 电线杆现场检测方案（待核定草稿）”，其余正文逐字保持。',
+    '原文是“## 检测依据”，引用不应变成标题。',
+    '使用 `# 标题`，参考 https://example.com/docs#section。',
+  ])("preserves quoted titles and literal hash markers: %s", (content) => {
+    expect(normalizeAssistantMarkdown(content)).toBe(content);
+  });
   it("separates glued headings and markdown tables", () => {
     const normalized = normalizeAssistantMarkdown(
       "## 核心结论###主要检测方法对比|方法 |冷缝检测能力 |\n|:--|:--:|",

@@ -6,7 +6,15 @@ import { useRef, useState } from "react";
 import { apiJson, jsonBody } from "@/shared/api/client";
 import { createId } from "@/shared/lib/ids";
 
+import type { NdtProjectMetadata, NdtProjectMethod } from "./api";
+import {
+  ProjectRegistrationFields,
+  projectRegistration,
+} from "./project-registration";
+
 import styles from "./agentic.module.css";
+
+type ResourceAction = "rename" | "delete" | "registration";
 
 export function ResourceActions({
   title,
@@ -14,6 +22,7 @@ export function ResourceActions({
   kind,
   version,
   owner,
+  projectMetadata,
   onDeleted,
   onEdited,
 }: {
@@ -22,27 +31,52 @@ export function ResourceActions({
   kind: "project" | "thread" | "deliverable";
   version?: number;
   owner: string;
+  projectMetadata?: NdtProjectMetadata;
   onDeleted?: () => void;
   onEdited?: () => void;
 }) {
   const client = useQueryClient();
   const dialog = useRef<HTMLDialogElement>(null);
   const menu = useRef<HTMLDetailsElement>(null);
-  const [action, setAction] = useState<"rename" | "delete">("rename");
+  const [action, setAction] = useState<ResourceAction>("rename");
   const [name, setName] = useState(title);
+  const [method, setMethod] = useState<NdtProjectMethod | "">("");
+  const [specimens, setSpecimens] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const requestKey = useRef<{ signature: string; key: string } | null>(null);
-  function open(next: "rename" | "delete") {
+  const registrationVersion = useRef<number | undefined>(undefined);
+  function open(next: ResourceAction) {
     setAction(next);
     setName(title);
+    if (next === "registration") {
+      registrationVersion.current = version;
+      const registration =
+        projectMetadata?.schema_version === "1.1.0"
+          ? projectMetadata
+          : undefined;
+      setMethod(registration?.method ?? "");
+      setSpecimens(registration?.specimen_ids?.join("\n") ?? "");
+    }
     setError("");
     menu.current?.removeAttribute("open");
     dialog.current?.showModal();
   }
   async function submit() {
     if (busy) return;
-    const signature = JSON.stringify([path, action, name, version]);
+    const metadata =
+      action === "registration"
+        ? projectRegistration(method, specimens)
+        : undefined;
+    const expectedVersion =
+      action === "registration" ? registrationVersion.current : version;
+    const signature = JSON.stringify([
+      path,
+      action,
+      name,
+      expectedVersion,
+      metadata,
+    ]);
     if (requestKey.current?.signature !== signature)
       requestKey.current = { signature, key: createId() };
     setBusy(true);
@@ -58,9 +92,11 @@ export function ResourceActions({
           method: "PATCH",
           headers: { "Idempotency-Key": requestKey.current.key },
           body: jsonBody(
-            kind === "thread"
-              ? { metadata: { title: name.trim() } }
-              : { name: name.trim(), expected_version: version },
+            action === "registration"
+              ? { metadata, expected_version: expectedVersion }
+              : kind === "thread"
+                ? { metadata: { title: name.trim() } }
+                : { name: name.trim(), expected_version: version },
           ),
         });
       requestKey.current = null;
@@ -98,6 +134,9 @@ export function ResourceActions({
           ) : (
             <button onClick={() => open("rename")}>重命名</button>
           )}
+          {kind === "project" && projectMetadata && (
+            <button onClick={() => open("registration")}>检测信息</button>
+          )}
           <button onClick={() => open("delete")}>删除</button>
         </div>
       </details>
@@ -116,12 +155,18 @@ export function ResourceActions({
         >
           <header>
             <h2>
-              {action === "delete" ? "删除" : "重命名"}
-              {kind === "project"
-                ? "项目"
-                : kind === "thread"
-                  ? "对话"
-                  : "成果"}
+              {action === "registration" ? (
+                "项目检测信息"
+              ) : (
+                <>
+                  {action === "delete" ? "删除" : "重命名"}
+                  {kind === "project"
+                    ? "项目"
+                    : kind === "thread"
+                      ? "对话"
+                      : "成果"}
+                </>
+              )}
             </h2>
             <button
               type="button"
@@ -132,7 +177,16 @@ export function ResourceActions({
               <X size={18} />
             </button>
           </header>
-          {action === "rename" ? (
+          {action === "registration" ? (
+            <ProjectRegistrationFields
+              method={method}
+              specimens={specimens}
+              onMethodChange={setMethod}
+              onSpecimensChange={setSpecimens}
+              disabled={busy}
+              previous={projectMetadata}
+            />
+          ) : action === "rename" ? (
             <label>
               名称
               <input
@@ -156,7 +210,13 @@ export function ResourceActions({
             className={styles.primaryButton}
             disabled={busy || (action === "rename" && !name.trim())}
           >
-            {busy ? "处理中…" : action === "delete" ? "确认删除" : "保存名称"}
+            {busy
+              ? "处理中…"
+              : action === "delete"
+                ? "确认删除"
+                : action === "rename"
+                  ? "保存名称"
+                  : "保存检测信息"}
           </button>
         </form>
       </dialog>

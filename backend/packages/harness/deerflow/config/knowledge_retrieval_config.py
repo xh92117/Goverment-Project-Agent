@@ -41,10 +41,11 @@ class KnowledgeEmbeddingConfig(BaseModel):
     batch_size: int = Field(default=32, ge=1, le=256)
     max_input_chars: int = Field(default=8_000, ge=256, le=100_000)
     dimensions: int | None = Field(default=None, ge=1)
+    execution: Literal["local", "external"] = "external"
     model_config = ConfigDict(extra="allow")
 
     def provider_kwargs(self) -> dict[str, Any]:
-        values = self.model_dump(exclude={"enabled", "use", "batch_size", "max_input_chars"}, exclude_none=True)
+        values = self.model_dump(exclude={"enabled", "use", "batch_size", "max_input_chars", "execution"}, exclude_none=True)
         return values
 
 
@@ -75,3 +76,5 @@ class KnowledgeRetrievalConfig(BaseModel):
     chunking: KnowledgeChunkingConfig = Field(default_factory=KnowledgeChunkingConfig)
     embedding: KnowledgeEmbeddingConfig = Field(default_factory=KnowledgeEmbeddingConfig)
     quality: KnowledgeQualityConfig = Field(default_factory=KnowledgeQualityConfig)
+    # Optional, locally installed CrossEncoder; never download weights at query time.
+    reranker_path: str | None = None

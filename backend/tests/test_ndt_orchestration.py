@@ -40,11 +40,20 @@ def schema_operations(tool):
     return operations
 
 
-def test_operation_schemas_match_real_permissions(ndt):
+@pytest.mark.parametrize("legacy_compatibility", [False, True])
+def test_operation_schemas_match_real_permissions(ndt, legacy_compatibility):
+    from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS, LEGACY_KNOWLEDGE_OPERATIONS
+
     for allowed in (ORCHESTRATOR_OPERATIONS, EXPERT_OPERATIONS, READ_ONLY_OPERATIONS, frozenset({"plan"})):
-        tool = ndt.tool(allowed_operations=allowed)
-        assert schema_operations(tool) == allowed
+        tool = ndt.tool(allowed_operations=allowed, legacy_compatibility=legacy_compatibility)
+        expected = allowed - KNOWLEDGE_OPERATIONS
+        if not legacy_compatibility:
+            expected -= LEGACY_KNOWLEDGE_OPERATIONS
+        assert schema_operations(tool) == expected
+        advertised = tool.description.split(". ", 1)[0].removeprefix("Authorized NDT operations: ").removesuffix(".")
+        assert set(advertised.split(", ")) == expected
         assert "runtime" not in tool.tool_call_schema.model_fields
+    assert {tool.name for tool in ndt.knowledge_tools()} == KNOWLEDGE_OPERATIONS
     main = ndt.tool(allowed_operations=ORCHESTRATOR_OPERATIONS)
     with pytest.raises(ValidationError):
         asyncio.run(main.ainvoke({"action": {"operation": "project"}}))
@@ -264,7 +273,8 @@ def test_parent_gets_worker_delivery_but_not_source_or_worker_messages(ndt, monk
     main = CaptureModel(
         responses=[
             AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "public-information organizer", "task": "TASK_INPUT", "tools": ["source_lookup"]}}, "id": "delegate"}]),
-            AIMessage(content="DELIVERED_RESULT"),
+            AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "delivery", "args": {
+                "kind": "professional", "answer": "DELIVERED_RESULT", "source_call_ids": ["delegate"]}}]),
         ]
     )
     monkeypatch.setattr(agent, "create_chat_model", lambda **kwargs: main)
@@ -275,10 +285,10 @@ def test_parent_gets_worker_delivery_but_not_source_or_worker_messages(ndt, monk
     monkeypatch.setattr(agent, "external_tools", lambda _: [source])
     monkeypatch.setattr(agent, "NdtTools", lambda *a, **k: ndt)
     graph = agent.make_ndt_agent({"context": {"project_id": ndt.project_id, "thread_id": ndt.thread_id}}, app_config=config())
-    result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="PARENT_PRIVATE_HISTORY")]}, context={"project_id": "spoofed"}))
+    result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="仅处理 TASK_INPUT，以下留在主会话：PARENT_PRIVATE_HISTORY")]}, context={"project_id": "spoofed"}))
     assert worker.captured, result["messages"]
     assert result["messages"][-1].content == "DELIVERED_RESULT"
-    assert main.bound_names == ["ndt_action", "ask_clarification"]
+    assert main.bound_names == ["ndt_action", "ask_clarification", "ndt_delivery"]
     assert worker.bound_names == ["source_lookup"]
     assert "RAW_SOURCE_ONLY_IN_WORKER" in str(worker.captured)
     assert "RAW_SOURCE_ONLY_IN_WORKER" not in str(main.captured)
@@ -287,14 +297,27 @@ def test_parent_gets_worker_delivery_but_not_source_or_worker_messages(ndt, monk
     assert any(item["operation"] == "delegate_temporary" and item["state"] == "succeeded" for item in trace)
 
 
-def test_standalone_uses_same_orchestration_without_project_access(ndt, monkeypatch):
-    child = CaptureModel(responses=[AIMessage(content="standalone delivery")])
+@pytest.mark.parametrize("knowledge_scope", [None, "public", "private"])
+def test_standalone_uses_same_orchestration_without_project_access(ndt, monkeypatch, knowledge_scope):
+    selected_tools = [f"search_{knowledge_scope}_knowledge"] if knowledge_scope else []
+    searches = []
+    def search(owner, scope, request):
+        searches.append((owner, scope, request.query))
+        return {"results": [], "count": 0, "diagnostic": "RAW_LIBRARY_CONTEXT"}
+    monkeypatch.setattr("app.ndt.kb.runtime.search", search)
+    responses = [AIMessage(content="standalone delivery")]
+    if selected_tools:
+        responses.insert(0, AIMessage(content="", tool_calls=[{
+            "name": selected_tools[0], "args": {"search_request": {"query": "synthetic topic"}}, "id": "knowledge",
+        }]))
+    child = CaptureModel(responses=responses)
     _, executor = real_delegate(ndt, monkeypatch, child)
     monkeypatch.setattr(executor, "create_chat_model", lambda **kwargs: child)
     parent = CaptureModel(
         responses=[
-            AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "text editor", "task": "Edit this sentence"}}, "id": "solo"}]),
-            AIMessage(content="standalone delivery"),
+            AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "text editor", "task": "Edit this sentence", "tools": selected_tools}}, "id": "solo"}]),
+            AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "delivery", "args": {
+                "kind": "professional", "answer": "standalone delivery", "source_call_ids": ["solo"]}}]),
         ]
     )
     monkeypatch.setattr(agent, "create_chat_model", lambda **kwargs: parent)
@@ -307,7 +330,12 @@ def test_standalone_uses_same_orchestration_without_project_access(ndt, monkeypa
     result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="edit")]}))
     assert child.captured, result["messages"]
     assert result["messages"][-1].content == "standalone delivery"
-    assert child.bound_names == []
+    assert set(parent.bound_names) == {"ndt_action", "ask_clarification", "ndt_delivery"}
+    assert child.bound_names == selected_tools
+    assert searches == ([(ndt.owner, knowledge_scope, "synthetic topic")] if knowledge_scope else [])
+    if knowledge_scope:
+        assert "RAW_LIBRARY_CONTEXT" in str(child.captured)
+    assert "RAW_LIBRARY_CONTEXT" not in str(parent.captured)
     assert "<project_memory>" not in str(child.captured)
     delegate = experts.make_delegate(None, prompts={}, app_config=config(), model_name="test", middleware=agent.NdtScopeMiddleware, owner=ndt.owner, thread_id="standalone")
     with pytest.raises(ValidationError):

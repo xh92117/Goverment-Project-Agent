@@ -5,10 +5,13 @@ Both Gateway and Client delegate to these functions.
 """
 
 import errno
+import logging
 import os
 import re
 import stat
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import mkdtemp
 from urllib.parse import quote
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
@@ -294,10 +297,64 @@ def open_upload_file_no_symlink(base_dir: Path, filename: str) -> tuple[Path, ob
     return dest, fh
 
 
+@contextmanager
+def atomic_upload_file(base_dir: Path, filename: str):
+    """Publish a complete upload in one rename; interrupted writes leave the prior file readable."""
+    dest = Path(base_dir) / normalize_filename(filename)
+    staging = Path(mkdtemp(prefix=".upload-", dir=base_dir))
+    staged = staging / "content"
+    staging_fd = None
+    created = False
+    try:
+        if os.name == "posix":
+            # An explicitly shared uploads directory can be renamed into by the
+            # sandbox. Use the private staging directory itself as the rename source.
+            staging_fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            directory_stat = os.fstat(staging_fd)
+            _require_upload_owner(directory_stat)
+            if directory_stat.st_mode & 0o077:
+                raise UnsafeUploadPathError("Upload staging directory must be private")
+            fd = os.open(staged.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=staging_fd)
+            stream = os.fdopen(fd, "wb")
+        else:
+            _, stream = open_upload_file_no_symlink(staging, staged.name)
+        created = True
+        with stream:
+            yield dest, stream
+        try:
+            previous = dest.lstat()
+        except FileNotFoundError:
+            previous = None
+        if previous is not None:
+            if not stat.S_ISREG(previous.st_mode) or previous.st_nlink != 1:
+                raise UnsafeUploadPathError("Upload destination must be an exclusive regular file")
+            _require_upload_owner(previous)
+        validate_path_traversal(dest, Path(base_dir))
+        if staging_fd is None:
+            os.replace(staged, dest)
+        else:
+            os.replace(staged.name, dest, src_dir_fd=staging_fd)
+    finally:
+        try:
+            if created and staging_fd is None:
+                staged.unlink(missing_ok=True)
+            elif created:
+                try:
+                    os.unlink(staged.name, dir_fd=staging_fd)
+                except FileNotFoundError:
+                    pass
+            if os.name != "posix" or staging_fd is not None and os.path.samestat(os.fstat(staging_fd), staging.lstat()):
+                staging.rmdir()
+        except OSError as exc:
+            logging.getLogger(__name__).warning("Upload cleanup failed (error_type=%s)", type(exc).__name__)
+        finally:
+            if staging_fd is not None:
+                os.close(staging_fd)
+
+
 def write_upload_file_no_symlink(base_dir: Path, filename: str, data: bytes) -> Path:
     """Write upload bytes without following a pre-existing destination symlink."""
-    dest, fh = open_upload_file_no_symlink(base_dir, filename)
-    with fh:
+    with atomic_upload_file(base_dir, filename) as (dest, fh):
         fh.write(data)
     return dest
 

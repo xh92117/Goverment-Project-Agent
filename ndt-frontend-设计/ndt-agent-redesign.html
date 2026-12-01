@@ -1,0 +1,3796 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>升拓·NDT — 工程结构无损检测智能体工作台 (UI 改造参考)</title>
+  <style>
+    /* =========================================================
+       Design System — Inspired by Claude Desktop, Codex & Trae
+       ========================================================= */
+    :root {
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
+
+      --radius-xs: 6px;
+      --radius-sm: 8px;
+      --radius-md: 12px;
+      --radius-lg: 16px;
+      --radius-xl: 20px;
+
+      --accent: #10b981;
+      --accent-hover: #059669;
+      --accent-soft: rgba(16, 185, 129, 0.12);
+      --accent-border: rgba(16, 185, 129, 0.32);
+
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.12);
+      --amber-border: rgba(245, 158, 11, 0.32);
+
+      --blue: #3b82f6;
+      --blue-soft: rgba(59, 130, 246, 0.12);
+      --purple: #8b5cf6;
+      --purple-soft: rgba(139, 92, 246, 0.12);
+      --red: #ef4444;
+      --red-soft: rgba(239, 68, 68, 0.12);
+
+      --transition: 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+
+    [data-theme="dark"] {
+      --bg-app: #0b0d11;
+      --bg-sidebar: #101319;
+      --bg-surface: #151921;
+      --bg-elevated: #1c212c;
+      --bg-hover: rgba(255, 255, 255, 0.05);
+      --bg-active: rgba(16, 185, 129, 0.13);
+      --bg-input: #13171f;
+      --bg-code: #0d1016;
+
+      --border-subtle: rgba(255, 255, 255, 0.07);
+      --border-default: rgba(255, 255, 255, 0.11);
+      --border-strong: rgba(255, 255, 255, 0.18);
+
+      --text-primary: #eceff4;
+      --text-secondary: #9aa4b2;
+      --text-muted: #667085;
+      --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.35);
+      --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.55);
+    }
+
+    [data-theme="light"] {
+      --bg-app: #f8f8f6;
+      --bg-sidebar: #f1f0ec;
+      --bg-surface: #ffffff;
+      --bg-elevated: #f5f4f0;
+      --bg-hover: rgba(0, 0, 0, 0.04);
+      --bg-active: rgba(5, 150, 105, 0.10);
+      --bg-input: #ffffff;
+      --bg-code: #f4f4f2;
+
+      --border-subtle: rgba(0, 0, 0, 0.06);
+      --border-default: rgba(0, 0, 0, 0.10);
+      --border-strong: rgba(0, 0, 0, 0.18);
+
+      --text-primary: #181a1f;
+      --text-secondary: #525866;
+      --text-muted: #868c98;
+      --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.05);
+      --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.12);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      line-height: 1.55;
+      color: var(--text-primary);
+      background: var(--bg-app);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, textarea, select {
+      font-family: inherit;
+      font-size: inherit;
+      color: inherit;
+    }
+
+    button { cursor: pointer; border: none; background: transparent; }
+
+    /* Custom Scrollbar */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border-default); border-radius: 99px; }
+    ::-webkit-scrollbar-thumb:hover { background: var(--border-strong); }
+
+    /* =========================================================
+       App Shell Layout (3-Pane Agent IDE)
+       ========================================================= */
+    .app-shell {
+      display: flex;
+      height: 100vh;
+      width: 100vw;
+      overflow: hidden;
+    }
+
+    /* Left Sidebar */
+    .sidebar {
+      width: 264px;
+      min-width: 264px;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      transition: width var(--transition), min-width var(--transition);
+      z-index: 20;
+    }
+    .sidebar.collapsed {
+      width: 0;
+      min-width: 0;
+      overflow: hidden;
+      border-right: none;
+    }
+
+    .sidebar-header {
+      height: 52px;
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      cursor: pointer;
+    }
+    .brand-logo {
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      background: linear-gradient(135deg, #10b981, #047857);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #fff;
+      font-weight: 700;
+      font-size: 13px;
+      box-shadow: 0 2px 8px rgba(16, 185, 129, 0.32);
+    }
+    .brand-title {
+      font-weight: 600;
+      font-size: 13.5px;
+      letter-spacing: -0.01em;
+    }
+    .brand-sub {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      display: block;
+      margin-top: -2px;
+    }
+
+    .icon-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: var(--radius-xs);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-secondary);
+      transition: background var(--transition), color var(--transition);
+    }
+    .icon-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+
+    .sidebar-actions {
+      padding: 10px 12px 6px;
+      display: flex;
+      gap: 6px;
+    }
+    .btn-new-chat {
+      flex: 1;
+      height: 34px;
+      padding: 0 11px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-default);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 500;
+      font-size: 13px;
+      transition: all var(--transition);
+    }
+    .btn-new-chat:hover {
+      border-color: var(--accent-border);
+      background: var(--bg-elevated);
+    }
+    .kbd {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+      background: var(--bg-hover);
+      border: 1px solid var(--border-subtle);
+      border-radius: 4px;
+      padding: 1px 5px;
+    }
+
+    .sidebar-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 6px 10px 14px;
+    }
+
+    .nav-section-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 10px 8px 5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .nav-item {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 7px 9px;
+      border-radius: var(--radius-sm);
+      color: var(--text-secondary);
+      font-size: 13px;
+      font-weight: 450;
+      transition: all var(--transition);
+      cursor: pointer;
+      user-select: none;
+      position: relative;
+    }
+    .nav-item:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .nav-item.active {
+      background: var(--bg-active);
+      color: var(--accent);
+      font-weight: 550;
+    }
+    .nav-item svg { width: 15px; height: 15px; flex-shrink: 0; opacity: 0.85; }
+    .nav-item .badge-count {
+      margin-left: auto;
+      font-size: 10.5px;
+      font-family: var(--font-mono);
+      color: var(--text-muted);
+      background: var(--bg-hover);
+      padding: 1px 6px;
+      border-radius: 99px;
+    }
+
+    /* Project Tree */
+    .project-group { margin-bottom: 4px; }
+    .project-header {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 8px;
+      border-radius: var(--radius-sm);
+      color: var(--text-primary);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .project-header:hover { background: var(--bg-hover); }
+    .project-chevron {
+      width: 14px; height: 14px; color: var(--text-muted);
+      transition: transform var(--transition);
+    }
+    .project-group.open .project-chevron { transform: rotate(90deg); }
+    .project-threads {
+      padding-left: 16px;
+      display: none;
+      margin-top: 2px;
+      border-left: 1px solid var(--border-subtle);
+      margin-left: 14px;
+    }
+    .project-group.open .project-threads { display: block; }
+
+    .thread-item {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 8px;
+      border-radius: var(--radius-xs);
+      color: var(--text-secondary);
+      font-size: 12.5px;
+      cursor: pointer;
+      transition: all var(--transition);
+      margin-bottom: 1px;
+    }
+    .thread-item:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .thread-item.active {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-weight: 500;
+    }
+    .thread-title {
+      flex: 1;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .status-dot {
+      width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+    }
+    .status-dot.amber {
+      background: var(--amber);
+      box-shadow: 0 0 0 3px var(--amber-soft);
+      animation: pulse 1.8s infinite;
+    }
+    .status-dot.green { background: var(--accent); }
+    .status-dot.muted { background: var(--text-muted); opacity: 0.5; }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.6; transform: scale(1.18); }
+    }
+
+    .sidebar-footer {
+      padding: 10px 10px 12px;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .user-chip {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 7px 8px;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      transition: background var(--transition);
+    }
+    .user-chip:hover { background: var(--bg-hover); }
+    .avatar {
+      width: 28px; height: 28px; border-radius: 50%;
+      background: linear-gradient(135deg, #10b981, #0f766e);
+      color: #fff; font-weight: 600; font-size: 12px;
+      display: flex; align-items: center; justify-content: center;
+      flex-shrink: 0;
+    }
+    .user-meta { flex: 1; min-width: 0; }
+    .user-name { font-size: 12.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .user-role { font-size: 11px; color: var(--text-muted); }
+
+    /* =========================================================
+       Main Stage & Top Bar
+       ========================================================= */
+    .main-stage {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-app);
+      position: relative;
+    }
+
+    .topbar {
+      height: 52px;
+      padding: 0 18px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: var(--bg-app);
+      flex-shrink: 0;
+      gap: 12px;
+    }
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .breadcrumb {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .breadcrumb strong { color: var(--text-primary); font-weight: 600; }
+    .mode-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 99px;
+      font-size: 11.5px;
+      font-weight: 550;
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid var(--accent-border);
+    }
+    .mode-pill.amber {
+      background: var(--amber-soft);
+      color: var(--amber);
+      border-color: var(--amber-border);
+    }
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      font-size: 12.5px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all var(--transition);
+      border: 1px solid var(--border-default);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+    }
+    .btn:hover { background: var(--bg-elevated); border-color: var(--border-strong); }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .btn-ghost { border-color: transparent; background: transparent; color: var(--text-secondary); }
+    .btn-ghost:hover { background: var(--bg-hover); color: var(--text-primary); border-color: transparent; }
+    .btn-sm { height: 28px; padding: 0 10px; font-size: 12px; }
+
+    /* Content Area Split (Center + Right Canvas/Inspector) */
+    .workspace-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      overflow: hidden;
+    }
+
+    .view-container {
+      flex: 1;
+      min-width: 0;
+      display: none;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .view-container.active { display: flex; }
+
+    /* =========================================================
+       1. Agent Workbench (Welcome + Streaming Chat)
+       ========================================================= */
+    .chat-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 24px 28px 32px;
+      scroll-behavior: smooth;
+    }
+    .chat-inner {
+      max-width: 820px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 22px;
+    }
+
+    /* Welcome Hero */
+    .welcome-hero {
+      max-width: 740px;
+      margin: 8vh auto 0;
+      text-align: center;
+    }
+    .welcome-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 12px;
+      border-radius: 99px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 12px;
+      font-weight: 500;
+      margin-bottom: 14px;
+      border: 1px solid var(--accent-border);
+    }
+    .welcome-hero h1 {
+      font-size: 28px;
+      font-weight: 650;
+      letter-spacing: -0.025em;
+      margin-bottom: 8px;
+    }
+    .welcome-hero p {
+      color: var(--text-secondary);
+      font-size: 14px;
+      margin-bottom: 26px;
+    }
+    .mode-grid {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 10px;
+      margin-bottom: 24px;
+    }
+    .mode-card {
+      padding: 14px 10px;
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      transition: all var(--transition);
+    }
+    .mode-card:hover {
+      border-color: var(--accent-border);
+      transform: translateY(-2px);
+      background: var(--bg-elevated);
+    }
+    .mode-card.selected {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .mode-card span { font-size: 12.5px; font-weight: 550; }
+    .mode-card small { font-size: 11px; color: var(--text-muted); text-align: center; }
+
+    .quick-prompts {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+      text-align: left;
+    }
+    .quick-prompt {
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      cursor: pointer;
+      transition: all var(--transition);
+    }
+    .quick-prompt:hover { border-color: var(--border-strong); background: var(--bg-elevated); }
+    .quick-prompt strong { display: block; font-size: 13px; margin-bottom: 3px; }
+    .quick-prompt span { font-size: 12px; color: var(--text-secondary); }
+
+    /* Message Bubbles — Claude/Codex clean editorial layout */
+    .msg-row { display: flex; flex-direction: column; gap: 6px; }
+    .msg-row.user { align-items: flex-end; }
+    .msg-user-bubble {
+      max-width: 78%;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-default);
+      padding: 11px 16px;
+      border-radius: 16px 16px 4px 16px;
+      font-size: 13.5px;
+      color: var(--text-primary);
+    }
+    .msg-assistant {
+      display: flex;
+      gap: 13px;
+      align-items: flex-start;
+    }
+    .agent-avatar {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #10b981, #047857);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      margin-top: 2px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .msg-body {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .msg-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .msg-meta strong { color: var(--text-primary); font-weight: 600; font-size: 13px; }
+
+    /* Thinking & Tool-Call Trace Accordion (Claude / Trae style) */
+    .trace-box {
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+    }
+    .trace-header {
+      padding: 8px 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      user-select: none;
+    }
+    .trace-header:hover { background: var(--bg-hover); }
+    .trace-spinner {
+      width: 12px; height: 12px; border-radius: 50%;
+      border: 2px solid var(--accent-soft);
+      border-top-color: var(--accent);
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .trace-content {
+      padding: 0 12px 10px 30px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      border-top: 1px solid var(--border-subtle);
+      display: none;
+    }
+    .trace-box.open .trace-content { display: block; padding-top: 10px; }
+    .tool-step {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 5px 0;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+    .tool-tag {
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--blue-soft);
+      color: var(--blue);
+      font-size: 10.5px;
+      flex-shrink: 0;
+    }
+    .tool-tag.sdk { background: var(--purple-soft); color: var(--purple); }
+    .tool-tag.ok { background: var(--accent-soft); color: var(--accent); }
+
+    /* Prose & Markdown */
+    .prose { font-size: 13.8px; line-height: 1.68; color: var(--text-primary); }
+    .prose p { margin-bottom: 9px; }
+    .prose p:last-child { margin-bottom: 0; }
+    .prose ul, .prose ol { padding-left: 20px; margin-bottom: 10px; }
+    .prose li { margin-bottom: 4px; }
+    .prose code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+    .citation {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 0 6px;
+      border-radius: 4px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 11.5px;
+      font-family: var(--font-mono);
+      cursor: pointer;
+      vertical-align: baseline;
+      margin: 0 2px;
+    }
+    .citation:hover { background: var(--accent); color: #fff; }
+
+    .stream-cursor {
+      display: inline-block;
+      width: 7px;
+      height: 15px;
+      background: var(--accent);
+      border-radius: 1px;
+      vertical-align: text-bottom;
+      margin-left: 3px;
+      animation: blink 0.9s steps(2) infinite;
+    }
+    @keyframes blink { 50% { opacity: 0; } }
+
+    /* Inline Human-in-the-Loop Authorization Card (Codex / Claude Code style) */
+    .approval-card {
+      border: 1px solid var(--amber-border);
+      background: linear-gradient(180deg, rgba(245, 158, 11, 0.07), var(--bg-surface) 45%);
+      border-radius: var(--radius-lg);
+      padding: 16px 18px;
+      box-shadow: var(--shadow-sm);
+    }
+    .approval-card.resolved {
+      border-color: var(--accent-border);
+      background: var(--bg-surface);
+      opacity: 0.92;
+    }
+    .approval-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .approval-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 13.5px;
+      color: var(--amber);
+    }
+    .approval-card.resolved .approval-title { color: var(--accent); }
+    .approval-meta-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      margin-bottom: 12px;
+      font-size: 12px;
+    }
+    .approval-meta-grid label { display: block; color: var(--text-muted); font-size: 11px; margin-bottom: 2px; }
+    .approval-options {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .approval-opt {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 9px 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-default);
+      background: var(--bg-surface);
+      cursor: pointer;
+      transition: all var(--transition);
+    }
+    .approval-opt:hover { border-color: var(--accent-border); }
+    .approval-opt.selected {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .approval-opt input { margin-top: 3px; accent-color: var(--accent); }
+    .approval-opt strong { display: block; font-size: 12.5px; }
+    .approval-opt small { color: var(--text-muted); font-size: 11px; }
+    .approval-footer {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    /* Inline Artifact Card (Claude Artifacts style) */
+    .artifact-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-default);
+      cursor: pointer;
+      transition: all var(--transition);
+    }
+    .artifact-card:hover {
+      border-color: var(--accent-border);
+      background: var(--bg-elevated);
+    }
+    .artifact-left { display: flex; align-items: center; gap: 11px; }
+    .artifact-icon {
+      width: 36px; height: 36px; border-radius: 9px;
+      background: var(--accent-soft); color: var(--accent);
+      display: flex; align-items: center; justify-content: center;
+    }
+    .artifact-info strong { display: block; font-size: 13px; }
+    .artifact-info span { font-size: 11.5px; color: var(--text-muted); }
+
+    .msg-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      margin-top: 2px;
+    }
+
+    /* Composer (Claude / Codex Floating Prompt Box) */
+    .composer-wrap {
+      padding: 10px 28px 18px;
+      background: linear-gradient(180deg, transparent, var(--bg-app) 28%);
+      flex-shrink: 0;
+    }
+    .composer-box {
+      max-width: 820px;
+      margin: 0 auto;
+      background: var(--bg-input);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
+      padding: 10px 12px 10px 14px;
+      box-shadow: var(--shadow-sm);
+      transition: border-color var(--transition), box-shadow var(--transition);
+    }
+    .composer-box:focus-within {
+      border-color: var(--accent-border);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+    .composer-attachments {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+    .attach-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 6px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+    .composer-textarea {
+      width: 100%;
+      min-height: 44px;
+      max-height: 150px;
+      resize: none;
+      border: none;
+      outline: none;
+      background: transparent;
+      color: var(--text-primary);
+      font-size: 13.8px;
+      line-height: 1.55;
+    }
+    .composer-textarea::placeholder { color: var(--text-muted); }
+    .composer-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 8px;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .composer-left, .composer-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .pill-select {
+      height: 28px;
+      padding: 0 9px;
+      border-radius: var(--radius-xs);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+      font-size: 12px;
+      outline: none;
+      cursor: pointer;
+    }
+    .pill-toggle {
+      height: 28px;
+      padding: 0 9px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--border-subtle);
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: all var(--transition);
+    }
+    .pill-toggle:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .pill-toggle.active {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+    }
+    .btn-send {
+      width: 32px; height: 32px; border-radius: 9px;
+      background: var(--accent); color: #fff;
+      display: inline-flex; align-items: center; justify-content: center;
+      transition: all var(--transition);
+    }
+    .btn-send:hover { background: var(--accent-hover); transform: translateY(-1px); }
+    .btn-send.stop { background: var(--red); }
+
+    /* =========================================================
+       Right Contextual Panel (Artifacts / Canvas / Context)
+       ========================================================= */
+    .right-panel {
+      width: 410px;
+      min-width: 410px;
+      background: var(--bg-sidebar);
+      border-left: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      transition: width var(--transition), min-width var(--transition);
+    }
+    .right-panel.collapsed {
+      width: 0;
+      min-width: 0;
+      overflow: hidden;
+      border-left: none;
+    }
+    .right-tabs {
+      height: 46px;
+      padding: 0 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+    .tab-group { display: flex; gap: 4px; }
+    .tab-btn {
+      padding: 5px 10px;
+      border-radius: var(--radius-xs);
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      transition: all var(--transition);
+    }
+    .tab-btn:hover { color: var(--text-primary); background: var(--bg-hover); }
+    .tab-btn.active {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+    }
+    .right-content {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px;
+      display: none;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .right-content.active { display: flex; }
+
+    .deliverable-mini {
+      padding: 11px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      transition: all var(--transition);
+    }
+    .deliverable-mini:hover { border-color: var(--accent-border); }
+    .deliverable-mini strong { font-size: 12.5px; display: block; }
+    .deliverable-mini small { font-size: 11px; color: var(--text-muted); }
+
+    /* Canvas Editor inside Right Panel */
+    .canvas-doc {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 16px;
+      flex: 1;
+      overflow-y: auto;
+    }
+    .canvas-doc h2 { font-size: 16px; margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--border-subtle); }
+    .canvas-doc h3 { font-size: 13.5px; color: var(--accent); margin: 14px 0 6px; }
+    .canvas-doc p { font-size: 12.8px; color: var(--text-secondary); margin-bottom: 8px; line-height: 1.65; }
+    .canvas-editor-textarea {
+      width: 100%;
+      height: 100%;
+      min-height: 360px;
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 12px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.6;
+      resize: none;
+      outline: none;
+    }
+
+    .context-footer {
+      padding: 10px 14px;
+      border-top: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+    .progress-bar {
+      height: 5px;
+      border-radius: 99px;
+      background: var(--bg-hover);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 24%;
+      background: linear-gradient(90deg, var(--accent), #34d399);
+      border-radius: 99px;
+    }
+
+    /* =========================================================
+       2. Data Analysis Center (Waveform + SDK + IAE Contour)
+       ========================================================= */
+    .page-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px 26px 36px;
+    }
+    .page-inner {
+      max-width: 1160px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 14px;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .card-title { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+
+    .waveform-box {
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      margin-bottom: 12px;
+      position: relative;
+    }
+    .waveform-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      margin-bottom: 6px;
+      font-family: var(--font-mono);
+    }
+    canvas.wave-canvas {
+      width: 100%;
+      height: 135px;
+      display: block;
+      cursor: crosshair;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .kpi-card {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 12px 14px;
+    }
+    .kpi-card label { font-size: 11.5px; color: var(--text-muted); font-family: var(--font-mono); }
+    .kpi-card .kpi-val { font-size: 22px; font-weight: 650; margin-top: 4px; font-family: var(--font-mono); color: var(--accent); }
+
+    .data-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    .data-table th {
+      text-align: left;
+      padding: 9px 12px;
+      color: var(--text-muted);
+      font-weight: 500;
+      border-bottom: 1px solid var(--border-default);
+      font-size: 12px;
+    }
+    .data-table td {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .data-table tr:hover td { background: var(--bg-hover); }
+
+    /* Multi-SDK Minimalist Adapter UI (Calm Studio Style) */
+    .data-command-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+    }
+    .sdk-crumb-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .sdk-crumb-sep { color: var(--text-muted); font-size: 12px; user-select: none; }
+    .sdk-picker-btn {
+      height: 32px;
+      padding: 0 10px;
+      border-radius: var(--radius-xs);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-default);
+      color: var(--text-primary);
+      font-size: 12.5px;
+      font-weight: 550;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      transition: all var(--transition);
+    }
+    .sdk-picker-btn:hover { border-color: var(--accent-border); background: var(--bg-hover); }
+    .sdk-dot {
+      width: 7px; height: 7px; border-radius: 50%;
+      background: var(--accent); flex-shrink: 0;
+    }
+    .quiet-select {
+      height: 32px;
+      padding: 0 8px;
+      border-radius: var(--radius-xs);
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--text-primary);
+      font-size: 12.5px;
+      outline: none;
+      cursor: pointer;
+      transition: background var(--transition), border-color var(--transition);
+    }
+    .quiet-select:hover, .quiet-select:focus {
+      background: var(--bg-elevated);
+      border-color: var(--border-subtle);
+    }
+    .quiet-select option { background: var(--bg-surface); color: var(--text-primary); }
+
+    .param-inline-note {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-bottom: 12px;
+      padding: 0 2px;
+    }
+    .param-inline-note strong { color: var(--text-secondary); font-weight: 500; }
+    .param-inline-note .modified-dot { color: var(--amber); font-weight: 500; }
+    .text-link {
+      color: var(--accent);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 2px 4px;
+      border-radius: 4px;
+    }
+    .text-link:hover { background: var(--accent-soft); }
+
+    .status-text {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    .status-text::before {
+      content: "";
+      width: 6px; height: 6px; border-radius: 50%;
+      background: var(--accent);
+    }
+    .status-text.amber::before { background: var(--amber); }
+
+    .cap-tags { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+    .cap-tag {
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--bg-code);
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+    .cap-tag.accent { color: var(--accent); background: var(--accent-soft); }
+    .cap-tag.amber { color: var(--amber); background: var(--amber-soft); }
+
+    .result-alert {
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      border-left: 3px solid var(--amber);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-size: 12.5px;
+      margin-bottom: 14px;
+    }
+    .vendor-accordion, .history-accordion {
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      overflow: hidden;
+    }
+    .vendor-accordion {
+      margin-top: 14px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-code);
+    }
+    .vendor-accordion summary, .history-accordion summary {
+      padding: 10px 14px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      user-select: none;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .vendor-accordion summary { padding: 8px 12px; font-size: 12px; font-family: var(--font-mono); }
+    .vendor-accordion summary:hover, .history-accordion summary:hover { color: var(--text-primary); background: var(--bg-hover); }
+    .vendor-accordion pre {
+      padding: 10px 12px;
+      border-top: 1px solid var(--border-subtle);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      overflow-x: auto;
+      line-height: 1.55;
+    }
+    .history-body {
+      padding: 12px 16px 16px;
+      border-top: 1px solid var(--border-subtle);
+    }
+    .sdk-icon-badge {
+      width: 26px; height: 26px; border-radius: 6px;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 12px; font-weight: 600; flex-shrink: 0;
+      background: var(--accent-soft); color: var(--accent);
+    }
+    .sdk-market-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+    .sdk-market-card {
+      padding: 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      cursor: pointer;
+      transition: all var(--transition);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .sdk-market-card:hover { border-color: var(--accent-border); }
+    .sdk-market-card.active { border-color: var(--accent); background: var(--accent-soft); }
+    .dyn-param-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+
+    /* =========================================================
+       3. Knowledge Base & Graph + 4. Settings
+       ========================================================= */
+    .seg-tabs {
+      display: inline-flex;
+      padding: 3px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      gap: 2px;
+    }
+    .seg-tab {
+      padding: 5px 12px;
+      border-radius: 6px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      font-weight: 500;
+      transition: all var(--transition);
+    }
+    .seg-tab.active { background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--shadow-sm); }
+
+    .settings-layout {
+      display: grid;
+      grid-template-columns: 200px 1fr;
+      gap: 18px;
+      align-items: start;
+    }
+    .settings-nav {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 8px;
+    }
+    .settings-panel { display: none; }
+    .settings-panel.active { display: block; }
+
+    .skill-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 12px;
+    }
+    .skill-card {
+      padding: 14px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+    }
+
+    /* Switch */
+    .switch {
+      width: 34px; height: 19px; border-radius: 99px;
+      background: var(--border-strong);
+      position: relative;
+      cursor: pointer;
+      transition: background var(--transition);
+      flex-shrink: 0;
+    }
+    .switch.on { background: var(--accent); }
+    .switch::after {
+      content: "";
+      position: absolute;
+      top: 2px; left: 2px;
+      width: 15px; height: 15px; border-radius: 50%;
+      background: #fff;
+      transition: transform var(--transition);
+    }
+    .switch.on::after { transform: translateX(15px); }
+
+    /* Form Controls */
+    .form-row { margin-bottom: 12px; }
+    .form-row label { display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 5px; }
+    .input {
+      width: 100%;
+      height: 34px;
+      padding: 0 11px;
+      border-radius: var(--radius-xs);
+      background: var(--bg-code);
+      border: 1px solid var(--border-default);
+      outline: none;
+      color: var(--text-primary);
+    }
+    .input:focus { border-color: var(--accent); }
+
+    /* Modal & Command Palette */
+    .modal-backdrop {
+      position: fixed; inset: 0;
+      background: rgba(0, 0, 0, 0.58);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      padding: 20px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-box {
+      width: 100%;
+      max-width: 500px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-lg);
+      overflow: hidden;
+    }
+    .modal-head {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 600;
+    }
+    .modal-body { padding: 16px 18px; }
+    .modal-foot {
+      padding: 12px 18px;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    /* Toast */
+    .toast-wrap {
+      position: fixed;
+      bottom: 22px;
+      right: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 200;
+    }
+    .toast {
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      border: 1px solid var(--accent-border);
+      color: var(--text-primary);
+      font-size: 12.5px;
+      box-shadow: var(--shadow-lg);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      animation: slideIn 200ms ease;
+    }
+    @keyframes slideIn {
+      from { opacity: 0; transform: translateY(10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* Responsive adjustments */
+    @media (max-width: 1120px) {
+      .right-panel { width: 340px; min-width: 340px; }
+      .mode-grid { grid-template-columns: repeat(3, 1fr); }
+    }
+    @media (max-width: 860px) {
+      .right-panel { position: fixed; right: 0; top: 52px; bottom: 0; z-index: 30; }
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+  </style>
+</head>
+<body>
+<div class="app-shell">
+  <!-- ================= LEFT SIDEBAR ================= -->
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-header">
+      <div class="brand" onclick="switchView('workbench', true)">
+        <div class="brand-logo">检</div>
+        <div>
+          <div class="brand-title">升拓 · NDT Agent</div>
+          <span class="brand-sub">工程结构无损检测大模型</span>
+        </div>
+      </div>
+      <button class="icon-btn" title="折叠侧栏" onclick="toggleSidebar()">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+      </button>
+    </div>
+
+    <div class="sidebar-actions">
+      <button class="btn-new-chat" onclick="startNewChat()">
+        <span style="display:flex;align-items:center;gap:6px;">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          新建对话
+        </span>
+        <span class="kbd">Ctrl+K</span>
+      </button>
+    </div>
+
+    <div class="sidebar-scroll">
+      <div class="nav-section-label">工作区</div>
+      <div class="nav-item active" data-nav="workbench" onclick="switchView('workbench')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a4 4 0 0 1 4 4v2h2a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2V6a4 4 0 0 1 4-4z"/><circle cx="9" cy="14" r="1"/><circle cx="15" cy="14" r="1"/></svg>
+        智能体工作台
+      </div>
+      <div class="nav-item" data-nav="data" onclick="switchView('data')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+        数据分析中心
+      </div>
+      <div class="nav-item" data-nav="deliverables" onclick="switchView('deliverables')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+        成果中心
+        <span style="margin-left:auto;font-size:11px;color:var(--text-muted);font-family:var(--font-mono);" id="delivCount">3</span>
+      </div>
+      <div class="nav-item" data-nav="knowledge" onclick="switchView('knowledge')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        知识库
+      </div>
+
+      <div class="nav-section-label">
+        <span>检测项目</span>
+        <button class="icon-btn" style="width:20px;height:20px;" title="创建检测项目" onclick="openModal('projectModal')">+</button>
+      </div>
+
+      <div class="project-group open" id="proj-bridge">
+        <div class="project-header" onclick="this.parentElement.classList.toggle('open')">
+          <svg class="project-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span>桥梁构件检测演示</span>
+        </div>
+        <div class="project-threads">
+          <div class="thread-item active" data-thread="approval" onclick="loadThread('approval')">
+            <span class="status-dot amber" title="等待执行授权"></span>
+            <span class="thread-title">补充标准证据</span>
+          </div>
+          <div class="thread-item" data-thread="report" onclick="loadThread('report')">
+            <span class="status-dot green"></span>
+            <span class="thread-title">桥梁构件报告编写</span>
+          </div>
+          <div class="thread-item" data-thread="analysis" onclick="loadThread('analysis')">
+            <span class="status-dot muted"></span>
+            <span class="thread-title">采样波形分析讨论</span>
+          </div>
+          <div class="thread-item" data-thread="plan" onclick="loadThread('plan')">
+            <span class="status-dot muted"></span>
+            <span class="thread-title">桥梁构件方案讨论</span>
+          </div>
+          <div class="thread-item" data-thread="qa" onclick="loadThread('qa')">
+            <span class="status-dot muted"></span>
+            <span class="thread-title">冲击回波检测准备</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="project-group" id="proj-pile">
+        <div class="project-header" onclick="this.parentElement.classList.toggle('open')">
+          <svg class="project-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span>桩基检测演示</span>
+        </div>
+        <div class="project-threads">
+          <div class="thread-item" onclick="loadThread('standalone')">
+            <span class="status-dot muted"></span>
+            <span class="thread-title">低应变完整性评估</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="nav-section-label">独立对话</div>
+      <div class="thread-item" data-thread="standalone" onclick="loadThread('standalone')" style="padding-left:10px;">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span class="thread-title">无损检测方法比较</span>
+      </div>
+    </div>
+
+    <div class="sidebar-footer">
+      <div class="nav-item" data-nav="settings" onclick="switchView('settings')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        系统设置
+      </div>
+      <div class="nav-item" onclick="toggleTheme()">
+        <svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/></svg>
+        <span id="themeLabel">切换浅色主题</span>
+      </div>
+      <div class="user-chip" onclick="showToast('当前账号：ndt-demo@example.test (系统管理员)')">
+        <div class="avatar">N</div>
+        <div class="user-meta">
+          <div class="user-name">ndt-demo@example.test</div>
+          <div class="user-role">系统管理员 · 已连接</div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ================= MAIN STAGE ================= -->
+  <main class="main-stage">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="icon-btn" id="expandSidebarBtn" style="display:none;" title="展开侧栏" onclick="toggleSidebar()">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+        </button>
+        <div class="breadcrumb" id="topBreadcrumb">
+          <span>桥梁构件检测演示</span>
+          <span>/</span>
+          <strong>补充标准证据</strong>
+        </div>
+        <span class="status-text amber" id="topModePill" style="margin-left:6px;">标准问答 · 等待授权</span>
+      </div>
+      <div class="topbar-right">
+        <button class="icon-btn" onclick="openModal('cmdModal')" title="全局搜索 (Ctrl+K)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        </button>
+        <button class="btn btn-ghost btn-sm" id="toggleRightBtn" onclick="toggleRightPanel()">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+          产物画布
+        </button>
+      </div>
+    </header>
+
+    <div class="workspace-body">
+      <!-- ==================== VIEW 1: WORKBENCH ==================== -->
+      <section class="view-container active" id="view-workbench">
+        <div class="chat-scroll" id="chatScroll">
+          <!-- Welcome state (hidden when thread is open) -->
+          <div class="welcome-hero" id="welcomeHero" style="display:none;">
+            <div class="welcome-badge">✦ 升拓·NDT 智能体引擎 v2.6 · 支持流式推理与工具协同</div>
+            <h1>工程结构无损检测大模型</h1>
+            <p>围绕检测项目串联「标准问答 → 方案编制 → 波形 SDK 分析 → 报告生成」全流程</p>
+
+            <div class="mode-grid">
+              <div class="mode-card selected" onclick="selectMode(this, '通用对话')">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                <span>通用对话</span>
+                <small>自由问答与比较</small>
+              </div>
+              <div class="mode-card" onclick="selectMode(this, '标准问答')">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+                <span>标准问答</span>
+                <small>规范原文溯源</small>
+              </div>
+              <div class="mode-card" onclick="selectMode(this, '检测方案')">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                <span>检测方案</span>
+                <small>起草现场方案</small>
+              </div>
+              <div class="mode-card" onclick="selectMode(this, '数据分析')">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                <span>数据分析</span>
+                <small>波形复核与解读</small>
+              </div>
+              <div class="mode-card" onclick="selectMode(this, '检测报告')">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M9 15l2 2 4-4"/></svg>
+                <span>检测报告</span>
+                <small>导入结果写报告</small>
+              </div>
+            </div>
+
+            <div class="quick-prompts">
+              <div class="quick-prompt" onclick="sendQuickPrompt('冲击回波检测前，应核对哪些现场条件与仪器校准记录？', '标准问答')">
+                <strong>📖 冲击回波检测准备核对</strong>
+                <span>检索知识库规范原文，输出带条款引用的核对清单</span>
+              </div>
+              <div class="quick-prompt" onclick="sendQuickPrompt('请为桥梁构件 A01 与 A02 起草冲击回波现场检测方案草稿。', '检测方案')">
+                <strong>📝 起草桥梁构件检测方案</strong>
+                <span>自动关联项目模板，并在右侧画布生成可编辑草稿</span>
+              </div>
+              <div class="quick-prompt" onclick="sendQuickPrompt('请解读 A01 电杆采样.bin 的双通道波形特征与 Fcu=96.61 指标。', '数据分析')">
+                <strong>📈 采样波形复核与指标解读</strong>
+                <span>结合数据分析中心 SDK 指标给出异常排查步骤</span>
+              </div>
+              <div class="quick-prompt" onclick="sendQuickPrompt('导入构件 A01 已推送的检测结果，生成桥梁构件检测报告正文草稿。', '检测报告')">
+                <strong>📑 一键导入结果生成报告</strong>
+                <span>调用项目检测结果快照，流式起草标准化检测报告</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Active Chat Stream -->
+          <div class="chat-inner" id="chatStream"></div>
+        </div>
+
+        <!-- Floating Composer (Minimal Claude/Codex style) -->
+        <div class="composer-wrap">
+          <div class="composer-box">
+            <textarea class="composer-textarea" id="chatInput" rows="2" placeholder="输入检测问题、波形复核或报告起草需求（Enter 发送）..."></textarea>
+            <div class="composer-toolbar">
+              <div class="composer-left">
+                <select class="quiet-select" id="composerMode" style="height:28px;font-size:12px;color:var(--text-secondary);" onchange="updateModeBadge()">
+                  <option value="标准问答">标准问答</option>
+                  <option value="通用对话">通用对话</option>
+                  <option value="检测方案">检测方案</option>
+                  <option value="数据分析">数据分析</option>
+                  <option value="检测报告">检测报告</option>
+                </select>
+                <button class="icon-btn" title="上传附件 (BIN / OAC3 / PDF / MD)" onclick="showToast('支持上传 BIN / OAC3 / PDF / MD 文件')">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                </button>
+                <button class="icon-btn" id="kbToggleBtn" style="color:var(--accent);" title="已开启知识库联网检索" onclick="this.style.color = this.style.color ? '' : 'var(--accent)'">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                </button>
+              </div>
+              <div class="composer-right">
+                <select class="quiet-select" style="height:28px;font-size:12px;color:var(--text-muted);">
+                  <option>NDT 默认模型</option>
+                  <option>NDT-Pro 推理版</option>
+                </select>
+                <button class="btn-send" id="sendBtn" onclick="handleSendOrStop()" title="发送">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 2: DATA ANALYSIS CENTER (MINIMALIST MULTI-SDK STUDIO) ==================== -->
+      <section class="view-container" id="view-data">
+        <div class="page-scroll">
+          <div class="page-inner" style="max-width:1040px;gap:16px;">
+            <!-- 1. Single-Line Command Bar (Zero tag soup, scales cleanly to 50+ SDKs) -->
+            <div class="data-command-bar">
+              <div class="sdk-crumb-group">
+                <select class="quiet-select" id="dataProjectSelect" onchange="showToast('已切换项目：' + this.value)">
+                  <option>桥梁构件检测演示</option>
+                  <option>桩基检测演示</option>
+                </select>
+                <span class="sdk-crumb-sep">/</span>
+                <button class="sdk-picker-btn" onclick="openSdkMarket()" title="切换分析软件 / SDK">
+                  <span class="sdk-dot"></span>
+                  <span id="activeSdkName">电杆综合检测 SDK</span>
+                  <span style="color:var(--text-muted);font-weight:400;font-size:11px;">▾</span>
+                </button>
+                <span class="sdk-crumb-sep" id="sdkOpSep" style="display:none;">/</span>
+                <select class="quiet-select" id="sdkOperationSelect" style="display:none;" onchange="onOperationChange()"></select>
+              </div>
+
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button class="btn btn-ghost btn-sm" id="uploadHintBtn" onclick="triggerSdkUpload()">上传</button>
+                <button class="btn btn-ghost btn-sm" onclick="openDynamicParamModal()">参数</button>
+                <button class="btn btn-primary btn-sm" id="runSdkBtn" onclick="runActiveSdk()">运行分析</button>
+              </div>
+            </div>
+
+            <!-- 2. Input Data & Waveform Preview Card -->
+            <div class="card">
+              <div class="card-header" style="margin-bottom:8px;">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <select class="quiet-select" id="dataFileSelect" style="font-weight:550;padding-left:2px;" onchange="onDataFileChange()"></select>
+                  <select class="quiet-select" id="recordSelect" style="color:var(--text-secondary);" onchange="renderInputPreview()"></select>
+                </div>
+                <div style="display:flex;align-items:center;gap:4px;" id="waveZoomControls">
+                  <button class="icon-btn" title="缩小波形" onclick="zoomWave(0.75)">−</button>
+                  <button class="icon-btn" title="放大波形" onclick="zoomWave(1.35)">+</button>
+                  <button class="icon-btn" title="重置缩放" onclick="zoomWave(0)">↺</button>
+                </div>
+              </div>
+
+              <!-- Single Quiet Parameter Note Line (No boxed pills) -->
+              <div class="param-inline-note">
+                <div id="paramInlineSummary">原文件参数 · 设计长度 10 m · 露出长度 8 m</div>
+                <button class="text-link" onclick="openDynamicParamModal()">修改参数</button>
+              </div>
+
+              <div id="inputPreviewHost"></div>
+            </div>
+
+            <!-- 3. Focused Multi-Modal SDK Result Card -->
+            <div class="card">
+              <div class="card-header">
+                <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;">
+                  <div class="card-title" id="resultPanelTitle">分析结果</div>
+                  <span style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono);" id="resultRunMeta">最近运行 · 0.62s</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <select class="quiet-select" id="resultExportSelect" style="font-size:12px;color:var(--text-secondary);" onchange="handleResultExport(this)"></select>
+                  <button class="btn btn-sm" onclick="askAgentAboutCurrentSdk()">✦ 智能体解读</button>
+                </div>
+              </div>
+
+              <div id="resultBlocksHost"></div>
+
+              <!-- Subtle Adaptive Push Bar -->
+              <div id="pushResultBar" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border-subtle);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;"></div>
+            </div>
+
+            <!-- 4. Collapsible Task History (Progressive Disclosure) -->
+            <details class="history-accordion">
+              <summary>
+                <span>历史分析记录 <span id="historyCountText" style="color:var(--text-muted);font-family:var(--font-mono);">(4)</span></span>
+                <span style="font-size:11.5px;color:var(--text-muted);">展开查看或按任务 ID 检索 ▾</span>
+              </summary>
+              <div class="history-body">
+                <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+                  <select class="pill-select" id="historySdkFilter" style="height:28px;" onchange="renderHistoryTable()">
+                    <option value="all">全部 SDK</option>
+                  </select>
+                  <input class="input" id="historySearchInput" placeholder="按任务 ID 或文件名检索..." style="width:220px;height:28px;font-size:12px;" oninput="renderHistoryTable()" />
+                </div>
+                <table class="data-table">
+                  <thead><tr><th>任务 ID</th><th>数据文件</th><th>SDK · 操作</th><th>时间</th><th></th></tr></thead>
+                  <tbody id="historyTableBody"></tbody>
+                </table>
+              </div>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 3: DELIVERABLES CENTER ==================== -->
+      <section class="view-container" id="view-deliverables">
+        <div class="page-scroll">
+          <div class="page-inner">
+            <div class="card">
+              <div class="card-header">
+                <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                  <div class="card-title">成果中心 · 桥梁构件检测演示</div>
+                  <div class="seg-tabs">
+                    <button class="seg-tab active" onclick="filterDeliverables(this, 'report')">检测报告</button>
+                    <button class="seg-tab" onclick="filterDeliverables(this, 'plan')">检测方案</button>
+                    <button class="seg-tab" onclick="filterDeliverables(this, 'result')">检测结果</button>
+                  </div>
+                </div>
+                <div style="display:flex;gap:8px;">
+                  <button class="btn" onclick="openCanvasWithDoc('report')">打开画布编辑器</button>
+                  <button class="btn btn-primary" onclick="importResultAndGenerateReport()">✦ 导入结果并由智能体生成报告</button>
+                </div>
+              </div>
+
+              <table class="data-table" id="delivTable">
+                <thead><tr><th>成果名称</th><th>类型 / 版本</th><th>主要指标 / 摘要</th><th>更新时间</th><th>操作</th></tr></thead>
+                <tbody id="delivTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 4: KNOWLEDGE BASE ==================== -->
+      <section class="view-container" id="view-knowledge">
+        <div class="page-scroll">
+          <div class="page-inner">
+            <div class="card">
+              <div class="card-header">
+                <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                  <div class="card-title">知识库</div>
+                  <div class="seg-tabs">
+                    <button class="seg-tab active" onclick="switchKbTab(this, 'docs')">资料列表</button>
+                    <button class="seg-tab" onclick="switchKbTab(this, 'search')">查找内容</button>
+                    <button class="seg-tab" onclick="switchKbTab(this, 'graph')">知识图谱</button>
+                    <button class="seg-tab" onclick="switchKbTab(this, 'recall')">召回测试</button>
+                  </div>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;">
+                  <select class="pill-select" style="height:32px;" onchange="showToast('已切换知识库范围：' + this.value)">
+                    <option>管理范围：我的知识库</option>
+                    <option>管理范围：公共知识库 (管理员)</option>
+                  </select>
+                  <button class="btn btn-primary btn-sm" onclick="showToast('打开上传资料窗口：支持 PDF / MD / 标准规范包')">上传资料</button>
+                </div>
+              </div>
+
+              <!-- KB Docs -->
+              <div id="kb-docs">
+                <table class="data-table">
+                  <thead><tr><th>资料名称</th><th>分类 / 版次</th><th>状态</th><th>操作</th></tr></thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>桥梁构件检测作业指引</strong></td>
+                      <td style="color:var(--text-secondary);">参考资料 · 演示版</td>
+                      <td><span class="status-text">已启用</span></td>
+                      <td><button class="btn btn-ghost btn-sm" onclick="openKbReader('桥梁构件检测作业指引')">阅读原文</button></td>
+                    </tr>
+                    <tr>
+                      <td><strong>冲击回波检测参考规范（演示）</strong></td>
+                      <td style="color:var(--text-secondary);">标准规范 · 演示版</td>
+                      <td><span class="status-text">已启用</span></td>
+                      <td><button class="btn btn-ghost btn-sm" onclick="openKbReader('冲击回波检测参考规范（演示）')">阅读原文</button></td>
+                    </tr>
+                    <tr>
+                      <td><strong>桥梁构件检测报告模板</strong></td>
+                      <td style="color:var(--text-secondary);">检测报告模板 · 演示版</td>
+                      <td><span class="status-text">已启用</span></td>
+                      <td><button class="btn btn-ghost btn-sm" onclick="openKbReader('桥梁构件检测报告模板')">阅读原文</button></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <!-- KB Search -->
+              <div id="kb-search" style="display:none;">
+                <div style="display:flex;gap:8px;margin-bottom:14px;">
+                  <input class="input" id="kbSearchInput" value="校准" placeholder="输入关键词或条款号..." />
+                  <button class="btn btn-primary" onclick="showToast('检索完成：命中 2 条标准原文切片')">搜索</button>
+                </div>
+                <div style="display:flex;flex-direction:column;gap:10px;">
+                  <div class="deliverable-mini" onclick="openKbReader('桥梁构件检测作业指引')">
+                    <div>
+                      <strong>桥梁构件检测作业指引 · 第 1 页 · 检测前准备</strong>
+                      <small>检查仪器<mark style="background:var(--accent-soft);color:var(--accent);padding:0 3px;">校准</mark>记录、测点布置与试件编号，核对原始文件的采集条件。</small>
+                    </div>
+                    <button class="btn btn-sm">核对原文</button>
+                  </div>
+                  <div class="deliverable-mini" onclick="openKbReader('冲击回波检测参考规范（演示）')">
+                    <div>
+                      <strong>冲击回波检测参考规范（演示）· 第 1 页 · 检测前准备</strong>
+                      <small>冲击回波法现场检测前须确认传感器灵敏度<mark style="background:var(--accent-soft);color:var(--accent);padding:0 3px;">校准</mark>有效，并记录构件编号与耦合状态。</small>
+                    </div>
+                    <button class="btn btn-sm">核对原文</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- KB Knowledge Graph -->
+              <div id="kb-graph" style="display:none;">
+                <div style="display:grid;grid-template-columns:1fr 280px;gap:14px;align-items:stretch;">
+                  <div style="background:var(--bg-code);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);padding:12px;min-height:310px;">
+                    <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">关系簇：冲击回波检测 · 7 个实体 · 6 条关系（点击节点查看证据）</div>
+                    <svg viewBox="0 0 560 270" style="width:100%;height:260px;">
+                      <g stroke="var(--border-strong)" stroke-width="1.5">
+                        <line x1="280" y1="135" x2="280" y2="42"/>
+                        <line x1="280" y1="135" x2="430" y2="75"/>
+                        <line x1="280" y1="135" x2="410" y2="210"/>
+                        <line x1="280" y1="135" x2="265" y2="230"/>
+                        <line x1="280" y1="135" x2="120" y2="205"/>
+                        <line x1="280" y1="135" x2="145" y2="85"/>
+                      </g>
+                      <g font-size="11.5" fill="var(--text-primary)" text-anchor="middle" style="cursor:pointer;">
+                        <g onclick="selectGraphNode('冲击回波检测', '核心无损检测方法，通过瞬态应力波频谱评估混凝土结构厚度及内部缺陷。')">
+                          <circle cx="280" cy="135" r="24" fill="var(--accent)" opacity="0.22" stroke="var(--accent)" stroke-width="2"/>
+                          <text x="280" y="139" font-weight="600">冲击回波检测</text>
+                        </g>
+                        <g onclick="selectGraphNode('仪器校准', '依据《桥梁构件检测作业指引》第1页：检测前必须核对仪器校准记录与有效期。')">
+                          <circle cx="280" cy="42" r="14" fill="var(--blue-soft)" stroke="var(--blue)" stroke-width="1.6"/>
+                          <text x="280" y="21">仪器校准</text>
+                        </g>
+                        <g onclick="selectGraphNode('测点编号', '测点布置与试件编号需与现场记录一一对应（如 A01、A02）。')">
+                          <circle cx="430" cy="75" r="14" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.6"/>
+                          <text x="430" y="54">测点编号</text>
+                        </g>
+                        <g onclick="selectGraphNode('原始波形', '采样得到的双通道时域波形（BIN/OAC3），用于 SDK 频谱等值线分析。')">
+                          <circle cx="410" cy="210" r="14" fill="var(--amber-soft)" stroke="var(--amber)" stroke-width="1.6"/>
+                          <text x="410" y="242">原始波形</text>
+                        </g>
+                        <g onclick="selectGraphNode('现场记录', '包含构件位置、环境温度、耦合剂与敲击点位说明。')">
+                          <circle cx="265" cy="230" r="14" fill="var(--bg-elevated)" stroke="var(--border-strong)" stroke-width="1.6"/>
+                          <text x="265" y="260">现场记录</text>
+                        </g>
+                        <g onclick="selectGraphNode('桥梁构件', '检测对象实体，当前项目包含桥梁构件 A01 与 A02。')">
+                          <circle cx="120" cy="205" r="14" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.6"/>
+                          <text x="120" y="236">桥梁构件</text>
+                        </g>
+                        <g onclick="selectGraphNode('采样参数', '包括采样间隔、通道数、设计长度与露出长度等参数。')">
+                          <circle cx="145" cy="85" r="14" fill="var(--blue-soft)" stroke="var(--blue)" stroke-width="1.6"/>
+                          <text x="145" y="64">采样参数</text>
+                        </g>
+                      </g>
+                    </svg>
+                  </div>
+                  <div style="background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);padding:14px;">
+                    <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">图谱证据核对</div>
+                    <strong id="graphNodeTitle" style="font-size:14px;display:block;margin-bottom:8px;">冲击回波检测</strong>
+                    <p id="graphNodeDesc" style="font-size:12.5px;color:var(--text-secondary);line-height:1.6;">点击左侧图谱实体节点，查看该实体关联的标准规范原文与知识切片证据。</p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- KB Recall -->
+              <div id="kb-recall" style="display:none;">
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;">
+                  <div>
+                    <div class="form-row"><label>测试版本</label><select class="input"><option>当前已启用版本 (2026-11-25)</option></select></div>
+                    <div class="form-row"><label>测试问题</label><textarea class="input" style="height:82px;padding:8px;">冲击回波检测前需要核对哪些校准和现场条件？</textarea></div>
+                    <button class="btn btn-primary" onclick="runRecallTest()">运行召回测试</button>
+                  </div>
+                  <div id="recallOutput" style="background:var(--bg-code);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);padding:14px;font-size:12.5px;color:var(--text-secondary);">
+                    仅检索，不生成答案。点击左侧「运行召回测试」查看 Top-K 切片相似度。
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 5: SETTINGS ==================== -->
+      <section class="view-container" id="view-settings">
+        <div class="page-scroll">
+          <div class="page-inner">
+            <div class="settings-layout">
+              <div class="settings-nav">
+                <div class="nav-item active" onclick="switchSettingsTab(this, 'models')">模型供应商</div>
+                <div class="nav-item" onclick="switchSettingsTab(this, 'skills')">智能体技能</div>
+                <div class="nav-item" onclick="switchSettingsTab(this, 'storage')">存储目录</div>
+                <div class="nav-item" onclick="switchSettingsTab(this, 'pdf')">PDF 解析 (MinerU)</div>
+                <div class="nav-item" onclick="switchSettingsTab(this, 'mcp')">MCP 接入</div>
+                <div class="nav-item" onclick="switchSettingsTab(this, 'memory')">记忆与通道</div>
+              </div>
+
+              <div class="card">
+                <div class="settings-panel active" id="set-models">
+                  <div class="card-header"><div class="card-title">模型供应商管理</div><button class="btn btn-primary btn-sm" onclick="showToast('可新增 OpenAI / Claude / 本地私有化部署模型')">+ 新增模型</button></div>
+                  <div class="deliverable-mini" style="margin-bottom:10px;">
+                    <div><strong>NDT 演示模型 (对话模型)</strong><small style="font-family:var(--font-mono);">custom · ndt-demo · 上下文 128k</small></div>
+                    <button class="btn btn-sm" onclick="showToast('模型连通性测试通过 (延迟 182ms)')">测试连通性</button>
+                  </div>
+                  <div class="deliverable-mini">
+                    <div><strong>ndt-embedding-demo (向量模型)</strong><small style="font-family:var(--font-mono);">维度 1024 · 每批分段 16 · https://embedding.example.test/v1</small></div>
+                    <button class="btn btn-sm" onclick="showToast('向量模型连接正常')">测试连接</button>
+                  </div>
+                </div>
+
+                <div class="settings-panel" id="set-skills">
+                  <div class="card-header"><div class="card-title">智能体技能 (Skills)</div><button class="btn btn-primary btn-sm" onclick="showToast('支持上传个人 SKILL.md 技能包')">+ 新增技能</button></div>
+                  <div class="skill-grid">
+                    <div class="skill-card"><div><strong>ndt-workflow</strong><br><small style="color:var(--text-muted);">主工作流 · 始终生效 · 无损检测协同工作流</small></div><div class="switch on" onclick="this.classList.toggle('on')"></div></div>
+                    <div class="skill-card"><div><strong>ndt-inspection-planning</strong><br><small style="color:var(--text-muted);">已启用 · 组织检测方案正文与现场记录要求</small></div><div class="switch on" onclick="this.classList.toggle('on')"></div></div>
+                    <div class="skill-card"><div><strong>ndt-report-writing</strong><br><small style="color:var(--text-muted);">已启用 · 编写检测报告与证据核对</small></div><div class="switch on" onclick="this.classList.toggle('on')"></div></div>
+                    <div class="skill-card"><div><strong>demo-checklist</strong><br><small style="color:var(--text-muted);">个人技能 · 现场核对清单</small></div><div class="switch" onclick="this.classList.toggle('on')"></div></div>
+                  </div>
+                </div>
+
+                <div class="settings-panel" id="set-storage">
+                  <div class="card-header"><div class="card-title">存储目录配置</div></div>
+                  <div class="form-row"><label>NDT Agent 根目录</label><input class="input" value="/demo" /></div>
+                  <div class="form-row"><label>工作区目录</label><input class="input" value="/demo/workspaces" /></div>
+                  <div class="form-row"><label>公共知识库目录</label><input class="input" value="/demo/knowledge" /></div>
+                  <div class="form-row"><label>当前账号个人项目目录</label><input class="input" value="/demo/users/ndt/projects" readonly /></div>
+                  <button class="btn btn-primary" onclick="showToast('存储目录配置已保存')">保存存储目录</button>
+                </div>
+
+                <div class="settings-panel" id="set-pdf">
+                  <div class="card-header"><div class="card-title">PDF 解析服务 (MinerU)</div></div>
+                  <div class="form-row"><label>API Base URL</label><input class="input" value="https://parser.example.test" /></div>
+                  <div class="form-row"><label>模型版本 / 语言</label><input class="input" value="vlm · ch" /></div>
+                  <button class="btn btn-primary" onclick="showToast('PDF 解析配置已保存')">保存 PDF 解析配置</button>
+                </div>
+
+                <div class="settings-panel" id="set-mcp">
+                  <div class="card-header"><div class="card-title">MCP 接入配置</div></div>
+                  <textarea class="canvas-editor-textarea" style="min-height:180px;margin-bottom:12px;">{
+  "mcp_servers": {
+    "ndt-sdk-bridge": {
+      "command": "npx",
+      "args": ["-y", "@ndt/sdk-mcp-server"],
+      "status": "connected"
+    }
+  }
+}</textarea>
+                  <button class="btn btn-primary" onclick="showToast('MCP 配置已保存并热重载')">保存 MCP 配置</button>
+                </div>
+
+                <div class="settings-panel" id="set-memory">
+                  <div class="card-header"><div class="card-title">记忆与通道</div></div>
+                  <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border-subtle);margin-bottom:12px;">
+                    <div><strong>长期记忆 (NDT 领域记忆)</strong><br><small style="color:var(--text-muted);">自动归档项目核验结论与个人偏好</small></div>
+                    <div class="switch on" onclick="this.classList.toggle('on')"></div>
+                  </div>
+                  <div style="display:flex;flex-direction:column;gap:8px;font-size:13px;">
+                    <label><input type="checkbox" checked style="accent-color:var(--accent);margin-right:8px;" /> 新增记忆 & 读取已有记忆</label>
+                    <label><input type="checkbox" checked style="accent-color:var(--accent);margin-right:8px;" /> 可靠原文归档与按需召回</label>
+                    <label><input type="checkbox" checked style="accent-color:var(--accent);margin-right:8px;" /> 低频记忆休眠</label>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= RIGHT CONTEXT / ARTIFACT CANVAS PANEL (Collapsed by default like Claude Artifacts) ================= -->
+      <aside class="right-panel collapsed" id="rightPanel">
+        <div class="right-tabs">
+          <div class="tab-group">
+            <button class="tab-btn active" id="rtab-artifacts" onclick="switchRightTab('artifacts')">产物与上下文</button>
+            <button class="tab-btn" id="rtab-canvas" onclick="switchRightTab('canvas')">正文画布 (Canvas)</button>
+          </div>
+          <button class="icon-btn" title="收起右侧面板" onclick="toggleRightPanel()">✕</button>
+        </div>
+
+        <!-- Tab 1: Project Deliverables List -->
+        <div class="right-content active" id="rc-artifacts">
+          <div style="display:flex;gap:6px;">
+            <select class="pill-select" style="flex:1;height:30px;">
+              <option>业务模板：默认章节模板</option>
+              <option>桥梁冲击回波专用模板</option>
+            </select>
+            <button class="btn btn-sm" onclick="openCanvasWithDoc('report')">+ 新建草稿</button>
+          </div>
+
+          <div style="font-size:11.5px;color:var(--text-muted);font-weight:600;margin-top:4px;">当前项目成果 (桥梁构件检测演示)</div>
+
+          <div class="deliverable-mini" onclick="openCanvasWithDoc('report')">
+            <div>
+              <strong>桥梁构件检测报告</strong>
+              <small>报告 · 草稿 · 修订 2</small>
+            </div>
+            <span class="text-link">打开</span>
+          </div>
+
+          <div class="deliverable-mini" onclick="openCanvasWithDoc('plan')">
+            <div>
+              <strong>桥梁构件检测方案</strong>
+              <small>方案 · 草稿 · 修订 2</small>
+            </div>
+            <span class="text-link">打开</span>
+          </div>
+
+          <div class="deliverable-mini" onclick="switchView('data')">
+            <div>
+              <strong>构件 A01 分析结果（演示）</strong>
+              <small style="font-family:var(--font-mono);">Fcu: 96.61 · fb: 1.85 · fL: 10</small>
+            </div>
+            <span class="status-text">已推送</span>
+          </div>
+
+          <div style="margin-top:auto;padding:12px;border-radius:var(--radius-sm);background:var(--bg-surface);border:1px solid var(--border-subtle);">
+            <div style="font-size:12px;font-weight:600;margin-bottom:4px;">主业务流程进度</div>
+            <div style="font-size:11.5px;color:var(--text-secondary);line-height:1.8;">
+              ✓ 1. 已选定项目（桥梁构件检测演示）<br>
+              ✓ 2. 已完成 A01 波形 SDK 分析<br>
+              ✓ 3. 已推送检测结果快照<br>
+              <span style="color:var(--accent);">● 4. 正在补充标准证据并润色报告</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Live Artifact Canvas Editor -->
+        <div class="right-content" id="rc-canvas">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+            <select class="pill-select" id="canvasVersion" style="height:28px;">
+              <option>版本 2 · 2026/11/25 11:00</option>
+              <option>版本 1 · 2026/11/24 16:30</option>
+            </select>
+            <div class="seg-tabs">
+              <button class="seg-tab active" id="btnPreviewMode" onclick="toggleCanvasMode('preview')" style="padding:3px 8px;font-size:11.5px;">阅读预览</button>
+              <button class="seg-tab" id="btnEditMode" onclick="toggleCanvasMode('edit')" style="padding:3px 8px;font-size:11.5px;">Markdown</button>
+            </div>
+          </div>
+
+          <div class="canvas-doc" id="canvasPreview">
+            <h2>桥梁构件检测报告（演示）</h2>
+            <h3>一、检测对象</h3>
+            <p>桥梁构件 A01、A02。本报告当前为待复核草稿，已关联项目「桥梁构件检测演示」。</p>
+            <h3>二、数据与方法</h3>
+            <p>采用冲击回波法与电杆 SDK 综合分析，记录采样文件版本 <code>A01 电杆采样.bin · v1</code>、测点编号与分析参数（设计长度 10m，露出长度 8m）。</p>
+            <h3>三、核心检测指标</h3>
+            <p>已导入推送结果「构件 A01 分析结果」：<code>Fcu = 96.61</code>，<code>fb = 1.85 Hz</code>，<code>fL = 10.0 m</code>，<code>finclination = 0.35°</code>。</p>
+            <h3>四、复核事项</h3>
+            <p>核对现场记录、仪器校准资料与标准条款原文后，再完成正式签发。</p>
+          </div>
+
+          <textarea class="canvas-editor-textarea" id="canvasEditor" style="display:none;"># 桥梁构件检测报告（演示）
+
+## 一、检测对象
+桥梁构件 A01、A02。本报告当前为待复核草稿。
+
+## 二、数据与方法
+采用冲击回波法，记录采样文件版本 `A01 电杆采样.bin · v1`、测点编号与分析参数。
+
+## 三、核心检测指标
+- Fcu: 96.61
+- fb: 1.85 Hz
+- fL: 10.0 m
+- finclination: 0.35°
+
+## 四、复核事项
+核对现场记录、仪器校准资料与检测结果后，再完成正式签发。</textarea>
+
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-primary btn-sm" style="flex:1;justify-content:center;" onclick="saveCanvasDraft()">保存正文草稿</button>
+            <button class="btn btn-sm" onclick="showToast('已下载 Markdown 草稿')">导出 MD</button>
+            <button class="btn btn-sm" onclick="showToast('已导出 Word (.docx) 草稿')">导出 Word</button>
+          </div>
+        </div>
+
+        <div class="context-footer">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span>上下文窗口：18.4k / 128k tokens</span>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <span>自动压缩</span>
+              <div class="switch on" style="transform:scale(0.82);" onclick="this.classList.toggle('on')"></div>
+            </label>
+          </div>
+          <div class="progress-bar"><div class="progress-fill"></div></div>
+        </div>
+      </aside>
+    </div>
+  </main>
+</div>
+
+<!-- ================= MODALS ================= -->
+<!-- Create Project Modal -->
+<div class="modal-backdrop" id="projectModal" onclick="if(event.target===this)closeModal('projectModal')">
+  <div class="modal-box">
+    <div class="modal-head"><span>创建检测项目</span><button class="icon-btn" onclick="closeModal('projectModal')">✕</button></div>
+    <div class="modal-body">
+      <div class="form-row"><label>新项目名称</label><input class="input" id="newProjName" placeholder="例如：桥梁支座检测" value="桥梁支座检测" /></div>
+      <div class="form-row"><label>检测方法</label><select class="input"><option>冲击回波法</option><option>低应变反射波法</option><option>超声波透射法</option></select></div>
+      <div class="form-row"><label>试件编号（选填，每行一个）</label><textarea class="input" style="height:70px;padding:8px;">A01
+A02</textarea></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" onclick="closeModal('projectModal')">取消</button>
+      <button class="btn btn-primary" onclick="createProject()">创建项目</button>
+    </div>
+  </div>
+</div>
+
+<!-- Dynamic Schema-Driven Analysis Parameter Modal -->
+<div class="modal-backdrop" id="paramModal" onclick="if(event.target===this)closeModal('paramModal')">
+  <div class="modal-box" style="max-width:560px;">
+    <div class="modal-head">
+      <span id="paramModalTitle">动态分析参数设定</span>
+      <button class="icon-btn" onclick="closeModal('paramModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div style="display:flex;align-items:center;gap:16px;font-size:12.5px;padding:10px 12px;border-radius:var(--radius-sm);background:var(--bg-code);border:1px solid var(--border-subtle);margin-bottom:14px;">
+        <label style="cursor:pointer;"><input type="radio" name="paramMode" value="orig" checked onchange="toggleDynamicParamMode()" style="accent-color:var(--accent);" /> 使用原文件参数</label>
+        <label style="cursor:pointer;"><input type="radio" name="paramMode" value="custom" onchange="toggleDynamicParamMode()" style="accent-color:var(--accent);" /> 自定义参数</label>
+      </div>
+      <div class="dyn-param-grid" id="dynamicParamFields"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" onclick="resetDynamicParams()">恢复默认</button>
+      <button class="btn" onclick="closeModal('paramModal')">取消</button>
+      <button class="btn btn-primary" onclick="saveDynamicParams()">保存参数</button>
+    </div>
+  </div>
+</div>
+
+<!-- Clean Searchable SDK Switcher Modal -->
+<div class="modal-backdrop" id="sdkMarketModal" onclick="if(event.target===this)closeModal('sdkMarketModal')">
+  <div class="modal-box" style="max-width:680px;">
+    <div class="modal-head">
+      <span>选择分析软件 / SDK</span>
+      <button class="icon-btn" onclick="closeModal('sdkMarketModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;">
+        <input class="input" id="sdkSearchInput" placeholder="搜索软件名称、检测方法或文件格式（如 BIN / PIT / CSA）..." style="flex:1;min-width:220px;" oninput="renderSdkMarket()" />
+        <select class="pill-select" id="sdkCategoryFilter" style="height:34px;" onchange="renderSdkMarket()">
+          <option value="all">全部分类</option>
+          <option value="杆塔/结构">杆塔/结构</option>
+          <option value="混凝土/桥梁">混凝土/桥梁</option>
+          <option value="桩基/地基">桩基/地基</option>
+          <option value="雷达/成像">雷达/成像</option>
+        </select>
+      </div>
+      <div class="sdk-market-grid" id="sdkMarketGrid"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Command Palette (Ctrl+K) -->
+<div class="modal-backdrop" id="cmdModal" onclick="if(event.target===this)closeModal('cmdModal')">
+  <div class="modal-box" style="max-width:520px;">
+    <div style="padding:12px 14px;border-bottom:1px solid var(--border-subtle);display:flex;align-items:center;gap:8px;">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input id="cmdSearch" placeholder="输入命令快速跳转模块、切换主题或新建任务..." style="flex:1;border:none;outline:none;background:transparent;" />
+      <span class="kbd">ESC</span>
+    </div>
+    <div style="padding:8px;display:flex;flex-direction:column;gap:2px;">
+      <div class="nav-item" onclick="closeModal('cmdModal');startNewChat()">✦ 新建智能体对话</div>
+      <div class="nav-item" onclick="closeModal('cmdModal');switchView('data')">📈 前往数据分析中心（查看波形与 SDK）</div>
+      <div class="nav-item" onclick="closeModal('cmdModal');switchView('deliverables')">📑 前往成果中心（报告 / 方案 / 结果）</div>
+      <div class="nav-item" onclick="closeModal('cmdModal');switchView('knowledge');switchKbTab(document.querySelectorAll('#view-knowledge .seg-tab')[2],'graph')">🕸️ 打开知识图谱关系画布</div>
+      <div class="nav-item" onclick="closeModal('cmdModal');toggleTheme()">🌓 切换深色 / 浅色主题</div>
+    </div>
+  </div>
+</div>
+
+<!-- Toast Container -->
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script>
+  /* =========================================================
+     State & Mock Data (Grounded in 26-page NDT PDF Spec)
+     ========================================================= */
+  let isStreaming = false;
+  let streamTimer = null;
+  let waveZoom = 1;
+  let currentDelivFilter = 'report';
+
+  const deliverablesData = [
+    { id: 'r1', type: 'report', name: '桥梁构件检测报告', ver: '报告 · 草稿 · 修订 2', summary: '包含构件 A01/A02 检测对象、方法与复核事项', time: '2026/11/25 11:00:00' },
+    { id: 'p1', type: 'plan', name: '桥梁构件检测方案', ver: '方案 · 草稿 · 修订 2', summary: '冲击回波法现场测点布置与仪器校准要求', time: '2026/11/25 11:00:00' },
+    { id: 'res1', type: 'result', name: '构件 A01 分析结果（演示）', ver: 'SDK 快照 · pole-run', summary: 'Fcu: 96.61 · fb: 1.85 · fL: 10', time: '2026/11/25 11:00:00' }
+  ];
+
+  const threads = {
+    approval: {
+      project: '桥梁构件检测演示',
+      title: '补充标准证据',
+      mode: '标准问答',
+      waiting: true,
+      messages: [
+        { role: 'user', text: '请核对桥梁构件 A01 冲击回波检测方法的标准依据，并补充对应的规范条款原文。' },
+        {
+          role: 'assistant',
+          trace: [
+            { tag: '意图识别', cls: '', text: '识别到标准依据核验任务，范围：当前项目 [桥梁构件检测演示]' },
+            { tag: 'knowledge.plan', cls: 'ok', text: '已提取关键词：冲击回波法、仪器校准、试件编号、测点布置' },
+            { tag: '安全策略', cls: 'sdk', text: '涉及跨文档原文核对与项目证据写入，触发「主智能体执行授权」' }
+          ],
+          text: '本阶段已整理检测方法关键词，下一步需要检索并核对《冲击回波检测参考规范（演示）》及《桥梁构件检测作业指引》中的标准原文与有效版本。请确认执行授权方式：',
+          approval: {
+            op: '核对检测标准依据并写入项目证据',
+            scope: '本对话 · 当前项目（桥梁构件检测演示）',
+            detail: '将调用 knowledge.search 与原文切片核对工具，检索标准规范原文并附加可点击引用。',
+            resolved: false
+          }
+        }
+      ]
+    },
+    report: {
+      project: '桥梁构件检测演示',
+      title: '桥梁构件报告编写',
+      mode: '检测报告',
+      messages: [
+        { role: 'user', text: '生成一份桥梁构件检测报告的正文草稿，关联构件 A01 的已推送检测结果。' },
+        {
+          role: 'assistant',
+          trace: [
+            { tag: 'deliverables.fetch', cls: 'ok', text: '已读取项目检测结果快照：构件 A01 分析结果 (Fcu=96.61, fb=1.85, fL=10)' },
+            { tag: 'skill:ndt-report', cls: 'sdk', text: '加载默认章节模板，组织「检测对象 / 数据与方法 / 核心指标 / 复核事项」' }
+          ],
+          text: '报告正文已整理完成，已自动填充构件 A01 的 SDK 核心指标。检测结果与签发信息仍需人工复核。你可以直接在右侧画布中阅读预览、编辑 Markdown 或导出 Word 草稿。',
+          artifact: { title: '桥梁构件检测报告（演示）', meta: '成果正文 · 修订 2 · 可在右侧画布编辑', docType: 'report' }
+        }
+      ]
+    },
+    analysis: {
+      project: '桥梁构件检测演示',
+      title: '采样波形分析讨论',
+      mode: '数据分析',
+      messages: [
+        { role: 'user', text: '请整理示例波形的复核步骤。' },
+        {
+          role: 'assistant',
+          trace: [
+            { tag: 'sdk.inspect', cls: 'sdk', text: '读取 A01 电杆采样.bin · v1 元数据：10 条记录，2 通道，8192 采样点' }
+          ],
+          text: '先在「数据分析中心」选取相应数据版本（<code>A01 电杆采样.bin · v1</code>），再按以下步骤核对记录数、通道和采样参数：\n\n1. **比较两个通道的波形形态**：重点观察前 2000 采样点的主震衰减包络是否一致。\n2. **检查异常记录及分析参数来源**：确认沿用原文件参数（设计长度 10m，露出长度 8m）或切换自定义参数。\n3. **确认并推送结果**：核对 <code>Fcu=96.61</code>、<code>fb=1.85</code> 等指标无误后，推送快照至所属项目成果中心。'
+        }
+      ]
+    },
+    plan: {
+      project: '桥梁构件检测演示',
+      title: '桥梁构件方案讨论',
+      mode: '检测方案',
+      messages: [
+        { role: 'user', text: '请为构件 A01 与 A02 起草现场检测方案。' },
+        {
+          role: 'assistant',
+          trace: [
+            { tag: 'skill:planning', cls: 'ok', text: '结合桥梁构件 A01/A02 试件列表生成检测方案草稿' }
+          ],
+          text: '方案正文已整理，可点击下方卡片在右侧画布打开并检查构件范围与现场记录要求。',
+          artifact: { title: '桥梁构件检测方案（演示）', meta: '方案正文 · 修订 2 · 点击查看与编辑', docType: 'plan' }
+        }
+      ]
+    },
+    qa: {
+      project: '桥梁构件检测演示',
+      title: '冲击回波检测准备',
+      mode: '标准问答',
+      messages: [
+        { role: 'user', text: '冲击回波检测前，应核对哪些现场条件？' },
+        {
+          role: 'assistant',
+          trace: [
+            { tag: 'knowledge.search', cls: 'ok', text: '命中《桥梁构件检测作业指引》第1页、《冲击回波检测参考规范》第1页' }
+          ],
+          text: '建议先核对以下资料：\n\n- **构件编号、测点位置与现场条件**：确认 A01、A02 表面平整度与耦合条件。<span class="citation" onclick="openKbReader(\'桥梁构件检测作业指引\')">作业指引 §1</span>\n- **仪器校准记录及原始文件是否齐全**：核验传感器校准证书有效期。<span class="citation" onclick="openKbReader(\'冲击回波检测参考规范（演示）\')">冲击回波规范 §1</span>\n- **所采用标准的版本及适用范围**：涉及条款时，应回到标准原文核对。'
+        }
+      ]
+    },
+    standalone: {
+      project: '独立对话',
+      title: '无损检测方法比较',
+      mode: '通用对话',
+      messages: [
+        { role: 'user', text: '冲击回波与低应变检测有什么区别？' },
+        {
+          role: 'assistant',
+          text: '两种方法的检测对象、信号解译路径和适用条件不同：\n\n- **冲击回波法（Impact-Echo）**：主要用于板、墙、桥梁箱梁等混凝土结构，通过频谱分析（FFT/等值线图）识别厚度共振峰及内部空洞、剥离缺陷。\n- **低应变反射波法**：主要用于基桩完整性检测，基于一维应力波理论，通过时域波形中缺陷反射波与桩底反射波的相位及走时判定桩身类别。\n\n可按构件类型、现场可达性、预期缺陷及所需证据逐项比较。'
+        }
+      ]
+    }
+  };
+
+  /* =========================================================
+     Navigation & Shell Controls
+     ========================================================= */
+  function switchView(viewId, resetWelcome = false) {
+    document.querySelectorAll('.view-container').forEach(v => v.classList.remove('active'));
+    document.getElementById('view-' + viewId).classList.add('active');
+
+    document.querySelectorAll('.sidebar .nav-item[data-nav]').forEach(el => {
+      el.classList.toggle('active', el.dataset.nav === viewId);
+    });
+
+    const titleMap = {
+      workbench: ['桥梁构件检测演示', '智能体工作台'],
+      data: ['数据分析中心', 'A01 电杆采样.bin · v1'],
+      deliverables: ['成果中心', '桥梁构件检测演示'],
+      knowledge: ['知识库', '我的知识库'],
+      settings: ['系统设置', '模型与智能体配置']
+    };
+    const [a, b] = titleMap[viewId];
+    document.getElementById('topBreadcrumb').innerHTML = `<span>${a}</span><span>/</span><strong>${b}</strong>`;
+    document.getElementById('topModePill').style.display = viewId === 'workbench' ? 'inline-flex' : 'none';
+
+    if (viewId === 'workbench' && resetWelcome) startNewChat();
+    if (viewId === 'data') { setTimeout(() => renderActiveSdkWorkspace(), 30); }
+    if (viewId === 'deliverables') renderDeliverables();
+  }
+
+  function toggleSidebar() {
+    const sb = document.getElementById('sidebar');
+    sb.classList.toggle('collapsed');
+    document.getElementById('expandSidebarBtn').style.display = sb.classList.contains('collapsed') ? 'inline-flex' : 'none';
+  }
+
+  function toggleRightPanel(forceOpen = false) {
+    const rp = document.getElementById('rightPanel');
+    if (forceOpen) rp.classList.remove('collapsed');
+    else rp.classList.toggle('collapsed');
+  }
+
+  function switchRightTab(tab) {
+    document.getElementById('rtab-artifacts').classList.toggle('active', tab === 'artifacts');
+    document.getElementById('rtab-canvas').classList.toggle('active', tab === 'canvas');
+    document.getElementById('rc-artifacts').classList.toggle('active', tab === 'artifacts');
+    document.getElementById('rc-canvas').classList.toggle('active', tab === 'canvas');
+  }
+
+  function toggleTheme() {
+    const html = document.documentElement;
+    const next = html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    html.setAttribute('data-theme', next);
+    document.getElementById('themeLabel').textContent = next === 'dark' ? '切换浅色主题' : '切换深色主题';
+    if (document.getElementById('view-data').classList.contains('active')) renderActiveSdkWorkspace();
+  }
+
+  /* =========================================================
+     Chat & Streaming Engine
+     ========================================================= */
+  function startNewChat() {
+    switchView('workbench');
+    document.querySelectorAll('.thread-item').forEach(el => el.classList.remove('active'));
+    document.getElementById('welcomeHero').style.display = 'block';
+    document.getElementById('chatStream').innerHTML = '';
+    document.getElementById('topBreadcrumb').innerHTML = `<span>桥梁构件检测演示</span><span>/</span><strong>新对话</strong>`;
+    const pill = document.getElementById('topModePill');
+    pill.className = 'status-text';
+    pill.textContent = document.getElementById('composerMode').value;
+    document.getElementById('chatInput').focus();
+  }
+
+  function selectMode(card, modeName) {
+    document.querySelectorAll('.mode-card').forEach(c => c.classList.remove('selected'));
+    card.classList.add('selected');
+    document.getElementById('composerMode').value = modeName;
+    updateModeBadge();
+  }
+
+  function updateModeBadge() {
+    const mode = document.getElementById('composerMode').value;
+    const pill = document.getElementById('topModePill');
+    pill.className = 'status-text';
+    pill.textContent = mode;
+  }
+
+  function loadThread(key) {
+    switchView('workbench');
+    const t = threads[key];
+    if (!t) return;
+    document.querySelectorAll('.thread-item').forEach(el => {
+      el.classList.toggle('active', el.dataset.thread === key);
+    });
+    document.getElementById('welcomeHero').style.display = 'none';
+    document.getElementById('topBreadcrumb').innerHTML = `<span>${t.project}</span><span>/</span><strong>${t.title}</strong>`;
+    document.getElementById('composerMode').value = t.mode;
+
+    const pill = document.getElementById('topModePill');
+    pill.className = t.waiting ? 'status-text amber' : 'status-text';
+    pill.textContent = t.waiting ? `${t.mode} · 等待授权` : t.mode;
+
+    const stream = document.getElementById('chatStream');
+    stream.innerHTML = '';
+    t.messages.forEach(m => appendMessageElement(m));
+    scrollToBottom();
+  }
+
+  function formatProse(text) {
+    return text
+      .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+      .replace(/\n\n/g, '</p><p>')
+      .replace(/\n- /g, '<br>• ')
+      .replace(/\n(\d+)\. /g, '<br>$1. ');
+  }
+
+  function appendMessageElement(msg) {
+    const stream = document.getElementById('chatStream');
+    const row = document.createElement('div');
+    row.className = 'msg-row ' + msg.role;
+
+    if (msg.role === 'user') {
+      row.innerHTML = `<div class="msg-user-bubble">${msg.text}</div>`;
+    } else {
+      let traceHtml = '';
+      if (msg.trace && msg.trace.length) {
+        const steps = msg.trace.map(s => `<div class="tool-step"><span class="tool-tag ${s.cls}">${s.tag}</span><span>${s.text}</span></div>`).join('');
+        traceHtml = `
+          <div class="trace-box">
+            <div class="trace-header" onclick="this.parentElement.classList.toggle('open')">
+              <span style="color:var(--accent);">✓</span>
+              <span>已完成 ${msg.trace.length} 步推理与工具调用</span>
+              <span style="margin-left:auto;font-size:11px;color:var(--text-muted);">展开 ▾</span>
+            </div>
+            <div class="trace-content">${steps}</div>
+          </div>`;
+      }
+
+      let approvalHtml = '';
+      if (msg.approval) {
+        approvalHtml = `
+          <div class="approval-card" id="inlineApprovalCard">
+            <div class="approval-head">
+              <div class="approval-title">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                主智能体请求执行授权
+              </div>
+              <span class="mode-pill amber">等待人工确认</span>
+            </div>
+            <div class="approval-meta-grid">
+              <div><label>待执行操作</label><strong>${msg.approval.op}</strong></div>
+              <div><label>资源范围</label><strong>${msg.approval.scope}</strong></div>
+            </div>
+            <div class="approval-options">
+              <label class="approval-opt selected" onclick="selectApprovalOpt(this)">
+                <input type="radio" name="apprOpt" value="next" checked />
+                <div><strong>仅允许下一步</strong><small>仅执行下一次标准检索操作</small></div>
+              </label>
+              <label class="approval-opt" onclick="selectApprovalOpt(this)">
+                <input type="radio" name="apprOpt" value="stage" />
+                <div><strong>允许本阶段继续</strong><small>在所列范围与额度内自动完成</small></div>
+              </label>
+              <label class="approval-opt" onclick="selectApprovalOpt(this)">
+                <input type="radio" name="apprOpt" value="adjust" />
+                <div><strong>调整策略或范围</strong><small>提出限定要求后再继续执行</small></div>
+              </label>
+              <label class="approval-opt" onclick="selectApprovalOpt(this)">
+                <input type="radio" name="apprOpt" value="stop" />
+                <div><strong>停止并交付已有结果</strong><small>保留已核验资料并结束任务</small></div>
+              </label>
+            </div>
+            <div class="approval-footer">
+              <button class="btn btn-ghost btn-sm" onclick="showToast('已暂缓处理，随时可返回确认')">暂不处理</button>
+              <button class="btn btn-primary btn-sm" onclick="confirmApproval()">确认选择并继续执行</button>
+            </div>
+          </div>`;
+      }
+
+      let artifactHtml = '';
+      if (msg.artifact) {
+        artifactHtml = `
+          <div class="artifact-card" onclick="openCanvasWithDoc('${msg.artifact.docType}')">
+            <div class="artifact-left">
+              <div class="artifact-icon">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+              </div>
+              <div class="artifact-info">
+                <strong>${msg.artifact.title}</strong>
+                <span>${msg.artifact.meta}</span>
+              </div>
+            </div>
+            <button class="btn btn-sm">在画布中查看 →</button>
+          </div>`;
+      }
+
+      row.innerHTML = `
+        <div class="msg-assistant">
+          <div class="agent-avatar">检</div>
+          <div class="msg-body">
+            <div class="msg-meta"><strong>NDT 智能体</strong><span>刚刚</span></div>
+            ${traceHtml}
+            <div class="prose"><p>${formatProse(msg.text)}</p></div>
+            ${approvalHtml}
+            ${artifactHtml}
+            <div class="msg-actions">
+              <button class="icon-btn" title="复制" onclick="showToast('已复制回复内容')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+              <button class="icon-btn" title="保存到草稿" onclick="openCanvasWithDoc('report')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/></svg></button>
+            </div>
+          </div>
+        </div>`;
+    }
+    stream.appendChild(row);
+    return row;
+  }
+
+  function selectApprovalOpt(el) {
+    el.closest('.approval-options').querySelectorAll('.approval-opt').forEach(o => o.classList.remove('selected'));
+    el.classList.add('selected');
+  }
+
+  function confirmApproval() {
+    const card = document.getElementById('inlineApprovalCard');
+    if (card) {
+      card.classList.add('resolved');
+      card.innerHTML = `
+        <div class="approval-head" style="margin-bottom:0;">
+          <div class="approval-title">✓ 已授权执行 · 允许本阶段继续核对检测标准依据</div>
+          <span class="mode-pill">已通过</span>
+        </div>`;
+    }
+    const pill = document.getElementById('topModePill');
+    pill.className = 'status-text';
+    pill.textContent = '标准问答 · 执行中';
+    const dot = document.querySelector('.thread-item[data-thread="approval"] .status-dot');
+    if (dot) { dot.classList.remove('amber'); dot.classList.add('green'); }
+
+    streamAssistantReply(
+      [
+        { tag: 'knowledge.search', cls: 'ok', text: '检索《冲击回波检测参考规范（演示）》· 命中 2 条原文切片 (相似度 0.94)' },
+        { tag: 'evidence.verify', cls: 'sdk', text: '已核验标准版本有效性：演示版 · 状态：已启用' }
+      ],
+      '已完成标准原文核对，桥梁构件 A01/A02 冲击回波检测需满足以下核心条款依据：\n\n1. **仪器校准与传感器核验**：现场采集前须核对校准有效记录，确保主频响应覆盖构件预期厚度范围。<span class="citation" onclick="openKbReader(\'冲击回波检测参考规范（演示）\')">冲击回波规范 §1</span>\n2. **测点布置与试件编号**：构件编号（A01、A02）须与原始采样文件（<code>.bin / .oac3</code>）一一对应，防止数据错配。<span class="citation" onclick="openKbReader(\'桥梁构件检测作业指引\')">作业指引 §1</span>\n3. **结果归档与复核**：SDK 分析完成后需确认推送快照至项目「成果中心」，并附标准原文依据后再签发报告。\n\n已同步更新至右侧「桥梁构件检测报告」草稿。',
+      { title: '桥梁构件检测报告（已补充标准依据）', meta: '成果正文 · 修订 2 · 点击在画布预览', docType: 'report' }
+    );
+  }
+
+  function sendQuickPrompt(text, mode) {
+    document.getElementById('composerMode').value = mode;
+    updateModeBadge();
+    document.getElementById('chatInput').value = text;
+    handleSendOrStop();
+  }
+
+  function handleSendOrStop() {
+    if (isStreaming) {
+      clearInterval(streamTimer);
+      isStreaming = false;
+      updateSendBtn(false);
+      showToast('已停止当前流式生成');
+      return;
+    }
+    const input = document.getElementById('chatInput');
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    document.getElementById('welcomeHero').style.display = 'none';
+    appendMessageElement({ role: 'user', text });
+    scrollToBottom();
+
+    const mode = document.getElementById('composerMode').value;
+    let reply = '';
+    let trace = [];
+    let artifact = null;
+
+    if (mode === '检测报告' || text.includes('报告')) {
+      trace = [
+        { tag: 'deliverables.import', cls: 'ok', text: '导入项目已推送结果：构件 A01 分析结果 (Fcu=96.61, fb=1.85, fL=10)' },
+        { tag: 'skill:ndt-report', cls: 'sdk', text: '按《默认章节模板》流式编排报告正文' }
+      ];
+      reply = '已根据当前项目「桥梁构件检测演示」及已推送的 A01 检测结果生成报告草稿：\n\n- **检测结论摘要**：构件 A01 抗压强度推定值 <code>Fcu = 96.61</code>，基频 <code>fb = 1.85 Hz</code>，推定长度 <code>fL = 10.0 m</code>，双通道波形衰减规律一致，未见显著空洞异常。\n- **下一步建议**：点击下方卡片在右侧画布复核签发信息，或直接导出 Word 草稿。';
+      artifact = { title: '桥梁构件检测报告（演示）', meta: '最新流式草稿 · 点击在右侧画布编辑', docType: 'report' };
+    } else if (mode === '数据分析' || text.includes('波形')) {
+      trace = [
+        { tag: 'sdk.read_wave', cls: 'sdk', text: '读取 A01 电杆采样.bin · 通道 1 / 通道 2 共 8192 采样点' },
+        { tag: 'metrics.check', cls: 'ok', text: '核对电杆 SDK 指标：Fcu=96.61, finclination=0.35°' }
+      ];
+      reply = '已完成对 `A01 电杆采样.bin · v1` 的双通道波形特征解读：\n\n1. **时域衰减特征**：通道 1 与通道 2 首波相位一致，阻尼衰减平滑，无明显高频干扰毛刺。\n2. **SDK 指标核对**：设计长度 10m 与推定长度 `fL = 10.0m` 完全吻合，`Fcu = 96.61` 处于优良区间。\n3. **操作建议**：可前往「数据分析中心」查看冲击回波频谱等值线图并推送最终快照。';
+    } else {
+      trace = [
+        { tag: 'knowledge.search', cls: 'ok', text: '检索知识库：桥梁构件检测作业指引 · 命中 2 条相关切片' }
+      ];
+      reply = `已收到您在【${mode}】模式下的问题。结合当前项目「桥梁构件检测演示」上下文：\n\n- 已自动关联知识库中的《冲击回波检测参考规范》与《作业指引》<span class="citation" onclick="openKbReader('冲击回波检测参考规范（演示）')">规范 §1</span>。\n- 建议在执行现场检测或数据复核前，确认仪器校准记录、采样参数（10m / 8m）以及试件编号 A01/A02 的一致性。`;
+    }
+
+    streamAssistantReply(trace, reply, artifact);
+  }
+
+  function streamAssistantReply(traceSteps, fullText, artifact) {
+    isStreaming = true;
+    updateSendBtn(true);
+
+    const stream = document.getElementById('chatStream');
+    const row = document.createElement('div');
+    row.className = 'msg-row assistant';
+    const traceHtml = traceSteps.map(s => `<div class="tool-step"><span class="tool-tag ${s.cls}">${s.tag}</span><span>${s.text}</span></div>`).join('');
+
+    row.innerHTML = `
+      <div class="msg-assistant">
+        <div class="agent-avatar">检</div>
+        <div class="msg-body">
+          <div class="msg-meta"><strong>NDT 智能体</strong><span class="stream-status" style="color:var(--accent);">● 正在流式输出...</span></div>
+          <div class="trace-box open">
+            <div class="trace-header" onclick="this.parentElement.classList.toggle('open')">
+              <span class="trace-spinner"></span>
+              <span class="trace-label">正在调用工具与检索证据...</span>
+            </div>
+            <div class="trace-content">${traceHtml}</div>
+          </div>
+          <div class="prose stream-target"><span class="stream-cursor"></span></div>
+          <div class="artifact-slot"></div>
+        </div>
+      </div>`;
+    stream.appendChild(row);
+    scrollToBottom();
+
+    const target = row.querySelector('.stream-target');
+    const spinner = row.querySelector('.trace-spinner');
+    const traceLabel = row.querySelector('.trace-label');
+    const statusEl = row.querySelector('.stream-status');
+    let idx = 0;
+
+    const traceBox = row.querySelector('.trace-box');
+    setTimeout(() => {
+      spinner.outerHTML = '<span style="color:var(--accent);">✓</span>';
+      traceLabel.textContent = `已完成 ${traceSteps.length} 步推理与工具调用 (0.9s)`;
+      traceBox.classList.remove('open');
+    }, 450);
+
+    streamTimer = setInterval(() => {
+      idx += 4;
+      if (idx >= fullText.length) {
+        clearInterval(streamTimer);
+        isStreaming = false;
+        updateSendBtn(false);
+        target.innerHTML = `<p>${formatProse(fullText)}</p>`;
+        statusEl.textContent = '刚刚';
+        statusEl.style.color = 'var(--text-muted)';
+        if (artifact) {
+          row.querySelector('.artifact-slot').innerHTML = `
+            <div class="artifact-card" onclick="openCanvasWithDoc('${artifact.docType}')">
+              <div class="artifact-left">
+                <div class="artifact-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div>
+                <div class="artifact-info"><strong>${artifact.title}</strong><span>${artifact.meta}</span></div>
+              </div>
+              <button class="btn btn-sm">在画布中查看 →</button>
+            </div>`;
+        }
+        scrollToBottom();
+      } else {
+        const partial = fullText.slice(0, idx);
+        target.innerHTML = `<p>${formatProse(partial)}<span class="stream-cursor"></span></p>`;
+        scrollToBottom();
+      }
+    }, 22);
+  }
+
+  function updateSendBtn(streaming) {
+    const btn = document.getElementById('sendBtn');
+    btn.classList.toggle('stop', streaming);
+    btn.innerHTML = streaming
+      ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`
+      : `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>`;
+  }
+
+  function scrollToBottom() {
+    const el = document.getElementById('chatScroll');
+    el.scrollTop = el.scrollHeight;
+  }
+
+  /* =========================================================
+     Canvas / Right Panel Controls
+     ========================================================= */
+  function openCanvasWithDoc(type) {
+    toggleRightPanel(true);
+    switchRightTab('canvas');
+    if (type === 'plan') {
+      document.getElementById('canvasPreview').innerHTML = `
+        <h2>桥梁构件检测方案（演示）</h2>
+        <h3>一、工程与构件范围</h3>
+        <p>本次现场无损检测覆盖桥梁构件 <code>A01</code>、<code>A02</code>，采用冲击回波法结合电杆 SDK 进行综合评估。</p>
+        <h3>二、现场准备与校准</h3>
+        <p>检测前须核对仪器校准记录、传感器耦合条件，并按 1m 间距布置测点编号。</p>
+        <h3>三、数据采集与交付</h3>
+        <p>采集同名 BIN 与 OAC3 原始波形文件，上传至数据分析中心完成参数分析并推送至成果中心。</p>`;
+    } else {
+      document.getElementById('canvasPreview').innerHTML = `
+        <h2>桥梁构件检测报告（演示）</h2>
+        <h3>一、检测对象</h3>
+        <p>桥梁构件 A01、A02。本报告当前为待复核草稿，已关联项目「桥梁构件检测演示」。</p>
+        <h3>二、数据与方法</h3>
+        <p>采用冲击回波法与电杆 SDK 综合分析，记录采样文件版本 <code>A01 电杆采样.bin · v1</code>、测点编号与分析参数（设计长度 10m，露出长度 8m）。</p>
+        <h3>三、核心检测指标</h3>
+        <p>已导入推送结果「构件 A01 分析结果」：<code>Fcu = 96.61</code>，<code>fb = 1.85 Hz</code>，<code>fL = 10.0 m</code>，<code>finclination = 0.35°</code>。</p>
+        <h3>四、复核事项</h3>
+        <p>核对现场记录、仪器校准资料与标准条款原文后，再完成正式签发。</p>`;
+    }
+  }
+
+  function toggleCanvasMode(mode) {
+    const isEdit = mode === 'edit';
+    document.getElementById('canvasPreview').style.display = isEdit ? 'none' : 'block';
+    document.getElementById('canvasEditor').style.display = isEdit ? 'block' : 'none';
+    document.getElementById('btnPreviewMode').classList.toggle('active', !isEdit);
+    document.getElementById('btnEditMode').classList.toggle('active', isEdit);
+  }
+
+  function saveCanvasDraft() {
+    showToast('正文草稿已保存为新修订版本 (v2)');
+  }
+
+  /* =========================================================
+     Schema-Driven Multi-SDK Adapter Engine (Extensible to N SDKs)
+     ========================================================= */
+  const SDK_REGISTRY = [
+    {
+      id: 'pole-sdk',
+      name: '电杆综合检测 SDK',
+      shortName: '电杆 SDK',
+      icon: '杆',
+      version: 'v2.4',
+      category: '杆塔/结构',
+      fileFormats: ['BIN', 'OAC3'],
+      uploadHint: '选择同名 BIN 与 OAC3 文件，支持多组批量上传',
+      capabilities: {
+        waveformPreview: true,
+        customParams: true,
+        pushable: true,
+        vendorFields: true,
+        exports: ['导出结果 JSON', '导出逐条 CSV']
+      },
+      sampleFiles: [
+        { id: 'f_pole_1', label: 'A01 电杆采样.bin · v1 (10条记录 · 2通道)', records: ['第 1 条', '第 2 条', '第 3 条'] },
+        { id: 'f_pole_2', label: 'A03 电杆复测.bin · v2 (8条记录 · 2通道)', records: ['第 1 条', '第 2 条'] }
+      ],
+      inputMode: 'dual_waveform',
+      operations: [
+        {
+          id: 'pole-standard',
+          name: '电杆检测分析',
+          paramSchema: [
+            { key: 'designLen', label: '设计长度', type: 'number', unit: 'm', default: 10, step: 0.5 },
+            { key: 'exposedLen', label: '露出长度', type: 'number', unit: 'm', default: 8, step: 0.5 },
+            { key: 'grade', label: '混凝土强度等级', type: 'select', options: ['C30', 'C40', 'C50'], default: 'C40' },
+            { key: 'cutoffHz', label: '低通截止频率', type: 'number', unit: 'Hz', default: 800, step: 50 }
+          ]
+        }
+      ],
+      defaultPushName: '构件 A01 电杆分析结果（演示）',
+      summaryText: 'Fcu: 96.61 · fb: 1.85 · fL: 10.0',
+      resultBlocks: [
+        {
+          type: 'kpi_grid',
+          items: [
+            { label: 'Fcu (抗压强度推定)', value: '96.61' },
+            { label: 'fb (基频 Hz)', value: '1.85' },
+            { label: 'fL (推定长度 m)', value: '10.0' },
+            { label: 'finclination (倾角 °)', value: '0.35' }
+          ]
+        },
+        {
+          type: 'record_table',
+          title: '逐条记录结果',
+          columns: ['记录号', 'Fcu', 'fL (m)', 'fb (Hz)', '状态判定'],
+          rows: [
+            ['1', '96.61', '10.0', '1.85', '正常'],
+            ['2', '94.30', '9.8', '1.82', '正常'],
+            ['3', '—', '—', '—', '未采样']
+          ]
+        },
+        {
+          type: 'vendor_json',
+          title: '全部厂商原始字段 (pole-run v2.4)',
+          data: { sdk: 'pole-run', sampleRateHz: 20480, channels: 2, fcuRaw: 96.6142, fbHz: 1.851, inclinationDeg: 0.348, qualityFlag: 'PASS' }
+        }
+      ]
+    },
+    {
+      id: 'iae-sdk',
+      name: '冲击回波频谱分析 SDK',
+      shortName: '冲击回波 IAE',
+      icon: '波',
+      version: 'v3.1',
+      category: '混凝土/桥梁',
+      fileFormats: ['BIN', 'IAE'],
+      uploadHint: '选择冲击回波采样文件 (.bin / .iae) 与测线索引表',
+      capabilities: {
+        waveformPreview: true,
+        customParams: true,
+        pushable: true,
+        vendorFields: true,
+        exports: ['下载带标尺 PNG', '下载原始 BMP', '下载结果 JSON']
+      },
+      sampleFiles: [
+        { id: 'f_iae_1', label: 'A02 冲击回波采样.bin · v1 (里程 829–841m)', records: ['测点 829m', '测点 835m', '测点 841m'] }
+      ],
+      inputMode: 'single_waveform',
+      operations: [
+        {
+          id: 'iae-contour',
+          name: '冲击回波频谱分析',
+          paramSchema: [
+            { key: 'waveSpeed', label: '纵波参考波速', type: 'number', unit: 'm/s', default: 4000, step: 50 },
+            { key: 'maxDepth', label: '有效深度上限', type: 'number', unit: 'm', default: 1.025, step: 0.05 },
+            { key: 'colormap', label: '频谱色标', type: 'select', options: ['Jet', 'Viridis', 'NDT-Emerald'], default: 'Jet' },
+            { key: 'removeDc', label: '启用去直流偏移', type: 'boolean', default: true }
+          ]
+        }
+      ],
+      defaultPushName: '构件 A02 冲击回波等值线结果',
+      summaryText: '主频深度: 0.75m · 波速: 4020m/s · 里程: 829–841m',
+      resultBlocks: [
+        {
+          type: 'kpi_grid',
+          items: [
+            { label: '主频响应深度 (m)', value: '0.75' },
+            { label: '推算波速 (m/s)', value: '4020' },
+            { label: '覆盖里程 (m)', value: '829–841' },
+            { label: '图像分辨率', value: '500×500' }
+          ]
+        },
+        {
+          type: 'heatmap_2d',
+          variant: 'iae',
+          title: '冲击回波频谱等值线图',
+          meta: '测点里程 829–841 m · 图像深度 0.00615–1.025 m · 500×500 像素',
+          desc: '在测试深度 0.72m–0.78m 区间存在连续显著主频能量带，对应构件底面共振峰；蓝色参考线为设计厚度 0.50m 基准。'
+        },
+        {
+          type: 'vendor_json',
+          title: '全部厂商原始字段 (iae-run v3.1)',
+          data: { sdk: 'iae-run', mileageRangeM: [829, 841], depthRangeM: [0.00615, 1.025], peakFreqKHz: 2.68, bmpArtifact: '829-841m.bmp' }
+        }
+      ]
+    },
+    {
+      id: 'pit-sdk',
+      name: '低应变基桩完整性 SDK',
+      shortName: '低应变基桩',
+      icon: '桩',
+      version: 'v1.8',
+      category: '桩基/地基',
+      fileFormats: ['PIT', 'BIN'],
+      uploadHint: '支持上传低应变基桩原始数据 (.pit / .bin)',
+      capabilities: {
+        waveformPreview: true,
+        customParams: true,
+        pushable: true,
+        vendorFields: true,
+        exports: ['下载标注波形 PNG', '导出结果 JSON']
+      },
+      sampleFiles: [
+        { id: 'f_pit_1', label: 'P08 灌注桩采样.pit · v2 (3次锤击平均)', records: ['平均曲线', '第 1 锤', '第 2 锤'] }
+      ],
+      inputMode: 'annotated_waveform',
+      operations: [
+        {
+          id: 'pit-integrity',
+          name: '时域反射波完整性判定',
+          paramSchema: [
+            { key: 'pileLen', label: '预设桩长', type: 'number', unit: 'm', default: 18.5, step: 0.5 },
+            { key: 'waveVel', label: '参考波速', type: 'number', unit: 'm/s', default: 3850, step: 50 },
+            { key: 'expGain', label: '指数放大倍数', type: 'number', unit: '×', default: 2.0, step: 0.2 },
+            { key: 'lowPass', label: '低通滤波频率', type: 'number', unit: 'Hz', default: 1500, step: 100 }
+          ]
+        }
+      ],
+      defaultPushName: 'P08 基桩低应变完整性判定结果',
+      summaryText: '完整性: Ⅱ类桩 · 实测桩长: 18.4m · 6.2m 轻微阻抗变化',
+      resultBlocks: [
+        {
+          type: 'alert_banner',
+          level: 'amber',
+          text: '自动判读结论：Ⅱ 类桩 — 桩底反射清晰（18.4m），但在 6.2m 处存在同相轻微缩径反射，建议结合地质钻孔资料复核。'
+        },
+        {
+          type: 'kpi_grid',
+          items: [
+            { label: '桩身完整性类别', value: 'Ⅱ 类' },
+            { label: '实测桩长 (m)', value: '18.4' },
+            { label: '推算波速 (m/s)', value: '3880' },
+            { label: '异常特征深度 (m)', value: '6.2' }
+          ]
+        },
+        {
+          type: 'record_table',
+          title: '特征波峰识别明细',
+          columns: ['特征点', '走时 (ms)', '对应深度 (m)', '相对幅值', '相位特征'],
+          rows: [
+            ['桩顶入射波', '0.00', '0.0', '+1.00', '基准脉冲'],
+            ['浅部阻抗微变', '3.20', '6.2', '+0.19', '同相（轻微缩径）'],
+            ['桩底反射波', '9.48', '18.4', '+0.42', '同相清晰']
+          ]
+        },
+        {
+          type: 'vendor_json',
+          title: '全部厂商原始字段 (pit-sdk v1.8)',
+          data: { sdk: 'pit-integrity', pileId: 'P08', classCode: 'II', bottomDepthM: 18.4, defectDepthM: 6.2, betaFactor: 0.84 }
+        }
+      ]
+    },
+    {
+      id: 'csa-sdk',
+      name: '超声波透射法声测管 SDK',
+      shortName: '声测管 CSA',
+      icon: '声',
+      version: 'v2.0',
+      category: '桩基/地基',
+      fileFormats: ['CSA', 'DAT'],
+      uploadHint: '支持上传跨孔超声声测管数据 (.csa / .dat)',
+      capabilities: {
+        waveformPreview: true,
+        customParams: true,
+        pushable: true,
+        vendorFields: true,
+        exports: ['导出剖面图 PNG', '导出结果 JSON']
+      },
+      sampleFiles: [
+        { id: 'f_csa_1', label: 'Z03 声测管三剖面.csa · v1 (A-B / B-C / A-C)', records: ['剖面 A-B', '剖面 B-C', '剖面 A-C'] }
+      ],
+      inputMode: 'single_waveform',
+      operations: [
+        {
+          id: 'csa-psd',
+          name: '声速-波幅-PSD 剖面成像',
+          paramSchema: [
+            { key: 'tubeDist', label: '声测管净距', type: 'number', unit: 'mm', default: 820, step: 10 },
+            { key: 't0', label: '声时零读数 t0', type: 'number', unit: 'μs', default: 4.2, step: 0.1 },
+            { key: 'stepCm', label: '提升步距', type: 'number', unit: 'cm', default: 20, step: 5 },
+            { key: 'criterion', label: '异常判据模式', type: 'select', options: ['规范均值法', 'PSD 斜率判据'], default: 'PSD 斜率判据' }
+          ]
+        }
+      ],
+      defaultPushName: 'Z03 桩基超声波透射剖面结果',
+      summaryText: '平均声速: 4.28 km/s · 临界值: 3.92 km/s · 异常段: 11.4–12.0m',
+      resultBlocks: [
+        {
+          type: 'kpi_grid',
+          items: [
+            { label: '平均声速 (km/s)', value: '4.28' },
+            { label: '声速临界值 (km/s)', value: '3.92' },
+            { label: '平均波幅 (dB)', value: '94.2' },
+            { label: '疑似异常区段', value: '1 处' }
+          ]
+        },
+        {
+          type: 'depth_profile',
+          title: '声速-深度剖面曲线（含规范临界判据红线）',
+          meta: '桩深 0–24 m · 步距 20 cm · 11.4–12.0 m 区间声速低于临界值 3.92 km/s'
+        },
+        {
+          type: 'vendor_json',
+          title: '全部厂商原始字段 (csa-psd v2.0)',
+          data: { sdk: 'csa-psd', profiles: ['A-B', 'B-C', 'A-C'], vMeanKmS: 4.28, vCritKmS: 3.92, anomalyIntervalsM: [[11.4, 12.0]] }
+        }
+      ]
+    },
+    {
+      id: 'gpr-sdk',
+      name: '探地雷达 (GPR) 剖面解译 SDK',
+      shortName: '探地雷达 GPR',
+      icon: '雷',
+      version: 'v1.2 Beta',
+      category: '雷达/成像',
+      fileFormats: ['DZT', 'RD3'],
+      uploadHint: '支持上传探地雷达 B-Scan 数据 (.dzt / .rd3)',
+      capabilities: {
+        waveformPreview: false,
+        customParams: true,
+        pushable: false,
+        vendorFields: true,
+        exports: ['导出 B-Scan PNG', '下载标注 JSON']
+      },
+      sampleFiles: [
+        { id: 'f_gpr_1', label: 'K12 桥面铺装雷达扫描.dzt · v1 (900MHz)', records: ['测线 L1 (0–50m)', '测线 L2 (0–50m)'] }
+      ],
+      inputMode: 'bscan_preview',
+      operations: [
+        {
+          id: 'gpr-bscan',
+          name: 'B-Scan 滤波与空洞目标识别',
+          paramSchema: [
+            { key: 'antenna', label: '天线中心频率', type: 'select', options: ['400MHz', '900MHz', '1.6GHz'], default: '900MHz' },
+            { key: 'dielectric', label: '相对介电常数 εr', type: 'number', unit: '', default: 6.5, step: 0.5 },
+            { key: 'bgRemove', label: '背景杂波消除', type: 'boolean', default: true },
+            { key: 'gainType', label: '深度增益曲线', type: 'select', options: ['线性增益', '指数增益', 'AGC 自动增益'], default: '指数增益' }
+          ]
+        }
+      ],
+      defaultPushName: 'K12 桥面雷达解译预览',
+      summaryText: '检出 2 处双曲线空洞/脱空疑似反射区 (Beta 预览)',
+      resultBlocks: [
+        {
+          type: 'alert_banner',
+          level: 'amber',
+          text: 'Beta 能力提示：已检出 2 处双曲线反射异常区（桩号 K12+14m、K12+36m）。该 SDK 当前处于预览阶段，暂未开放直接推送成果，可导出图像或交由智能体辅助判读。'
+        },
+        {
+          type: 'heatmap_2d',
+          variant: 'gpr',
+          title: 'B-Scan 雷达剖面图与 AI 异常框标注',
+          meta: '天线 900MHz · 相对介电常数 εr=6.5 · 扫描距离 0–50 m · 深度 0–0.8 m',
+          desc: '绿色虚线框为 AI 检测模型自动圈定的疑似脱空/空洞双曲线特征，建议结合现场钻芯或冲击回波复核。'
+        },
+        {
+          type: 'vendor_json',
+          title: '全部厂商原始字段 (gpr-bscan v1.2-beta)',
+          data: { sdk: 'gpr-bscan', antennaMHz: 900, epsilonR: 6.5, detections: [{ id: 'D1', xM: 14.2, depthM: 0.24, conf: 0.89 }, { id: 'D2', xM: 36.5, depthM: 0.31, conf: 0.81 }] }
+        }
+      ]
+    }
+  ];
+
+  // Runtime state for the active SDK adapter
+  let activeSdkId = 'pole-sdk';
+  let activeOpId = 'pole-standard';
+  let activeParamMode = 'orig'; // 'orig' | 'custom'
+  let customParamStore = {};    // keyed by `${sdkId}:${opId}`
+
+  const analysisHistory = [
+    { taskId: 'TASK-261125-01', file: 'A01 电杆采样.bin · v1', sdkId: 'pole-sdk', opId: 'pole-standard', time: '2026/11/25 11:00:00' },
+    { taskId: 'TASK-261125-02', file: 'A02 冲击回波采样.bin · v1', sdkId: 'iae-sdk', opId: 'iae-contour', time: '2026/11/25 11:00:00' },
+    { taskId: 'TASK-261128-04', file: 'P08 灌注桩采样.pit · v2', sdkId: 'pit-sdk', opId: 'pit-integrity', time: '2026/11/28 15:20:00' },
+    { taskId: 'TASK-261129-07', file: 'Z03 声测管三剖面.csa · v1', sdkId: 'csa-sdk', opId: 'csa-psd', time: '2026/11/29 09:45:00' }
+  ];
+
+  function getActiveSdk() {
+    return SDK_REGISTRY.find(s => s.id === activeSdkId) || SDK_REGISTRY[0];
+  }
+  function getActiveOp() {
+    const sdk = getActiveSdk();
+    return sdk.operations.find(o => o.id === activeOpId) || sdk.operations[0];
+  }
+  function getCurrentParams() {
+    const op = getActiveOp();
+    const key = `${activeSdkId}:${op.id}`;
+    const saved = customParamStore[key] || {};
+    const out = {};
+    op.paramSchema.forEach(f => {
+      out[f.key] = (activeParamMode === 'custom' && saved[f.key] !== undefined) ? saved[f.key] : f.default;
+    });
+    return out;
+  }
+
+  function selectSdk(sdkId, opId = null) {
+    const sdk = SDK_REGISTRY.find(s => s.id === sdkId);
+    if (!sdk) return;
+    activeSdkId = sdk.id;
+    activeOpId = opId && sdk.operations.some(o => o.id === opId) ? opId : sdk.operations[0].id;
+    activeParamMode = 'orig';
+    waveZoom = 1;
+    renderActiveSdkWorkspace();
+    showToast(`已切换分析引擎：${sdk.name} (${sdk.version})`);
+  }
+
+  function renderActiveSdkWorkspace() {
+    const sdk = getActiveSdk();
+    const op = getActiveOp();
+
+    // 1. Update Single-Line Command Bar (only show sub-operation dropdown when an SDK has >1 operations)
+    document.getElementById('activeSdkName').textContent = sdk.name;
+
+    const opSelect = document.getElementById('sdkOperationSelect');
+    const opSep = document.getElementById('sdkOpSep');
+    const hasMultiOps = sdk.operations.length > 1;
+    opSelect.style.display = hasMultiOps ? 'inline-block' : 'none';
+    opSep.style.display = hasMultiOps ? 'inline' : 'none';
+    opSelect.innerHTML = sdk.operations.map(o => `<option value="${o.id}" ${o.id === op.id ? 'selected' : ''}>${o.name}</option>`).join('');
+
+    // 2. Update File & Record Selectors
+    const fileSelect = document.getElementById('dataFileSelect');
+    fileSelect.innerHTML = sdk.sampleFiles.map(f => `<option value="${f.id}">${f.label}</option>`).join('');
+    const firstFile = sdk.sampleFiles[0];
+    document.getElementById('recordSelect').innerHTML = firstFile.records.map((r, i) => `<option value="${i + 1}">${r}</option>`).join('');
+    document.getElementById('uploadHintBtn').title = sdk.uploadHint;
+
+    // Update top breadcrumb when in data view
+    if (document.getElementById('view-data').classList.contains('active')) {
+      document.getElementById('topBreadcrumb').innerHTML = `<span>数据分析中心</span><span>/</span><strong>${sdk.name}</strong>`;
+    }
+
+    // 3. Render Quiet Parameter Line, Input Preview, Result Blocks & History
+    renderParamSummaryPills();
+    renderInputPreview();
+    renderResultBlocks();
+    populateHistoryFilter();
+    renderHistoryTable();
+  }
+
+  function onOperationChange() {
+    activeOpId = document.getElementById('sdkOperationSelect').value;
+    activeParamMode = 'orig';
+    renderActiveSdkWorkspace();
+  }
+
+  function onDataFileChange() {
+    const sdk = getActiveSdk();
+    const fid = document.getElementById('dataFileSelect').value;
+    const f = sdk.sampleFiles.find(x => x.id === fid) || sdk.sampleFiles[0];
+    document.getElementById('recordSelect').innerHTML = f.records.map((r, i) => `<option value="${i + 1}">${r}</option>`).join('');
+    renderInputPreview();
+  }
+
+  function triggerSdkUpload() {
+    const sdk = getActiveSdk();
+    showToast(`[${sdk.shortName}] ${sdk.uploadHint}`);
+  }
+
+  function renderParamSummaryPills() {
+    const op = getActiveOp();
+    const params = getCurrentParams();
+    const isCustom = activeParamMode === 'custom';
+    const items = op.paramSchema.map(f => {
+      const val = f.type === 'boolean' ? (params[f.key] ? '开启' : '关闭') : `${params[f.key]}${f.unit ? ' ' + f.unit : ''}`;
+      const overridden = isCustom && String(params[f.key]) !== String(f.default);
+      return overridden
+        ? `<span class="modified-dot">${f.label} ${val}</span>`
+        : `<span>${f.label} ${val}</span>`;
+    }).join(' · ');
+    const modePrefix = isCustom ? `<span class="modified-dot">自定义参数</span>` : `<strong>原文件参数</strong>`;
+    document.getElementById('paramInlineSummary').innerHTML = `${modePrefix} · ${items}`;
+  }
+
+  /* ----- Adaptive Input Signal / Preview Renderers ----- */
+  function renderInputPreview() {
+    const sdk = getActiveSdk();
+    const host = document.getElementById('inputPreviewHost');
+    const zoomEl = document.getElementById('waveZoomControls');
+
+    if (sdk.inputMode === 'bscan_preview') {
+      zoomEl.style.visibility = 'hidden';
+      host.innerHTML = `
+        <div style="padding:12px 14px;border-radius:var(--radius-sm);background:var(--bg-code);border:1px solid var(--border-subtle);font-size:12.5px;color:var(--text-secondary);">
+          当前为二维扫描/统计型输入数据（支持 ${sdk.fileFormats.join(' / ')}），已自动隐藏时域波形控件，请在下方直接查看解译结果。
+        </div>`;
+      return;
+    }
+
+    zoomEl.style.visibility = 'visible';
+
+    if (sdk.inputMode === 'dual_waveform') {
+      host.innerHTML = `
+        <div class="waveform-box">
+          <div class="waveform-meta"><span style="color:#60a5fa;">● 通道 1</span><span id="ch1Readout">移动鼠标查看采样点</span></div>
+          <canvas class="wave-canvas" id="waveCh1"></canvas>
+        </div>
+        <div class="waveform-box" style="margin-bottom:0;">
+          <div class="waveform-meta"><span style="color:#f59e0b;">● 通道 2</span><span id="ch2Readout">移动鼠标查看采样点</span></div>
+          <canvas class="wave-canvas" id="waveCh2"></canvas>
+        </div>`;
+      const rec = parseInt(document.getElementById('recordSelect').value || '1', 10);
+      renderSingleWave('waveCh1', 'ch1Readout', '#3b82f6', rec * 0.6, false);
+      renderSingleWave('waveCh2', 'ch2Readout', '#f59e0b', rec * 0.6 + 0.55, false);
+    } else {
+      const isPit = sdk.inputMode === 'annotated_waveform';
+      host.innerHTML = `
+        <div class="waveform-box" style="margin-bottom:0;">
+          <div class="waveform-meta">
+            <span style="color:var(--accent);">● 主采集通道${isPit ? ' · 已自动标注特征反射波' : ''}</span>
+            <span id="ch1Readout">移动鼠标查看采样点</span>
+          </div>
+          <canvas class="wave-canvas" id="waveCh1"></canvas>
+        </div>`;
+      const rec = parseInt(document.getElementById('recordSelect').value || '1', 10);
+      renderSingleWave('waveCh1', 'ch1Readout', isPit ? '#10b981' : '#3b82f6', rec * 0.5, isPit);
+    }
+  }
+
+  function renderSingleWave(canvasId, readoutId, color, phaseOffset, annotated) {
+    const canvas = document.getElementById(canvasId);
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth || 760;
+    const h = canvas.clientHeight || 135;
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+
+    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+    ctx.clearRect(0, 0, w, h);
+
+    ctx.strokeStyle = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.06)';
+    ctx.lineWidth = 1;
+    for (let y = 20; y < h; y += 32) {
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    }
+
+    ctx.beginPath();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.65;
+    const totalPts = Math.floor(8192 / waveZoom);
+    for (let x = 0; x < w; x++) {
+      const t = (x / w) * (totalPts / 8192);
+      let val = 0;
+      if (annotated) {
+        // Low-strain pile pulse: top impulse + minor defect @0.33 + bottom echo @0.80
+        val = Math.exp(-Math.pow((t - 0.05) / 0.022, 2)) * 0.85
+          + Math.exp(-Math.pow((t - 0.33) / 0.025, 2)) * 0.24
+          + Math.exp(-Math.pow((t - 0.80) / 0.032, 2)) * 0.45
+          + Math.sin(t * 140) * 0.02;
+      } else {
+        const env = Math.exp(-t * 5.2);
+        val = Math.sin(t * 95 + phaseOffset) * env * 0.82 + Math.sin(t * 280) * 0.025;
+      }
+      const y = h / 2 - val * (h * 0.42);
+      if (x === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    if (annotated) {
+      const markers = [
+        { x: w * 0.05, label: '桩顶 0m', color: '#3b82f6' },
+        { x: w * 0.33, label: '缩径特征 6.2m', color: '#f59e0b' },
+        { x: w * 0.80, label: '桩底 18.4m', color: '#10b981' }
+      ];
+      ctx.font = '11px ' + getComputedStyle(document.body).fontFamily;
+      markers.forEach(m => {
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = m.color;
+        ctx.beginPath(); ctx.moveTo(m.x, 8); ctx.lineTo(m.x, h - 8); ctx.stroke();
+        ctx.fillStyle = m.color;
+        ctx.fillText(m.label, Math.min(w - 86, m.x + 5), 18);
+        ctx.restore();
+      });
+    }
+
+    canvas.onmousemove = (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const pt = Math.floor(ratio * totalPts);
+      const t = pt / 8192;
+      const amp = (Math.sin(t * 95 + phaseOffset) * Math.exp(-t * 5.2) * 0.82).toFixed(4);
+      document.getElementById(readoutId).textContent = `采样点 ${pt} · 原始幅值 ${amp}`;
+    };
+  }
+
+  function zoomWave(factor) {
+    waveZoom = factor === 0 ? 1 : Math.max(1, Math.min(8, waveZoom * factor));
+    renderInputPreview();
+  }
+
+  /* ----- Unified Multi-Modal Result Block Renderers ----- */
+  function renderResultBlocks() {
+    const sdk = getActiveSdk();
+    const op = getActiveOp();
+    document.getElementById('resultPanelTitle').textContent = `${op.name} · 结果`;
+
+    // Single compact export select dropdown (instead of multiple export buttons)
+    const expSel = document.getElementById('resultExportSelect');
+    expSel.innerHTML = `<option value="">导出结果 ▾</option>` +
+      (sdk.capabilities.exports || []).map(lbl => `<option value="${lbl}">${lbl}</option>`).join('');
+
+    const host = document.getElementById('resultBlocksHost');
+    host.innerHTML = '';
+
+    sdk.resultBlocks.forEach((block, idx) => {
+      const wrap = document.createElement('div');
+      if (block.type === 'alert_banner') {
+        wrap.innerHTML = `<div class="result-alert">${block.text}</div>`;
+      } else if (block.type === 'kpi_grid') {
+        wrap.innerHTML = `<div class="kpi-grid">${block.items.map(it =>
+          `<div class="kpi-card"><label>${it.label}</label><div class="kpi-val">${it.value}</div></div>`).join('')}</div>`;
+      } else if (block.type === 'record_table') {
+        wrap.innerHTML = `
+          <div style="font-size:12px;font-weight:550;margin:4px 0 8px;color:var(--text-muted);">${block.title}</div>
+          <table class="data-table">
+            <thead><tr>${block.columns.map(c => `<th>${c}</th>`).join('')}</tr></thead>
+            <tbody>${block.rows.map(r => `<tr>${r.map((cell, ci) =>
+              `<td style="${ci > 0 ? 'font-family:var(--font-mono);' : ''}">${cell === '正常' ? '<span class="status-text">正常</span>' : cell}</td>`).join('')}</tr>`).join('')}</tbody>
+          </table>`;
+      } else if (block.type === 'heatmap_2d') {
+        const cid = `heatmap_${sdk.id}_${idx}`;
+        wrap.innerHTML = `
+          <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:flex-start;margin-bottom:8px;">
+            <div style="background:var(--bg-code);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);padding:12px;">
+              <canvas id="${cid}" width="440" height="250" style="display:block;border-radius:4px;"></canvas>
+              <div style="font-size:11px;color:var(--text-muted);margin-top:8px;font-family:var(--font-mono);">${block.meta}</div>
+            </div>
+            <div style="flex:1;min-width:220px;display:flex;flex-direction:column;gap:8px;">
+              <div style="font-weight:600;">${block.title}</div>
+              <p style="font-size:12.5px;color:var(--text-secondary);line-height:1.65;">${block.desc}</p>
+            </div>
+          </div>`;
+        host.appendChild(wrap);
+        setTimeout(() => drawHeatmapCanvas(cid, block.variant), 10);
+        return;
+      } else if (block.type === 'depth_profile') {
+        const cid = `profile_${sdk.id}_${idx}`;
+        wrap.innerHTML = `
+          <div style="background:var(--bg-code);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);padding:12px;margin-bottom:8px;">
+            <div style="font-size:12.5px;font-weight:600;margin-bottom:6px;">${block.title}</div>
+            <canvas id="${cid}" width="720" height="210" style="width:100%;height:210px;display:block;"></canvas>
+            <div style="font-size:11px;color:var(--text-muted);margin-top:6px;font-family:var(--font-mono);">${block.meta}</div>
+          </div>`;
+        host.appendChild(wrap);
+        setTimeout(() => drawDepthProfileCanvas(cid), 10);
+        return;
+      } else if (block.type === 'vendor_json') {
+        wrap.innerHTML = `
+          <details class="vendor-accordion">
+            <summary><span>▸ ${block.title}</span><span style="font-size:11px;color:var(--text-muted);">JSON</span></summary>
+            <pre>${JSON.stringify(block.data, null, 2)}</pre>
+          </details>`;
+      }
+      host.appendChild(wrap);
+    });
+
+    // Adaptive Push Result Bar (clean, zero duplicate buttons)
+    const pushBar = document.getElementById('pushResultBar');
+    if (sdk.capabilities.pushable) {
+      pushBar.innerHTML = `
+        <div style="display:flex;align-items:center;gap:10px;flex:1;min-width:240px;">
+          <span style="font-size:12.5px;color:var(--text-muted);white-space:nowrap;">推送快照名称</span>
+          <input class="input" id="pushResultName" value="${sdk.defaultPushName}" style="max-width:300px;height:32px;" />
+        </div>
+        <button class="btn btn-primary btn-sm" onclick="pushResultToProject()">确认推送至成果中心</button>`;
+    } else {
+      pushBar.innerHTML = `
+        <span style="font-size:12px;color:var(--text-muted);">当前 SDK 为预览解译模式，暂不支持直接写入正式成果快照，可点击右上角「智能体解读」辅助研判。</span>`;
+    }
+  }
+
+  function handleResultExport(sel) {
+    if (!sel.value) return;
+    showToast(`[${getActiveSdk().shortName}] 已执行：${sel.value}`);
+    sel.value = '';
+  }
+
+  function drawHeatmapCanvas(canvasId, variant) {
+    const canvas = document.getElementById(canvasId);
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const w = canvas.width, h = canvas.height;
+    const img = ctx.createImageData(w, h);
+    for (let y = 0; y < h; y++) {
+      const ny = y / h;
+      for (let x = 0; x < w; x++) {
+        const nx = x / w;
+        let r = 10, g = 15, b = 22;
+        if (variant === 'gpr') {
+          // B-Scan grayscale/teal radargram with 2 hyperbolas
+          const layer = Math.sin(ny * 42) * 18 + 32;
+          const h1 = Math.exp(-Math.pow(ny - (0.30 + Math.pow(nx - 0.28, 2) * 3.8), 2) / 0.0018) * 190;
+          const h2 = Math.exp(-Math.pow(ny - (0.42 + Math.pow(nx - 0.72, 2) * 3.2), 2) / 0.0022) * 180;
+          const v = Math.min(255, Math.max(12, layer + h1 + h2));
+          r = v * 0.75; g = v * 0.95; b = v;
+        } else {
+          const ridgeX = 0.72 + Math.sin(ny * 11) * 0.045 + Math.cos(ny * 23) * 0.015;
+          const dist = Math.abs(nx - ridgeX);
+          const energy = Math.exp(-(dist * dist) / 0.0022) + 0.18 * Math.exp(-Math.pow(nx - 0.88, 2) / 0.012);
+          if (energy > 0.72) { r = 239; g = 55; b = 45; }
+          else if (energy > 0.42) { r = 234; g = 179; b = 8; }
+          else if (energy > 0.18) { r = 16; g = 185; b = 129; }
+          else if (energy > 0.08) { r = 15; g = 75; b = 65; }
+        }
+        const idx = (y * w + x) * 4;
+        img.data[idx] = r; img.data[idx + 1] = g; img.data[idx + 2] = b; img.data[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    if (variant === 'gpr') {
+      ctx.strokeStyle = '#10b981';
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([5, 3]);
+      ctx.strokeRect(w * 0.18, h * 0.23, w * 0.20, h * 0.26);
+      ctx.strokeRect(w * 0.62, h * 0.35, w * 0.20, h * 0.26);
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#10b981';
+      ctx.font = '11px monospace';
+      ctx.fillText('D1 脱空疑似 (0.89)', w * 0.18, h * 0.20);
+      ctx.fillText('D2 空洞疑似 (0.81)', w * 0.62, h * 0.32);
+    } else {
+      ctx.strokeStyle = '#3b82f6';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.moveTo(w * 0.5, 0); ctx.lineTo(w * 0.5, h); ctx.stroke();
+    }
+  }
+
+  function drawDepthProfileCanvas(canvasId) {
+    const canvas = document.getElementById(canvasId);
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const w = canvas.width, h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    // Critical velocity red dashed line (3.92 km/s)
+    const critY = h * 0.68;
+    ctx.save();
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = '#ef4444';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath(); ctx.moveTo(40, critY); ctx.lineTo(w - 20, critY); ctx.stroke();
+    ctx.fillStyle = '#ef4444';
+    ctx.font = '11px monospace';
+    ctx.fillText('临界声速 3.92 km/s', w - 145, critY - 6);
+    ctx.restore();
+
+    // Velocity curve across depth 0-24m with a dip around 11.7m
+    ctx.strokeStyle = '#10b981';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let i = 0; i <= 80; i++) {
+      const ratio = i / 80;
+      const x = 40 + ratio * (w - 60);
+      const dip = Math.exp(-Math.pow((ratio - 0.49) / 0.035, 2)) * 0.72;
+      const vel = 4.30 + Math.sin(ratio * 25) * 0.08 - dip;
+      const y = h - ((vel - 3.4) / 1.2) * (h - 30) - 10;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // Highlight anomaly zone
+    ctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
+    ctx.fillRect(40 + 0.45 * (w - 60), 12, 0.08 * (w - 60), h - 24);
+    ctx.fillStyle = '#f59e0b';
+    ctx.font = '11px monospace';
+    ctx.fillText('异常区 11.4–12.0m', 40 + 0.43 * (w - 60), 26);
+  }
+
+  /* ----- Dynamic Parameter Modal Engine ----- */
+  function openDynamicParamModal() {
+    const sdk = getActiveSdk();
+    const op = getActiveOp();
+    const params = getCurrentParams();
+
+    document.getElementById('paramModalTitle').textContent = `分析参数设定 · ${sdk.name}`;
+
+    document.querySelectorAll('input[name="paramMode"]').forEach(r => {
+      r.checked = r.value === activeParamMode;
+    });
+
+    const host = document.getElementById('dynamicParamFields');
+    host.innerHTML = op.paramSchema.map(f => {
+      const disabled = activeParamMode === 'orig' ? 'disabled' : '';
+      const unitHtml = f.unit ? ` <span style="color:var(--text-muted);">(${f.unit})</span>` : '';
+      if (f.type === 'select') {
+        return `<div class="form-row"><label>${f.label}${unitHtml}</label>
+          <select class="input dyn-param-input" data-key="${f.key}" ${disabled}>
+            ${f.options.map(opt => `<option value="${opt}" ${String(params[f.key]) === String(opt) ? 'selected' : ''}>${opt}</option>`).join('')}
+          </select></div>`;
+      }
+      if (f.type === 'boolean') {
+        return `<div class="form-row" style="display:flex;align-items:center;gap:8px;padding-top:22px;">
+          <input type="checkbox" class="dyn-param-input" data-key="${f.key}" ${params[f.key] ? 'checked' : ''} ${disabled} style="accent-color:var(--accent);width:16px;height:16px;" />
+          <label style="margin:0;">${f.label}</label></div>`;
+      }
+      return `<div class="form-row"><label>${f.label}${unitHtml}</label>
+        <input class="input dyn-param-input" type="number" step="${f.step || 1}" data-key="${f.key}" value="${params[f.key]}" ${disabled} /></div>`;
+    }).join('');
+
+    openModal('paramModal');
+  }
+
+  function toggleDynamicParamMode() {
+    const isCustom = document.querySelector('input[name="paramMode"]:checked').value === 'custom';
+    document.querySelectorAll('.dyn-param-input').forEach(el => { el.disabled = !isCustom; });
+  }
+
+  function resetDynamicParams() {
+    const op = getActiveOp();
+    op.paramSchema.forEach(f => {
+      const el = document.querySelector(`.dyn-param-input[data-key="${f.key}"]`);
+      if (!el) return;
+      if (f.type === 'boolean') el.checked = f.default;
+      else el.value = f.default;
+    });
+    showToast('已恢复该操作的默认参数');
+  }
+
+  function saveDynamicParams() {
+    const op = getActiveOp();
+    const isCustom = document.querySelector('input[name="paramMode"]:checked').value === 'custom';
+    activeParamMode = isCustom ? 'custom' : 'orig';
+    const key = `${activeSdkId}:${op.id}`;
+    if (isCustom) {
+      const vals = {};
+      op.paramSchema.forEach(f => {
+        const el = document.querySelector(`.dyn-param-input[data-key="${f.key}"]`);
+        if (el) vals[f.key] = f.type === 'boolean' ? el.checked : el.value;
+      });
+      customParamStore[key] = vals;
+    }
+    renderParamSummaryPills();
+    closeModal('paramModal');
+    showToast(`已保存【${op.name}】参数配置`);
+  }
+
+  /* ----- Run SDK, Push Snapshot & Agent Bridge ----- */
+  function runActiveSdk() {
+    const sdk = getActiveSdk();
+    const op = getActiveOp();
+    const btn = document.getElementById('runSdkBtn');
+    btn.textContent = '计算中...';
+    setTimeout(() => {
+      btn.textContent = '运行分析';
+      const tid = 'TASK-' + String(Date.now()).slice(-6);
+      const fileLabel = document.getElementById('dataFileSelect').selectedOptions[0]?.textContent || sdk.sampleFiles[0].label;
+      analysisHistory.unshift({ taskId: tid, file: fileLabel.split(' (')[0], sdkId: sdk.id, opId: op.id, time: '2026/11/30 11:12:00' });
+      document.getElementById('resultRunMeta').textContent = `${tid} · 0.58s`;
+      renderHistoryTable();
+      showToast(`[${sdk.shortName}] 计算完成：${sdk.summaryText}`);
+    }, 620);
+  }
+
+  function pushResultToProject() {
+    const sdk = getActiveSdk();
+    const name = document.getElementById('pushResultName').value.trim() || sdk.defaultPushName;
+    deliverablesData.unshift({
+      id: 'res_' + Date.now(),
+      type: 'result',
+      name,
+      ver: `${sdk.shortName} · 刚推送`,
+      summary: sdk.summaryText,
+      time: '2026/11/30 11:05:00'
+    });
+    document.getElementById('delivCount').textContent = deliverablesData.length;
+    showToast(`已将「${name}」推送至项目成果中心`);
+  }
+
+  function askAgentAboutCurrentSdk() {
+    const sdk = getActiveSdk();
+    const op = getActiveOp();
+    switchView('workbench');
+    sendQuickPrompt(`请结合【${sdk.name} · ${op.name}】的分析结果（${sdk.summaryText}）给出工程复核结论与风险提示。`, '数据分析');
+  }
+
+  /* ----- History Table & Multi-SDK Catalog Modal ----- */
+  function populateHistoryFilter() {
+    const sel = document.getElementById('historySdkFilter');
+    const cur = sel.value || 'all';
+    sel.innerHTML = `<option value="all">筛选：全部 SDK (${SDK_REGISTRY.length})</option>` +
+      SDK_REGISTRY.map(s => `<option value="${s.id}" ${s.id === cur ? 'selected' : ''}>${s.shortName}</option>`).join('');
+  }
+
+  function renderHistoryTable() {
+    const filter = document.getElementById('historySdkFilter').value;
+    const kw = (document.getElementById('historySearchInput').value || '').trim().toLowerCase();
+    const rows = analysisHistory.filter(h => {
+      if (filter !== 'all' && h.sdkId !== filter) return false;
+      if (kw && !h.taskId.toLowerCase().includes(kw) && !h.file.toLowerCase().includes(kw)) return false;
+      return true;
+    });
+    document.getElementById('historyCountText').textContent = `(${analysisHistory.length})`;
+    document.getElementById('historyTableBody').innerHTML = rows.map(h => {
+      const sdk = SDK_REGISTRY.find(s => s.id === h.sdkId);
+      const op = sdk?.operations.find(o => o.id === h.opId);
+      return `<tr>
+        <td style="font-family:var(--font-mono);color:var(--accent);">${h.taskId}</td>
+        <td style="font-family:var(--font-mono);">${h.file}</td>
+        <td style="color:var(--text-secondary);">${sdk ? sdk.shortName : h.sdkId} · ${op ? op.name : ''}</td>
+        <td style="color:var(--text-muted);">${h.time}</td>
+        <td><button class="text-link" onclick="selectSdk('${h.sdkId}','${h.opId}')">还原</button></td>
+      </tr>`;
+    }).join('') || `<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:18px;">未检索到匹配的历史任务</td></tr>`;
+  }
+
+  function openSdkMarket() {
+    openModal('sdkMarketModal');
+    renderSdkMarket();
+    setTimeout(() => document.getElementById('sdkSearchInput').focus(), 40);
+  }
+
+  function renderSdkMarket() {
+    const kw = (document.getElementById('sdkSearchInput').value || '').trim().toLowerCase();
+    const cat = document.getElementById('sdkCategoryFilter').value;
+    const list = SDK_REGISTRY.filter(s => {
+      if (cat !== 'all' && s.category !== cat) return false;
+      if (kw && !s.name.toLowerCase().includes(kw) && !s.fileFormats.join(' ').toLowerCase().includes(kw) && !s.category.toLowerCase().includes(kw)) return false;
+      return true;
+    });
+    document.getElementById('sdkMarketGrid').innerHTML = list.map(s => `
+      <div class="sdk-market-card ${s.id === activeSdkId ? 'active' : ''}" onclick="selectSdk('${s.id}');closeModal('sdkMarketModal')">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <div class="sdk-icon-badge">${s.icon}</div>
+            <strong style="font-size:13px;">${s.name}</strong>
+          </div>
+          <span style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono);">${s.version}</span>
+        </div>
+        <div style="font-size:12px;color:var(--text-secondary);">${s.category} · 支持 ${s.fileFormats.join(' / ')}</div>
+      </div>`).join('');
+  }
+
+  /* =========================================================
+     Deliverables, Knowledge Base & Settings Helpers
+     ========================================================= */
+  function filterDeliverables(btn, type) {
+    currentDelivFilter = type;
+    btn.parentElement.querySelectorAll('.seg-tab').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    renderDeliverables();
+  }
+
+  function renderDeliverables() {
+    const tbody = document.getElementById('delivTableBody');
+    const items = deliverablesData.filter(d => d.type === currentDelivFilter);
+    tbody.innerHTML = items.map(d => `
+      <tr>
+        <td><strong>${d.name}</strong></td>
+        <td style="color:var(--text-secondary);">${d.ver}</td>
+        <td style="color:var(--text-secondary);font-family:var(--font-mono);font-size:12px;">${d.summary}</td>
+        <td style="color:var(--text-muted);">${d.time}</td>
+        <td><button class="btn btn-ghost btn-sm" onclick="openCanvasWithDoc('${d.type === 'plan' ? 'plan' : 'report'}')">打开</button></td>
+      </tr>`).join('');
+  }
+
+  function importResultAndGenerateReport() {
+    switchView('workbench');
+    sendQuickPrompt('导入构件 A01 已推送的检测结果（Fcu=96.61, fb=1.85, fL=10），生成桥梁构件检测报告正文草稿。', '检测报告');
+  }
+
+  function switchKbTab(btn, tab) {
+    btn.parentElement.querySelectorAll('.seg-tab').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    ['docs', 'search', 'graph', 'recall'].forEach(k => {
+      document.getElementById('kb-' + k).style.display = k === tab ? 'block' : 'none';
+    });
+  }
+
+  function openKbReader(title) {
+    showToast(`正在原文阅读器中定位：《${title}》第 1 页`);
+    toggleRightPanel(true);
+    switchRightTab('canvas');
+    document.getElementById('canvasPreview').innerHTML = `
+      <h2>${title}</h2>
+      <p style="font-size:11.5px;color:var(--accent);">知识库原文核对 · 已启用 · 演示版</p>
+      <h3>第 1 章 检测前准备</h3>
+      <p>1. 检测前应检查仪器校准记录、传感器灵敏度及有效期限。</p>
+      <p>2. 核对测点布置图与试件编号（如 A01、A02），确认原始采样文件（BIN/OAC3）的采集条件与耦合状态。</p>
+      <p>3. 涉及标准条款判定时，必须以当前已启用的标准原文版本为准。</p>`;
+  }
+
+  function selectGraphNode(title, desc) {
+    document.getElementById('graphNodeTitle').textContent = title;
+    document.getElementById('graphNodeDesc').textContent = desc;
+  }
+
+  function runRecallTest() {
+    document.getElementById('recallOutput').innerHTML = `
+      <strong style="color:var(--accent);display:block;margin-bottom:8px;">✓ 召回命中 2 条高相关切片 (耗时 142ms)</strong>
+      <div style="margin-bottom:8px;"><strong>[Score 0.94]</strong> 桥梁构件检测作业指引 · 第1页<br>检查仪器校准记录、测点布置与试件编号，核对原始文件的采集条件。</div>
+      <div><strong>[Score 0.89]</strong> 冲击回波检测参考规范 · 第1页<br>确认传感器灵敏度校准有效并记录构件编号与现场耦合状态。</div>`;
+  }
+
+  function switchSettingsTab(btn, tab) {
+    btn.parentElement.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    document.querySelectorAll('.settings-panel').forEach(p => p.classList.remove('active'));
+    document.getElementById('set-' + tab).classList.add('active');
+  }
+
+  /* =========================================================
+     Modals, Params, Keyboard Shortcuts & Toasts
+     ========================================================= */
+  function openModal(id) {
+    document.getElementById(id).classList.add('open');
+    if (id === 'cmdModal') setTimeout(() => document.getElementById('cmdSearch').focus(), 40);
+  }
+  function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+
+  function createProject() {
+    const name = document.getElementById('newProjName').value.trim() || '新检测项目';
+    closeModal('projectModal');
+    showToast(`已创建检测项目「${name}」并切换工作区`);
+  }
+
+  function showToast(msg) {
+    const wrap = document.getElementById('toastWrap');
+    const t = document.createElement('div');
+    t.className = 'toast';
+    t.innerHTML = `<span style="color:var(--accent);">●</span><span>${msg}</span>`;
+    wrap.appendChild(t);
+    setTimeout(() => t.remove(), 3000);
+  }
+
+  // Keyboard shortcuts: Enter to send, Ctrl+K for command palette, ESC to close modals
+  document.getElementById('chatInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSendOrStop();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      openModal('cmdModal');
+    } else if (e.key === 'Escape') {
+      document.querySelectorAll('.modal-backdrop.open').forEach(m => m.classList.remove('open'));
+    }
+  });
+
+  // Initialize default view with the signature Agent Approval thread & Multi-SDK Registry
+  loadThread('approval');
+  renderDeliverables();
+  renderActiveSdkWorkspace();
+</script>
+</body>
+</html>

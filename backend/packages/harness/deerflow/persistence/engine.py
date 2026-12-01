@@ -147,9 +147,14 @@ async def init_engine(
         import os
 
         from sqlalchemy import event
+        from sqlalchemy.pool import AsyncAdaptedQueuePool
 
         os.makedirs(sqlite_dir or ".", exist_ok=True)
-        _engine = create_async_engine(url, echo=echo, json_serializer=_json_serializer)
+        # SQLite has one writer. Queue short ORM transactions, including
+        # read-then-write ledgers, instead of contending across pooled sessions.
+        # Model calls and knowledge retrieval run outside these transactions.
+        _engine = create_async_engine(url, echo=echo, json_serializer=_json_serializer,
+            poolclass=AsyncAdaptedQueuePool, pool_size=1, max_overflow=0)
         _install_sqlite_write_diagnostics(_engine)
 
         # Enable WAL on every new connection. SQLite PRAGMA settings are

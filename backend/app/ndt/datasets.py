@@ -11,10 +11,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from app.ndt.dataset_schemas import DatasetCompanion, DatasetPreview, DatasetResponse, DatasetValidationRequest, RawDatasetPreview
+from app.ndt.dataset_schemas import DatasetCompanion, DatasetPreview, DatasetResponse, DatasetValidationRequest, PairSoftwareId, RawDatasetPreview
 from app.ndt.repositories import NdtRepository
 from app.ndt.services import NdtConflictError, NdtNotFoundError, NdtProjectService, _request_hash
-from app.ndt.software_inputs import telegraphpole_metadata, telegraphpole_preview
+from app.ndt.software_inputs import iae_metadata, pair_metadata, paired_waveform_preview, telegraphpole_metadata
 from app.ndt.waveforms import preview_points, validate_waveform
 from deerflow.config.paths import Paths
 from deerflow.uploads.manager import normalize_filename, open_upload_file_no_symlink, validate_path_traversal
@@ -47,15 +47,22 @@ class DatasetService:
                 raise DatasetIntegrityError("Dataset storage contains a redirected path.")
         return root
 
-    async def import_pair(self, project_id: str, *, filename: str, chunks: AsyncIterable[bytes], metadata_filename: str, metadata: bytes, key: str) -> DatasetResponse:
+    async def import_pair(
+        self, project_id: str, *, filename: str, chunks: AsyncIterable[bytes], metadata_filename: str, metadata: bytes,
+        key: str, software_id: PairSoftwareId | None = None, expected_raw_sha256: str | None = None,
+    ) -> DatasetResponse:
         filename, metadata_filename = normalize_filename(filename), normalize_filename(metadata_filename)
         if Path(filename).suffix.lower() != ".bin" or Path(metadata_filename).suffix.lower() != ".oac3" or Path(filename).stem != Path(metadata_filename).stem:
             raise ValueError("请选择同名的 .bin 与 .oac3 文件。")
         if not 0 < len(metadata) <= 65536:
             raise ValueError("OAC3 文件应为 1–65536 字节。")
-        return await self.import_raw(project_id, filename=filename, chunks=chunks, key=key, companion=(metadata_filename, metadata))
+        return await self.import_raw(project_id, filename=filename, chunks=chunks, key=key, companion=(metadata_filename, metadata),
+                                     software_id=software_id, expected_raw_sha256=expected_raw_sha256)
 
-    async def import_raw(self, project_id: str, *, filename: str, chunks: AsyncIterable[bytes], key: str, companion: tuple[str, bytes] | None = None) -> DatasetResponse:
+    async def import_raw(
+        self, project_id: str, *, filename: str, chunks: AsyncIterable[bytes], key: str,
+        companion: tuple[str, bytes] | None = None, software_id: PairSoftwareId | None = None, expected_raw_sha256: str | None = None,
+    ) -> DatasetResponse:
         if self.max_file_bytes is None:
             raise PermissionError("Dataset intake is disabled for this service consumer.")
         if os.getenv("NDT_DATASET_IMPORT_ENABLED", "true").lower() not in {"true", "1", "yes"}:
@@ -88,17 +95,20 @@ class DatasetService:
                 handle.flush()
                 os.fsync(handle.fileno())
             companion_info = None
+            if expected_raw_sha256 and digest.hexdigest() != expected_raw_sha256:
+                raise DatasetIntegrityError("留存的 BIN 原件已改变，请重新上传。")
             software_metadata = {}
             manifest = None
+            source_format, validator_version = "unconfirmed", "raw-intake-v1"
             if companion is not None:
-                software_metadata = telegraphpole_metadata(companion[1], size)
+                source_format, validator_version, software_metadata = pair_metadata(companion[1], size, software_id=software_id)
                 companion_info = DatasetCompanion(artifact_id=uuid4().hex, filename=companion[0], sha256=hashlib.sha256(companion[1]).hexdigest(), size_bytes=len(companion[1]))
                 _, metadata_handle = open_upload_file_no_symlink(staging, "metadata")
                 with metadata_handle:
                     metadata_handle.write(companion[1])
                     metadata_handle.flush()
                     os.fsync(metadata_handle.fileno())
-                manifest = _request_hash({"format": "telegraphpole-oac3-bin-v1", "bin_sha256": digest.hexdigest(), "oac3_sha256": companion_info.sha256})
+                manifest = _request_hash({"format": source_format, "bin_sha256": digest.hexdigest(), "oac3_sha256": companion_info.sha256})
             now = datetime.now(UTC).isoformat()
             snapshot = DatasetResponse(
                 dataset_id=uuid4().hex,
@@ -111,8 +121,8 @@ class DatasetService:
                 parameters={},
                 validation_status="valid" if companion_info else ("invalid" if size == 0 else "needs_parameters"),
                 errors=[] if companion_info else (["empty_file"] if size == 0 else ["U03_format_and_parameter_mapping_required"]),
-                source_format="telegraphpole-oac3-bin-v1" if companion_info else "unconfirmed",
-                validator_version="telegraphpole-structure-v1" if companion_info else "raw-intake-v1",
+                source_format=source_format,
+                validator_version=validator_version,
                 companion=companion_info,
                 input_manifest_sha256=manifest,
                 software_metadata=software_metadata,
@@ -227,7 +237,7 @@ class DatasetService:
     async def validate(self, project_id: str, dataset_id: str, body: DatasetValidationRequest, *, key: str) -> DatasetResponse:
         current = await self.get(project_id, dataset_id)
         if current.companion and body.waveform_format is not None:
-            raise ValueError("成对电杆原件不能改用旧波形格式；采样单位尚待确认。")
+            raise ValueError("成对软件原件须沿用入库格式校验，采样单位尚待确认。")
         snapshot = current.model_dump(mode="json")
         errors = ["empty_file"] if current.size_bytes == 0 else ["U03_format_and_parameter_mapping_required"]
         status = "invalid" if current.size_bytes == 0 else "needs_parameters"
@@ -235,7 +245,8 @@ class DatasetService:
             path = await self.raw_path(current)
             if current.companion:
                 metadata_path = await self.companion_path(current)
-                snapshot["software_metadata"] = await asyncio.to_thread(lambda: telegraphpole_metadata(metadata_path.read_bytes(), current.size_bytes))
+                validator = iae_metadata if current.source_format == "iae-oac3-bin-v1" else telegraphpole_metadata
+                snapshot["software_metadata"] = await asyncio.to_thread(lambda: validator(metadata_path.read_bytes(), current.size_bytes))
                 status, errors = "valid", []
             if body.waveform_format is not None:
                 waveform, status, errors = await asyncio.to_thread(validate_waveform, path, current.size_bytes, body.waveform_format)
@@ -266,14 +277,22 @@ class DatasetService:
         )
         return DatasetResponse.model_validate(result)
 
-    async def raw_preview(self, project_id: str, dataset_id: str, *, version: int | None = None, record: int = 0, channel: int = 0, limit: int = 1024) -> RawDatasetPreview:
+    async def raw_preview(
+        self, project_id: str, dataset_id: str, *, version: int | None = None, record: int = 0,
+        channel: int = 0, limit: int = 1024, start_sample: int = 0, end_sample: int | None = None,
+    ) -> RawDatasetPreview:
         snapshot = await self.get(project_id, dataset_id, version=version)
-        if snapshot.source_format != "telegraphpole-oac3-bin-v1" or snapshot.validation_status != "valid":
+        validators = {"telegraphpole-oac3-bin-v1": telegraphpole_metadata, "iae-oac3-bin-v1": iae_metadata}
+        validator = validators.get(snapshot.source_format)
+        if validator is None or snapshot.validation_status != "valid":
             raise ValueError("此数据尚未确认原始波形布局。")
         path = await self.raw_path(snapshot)
         companion = await self.companion_path(snapshot)
-        metadata = await asyncio.to_thread(telegraphpole_metadata, await asyncio.to_thread(companion.read_bytes), snapshot.size_bytes)
-        points = await asyncio.to_thread(telegraphpole_preview, path, metadata, record, channel, limit)
+        metadata = await asyncio.to_thread(validator, await asyncio.to_thread(companion.read_bytes), snapshot.size_bytes)
+        points = await asyncio.to_thread(
+            paired_waveform_preview, path, metadata, record, channel, limit,
+            start_sample=start_sample, end_sample=end_sample,
+        )
         return RawDatasetPreview(dataset_id=dataset_id, version=snapshot.version, record=record, channel=channel,
                                  records=metadata["records"], channels=metadata["channels"], points_per_record=metadata["points_per_record"], points=points)
 
@@ -281,6 +300,9 @@ class DatasetService:
         snapshot = await self.get(project_id, dataset_id, version=version)
         path = await self.raw_path(snapshot)
         response = DatasetPreview(dataset_id=dataset_id, version=snapshot.version, record=record, channel=channel)
+        if snapshot.source_format == "iae-oac3-bin-v1":
+            response.reason = "可在软件工作台查看 IAE 原始波形及分析完成后的等值线图。"
+            return response
         if snapshot.companion:
             response.reason = "请在软件操作中查看原始幅值波形；采样与幅值单位尚未确认。"
             return response

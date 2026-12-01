@@ -64,10 +64,14 @@ docker/
 skills/
 frontend/.next
 frontend/node_modules
+frontend/test-results/
+frontend/playwright-report/
+frontend/tsconfig.tsbuildinfo
 backend/.venv
 backend/htmlcov
 backend/.coverage
 .tools/
+outputs/
 .agent-base/
 .deer-flow/
 .code-review-graph/

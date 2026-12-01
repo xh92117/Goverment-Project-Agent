@@ -1,5 +1,6 @@
 """Bounded text-file tools for a temporary worker's own conversation."""
 
+import hashlib
 import os
 import stat
 from types import SimpleNamespace
@@ -35,29 +36,53 @@ def _filename(name: str) -> str:
     return name
 
 
-def _read_text(owner: str, thread_id: str, filename: str, *, offset: int = 0, limit: int = 20000) -> dict:
+def _stale_upload(name: str) -> dict:
+    return {"status": "failed", "error_code": "stale_version", "filename": name,
+            "error": "The upload changed or is no longer present. Discard earlier pages and restart at offset 0."}
+
+
+def _read_text(owner: str, thread_id: str, filename: str, *, offset: int = 0, limit: int = 20000, expected_hash: str | None = None) -> dict:
     name = _filename(filename)
     if offset < 0 or not 1 <= limit <= 20000:
         raise ValueError("Invalid text range")
+    if offset and not expected_hash:
+        return {"status": "failed", "error_code": "version_required", "filename": name,
+                "error": "Read offset 0 first, then pass its content_hash as expected_hash for every continuation."}
     path = get_paths().sandbox_uploads_dir(thread_id, user_id=owner) / name
-    before = path.lstat()
-    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-        raise PermissionError("Only regular uploaded files can be read")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(path, flags)
+    try:
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise PermissionError("Only regular uploaded files can be read")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        if expected_hash is None:
+            raise
+        return _stale_upload(name)
     try:
         opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
-            raise PermissionError("Uploaded file changed during read")
+        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink > 1:
+            raise PermissionError("Only regular uploaded files can be read")
+        if opened.st_nlink == 0 or not os.path.samestat(before, opened):
+            return _stale_upload(name)
         if opened.st_size > MAX_READ_BYTES:
             raise ValueError("Text file is too large for the bounded reader")
         with os.fdopen(fd, "rb") as stream:
             fd = -1
-            value = stream.read(MAX_READ_BYTES + 1).decode("utf-8-sig")
+            raw = stream.read(MAX_READ_BYTES + 1)
+            finished = os.fstat(stream.fileno())
     finally:
         if fd >= 0:
             os.close(fd)
-    return {"filename": name, "text": value[offset:offset + limit], "next_offset": offset + limit if offset + limit < len(value) else None}
+    if len(raw) > MAX_READ_BYTES:
+        raise ValueError("Text file is too large for the bounded reader")
+    digest = hashlib.sha256(raw).hexdigest()
+    if (len(raw) != opened.st_size or finished.st_mtime_ns != opened.st_mtime_ns
+            or finished.st_size != opened.st_size or expected_hash is not None and expected_hash != digest):
+        return _stale_upload(name)
+    value = raw.decode("utf-8-sig")
+    return {"filename": name, "content_hash": digest, "text": value[offset:offset + limit],
+            "next_offset": offset + limit if offset + limit < len(value) else None}
 
 
 def _write_text(owner: str, thread_id: str, task_id: str, filename: str, content: str) -> str:
@@ -80,16 +105,17 @@ def _write_text(owner: str, thread_id: str, task_id: str, filename: str, content
 
 
 @tool("read_conversation_file", parse_docstring=True)
-def read_conversation_file(runtime: Runtime, filename: str, offset: int = 0, limit: int = 20000) -> dict:
+def read_conversation_file(runtime: Runtime, filename: str, offset: int = 0, limit: int = 20000, expected_hash: str | None = None) -> dict:
     """Read a UTF-8 text upload from this conversation only, in bounded pages.
 
     Args:
         filename: Exact uploaded filename, without a directory.
         offset: Character offset to resume reading.
         limit: Maximum characters to return, up to 20000.
+        expected_hash: Pass the first page's content_hash with every nonzero offset. Restart on a version change.
     """
     owner, thread_id = _scope(runtime)
-    return _read_text(owner, thread_id, filename, offset=offset, limit=limit)
+    return _read_text(owner, thread_id, filename, offset=offset, limit=limit, expected_hash=expected_hash)
 
 
 @tool("write_conversation_file", parse_docstring=True)

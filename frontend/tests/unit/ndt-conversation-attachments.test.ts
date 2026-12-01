@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { attachmentReferences, groupConversationFiles } from "../../src/features/ndt/conversation-attachments";
+import { normalizeNdtMessages } from "../../src/features/ndt/messages";
 
 const file = (name: string) => new File(["sample"], name);
 describe("conversation dataset attachments", () => {
@@ -15,5 +16,14 @@ describe("conversation dataset attachments", () => {
   it("rejects duplicates and never submits unconfirmed uploads", () => {
     expect(() => groupConversationFiles([file("one.bin"), file("ONE.bin")])).toThrow("同名");
     expect(() => attachmentReferences(groupConversationFiles([file("one.bin")]))).toThrow("保存成功");
+  });
+  it("restores display labels separately from the authored request", () => {
+    const content = "请汇总本次数据。\n- 按试件编号排序";
+    const messages = normalizeNdtMessages([{
+      type: "human",
+      content: { type: "human", content, additional_kwargs: { ndt_attachment_labels: ["readings.csv · v1", "waves.csv · v2"] } },
+    }]);
+    expect(messages[0]?.content).toBe(content);
+    expect(messages[0]?.attachmentLabels).toEqual(["readings.csv · v1", "waves.csv · v2"]);
   });
 });

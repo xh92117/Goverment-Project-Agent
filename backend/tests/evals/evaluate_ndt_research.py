@@ -356,7 +356,8 @@ async def run_agents(cases, args):
                     # All policies share model, total budgets, source validation
                     # and prompts. Only initial grant/continuation differs.
                     limits = {**experts.WEB_RESEARCH_LIMITS, "standard": {"web_search": 12, "web_fetch": 12}} if policy == "large_batch" else experts.WEB_RESEARCH_LIMITS
-                    context = {"project_id": "", "thread_id": f"eval-{case['id']}-{policy}", "model_name": args.model, "thinking_enabled": False, "execution_mode": "standard"}
+                    context = {"project_id": "", "thread_id": f"eval-{case['id']}-{policy}", "model_name": args.model,
+                               "thinking_enabled": False, "execution_mode": "standard", "ndt_web_search_enabled": True}
                     started = time.monotonic()
                     record = {"case_id": case["id"], "policy": policy, "model": args.model, "trust_env": args.trust_env, "utc": datetime.now(UTC).isoformat()}
                     with patch.object(agent, "ResearchRun", return_value=ledger), patch.object(experts, "WEB_RESEARCH_LIMITS", limits), patch.object(ledger, "record_usage", record_usage):

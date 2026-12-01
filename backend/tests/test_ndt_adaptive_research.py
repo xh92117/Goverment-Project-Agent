@@ -234,12 +234,17 @@ def scripted_research_review(messages):
     reviews = [{"research_id": item["research_id"], "batch": item["batch"], "decisions": [
         {"claim_index": claim["claim_index"], "verdict": "supported", "statement": "该办法适用于本地区公开检测业务。", "source_kind": "document", "support_level": "body", "reason": "测试正文明确列出适用范围。"}
         for claim in item["claims"]]} for item in packet]
-    return AIMessage(content="", tool_calls=[{"name": "research_review", "args": {"reviews": reviews}, "id": f"review-{len(messages)}"}])
+    if any(m.name == "research_review_format" for m in messages):
+        assert len(reviews) == 1
+        args = {"decisions": reviews[0]["decisions"]}
+    else:
+        args = {"reviews": reviews}
+    return AIMessage(content="", tool_calls=[{"name": "research_review", "args": args, "id": f"review-{len(messages)}"}])
 
 
 class ReviewingCaptureModel(CaptureModel):
     def _generate(self, messages, *args, **kwargs):
-        if self.bound_names == ["research_review"] and getattr(messages[-1], "name", None) == "research_review_context":
+        if self.bound_names == ["research_review"]:
             self.captured.append(list(messages))
             return ChatResult(generations=[ChatGeneration(message=scripted_research_review(messages))])
         return super()._generate(messages, *args, **kwargs)
@@ -248,12 +253,21 @@ class ReviewingCaptureModel(CaptureModel):
 class ResearchLead(CaptureModel):
     def _generate(self, messages, *args, **kwargs):
         self.captured.append(list(messages))
-        if self.bound_names == ["research_review"] and getattr(messages[-1], "name", None) == "research_review_context":
+        if self.bound_names == ["research_review"]:
             return ChatResult(generations=[ChatGeneration(message=scripted_research_review(messages))])
         previous = next((json.loads(message.content)["data"] for message in reversed(messages) if isinstance(message, ToolMessage) and message.name == "ndt_action"), None)
-        action = {"operation": "delegate_temporary", "role": "public researcher", "task": "核对适用范围", "tools": ["web_search", "web_fetch"], "research_goals": ["适用范围"]}
+        if previous and "research_extend" in self.bound_names:
+            record = previous["research"]
+            reply = AIMessage(content="", tool_calls=[{"name": "research_extend", "id": "lead-extra-search",
+                "args": {"research_id": record["research_id"], "batch": record["batch"], "tool": "web_search",
+                         "extra_calls": 1, "reason": "原索引仅返回目录，换发布机关的索引核实尚缺的适用范围。"}}])
+            return ChatResult(generations=[ChatGeneration(message=reply)])
+        topic = next(m.text for m in reversed(messages) if isinstance(m, HumanMessage) and not m.name)
+        action = {"operation": "delegate_temporary", "role": "public researcher", "task": topic, "tools": ["web_search", "web_fetch"], "research_goals": [topic]}
         if previous and previous["research"]["outcome"] == "ready_for_review":
-            reply = AIMessage(content="依据所引原文，已确认适用范围。")
+            source_call = next(m.tool_call_id for m in reversed(messages) if isinstance(m, ToolMessage) and m.name == "ndt_action")
+            reply = AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "delivery", "args": {
+                "kind": "professional", "answer": "依据所引原文，已确认适用范围。", "source_call_ids": [source_call]}}])
         else:
             if previous:
                 action["research_id"] = previous["research"]["research_id"]
@@ -262,7 +276,9 @@ class ResearchLead(CaptureModel):
         return ChatResult(generations=[ChatGeneration(message=reply)])
 
 
-def test_real_lead_renews_batch_switches_engine_and_verifies_evidence(ndt, monkeypatch):
+@pytest.mark.parametrize("exhaust_run", [False, True])
+@pytest.mark.parametrize("approval_mode", [None, False, True], ids=["legacy", "manual", "lead"])
+def test_real_lead_renews_batch_switches_engine_and_verifies_evidence(ndt, tmp_path, monkeypatch, exhaust_run, approval_mode):
     searches = []
 
     async def search(query: str, engine: str = "exa"):
@@ -284,13 +300,57 @@ def test_real_lead_renews_batch_switches_engine_and_verifies_evidence(ndt, monke
     monkeypatch.setattr(agent, "external_tools", lambda _: selected)
     from test_ndt_orchestration import config
 
-    graph = agent.make_ndt_agent({"context": {"project_id": "", "thread_id": "research-test"}}, app_config=config())
-    result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="PARENT_PRIVATE_HISTORY")]}, config={"recursion_limit": 100}))
+    app_config = config()
+    if exhaust_run:
+        app_config.subagents.research.max_searches = 6
+    async def run():
+        from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+        from app.ndt.approval_store import ApprovalStore
+        from app.ndt.approvals import ApprovalRuntime, checkpoint_resume_input
+        from test_ndt_phase_approvals import approval_reviewer
+
+        context = {"project_id": "", "thread_id": "research-test", "ndt_web_search_enabled": True}
+        config = {"configurable": {"thread_id": context["thread_id"]}, "recursion_limit": 100}
+        initial = {"messages": [HumanMessage(content="PARENT_PRIVATE_HISTORY"), AIMessage(content="已收到。"),
+                                HumanMessage(content="核对无损检测适用范围。")]}
+        if approval_mode is None:
+            graph = agent.make_ndt_agent({"context": context}, app_config=app_config)
+            return await graph.ainvoke(initial, config)
+        context["ndt_auto_approve_tools"] = approval_mode
+        app_config.database.backend = "sqlite"
+        monkeypatch.setenv("AGENT_BASE_DB_PATH", str(tmp_path / "children.db"))
+        store = ApprovalStore(ndt.sf, owner=ndt.owner, thread_id=context["thread_id"], project_id="", run_id="budget-run")
+        control = ApprovalRuntime(store, config={"context": context}, app_config=app_config)
+        await control.initialize()
+        graph = agent.make_ndt_agent({"context": {**context, "__ndt_approval_runtime": control}}, app_config=app_config)
+        control.lead_model = approval_reviewer()
+        async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "parent.db")) as saver:
+            graph.checkpointer = saver
+            result = await graph.ainvoke(initial, config)
+            if not approval_mode:
+                pending, = control.pending()
+                assert result["__interrupt__"] and len(searches) == 6
+                assert pending["proposal"]["operation"] == "tool_allowance"
+                await store.decide(pending["approval_id"], revision=pending["revision"], option_id="once", idempotency_key="extra-search")
+                await control.refresh()
+                result = await graph.ainvoke(await checkpoint_resume_input(graph, config), config)
+            assert not result.get("__interrupt__")
+            row, = await store.list()
+            assert row["proposal"]["budget"]["requested_calls"] == {"web_search": 1 if exhaust_run else 6}
+            assert (row["decision"].get("actor") == "lead") is approval_mode
+            return result
+    result = asyncio.run(run())
     assert result["messages"][-1].content.startswith("依据所引原文，已确认适用范围。")
     assert URL in result["messages"][-1].content
     records = [json.loads(m.content)["data"]["research"] for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "ndt_action"]
     assert [r["outcome"] for r in records] == ["needs_more", "ready_for_review"]
     assert records[0]["research_id"] == records[1]["research_id"]
+    extensions = [json.loads(m.content) for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "research_extend"]
+    assert len(extensions) == int(exhaust_run)
+    assert records[0]["budget_handoff"]["web_search"]["available"] == (0 if exhaust_run else app_config.subagents.research.max_searches - 6)
+    if exhaust_run:
+        assert extensions[0]["status"] == "granted" and extensions[0]["extra_calls"] == 1
+        assert records[1]["budget"]["limits"]["web_search"] == app_config.subagents.research.max_searches == 6
     assert records[1]["budget"]["used"] == {"web_search": 7, "web_fetch": 1}
     assert records[1]["budget"]["reserved"] == {"web_search": 0, "web_fetch": 0}
     assert len(searches) == 7 and searches[-1][1] == "bing_cn"

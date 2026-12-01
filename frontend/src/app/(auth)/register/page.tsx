@@ -50,11 +50,7 @@ export default function RegisterPage() {
 
   return (
     <AuthGate surface="register">
-      <AuthPageShell
-        eyebrow="加入工作空间"
-        title="创建个人账号"
-        description="每个账号拥有独立的数据空间。"
-      >
+      <AuthPageShell title="创建个人账号">
         {submitted ? (
           <div className="auth-form">
             <p role="status">注册申请已处理。请使用填写的邮箱和密码登录；已有账号请使用原密码。</p>

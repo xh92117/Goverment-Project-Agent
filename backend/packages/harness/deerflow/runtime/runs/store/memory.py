@@ -8,7 +8,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from deerflow.runtime.runs.store.base import TERMINAL_TOKEN_USAGE_STATUSES, TOKEN_USAGE_BY_MODEL_KEY, RunStore, aggregate_token_usage, usage_metadata
+from deerflow.runtime.runs.schemas import NDT_BUSINESS_OUTCOME_KEY
+from deerflow.runtime.runs.store.base import TERMINAL_TOKEN_USAGE_STATUSES, TOKEN_USAGE_BY_MODEL_KEY, RunStore, aggregate_token_usage, merge_run_metadata, usage_metadata
 
 
 class MemoryRunStore(RunStore):
@@ -66,14 +67,17 @@ class MemoryRunStore(RunStore):
         results.sort(key=lambda r: r["created_at"], reverse=True)
         return results[:limit]
 
-    async def update_status(self, run_id, status, *, error=None):
-        if run_id in self._runs:
-            self._runs[run_id]["status"] = status
-            if error is not None:
-                self._runs[run_id]["error"] = error
-            self._runs[run_id]["updated_at"] = datetime.now(UTC).isoformat()
-            return True
-        return False
+    async def update_status(self, run_id, status, *, error=None, metadata_updates=None):
+        run = self._runs.get(run_id)
+        if run is None:
+            return False
+        run["status"] = status
+        if error is not None:
+            run["error"] = error
+        if metadata_updates:
+            run["metadata"] = merge_run_metadata(run.get("metadata"), metadata_updates)
+        run["updated_at"] = datetime.now(UTC).isoformat()
+        return True
 
     async def update_model_name(self, run_id, model_name):
         if run_id in self._runs:
@@ -87,9 +91,12 @@ class MemoryRunStore(RunStore):
         if run_id in self._runs:
             run = self._runs[run_id]
             by_model = kwargs.pop(TOKEN_USAGE_BY_MODEL_KEY, None)
+            outcome = kwargs.pop(NDT_BUSINESS_OUTCOME_KEY, None)
             totals = {key: (kwargs[field] if kwargs.get(field) is not None else run.get(field, 0)) or 0 for key, field in
                       (("input_tokens", "total_input_tokens"), ("output_tokens", "total_output_tokens"), ("total_tokens", "total_tokens"))}
             metadata = usage_metadata(run.get("metadata"), by_model, totals)
+            if outcome is not None:
+                metadata[NDT_BUSINESS_OUTCOME_KEY] = outcome
             self._runs[run_id]["status"] = status
             for key, value in kwargs.items():
                 if value is not None:

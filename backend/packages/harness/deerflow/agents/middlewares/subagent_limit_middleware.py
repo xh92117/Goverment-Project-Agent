@@ -36,20 +36,21 @@ class SubagentLimitMiddleware(AgentMiddleware[AgentState]):
             Defaults to MAX_CONCURRENT_SUBAGENTS (3). Clamped to [1, 6].
     """
 
-    def __init__(self, max_concurrent: int = MAX_CONCURRENT_SUBAGENTS):
+    def __init__(self, max_concurrent: int = MAX_CONCURRENT_SUBAGENTS, *, is_delegation=None):
         super().__init__()
         self.max_concurrent = _clamp_subagent_limit(max_concurrent)
+        self.is_delegation = is_delegation or (lambda call: call.get("name") == "task")
 
     def _blocked_message(self, request: ToolCallRequest) -> ToolMessage | None:
         call = request.tool_call
-        if call.get("name") != "task":
+        if not self.is_delegation(call):
             return None
         call_id = str(call.get("id") or "")
         ordinal = None
         for message in reversed(list((request.state or {}).get("messages") or [])):
             if getattr(message, "type", None) != "ai":
                 continue
-            task_calls = [item for item in (getattr(message, "tool_calls", None) or []) if item.get("name") == "task"]
+            task_calls = [item for item in (getattr(message, "tool_calls", None) or []) if self.is_delegation(item)]
             ordinal = next((index for index, item in enumerate(task_calls, 1) if call_id and item.get("id") == call_id), None)
             break
         if ordinal is not None and ordinal <= self.max_concurrent:
@@ -63,7 +64,7 @@ class SubagentLimitMiddleware(AgentMiddleware[AgentState]):
                 "next_action": "Resubmit this task in a later model response if it is still required.",
             }),
             tool_call_id=call_id or "missing_tool_call_id",
-            name="task",
+            name=call["name"],
             status="error",
         )
 

@@ -1,7 +1,8 @@
 """Authenticated capability discovery and fail-closed analysis admission."""
 
 import hashlib
-from typing import Annotated
+import json
+from typing import Annotated, Literal, NoReturn
 
 from fastapi import APIRouter, HTTPException, Query, Response
 
@@ -9,7 +10,7 @@ from app.gateway.routers.ndt_datasets import _error, get_dataset_service
 from app.gateway.routers.ndt_projects import IdempotencyKey
 from app.ndt.analysis import AnalysisAdmissionError, AnalysisCancelRequest, AnalysisCapabilities, AnalysisService, AnalysisStatus, AnalysisSubmitRequest
 from app.ndt.schemas import NdtAnalysisPublishRequest, NdtPublishedAnalysisResultResponse
-from app.ndt.software import SoftwarePreflightRequest, SoftwareService
+from app.ndt.software import SoftwareMatchRequest, SoftwarePreflightRequest, SoftwareService
 from deerflow.runtime.user_context import get_effective_user_id
 
 router = APIRouter(prefix="/api/ndt", tags=["ndt"])
@@ -21,6 +22,13 @@ def get_analysis_service() -> AnalysisService:
 
 def get_software_service() -> SoftwareService:
     return SoftwareService(get_dataset_service())
+
+
+def _raise_admission_error(exc: AnalysisAdmissionError) -> NoReturn:
+    detail = {"code": exc.code, "blockers": exc.blockers}
+    if exc.code == "project_method_conflict" and exc.blockers:
+        detail["message"] = exc.blockers[0]
+    raise HTTPException(status_code=503 if exc.code == "analysis_unavailable" else 409, detail=detail) from exc
 
 
 @router.get("/projects/{project_id}/software")
@@ -48,6 +56,15 @@ async def read_software_sop(
         _error(exc)
 
 
+@router.post("/projects/{project_id}/software/match")
+async def match_software(project_id: str, body: SoftwareMatchRequest, response: Response):
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return await get_software_service().match(project_id, body)
+    except Exception as exc:
+        _error(exc)
+
+
 @router.post("/projects/{project_id}/software/preflight")
 async def preflight_software(project_id: str, body: SoftwarePreflightRequest, response: Response):
     response.headers["Cache-Control"] = "private, no-store"
@@ -70,7 +87,7 @@ async def submit_analysis(project_id: str, body: AnalysisSubmitRequest, idempote
     try:
         return await get_analysis_service().submit(project_id, body, key=idempotency_key)
     except AnalysisAdmissionError as exc:
-        raise HTTPException(status_code=503 if exc.code == "analysis_unavailable" else 409, detail={"code": exc.code, "blockers": exc.blockers}) from exc
+        _raise_admission_error(exc)
     except Exception as exc:
         _error(exc)
 
@@ -103,6 +120,8 @@ async def publish_analysis_result(
     response.headers["Cache-Control"] = "private, no-store"
     try:
         return await get_analysis_service().publish(project_id, body, key=idempotency_key)
+    except AnalysisAdmissionError as exc:
+        _raise_admission_error(exc)
     except Exception as exc:
         _error(exc)
 
@@ -143,7 +162,7 @@ async def retry_analysis(project_id: str, analysis_id: str, body: AnalysisCancel
     try:
         return await get_analysis_service().retry(project_id, analysis_id, body, key=idempotency_key)
     except AnalysisAdmissionError as exc:
-        raise HTTPException(status_code=503 if exc.code == "analysis_unavailable" else 409, detail={"code": exc.code, "blockers": exc.blockers}) from exc
+        _raise_admission_error(exc)
     except Exception as exc:
         _error(exc)
 
@@ -161,13 +180,32 @@ async def get_analysis_result(project_id: str, analysis_id: str, response: Respo
 async def download_analysis_result(project_id: str, analysis_id: str):
     try:
         result = await get_analysis_service().execution(project_id, analysis_id)
-        if not result["vendor_json"] or result["state"] != "succeeded":
+        if result["state"] != "succeeded":
             raise HTTPException(status_code=409, detail="此任务没有已接纳的厂商结果。")
-        content = result["vendor_json"].encode("utf-8")
+        if result["vendor_json"]:
+            content = result["vendor_json"].encode("utf-8")
+            filename = "telegraphpole-result.json"
+        elif result.get("iae_result"):
+            content = json.dumps(result["iae_result"], ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
+            filename = "iae-result.json"
+        else:
+            raise HTTPException(status_code=409, detail="此任务没有已接纳的厂商结果。")
         return Response(
             content=content,
             media_type="application/json",
-            headers={"Cache-Control": "private, no-store", "Content-Disposition": 'attachment; filename="telegraphpole-result.json"', "X-Content-SHA256": hashlib.sha256(content).hexdigest(), "X-Content-Type-Options": "nosniff"},
+            headers={"Cache-Control": "private, no-store", "Content-Disposition": f'attachment; filename="{filename}"', "X-Content-SHA256": hashlib.sha256(content).hexdigest(), "X-Content-Type-Options": "nosniff"},
         )
+    except Exception as exc:
+        _error(exc)
+
+
+@router.get("/projects/{project_id}/analyses/{analysis_id}/result/images/{kind}")
+async def get_analysis_image(project_id: str, analysis_id: str, kind: Literal["preview", "original"]):
+    try:
+        content, image = await get_analysis_service().image(project_id, analysis_id, kind)
+        headers = {"Cache-Control": "private, no-store", "X-Content-SHA256": image["sha256"], "X-Content-Type-Options": "nosniff"}
+        if kind == "original":
+            headers["Content-Disposition"] = 'attachment; filename="iae-contour.bmp"'
+        return Response(content=content, media_type=image["mime_type"], headers=headers)
     except Exception as exc:
         _error(exc)

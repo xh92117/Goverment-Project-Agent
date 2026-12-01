@@ -283,7 +283,7 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
         total_tokens = self.token_counter(messages)
         emergency = bool(self.input_budget_check and self.input_budget_check(messages))
         # A bound request budget replaces legacy message-only thresholds. NDT
-        # must not compact at 32k/50 messages while the full input is below 80%.
+        # must not compact at 32k/50 messages while the full input is below its budget threshold.
         if not emergency and (self.input_budget_check or not self._should_summarize(messages, total_tokens)):
             return None
 

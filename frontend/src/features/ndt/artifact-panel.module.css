@@ -1,0 +1,69 @@
+.panel {
+  display: flex;
+  flex: 0 0 min(46%, 560px);
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-inline-start: 1px solid var(--c-border);
+  color: var(--c-ink);
+  background: var(--c-surface);
+}
+.panel[data-expanded="true"] {
+  position: fixed;
+  z-index: 60;
+  inset: 0;
+  border: 0;
+}
+.header {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 54px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--c-border);
+  background: var(--c-bg-2);
+}
+.header h2 {
+  flex: 1 1 auto;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+.actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.actions > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  min-height: 32px;
+  margin: 0;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.actions > button:hover:not(:disabled) { background: var(--c-surface-2); }
+.actions > button:disabled { opacity: 0.5; cursor: not-allowed; }
+.actions > button:focus-visible { outline: 2px solid var(--c-accent); outline-offset: 2px; }
+.body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-color: var(--c-border-2) transparent;
+  padding: 16px;
+}
+.panel[data-expanded="true"] .body { width: 100%; max-width: 1120px; margin-inline: auto; }
+
+@container ndt-workbench (max-width: 720px) {
+  .panel[data-expanded="false"] {
+    position: absolute;
+    z-index: 40;
+    inset: 0 0 0 auto;
+    width: min(560px, 100%);
+  }
+}

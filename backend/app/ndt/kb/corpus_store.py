@@ -146,8 +146,9 @@ class CorpusLibrary:
     def corpus_policy(self, document_id, digest, *, db):
         return _effective_policy(*_policy_rows(db, document_id, digest))
 
-    def corpus_access(self, doc, purpose, *, db, digest):
-        policy = self.corpus_policy(doc["document_id"], digest, db=db) or {}
+    @staticmethod
+    def corpus_access(doc, purpose, *, db, digest):
+        policy = _effective_policy(*_policy_rows(db, doc["document_id"], digest)) or {}
         permissions = policy.get("permissions", {})
         if policy.get("deleted") or not permissions.get("store_full_text") or not permissions.get(purpose):
             return None
@@ -211,6 +212,8 @@ class CorpusLibrary:
     def image(self, reference, image_key, *, purpose="display"):
         from app.ndt.kb.corpus_related import read_corpus_image
 
+        if purpose == "external_model":
+            raise PermissionError("智能体仅可读取检索片段")
         self.check_grant(reference)
         with self.store.connect(readonly=True) as db:
             return read_corpus_image(self.root, reference, self._authorize(db, purpose), image_key=image_key)

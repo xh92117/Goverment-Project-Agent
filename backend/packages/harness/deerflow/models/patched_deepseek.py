@@ -1,4 +1,4 @@
-"""Patched ChatDeepSeek that preserves reasoning_content in multi-turn conversations.
+"""Adapt DeepSeek thinking and tool calls to the chat completions API.
 
 This module provides a patched version of ChatDeepSeek that properly handles
 reasoning_content when sending messages back to the API. The original implementation
@@ -39,11 +39,7 @@ class PatchedChatDeepSeek(ChatDeepSeek):
         stop: list[str] | None = None,
         **kwargs: Any,
     ) -> dict:
-        """Get request payload with reasoning_content preserved.
-
-        Overrides the parent method to inject reasoning_content from
-        additional_kwargs into assistant messages in the payload.
-        """
+        """Preserve reasoning history and send forced tool choices in non-thinking mode."""
         # Get the original messages before conversion
         original_messages = self._convert_input(input_).to_messages()
 
@@ -55,5 +51,23 @@ class PatchedChatDeepSeek(ChatDeepSeek):
             original_messages,
             restore_reasoning_content,
         )
+        if self.model_name != "deepseek-v4-pro":
+            return payload
+
+        extra_body = payload.get("extra_body") or {}
+        choice = payload.get("tool_choice")
+        if choice == "required" or (isinstance(choice, dict) and choice.get("type") == "function"):
+            # DeepSeek rejects forced choices in thinking mode. Keep the choice itself.
+            payload["extra_body"] = {**extra_body, "thinking": {"type": "disabled"}}
+            return payload
+
+        thinking = (extra_body.get("thinking") or {}).get("type")
+        thinking_enabled = thinking == "enabled" or (thinking is None and payload.get("reasoning_effort") != "none")
+        if thinking_enabled and payload.get("tools"):
+            # A thinking request with tools still needs the field on history
+            # entries produced by non-thinking requests or by orchestration.
+            for message in payload["messages"]:
+                if message["role"] == "assistant":
+                    message.setdefault("reasoning_content", "")
 
         return payload

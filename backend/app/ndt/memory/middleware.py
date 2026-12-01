@@ -41,7 +41,9 @@ class MemoryContextState(AgentState):
 
 class MemoryContextMiddleware(AgentMiddleware):
     state_schema = MemoryContextState
-    def __init__(self, service, *, controller=None, parent=None, owner_loop=None, lead=True):
+    recall_names = frozenset({"memory_search", "memory_get"})
+
+    def __init__(self, service, *, controller=None, parent=None, owner_loop=None, lead=True, recall_names=None):
         self.service, self.controller, self.parent = service, controller, parent
         self.owner_loop, self.lead = owner_loop, lead
         self.automatic_items = []
@@ -50,7 +52,7 @@ class MemoryContextMiddleware(AgentMiddleware):
         self.context_refs = []
         self.budget = None
         self.summarization_enabled = False
-        self.tools = self._tools()
+        self.tools = [] if lead else [tool for tool in self._tools() if recall_names is None or tool.name in recall_names]
 
     async def on_loop(self, method, *args, **kwargs):
         import asyncio
@@ -92,7 +94,8 @@ class MemoryContextMiddleware(AgentMiddleware):
     async def abefore_agent(self, state, runtime):
         import asyncio
 
-        self.context_refs = list(state.get("ndt_memory_refs", []))
+        saved = self.controller.state if self.controller is not None else {}
+        self.context_refs = list(state.get("ndt_memory_refs", saved.get("ndt_memory_refs", [])))
 
         if self.lead:
             self.owner_loop = asyncio.get_running_loop()
@@ -121,9 +124,11 @@ class MemoryContextMiddleware(AgentMiddleware):
         existing = await self.on_loop(self.service.existing_context)
         if existing:
             self.context_epoch = await self.on_loop(self.service.context_epoch)
-            previous = state.get("ndt_memory_epoch")
+            previous = state.get("ndt_memory_epoch", saved.get("ndt_memory_epoch"))
             if previous is not None and previous != self.context_epoch:
                 raise RuntimeError("本会话引用的记忆范围已变更，已暂停发送旧上下文；请在新会话中接续。")
+            if self.controller is not None:
+                saved["ndt_memory_epoch"] = self.context_epoch
         # Automatic recall uses only the lead's current question / worker assignment.
         message = real_user(state.get("messages", []))
         if message and self.service.preferences().injection_enabled and self.service.config.engineering.recall_enabled and self.service.config.max_injection_tokens >= 128:
@@ -135,15 +140,20 @@ class MemoryContextMiddleware(AgentMiddleware):
 
     async def abefore_model(self, state, runtime):
         # Run before summarization can transmit old history to its own model.
-        if self.context_epoch is not None and await self.on_loop(self.service.context_epoch) != self.context_epoch:
+        saved = self.controller.state if self.controller is not None else {}
+        epoch = saved.get("ndt_memory_epoch", self.context_epoch)
+        if epoch is not None and await self.on_loop(self.service.context_epoch) != epoch:
             raise RuntimeError("记忆来源或授权已变更，已暂停摘要与旧上下文发送；请在新会话中重新核验。")
-        if self.context_refs:
-            await self.on_loop(self.service.inject, self.context_refs, explicit=False, record=False)
+        refs = saved.get("ndt_memory_refs", self.context_refs)
+        if refs:
+            await self.on_loop(self.service.inject, refs, explicit=False, record=False)
 
     async def remember_refs(self, items):
         keys = {"target_type", "memory_id", "revision", "batch_id", "content_hash", "valid_for_current_task"}
         refs = [*self.context_refs, *[{key: item[key] for key in keys if key in item} for item in items]]
         self.context_refs = list({canonical(item): item for item in refs}.values())
+        if self.controller is not None:
+            self.controller.state["ndt_memory_refs"] = self.context_refs
 
     async def aafter_model(self, state, runtime):
         result = {"ndt_memory_refs": self.context_refs} if self.context_refs else {}

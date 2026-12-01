@@ -14,7 +14,9 @@ export function PanelResizeHandle({ side, width, onResize }: {
   const max = side === "left" ? 420 : 600;
   const direction = side === "left" ? 1 : -1;
   function resize(value: number, element: HTMLElement) {
-    const available = element.parentElement?.parentElement?.clientWidth ?? Infinity;
+    const workbench = side === "right" ? element.closest(`.${styles.workbench}`) : null;
+    const container = workbench ?? element.parentElement?.parentElement;
+    const available = container?.clientWidth ?? Infinity;
     const limit = Math.max(min, Math.min(max, available - (side === "left" ? 640 : 320)));
     onResize(Math.round(Math.max(min, Math.min(limit, value))));
   }

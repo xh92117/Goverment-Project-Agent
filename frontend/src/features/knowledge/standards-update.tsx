@@ -238,7 +238,7 @@ export function StandardsUpdatePage() {
   );
 }
 
-function CorpusLicenseEditor({
+export function CorpusLicenseEditor({
   owner,
   revision,
   activeDigest,

@@ -3,7 +3,9 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from uuid import uuid4
 
+import pytest
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
@@ -13,6 +15,7 @@ from pydantic import Field
 
 from app.ndt.agent import FormalDraftDelegationMiddleware
 from app.ndt.experts import standalone_delegate_tool
+from deerflow.runtime.runs.worker import FinalResponseError
 
 
 PROMPT = "请编写一段面向内部员工的正式通知，提醒提交月度工作总结，并给出简短标题；不要使用外部资料。"
@@ -20,23 +23,53 @@ TOOL = StructuredTool.from_function(lambda action: action, name="ndt_action", de
 
 
 def request(messages, tools=None):
-    return ModelRequest(model=None, messages=messages, tools=[TOOL] if tools is None else tools)
+    return ModelRequest(model=None, messages=messages, state={"messages": messages}, tools=[TOOL] if tools is None else tools)
 
 
-def run(messages, answer, tools=None):
+async def record_handoffs(middleware, messages):
+    for message in messages:
+        if isinstance(message, (HumanMessage, ToolMessage)) and not message.id:
+            message.id = uuid4().hex
+    calls = {call["id"]: call for message in messages if isinstance(message, AIMessage) for call in message.tool_calls}
+    for index, message in enumerate(messages):
+        if isinstance(message, ToolMessage) and message.tool_call_id in calls:
+            await middleware.awrap_tool_call(
+                SimpleNamespace(tool_call=calls[message.tool_call_id], state={"messages": messages[:index]}),
+                lambda _: asyncio.sleep(0, result=message),
+            )
+
+
+def declaration(kind, answer, *sources):
+    return AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "final-delivery",
+        "args": {"kind": kind, "answer": answer, "source_call_ids": list(sources)}}])
+
+
+def intake_decision(question, need, answer=""):
+    return AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "intake",
+        "args": {"kind": "route", "routes": [{"task": question, "need": need, "answer": answer}]}}])
+
+
+def run(messages, answer, tools=None, *, trusted=True, web=False):
     captured = []
 
     async def handler(model_request):
         captured.append(model_request)
         return ModelResponse(result=[answer])
 
-    result = asyncio.run(FormalDraftDelegationMiddleware().awrap_model_call(request(messages, tools), handler))
+    async def evaluate():
+        middleware = FormalDraftDelegationMiddleware(web_search_enabled=web)
+        if trusted:
+            await record_handoffs(middleware, messages)
+        return await middleware.awrap_model_call(request(messages, tools), handler)
+
+    result = asyncio.run(evaluate())
     return captured[0], result.result[-1]
 
 
-def test_formal_draft_forces_delegation_and_blocks_direct_model_text():
+@pytest.mark.parametrize("prompt", [PROMPT, "请写一段说明本月安排的正式通知。"])
+def test_formal_draft_forces_delegation_and_blocks_direct_model_text(prompt):
     original = AIMessage(content="关于提交月度工作总结的通知：请于周五提交。", usage_metadata={"input_tokens": 7, "output_tokens": 8, "total_tokens": 15})
-    routed, answer = run([HumanMessage(content=PROMPT)], original)
+    routed, answer = run([HumanMessage(content=prompt)], original)
     assert routed.tool_choice == "ndt_action"
     assert [tool.name for tool in routed.tools] == ["ndt_action"]
     assert routed.model_settings["stream"] is False
@@ -46,22 +79,23 @@ def test_formal_draft_forces_delegation_and_blocks_direct_model_text():
 
 
 def test_valid_delegation_call_and_completed_receipt_allow_reviewed_delivery():
-    call = {"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "通知起草人", "task": "起草通知"}}, "id": "draft"}
+    call = {"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "通知起草人", "task": PROMPT}}, "id": "draft"}
     first = AIMessage(content="提前写出的通知正文", tool_calls=[call])
     routed, answer = run([HumanMessage(content=PROMPT)], first)
     assert routed.tool_choice == "ndt_action"
-    assert answer.tool_calls[0]["args"] == call["args"]
+    assert answer.tool_calls[0]["args"]["action"] == {**call["args"]["action"], "user_goal_ids": ["g1"]}
     assert answer.content == ""
 
     receipt = ToolMessage(name="ndt_action", tool_call_id="draft", content=json.dumps({"state": "succeeded", "data": {"execution_status": "completed", "answer": "通知草稿", "delegation_receipt": {"schema_version": "ndt-delegation-receipt-v1"}}}))
-    final = AIMessage(content="关于提交月度工作总结的通知：提交时间待确认。")
-    routed, answer = run([HumanMessage(content=PROMPT), first, receipt], final)
-    assert routed.tool_choice is None
-    assert answer.content == final.content
+    text = "关于提交月度工作总结的通知：提交时间待确认。"
+    final = declaration("formal_document", text, "draft")
+    routed, answer = run([HumanMessage(content=PROMPT), answer, receipt], final)
+    assert routed.tool_choice == "required"
+    assert answer.content == text
 
 
 def test_failed_or_unrelated_tool_cannot_unlock_direct_draft():
-    call = {"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "通知起草人", "task": "起草通知"}}, "id": "draft"}
+    call = {"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "通知起草人", "task": PROMPT}}, "id": "draft"}
     prior = AIMessage(content="", tool_calls=[call])
     failed = ToolMessage(name="ndt_action", tool_call_id="draft", content=json.dumps({"state": "failed", "data": {"execution_status": "failed"}}))
     routed, answer = run([HumanMessage(content=PROMPT), prior, failed], AIMessage(content="未经委派的通知正文"))
@@ -75,36 +109,229 @@ def test_failed_or_unrelated_tool_cannot_unlock_direct_draft():
     assert answer.tool_calls == []
 
 
-def test_simple_question_and_advice_request_keep_direct_path():
-    for prompt in ("请用一句话解释工作清单是什么", "请解释如何编写正式通知"):
-        direct = AIMessage(content="简短答复")
-        routed, answer = run([HumanMessage(content=prompt)], direct)
-        assert routed.tool_choice is None
-        assert answer is direct
+def text_worker(answer, seen):
+    from test_ndt_execution_plan import accepted_delivery
+
+    def perform(action: dict):
+        seen.append(action)
+        return {"state": "succeeded", "data": accepted_delivery(answer)}
+    return StructuredTool.from_function(perform, name="ndt_action", description="Delegate to a worker")
+
+
+def test_intake_routes_a_simple_goal_without_publishing_legacy_answer():
+    for prompt in ("2 加 2 等于多少？", "如何写清单？"):
+        _, answer = run([HumanMessage(content=prompt)], intake_decision(prompt, "self_contained", "未经委派的答案"))
+        assert not answer.text
+        action = answer.tool_calls[0]["args"]["action"]
+        assert action["operation"] == "delegate_temporary" and action["task"] == prompt and action["user_goal_ids"] == ["g1"]
+        assert "未经委派的答案" not in str(answer)
+
+
+def test_compiled_simple_answers_require_a_worker_then_lead_review():
+    from app.ndt.research import ResearchMiddleware, ResearchRun
+    from deerflow.config.subagents_config import ResearchBudgetConfig
+    from test_ndt_review_20260917 import CaptureModel
+
+    async def exercise():
+        for question, answer in [("2 加 2 等于多少？", "等于 4。"), ("什么是工作清单？", "工作清单是待完成事项的列表。"),
+                                 ("请用一句话解释会议纪要。", "会议纪要记录讨论要点、决定与待办事项。"),
+                                 ("请写一句话解释检测报告里“待复核”的含义。", "待复核表示这项记录还需要核对。")]:
+            ledger, seen = ResearchRun(ResearchBudgetConfig()), []
+            model = CaptureModel(responses=[intake_decision(question, "self_contained", "未复核的直答"),
+                                            declaration("general", answer, "intake")])
+            graph = create_agent(model, tools=[text_worker(answer, seen)], middleware=[
+                ResearchMiddleware(ledger, lead=True), FormalDraftDelegationMiddleware(ledger)])
+            result = await graph.ainvoke({"messages": [HumanMessage(content=question)]})
+            final = result["messages"][-1]
+            assert final.text == answer and len(seen) == 1 and seen[0]["tools"] == []
+            assert len(model.captured) == ledger.snapshot()["model_calls"] == 2
+            assert final.additional_kwargs["ndt_delivery"]["goals"][0]["source_call_ids"] == ["intake"]
+    asyncio.run(exercise())
+
+
+def test_repeated_failure_blocks_same_arguments_but_allows_a_different_route():
+    from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
+    from test_ndt_review_20260917 import CaptureModel
+
+    async def exercise():
+        queried = []
+
+        def delegate(action: dict):
+            queried.append(action["task"])
+            if action["task"].endswith("旧来源"):
+                return json.dumps({"state": "failed", "error": "service unavailable"})
+            return json.dumps({"state": "succeeded", "data": {"execution_status": "completed", "answer": "新来源已核对。",
+                "delegation_receipt": {"schema_version": "ndt-delegation-receipt-v1", "verification": {"status": "tool_verified"},
+                    "actions": [{"operation": "project", "state": "succeeded"}]}}}, ensure_ascii=False)
+
+        model = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": f"call-{i}",
+            "args": {"action": {"operation": "delegate_temporary", "task": target}}}])
+            for i, target in enumerate(["旧来源"] * 4 + ["新来源"])] + [declaration("professional", "新来源已核对。", "call-4")])
+        graph = create_agent(model, tools=[StructuredTool.from_function(delegate, name="ndt_action", description="Delegate lookup")],
+                             middleware=[FormalDraftDelegationMiddleware(), LoopDetectionMiddleware()])
+        result = await graph.ainvoke({"messages": [HumanMessage(content="请查询目标资料，先用旧来源，必要时使用新来源。")]})
+        assert all("请查询目标资料，先用旧来源，必要时使用新来源。" in task for task in queried)
+        assert [task.rsplit("：", 1)[-1] for task in queried] == ["旧来源"] * 3 + ["新来源"]
+        skipped = next(message for message in result["messages"] if isinstance(message, ToolMessage) and message.tool_call_id == "call-3")
+        assert json.loads(skipped.content)["reason"] == "repeated_tool_failure" and skipped.status == "error"
+        assert result["messages"][-1].text == "新来源已核对。"
+        assert any("choose different parameters" in message.text for message in model.captured[4]
+                   if isinstance(message, HumanMessage))
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("name,args", [
+    ("web_search", {"query": "成都天气"}),
+    ("web_fetch", {"url": "https://example.com/"}),
+    ("research_progress", {"outcome": "blocked"}),
+    ("ndt_action", {"action": {"operation": "lookup_public_standards"}}),
+])
+def test_lead_cannot_execute_worker_lookup(name, args):
+    async def handler(_):
+        pytest.fail("A lead lookup reached the executor")
+
+    request = SimpleNamespace(tool_call={"name": name, "args": args, "id": "direct"})
+    reply = asyncio.run(FormalDraftDelegationMiddleware(web_search_enabled=True).awrap_tool_call(request, handler))
+
+    assert reply.status == "error" and reply.tool_call_id == "direct"
+    assert "子智能体执行" in reply.content
+
+
+def test_professional_requests_and_mislabeled_delivery_cannot_use_free_text():
+    for prompt in ("给我一份检测报告。", "请判断这根电杆是否合格。", "这批构件能否交付使用？"):
+        _, answer = run([HumanMessage(content=prompt)], AIMessage(content="无依据地宣称合格。"))
+        assert answer.additional_kwargs["delegation_delivery_gated"]
+        _, answer = run([HumanMessage(content=prompt)], AIMessage(content="", tool_calls=[{
+            "name": "ndt_delivery", "id": "unbound", "args": {
+                "kind": "professional", "answer": "检测合格。", "source_call_ids": ["fabricated"]}}]))
+        assert answer.additional_kwargs["delegation_delivery_gated"] and not answer.tool_calls
+    _, answer = run([HumanMessage(content="请判断这根电杆是否合格。")], AIMessage(content="", tool_calls=[{
+        "name": "ndt_delivery", "id": "wrong-kind", "args": {"kind": "general", "answer": "合格。"}}]))
+    assert answer.additional_kwargs["delegation_delivery_gated"]
+
+
+def test_professional_delivery_binds_to_current_completed_call_and_blocks_old_receipt():
+    call = {"name": "ndt_action", "id": "checked", "args": {"action": {"operation": "delegate", "task": "判断构件是否合格"}}}
+    prior = AIMessage(content="", tool_calls=[call])
+    receipt = ToolMessage(name="ndt_action", tool_call_id="checked", content=json.dumps({"state": "succeeded", "data": {
+        "execution_status": "completed", "answer": "证据不足，不能判断。", "delegation_receipt": {"schema_version": "ndt-delegation-receipt-v1"}}}))
+    declared = AIMessage(content="不能提前显示", tool_calls=[{"name": "ndt_delivery", "id": "final", "args": {
+        "kind": "professional", "answer": "证据不足，不能判断。", "source_call_ids": ["checked"]}}])
+    _, answer = run([HumanMessage(content="判断构件是否合格"), prior, receipt], declared)
+    assert answer.content == "证据不足，不能判断。" and not answer.tool_calls
+    _, answer = run([prior, receipt, HumanMessage(content="判断另一个构件是否合格")], declared)
+    assert answer.additional_kwargs["delegation_delivery_gated"]
+
+
+@pytest.mark.parametrize("kind,expected", [("professional", True), ("formal_document", False)])
+def test_partial_knowledge_plan_can_deliver_independent_result_only(kind, expected):
+    from app.ndt.kb.handoff import KnowledgeHandoffStore, KnowledgeReviewMiddleware
+
+    async def exercise():
+        receipt = {"schema_version": "ndt-delegation-receipt-v1", "execution_status": "completed"}
+        packet = {"state": "blocked", "data": {"status": "blocked", "nodes": [
+            {"node_id": "known", "state": "completed", "data": {"execution_status": "completed", "answer": "已核对项目登记。",
+                                                                "delegation_receipt": receipt}},
+            {"node_id": "unknown", "state": "blocked", "data": {"answer": "未核实内容", "knowledge_evidence": {
+                "schema_version": "ndt-knowledge-handoff-v2", "status": "unavailable", "reason": "claim_bindings_failed"}}},
+        ]}}
+        rows = [HumanMessage(content="说明项目登记与相关证据。"), AIMessage(content="", tool_calls=[{
+            "id": "plan", "name": "ndt_action", "args": {"action": {"operation": "plan", "nodes": [{"node_id": "known", "task": "说明项目登记与相关证据。"}]}}}]),
+            ToolMessage(content=json.dumps(packet, ensure_ascii=False), tool_call_id="plan", name="ndt_action")]
+        knowledge = KnowledgeReviewMiddleware(KnowledgeHandoffStore("owner", "thread"))
+
+        async def provider(req):
+            assert "未核实内容" not in str(req.messages)
+            return ModelResponse(result=[AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "delivery",
+                "args": {"kind": kind, "source_call_ids": ["plan"], "answer": "已核对项目登记。其余资料待核实。"}}])])
+
+        formal = FormalDraftDelegationMiddleware()
+        await record_handoffs(formal, rows)
+        response = await formal.awrap_model_call(request(rows), lambda req: knowledge.awrap_model_call(req, provider))
+        result = response.result[-1]
+        assert bool(result.additional_kwargs.get("ndt_delivery")) is expected
+        assert ("已核对项目登记" in result.text) is expected
+
+    asyncio.run(exercise())
+
+
+def test_professional_mode_cannot_use_general_delivery():
+    async def exercise():
+        async def handler(req):
+            return ModelResponse(result=[AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "general",
+                "args": {"kind": "general", "answer": "无需核验"}}])])
+        return await FormalDraftDelegationMiddleware(mode="analysis").awrap_model_call(
+            request([HumanMessage(content="帮我看看")]), handler)
+    assert asyncio.run(exercise()).result[-1].additional_kwargs["delegation_delivery_gated"]
 
 
 def test_explicit_lookup_requires_real_delegation_and_keeps_simple_scope():
     prompt = "请查询成都今天的天气如何"
-    routed, answer = run([HumanMessage(content=prompt)], AIMessage(content="我没有实时来源，请自己搜索。"))
-    assert routed.tool_choice == "ndt_action"
-    assert "task 只包含原问题及必要核验" in routed.messages[-1].content
+    routed, answer = run([HumanMessage(content=prompt)], AIMessage(content="我没有实时来源，请自己搜索。"), web=True)
+    assert routed.tool_choice == "required" and "ndt_action" in {tool.name for tool in routed.tools}
+    assert routed.messages[-1].name == "goal_intake"
     assert "我没有实时来源" not in answer.content
     assert answer.additional_kwargs["delegation_delivery_gated"] is True
 
-    call = {"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "公开天气查询", "task": "查成都今日天气", "tools": ["web_search", "web_fetch"]}}, "id": "weather"}
-    routed, answer = run([HumanMessage(content=prompt)], AIMessage(content="未经核验的天气", tool_calls=[call]))
-    assert routed.tool_choice == "ndt_action"
-    assert answer.tool_calls[0]["args"] == call["args"]
+    call = {"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "公开天气查询", "task": prompt, "tools": ["web_search", "web_fetch"]}}, "id": "weather"}
+    routed, answer = run([HumanMessage(content=prompt)], AIMessage(content="未经核验的天气", tool_calls=[call]), web=True)
+    assert routed.tool_choice == "required" and "ndt_action" in {tool.name for tool in routed.tools}
+    assert answer.tool_calls[0]["args"]["action"] == {**call["args"]["action"], "user_goal_ids": ["g1"]}
     assert answer.content == ""
 
-    receipt = ToolMessage(name="ndt_action", tool_call_id="weather", content=json.dumps({"state": "succeeded", "data": {"execution_status": "completed", "answer": "今日天气", "delegation_receipt": {"schema_version": "ndt-delegation-receipt-v1"}}}))
-    final = AIMessage(content="成都今天晴转阴，21～28°C。来源：公开天气网页。")
-    routed, answer = run([HumanMessage(content=prompt), AIMessage(content="", tool_calls=[call]), receipt], final)
-    assert routed.tool_choice is None
-    assert answer.content == final.content
+    receipt = ToolMessage(name="ndt_action", tool_call_id="weather", content=json.dumps({"state": "succeeded", "data": {
+        "execution_status": "completed", "answer": "今日天气", "delegation_receipt": {"schema_version": "ndt-delegation-receipt-v1",
+            "verification": {"status": "tool_verified"}, "tool_results": {"by_name": {"web_fetch": 1}}}}}))
+    text = "成都今天晴转阴，21～28°C。来源：公开天气网页。"
+    final = declaration("professional", text, "weather")
+    _, answer = run([HumanMessage(content=prompt), AIMessage(content="", tool_calls=[call]), receipt], final, web=True)
+    # A count of fetches cannot confirm that the source covered the requested city and date.
+    assert text not in answer.text and answer.additional_kwargs["ndt_delivery_failed"]
 
 
-def test_first_turn_web_lookup_uses_original_question_as_research_scope():
+def test_stage_progress_alone_cannot_prove_a_lookup():
+    call = {"name": "ndt_action", "id": "lookup", "args": {"action": {"operation": "delegate_temporary", "task": "查询公示"}}}
+    data = {"execution_status": "completed", "answer": "已经发布", "stage_outcome": "complete", "delegation_receipt": {
+        "schema_version": "ndt-delegation-receipt-v1", "verification": {"status": "unverified_text"},
+        "tool_results": {"succeeded": 1, "by_name": {"stage_progress": 1}}}}
+    replies = [HumanMessage(content="请查询公示"), AIMessage(content="", tool_calls=[call]),
+        ToolMessage(name="ndt_action", tool_call_id="lookup", content=json.dumps({"state": "succeeded", "data": data}))]
+    _, answer = run(replies, declaration("professional", "已经发布", "lookup"))
+    assert answer.additional_kwargs["delegation_delivery_gated"]
+
+
+def test_lookup_reports_failed_research_without_approving_unverified_facts():
+    from app.ndt.research import ResearchMiddleware, ResearchRun
+    from deerflow.config.subagents_config import ResearchBudgetConfig
+
+    async def exercise():
+        ledger = ResearchRun(ResearchBudgetConfig())
+        batch = ledger.begin(research_id=None, binding=("owner", "thread"), goals=("查询公示",),
+                             assignment="查询公示", limits={"web_search": 1})
+        batch.task.searches.append({"status": "failed", "result_count": 0})
+        await batch.progress_tool().ainvoke({"outcome": "blocked", "summary": "不可用", "claims": []})
+        batch.close()
+        payload = {"state": "succeeded", "data": {"execution_status": "completed", "answer": "未核验的网页陈述",
+            "research": batch.result(""), "delegation_receipt": {"schema_version": "ndt-delegation-receipt-v1"}}}
+        messages = [HumanMessage(content="请查询公示。"), AIMessage(content="", tool_calls=[{
+            "name": "ndt_action", "id": "lookup", "args": {"action": {"operation": "delegate_temporary", "task": "请查询公示。", "tools": ["web_search"]}}}]),
+            ToolMessage(content=json.dumps(payload, ensure_ascii=False), name="ndt_action", tool_call_id="lookup")]
+        formal = FormalDraftDelegationMiddleware(ledger, web_search_enabled=True)
+        research = ResearchMiddleware(ledger, lead=True)
+        await record_handoffs(formal, messages)
+
+        async def handler(req):
+            assert "未核验的网页陈述" not in str(req.messages)
+            return ModelResponse(result=[AIMessage(content="公示已经正式发布。")])
+
+        response = await research.awrap_model_call(request(messages), lambda req: formal.awrap_model_call(req, handler))
+        assert response.result[-1].text == "该项网页搜索服务执行失败，尚未取得可核验的来源。"
+
+    asyncio.run(exercise())
+
+
+def test_web_worker_receives_only_its_assigned_scope_on_every_turn():
     observed = []
 
     async def delegate(expert, task, **kwargs):
@@ -112,17 +339,17 @@ def test_first_turn_web_lookup_uses_original_question_as_research_scope():
         return {"execution_status": "completed", "answer": "source checked"}
 
     tool = standalone_delegate_tool(delegate)
-    original = HumanMessage(content="请查询成都今天的天气如何")
+    original = HumanMessage(content="核实场馆的开放时间，并核实借阅证的有效期。")
     runtime = SimpleNamespace(state={"messages": [original, AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary"}}, "id": "call"}])]})
-    action = {"operation": "delegate_temporary", "role": "weather reader", "task": "查询天气、空气质量和逐小时降水", "tools": ["web_search", "web_fetch"]}
+    action = {"operation": "delegate_temporary", "role": "资料核对员", "task": "核实场馆的开放时间",
+              "user_goal_ids": ["g1"], "tools": ["web_search", "web_fetch"]}
     result = asyncio.run(tool.coroutine(action=action, runtime=runtime))
     assert result["state"] == "succeeded"
-    assert observed[0][1] == original.content
+    assert observed[0][1] == action["task"]
 
-    # An explicit multi-part research goal and a later conversation turn retain
-    # their delegated scope; only the first web-only implicit goal is narrowed.
+    # Explicit research goals and a later turn preserve the same task boundary.
     observed.clear()
-    action["research_goals"] = ["天气", "空气质量"]
+    action["research_goals"] = [action["task"]]
     asyncio.run(tool.coroutine(action=action, runtime=runtime))
     assert observed[0][1] == action["task"]
     observed.clear()
@@ -148,8 +375,8 @@ def test_compiled_agent_executes_delegation_before_formal_delivery():
             return self
 
     model = ScriptedModel(responses=[
-        AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary"}}, "id": "draft"}]),
-        AIMessage(content="已复核：提交时间待确认。"),
+        AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "task": PROMPT}}, "id": "draft"}]),
+        declaration("formal_document", "已复核：提交时间待确认。", "draft"),
     ])
     tool = StructuredTool.from_function(
         lambda action: json.dumps({"state": "succeeded", "data": {"execution_status": "completed", "answer": "通知草稿", "delegation_receipt": {"schema_version": "ndt-delegation-receipt-v1"}}}),
@@ -157,7 +384,7 @@ def test_compiled_agent_executes_delegation_before_formal_delivery():
     )
     graph = create_agent(model, tools=[tool], middleware=[FormalDraftDelegationMiddleware()])
     result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=PROMPT)]}))
-    assert model.choices == ["ndt_action", None]
+    assert model.choices == ["ndt_action", "required"]
     assert result["messages"][-1].content == "已复核：提交时间待确认。"
     assert any(isinstance(message, ToolMessage) for message in result["messages"])
 
@@ -175,7 +402,9 @@ def test_query_plan_can_review_research_then_resume_before_delivery():
     async def plan(action: dict):
         if action.get("resume_plan_id"):
             assert batch.task.review is not None
-            return {"state": "succeeded", "data": {"status": "completed"}}
+            return {"state": "succeeded", "data": {"status": "completed", "reviewed_nodes": ["policy"],
+                "nodes": [{"node_id": "policy", "state": "completed", "execution_task": "请查询最新政策适用范围", "user_goal_ids": ["g1"], "data": {"execution_status": "completed", "answer": body, "delegation_receipt": {
+                    "schema_version": "ndt-delegation-receipt-v1", "tool_results": {"by_name": {"web_fetch": 1}}}}}]}}
         await batch.progress_tool().ainvoke({"outcome": "complete", "summary": body,
                                             "claims": [{"goal_id": "g1", "evidence_id": evidence_id, "quote": body}]})
         batch.close()
@@ -194,7 +423,7 @@ def test_query_plan_can_review_research_then_resume_before_delivery():
         AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": "plan", "args": {"action": {"operation": "plan"}}}]),
         AIMessage(content="不得提前交付", tool_calls=[{"name": "research_review", "id": "review", "args": review}]),
         AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": "resume", "args": {"action": {"operation": "plan", "resume_plan_id": "saved"}}}]),
-        AIMessage(content=body + " https://example.com/policy"),
+        declaration("professional", body + " https://example.com/policy", "resume"),
     ])
     tool = StructuredTool.from_function(coroutine=plan, name="ndt_action", description="Execute or resume plan")
     graph = create_agent(model, tools=[tool], middleware=[ResearchMiddleware(research_run, lead=True), FormalDraftDelegationMiddleware()])
@@ -227,9 +456,9 @@ def test_query_can_ask_for_missing_city_without_delegating_or_answering():
         "name": "ask_clarification", "id": "city", "args": {"question": "请提供需要查询的城市。", "clarification_type": "missing_info"},
     }])])
     graph = create_agent(model, tools=[TOOL, ask_clarification_tool],
-                         middleware=[FormalDraftDelegationMiddleware(), ClarificationMiddleware()])
+                         middleware=[FormalDraftDelegationMiddleware(web_search_enabled=True), ClarificationMiddleware()])
     result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="请查询今天的天气")]}))
-    assert model.bound_names == ["ndt_action", "ask_clarification"]
+    assert set(model.bound_names) == {"ndt_delivery", "ndt_action", "ask_clarification"}
     assert model.choices and set(model.choices) == {"required"}
     assert "请提供需要查询的城市" in result["messages"][-1].text
     assert "未经核验" not in result["messages"][-1].text
@@ -240,6 +469,87 @@ def test_unbound_control_tools_cannot_bypass_query_gate():
     for name in ("ask_clarification", "research_review"):
         _, answer = run([HumanMessage(content="请查询今天的天气")], AIMessage(content="提前交付", tool_calls=[{
             "name": name, "id": "unbound", "args": {},
-        }]))
+        }]), web=True)
         assert answer.tool_calls == []
         assert answer.additional_kwargs["delegation_delivery_gated"]
+
+
+def test_unadvertised_delivery_tool_is_never_dispatched_after_formal_delegation():
+    call = {"name": "ndt_action", "id": "draft", "args": {"action": {"operation": "delegate_temporary"}}}
+    receipt = ToolMessage(name="ndt_action", tool_call_id="draft", content=json.dumps({"state": "succeeded", "data": {
+        "execution_status": "completed", "answer": "通知草稿", "delegation_receipt": {"schema_version": "ndt-delegation-receipt-v1"}}}))
+    declared = AIMessage(content="未经约束的正文", tool_calls=[{"name": "ndt_delivery", "id": "unexpected", "args": {
+        "kind": "formal_document", "answer": "正文", "source_call_ids": ["draft"]}}])
+    _, answer = run([HumanMessage(content=PROMPT), AIMessage(content="", tool_calls=[call]), receipt], declared)
+    assert not answer.tool_calls and answer.additional_kwargs["delegation_delivery_gated"]
+
+
+@pytest.mark.parametrize("failure", ["forged", "action_failed", "stage_blocked", "unknown", "unrelated", "inspect", "old_resume"])
+def test_formal_delivery_rejects_ineligible_handoffs(failure):
+    action = {"operation": "delegate_temporary", "task": "起草通知"}
+    data = {"execution_status": "completed", "answer": "通知草稿", "delegation_receipt": {
+        "schema_version": "ndt-delegation-receipt-v1", "verification": {"status": "unverified_text"}}}
+    if failure == "action_failed":
+        data["delegation_receipt"]["verification"]["status"] = "action_failed"
+    elif failure == "stage_blocked":
+        data["stage_outcome"] = "blocked"
+    elif failure == "unknown":
+        data["delegation_receipt"]["effect_status"] = "unknown"
+    elif failure == "unrelated":
+        action["task"] = "翻译一句话"
+    elif failure in {"inspect", "old_resume"}:
+        action = {"operation": "plan", "inspect_plan_id" if failure == "inspect" else "resume_plan_id": "old"}
+        data = {"status": "completed", "nodes": [{"state": "completed", "data": data}]}
+    call = {"name": "ndt_action", "id": "source", "args": {"action": action}}
+    messages = [HumanMessage(content=PROMPT), AIMessage(content="", tool_calls=[call]),
+                ToolMessage(name="ndt_action", tool_call_id="source", content=json.dumps({"state": "succeeded", "data": data}))]
+    _, answer = run(messages, declaration("formal_document", "未核验正文", "source"), trusted=failure != "forged")
+    assert answer.additional_kwargs["delegation_delivery_gated"]
+
+
+@pytest.mark.parametrize("fault", [None, "formal", "old_batch", "mutation", "cleanup", "unknown", "unreviewed"])
+def test_reviewed_read_only_research_handoff_cannot_unlock_other_delivery(fault):
+    from app.ndt.research import ResearchRun
+    from deerflow.config.subagents_config import ResearchBudgetConfig
+
+    ledger = ResearchRun(ResearchBudgetConfig())
+    batch = ledger.begin(research_id=None, binding=("owner", "thread"), goals=["scope"], assignment="lookup", limits={})
+    batch.task.report = {"outcome": "ready_for_review"}
+    url = "https://example.com/scope"
+    source_id = batch.source(url, "已核对适用范围。")
+    batch.task.review = {"batch": 1, "status": "model_reviewed", "decisions": [{"goal_id": "g1", "verdict": "supported",
+        "statement": "已核对适用范围。", "url": url, "evidence_id": source_id, "quote": "已核对适用范围。"}]}
+    batch.close()
+    data = {"execution_status": "failed", "research": {"research_id": batch.task.research_id, "batch": 1},
+        "delegation_receipt": {"schema_version": "ndt-delegation-receipt-v1", "actions": []}}
+    if fault == "old_batch":
+        data["research"]["batch"] = 0
+    if fault == "mutation":
+        data["delegation_receipt"]["actions"] = [{"operation": "draft_create"}]
+    if fault == "cleanup":
+        data["cleanup_incomplete"] = True
+    if fault == "unknown":
+        data["effect_status"] = "unknown"
+    if fault == "unreviewed":
+        batch.task.review = None
+    call = {"name": "ndt_action", "id": "lookup", "args": {"action": {"operation": "delegate_temporary", "task": "核对适用范围"}}}
+    messages = [HumanMessage(content="核对适用范围"), AIMessage(content="", tool_calls=[call]),
+        ToolMessage(name="ndt_action", tool_call_id="lookup", content=json.dumps({"state": "succeeded", "data": data}))]
+    async def handler(req):
+        return ModelResponse(result=[AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "answer", "args": {
+            "kind": "formal_document" if fault == "formal" else "professional", "answer": "已核对适用范围。", "source_call_ids": ["lookup"]}}])])
+    async def evaluate():
+        formal = FormalDraftDelegationMiddleware(ledger)
+        await record_handoffs(formal, messages)
+        return await formal.awrap_model_call(request(messages), handler)
+
+    if fault == "formal":
+        with pytest.raises(FinalResponseError):
+            asyncio.run(evaluate())
+        return
+    response = asyncio.run(evaluate()).result[-1]
+    assert not response.tool_calls
+    if fault is None:
+        assert response.content == "已核对适用范围。"
+    else:
+        assert response.additional_kwargs["delegation_delivery_gated"]

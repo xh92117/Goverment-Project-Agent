@@ -71,7 +71,11 @@ async def search(body: StandardsSearch, request: Request):
 async def evidence(body: EvidenceRead, request: Request):
     if body.reference.scope == "public":
         await require_admin_user(request, resource="the public standards library", allow_auth_disabled=False)
-    return await _run(read_evidence, get_effective_user_id(), body)
+    from app.ndt.kb.runtime import require_published
+
+    owner = get_effective_user_id()
+    await _run(require_published, owner, body.reference)
+    return await _run(read_evidence, owner, body)
 
 
 @router.get("/clauses/{clause_id}/export")

@@ -1,6 +1,8 @@
 """Streaming raw Dataset intake, versioned metadata and authorized downloads."""
 
+import asyncio
 import errno
+from pathlib import Path
 from typing import Annotated, NoReturn
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -11,8 +13,9 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 
 from app.gateway.routers.ndt_projects import IdempotencyKey, _raise_domain_error, get_ndt_service
 from app.gateway.routers.uploads import _get_upload_limits
-from app.ndt.dataset_schemas import DatasetPreview, DatasetResponse, DatasetValidationRequest, RawDatasetPreview
+from app.ndt.dataset_schemas import MAX_RAW_PREVIEW_POINTS, DatasetPreview, DatasetResponse, DatasetValidationRequest, RawDatasetPreview
 from app.ndt.datasets import DatasetIntegrityError, DatasetService, DatasetTooLargeError
+from app.ndt.demo_results import DemoCalculateRequest, DemoResultResponse, DemoResultService, DemoResultSummary
 from app.ndt.repositories import NdtRepository
 from app.ndt.waveforms import export_csv
 from deerflow.config.app_config import get_app_config
@@ -21,6 +24,7 @@ from deerflow.persistence.engine import get_session_factory
 from deerflow.runtime.user_context import get_effective_user_id
 
 router = APIRouter(prefix="/api/ndt/projects/{project_id}/datasets", tags=["ndt"])
+demo_router = APIRouter(prefix="/api/ndt/projects/{project_id}/demo-results", tags=["ndt"])
 
 
 def get_dataset_service() -> DatasetService:
@@ -42,6 +46,34 @@ def _error(exc: Exception) -> NoReturn:
         status = 507 if isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EDQUOT} else 503
         raise HTTPException(status_code=status, detail="Dataset storage unavailable; retry the same request.") from exc
     _raise_domain_error(exc)
+
+
+@demo_router.post("", response_model=DemoResultResponse)
+async def calculate_demo_result(project_id: str, body: DemoCalculateRequest) -> DemoResultResponse:
+    try:
+        return await DemoResultService(get_dataset_service()).calculate(project_id, body)
+    except Exception as exc:
+        _error(exc)
+
+
+@demo_router.get("", response_model=list[DemoResultSummary])
+async def list_demo_results(
+    project_id: str,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[DemoResultSummary]:
+    try:
+        return await DemoResultService(get_dataset_service()).list(project_id, limit=limit, offset=offset)
+    except Exception as exc:
+        _error(exc)
+
+
+@demo_router.get("/{result_id}", response_model=DemoResultResponse)
+async def read_demo_result(project_id: str, result_id: str) -> DemoResultResponse:
+    try:
+        return await DemoResultService(get_dataset_service()).get(project_id, result_id)
+    except Exception as exc:
+        _error(exc)
 
 
 @router.post("", response_model=DatasetResponse)
@@ -67,7 +99,12 @@ async def list_datasets(project_id: str, limit: Annotated[int, Query(ge=1, le=10
 
 
 @router.post("/pair", response_model=DatasetResponse)
-async def import_dataset_pair(project_id: str, request: Request, idempotency_key: IdempotencyKey) -> DatasetResponse:
+async def import_dataset_pair(
+    project_id: str, request: Request, idempotency_key: IdempotencyKey,
+    software_id: Annotated[str | None, Query(pattern=r"^[a-z][a-z0-9_-]{0,79}$")] = None,
+    resume_dataset_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+    resume_version: Annotated[int | None, Query(ge=1)] = None,
+) -> DatasetResponse:
     """Bounded, authenticated two-file intake; both originals publish together."""
     if request.headers.get("content-type", "").split(";", 1)[0].lower() != "multipart/form-data" or request.headers.get("content-encoding", "identity").lower() != "identity":
         raise HTTPException(status_code=415, detail="请选择 BIN 与 OAC3 成对上传。")
@@ -77,6 +114,18 @@ async def import_dataset_pair(project_id: str, request: Request, idempotency_key
         await service.projects.get_project(project_id)
         if service.max_file_bytes is None:
             raise PermissionError("Dataset intake is disabled.")
+        if (resume_dataset_id is None) != (resume_version is None):
+            raise ValueError("补传配套原件时必须同时指定数据和版本。")
+        previous = None
+        previous_path = None
+        missing = None
+        if resume_dataset_id is not None:
+            previous = await service.get(project_id, resume_dataset_id)
+            extension = Path(previous.filename).suffix.lower()
+            if previous.version != resume_version or previous.companion or extension not in {".bin", ".oac3"}:
+                raise DatasetIntegrityError("留存原件的版本或配对状态已改变。")
+            previous_path = await service.raw_path(previous)
+            missing = "metadata" if extension == ".bin" else "bin"
 
         async def bounded():
             size = 0
@@ -89,19 +138,43 @@ async def import_dataset_pair(project_id: str, request: Request, idempotency_key
 
         form = await MultiPartParser(request.headers, bounded(), max_files=2, max_fields=0, max_part_size=65536).parse()
         fields = list(form.multi_items())
-        if len(fields) != 2 or {key for key, _ in fields} != {"bin", "metadata"} or not all(isinstance(value, UploadFile) for _, value in fields):
+        expected_fields = {missing} if missing else {"bin", "metadata"}
+        if len(fields) != len(expected_fields) or {key for key, _ in fields} != expected_fields or not all(isinstance(value, UploadFile) for _, value in fields):
             raise ValueError("成对上传必须包含 bin 和 metadata 两个文件。")
-        binary, metadata = form["bin"], form["metadata"]
-        if (binary.size or 0) + (metadata.size or 0) > service.max_file_bytes:
+        binary, metadata = form.get("bin"), form.get("metadata")
+        bin_size = (binary.size or 0) if binary else previous.size_bytes
+        metadata_size = (metadata.size or 0) if metadata else previous.size_bytes
+        if bin_size + metadata_size > service.max_file_bytes:
             raise DatasetTooLargeError("成对文件总大小超过上传限制。")
-        if not metadata.size or metadata.size > 65536:
+        if not 0 < metadata_size <= 65536:
             raise ValueError("OAC3 文件应为 1–65536 字节。")
 
         async def chunks():
-            while chunk := await binary.read(65536):
-                yield chunk
+            if binary:
+                while chunk := await binary.read(65536):
+                    yield chunk
+            else:
+                with previous_path.open("rb") as handle:
+                    while chunk := await asyncio.to_thread(handle.read, 65536):
+                        yield chunk
 
-        return await service.import_pair(project_id, filename=binary.filename or "", chunks=chunks(), metadata_filename=metadata.filename or "", metadata=await metadata.read(65537), key=idempotency_key)
+        if software_id and software_id not in ("iae", "telegraphpole"):
+            from app.ndt.software import SoftwareCatalog
+
+            package, _ = await asyncio.to_thread(SoftwareCatalog().get, software_id)
+            pair_formats = {source for operation in package.operations if operation.requires_companion for source in operation.input_formats}
+            validators = {"iae-oac3-bin-v1": "iae", "telegraphpole-oac3-bin-v1": "telegraphpole"}
+            compatible = pair_formats & validators.keys()
+            if not compatible:
+                raise ValueError("请先选择可复用的配对原件格式。")
+            software_id = validators[next(iter(compatible))] if len(compatible) == 1 else None
+
+        return await service.import_pair(
+            project_id, filename=(binary.filename or "") if binary else previous.filename, chunks=chunks(),
+            metadata_filename=(metadata.filename or "") if metadata else previous.filename,
+            metadata=await metadata.read(65537) if metadata else await asyncio.to_thread(previous_path.read_bytes),
+            key=idempotency_key, software_id=software_id, expected_raw_sha256=previous.raw_sha256 if not binary else None,
+        )
     except MultiPartException as exc:
         raise HTTPException(status_code=413 if exc.message == "pair_too_large" else 422, detail="成对上传过大或格式不正确。") from exc
     except Exception as exc:
@@ -158,10 +231,14 @@ async def download_exchange(project_id: str, dataset_id: str, version: Annotated
 async def raw_preview_dataset(
     project_id: str, dataset_id: str, version: Annotated[int | None, Query(ge=1)] = None,
     record: Annotated[int, Query(ge=0)] = 0, channel: Annotated[int, Query(ge=0, le=1)] = 0,
-    limit: Annotated[int, Query(ge=4, le=2048)] = 1024,
+    limit: Annotated[int, Query(ge=4, le=MAX_RAW_PREVIEW_POINTS)] = 1024,
+    start_sample: Annotated[int, Query(ge=0)] = 0, end_sample: Annotated[int | None, Query(ge=1)] = None,
 ) -> RawDatasetPreview:
     try:
-        return await get_dataset_service().raw_preview(project_id, dataset_id, version=version, record=record, channel=channel, limit=limit)
+        return await get_dataset_service().raw_preview(
+            project_id, dataset_id, version=version, record=record, channel=channel, limit=limit,
+            start_sample=start_sample, end_sample=end_sample,
+        )
     except Exception as exc:
         _error(exc)
 

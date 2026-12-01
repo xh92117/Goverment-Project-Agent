@@ -31,6 +31,8 @@ FACTS = "合成演示资料，尚未复核或定稿。12条记录，10条完整�
     "主智能体已安排子智能体整理。", "工具调用已完成。", "由工具返回的数据生成。",
     "调用 web_search / web_fetch", "使用 draft_create、draft_update 保存", "research_review 已完成",
     "本次没有运行工程计算软件。", "未调用分析软件。", "软件开发工具包未执行。",
+    "该结果已通过评测端确认发布。", "系统内部标识、哈希值、接口字段等未写入正文。",
+    "所有数值、单位、缺项均按源资料保留，未做推断或补全。",
 ])
 def test_known_implementation_wording_requires_revision(wording):
     assert ISSUE in report_body_issues(FACTS + "\n" + wording)
@@ -43,6 +45,7 @@ def test_known_implementation_wording_requires_revision(wording):
     "UT、PAUT、TOFD 为已确认的检测方法缩写；采样频率 50 kHz，厚度 12.5 mm。",
     "设备型号 SDK-300，资产编号 SDK300，测点 R11。", "检测工具完好，工作平台稳定。",
     "公开资料仅作参考，不能替代已核验的标准条款。",
+    "所有数值均为演示用途，不具有工程含义。", "数据文件的哈希值用于完整性核验。",
 ])
 def test_business_facts_units_equipment_and_uncertainty_are_preserved(business_text):
     assert report_body_issues(business_text) == []
@@ -103,8 +106,11 @@ def test_actual_full_text_review_catches_legacy_wording_beyond_visible_page(ndt,
         assert result["data"]["report_review"]["checked_chars"] == len(text)
         match, = result["data"]["report_review"]["wording_feedback"]["matches"]
         assert text[match["start"]:match["end"]] == code and match["start"] > 1000
-        delivery = await ndt.review_report_delivery(await receipt(ndt, [result]))
-        assert delivery["report_delivery"]["status"] == "needs_revision" and "实现术语" in delivery["answer"]
+        handoff = await ndt.review_report_delivery(await receipt(ndt, [result]))
+        observation = handoff["report_source_observations"]
+        assert not observation["write_attempted"] and "report_delivery" not in handoff
+        assert observation["status"] == "needs_revision" and "实现术语" in report_delivery_summary(observation["reviews"])
+        assert ISSUE in observation["reviews"][0]["issues"]
         assert (await ndt.datasets.projects.get_current_deliverable_version(saved.deliverable_id)).content == text
         assert await snapshot(ndt) == before  # Inspection never edits an existing document.
     asyncio.run(run())

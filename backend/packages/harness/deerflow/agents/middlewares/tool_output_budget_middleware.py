@@ -28,7 +28,7 @@ from langgraph.types import Command
 
 from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.sandbox.sandbox_provider import get_sandbox_provider
-from deerflow.tools.results import tool_result_outcome
+from deerflow.tools.results import tool_result_outcome, tool_result_status
 from deerflow.tools.scoped_tool_outputs import MAX_OUTPUT_PAGE_CHARS, READ_TOOL_OUTPUT, ScopedToolOutputs, run_output_io
 
 if TYPE_CHECKING:
@@ -600,6 +600,8 @@ class ToolOutputBudgetMiddleware(AgentMiddleware[AgentState]):
                 return message
             outcome = tool_result_outcome(message)
             envelope: dict[str, Any] = {"status": outcome, "source_tool": tool_name, "total_chars": len(text)}
+            if outcome == "empty" and tool_result_status(message.content, status=message.status) == "no_results":
+                envelope["results"] = []
             reference = None
             threshold = self._config.tool_overrides.get(tool_name, self._config.externalize_min_chars)
             if threshold > 0 and len(text) > threshold:

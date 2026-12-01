@@ -41,10 +41,7 @@ function LoginForm() {
 
   return (
     <AuthGate surface="login">
-      <AuthPageShell
-        eyebrow="欢迎回来"
-        title="登录工作台"
-      >
+      <AuthPageShell title="登录工作台">
         <form className="auth-form" onSubmit={(event) => void submit(event)}>
           <label className="auth-field" htmlFor="login-email">
             <span>用户名或邮箱</span>

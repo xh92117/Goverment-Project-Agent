@@ -41,7 +41,9 @@ NDT 使用随源码发布的 Prompt/Skill；用户 SOUL 不能替换这份业务
 | plan | 1–5 个角色步骤枚举 | 保存简短工作步骤与人工确认点；不记录思维链 |
 | wait_parameters | dataset_id、expected_version | 保存等待状态及输入版本/hash，然后可调用澄清工具 |
 | resume | 等待记录 action_id | 同 owner/project/thread 读取；再次验证当前版本/hash，过期返回 stale_version |
-| trace | 无 | 当前对话最近 100 条操作记录，历史保留在数据库 |
+| trace | 可选 limit（1–100）和 cursor | 返回当前账号、项目与对话的操作记录。读取 data.items，将 data.next_cursor 作为下一次的 cursor，直到它为 null。新操作不会推移续页位置。 |
+
+显式开启 legacy_compatibility 时，trace 的 data 仍是记录列表，next_cursor 在回执顶层。两种形式使用同一套排序、归属检查与游标。
 
 返回 `{action_id, state, error_code, data}`。操作状态为 running、succeeded、
 waiting_parameters、blocked、failed、interrupted。状态代表工具操作，不是计算任务状态。

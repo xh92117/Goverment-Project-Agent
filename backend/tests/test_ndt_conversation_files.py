@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import importlib
 import sys
 from types import SimpleNamespace
@@ -30,10 +31,12 @@ def test_conversation_text_files_are_bounded_and_thread_scoped(tmp_path, monkeyp
     uploads = paths.sandbox_uploads_dir(thread, user_id=owner)
     uploads.mkdir(parents=True)
     (uploads / "data.csv").write_bytes(b"a,b\n1,2\n")
+    digest = hashlib.sha256(b"a,b\n1,2\n").hexdigest()
     assert conversation_files._read_text(owner, thread, "data.csv", limit=4) == {
-        "filename": "data.csv", "text": "a,b\n", "next_offset": 4,
+        "filename": "data.csv", "text": "a,b\n", "next_offset": 4, "content_hash": digest,
     }
-    assert conversation_files._read_text(owner, thread, "data.csv", offset=4)["text"] == "1,2\n"
+    assert conversation_files._read_text(owner, thread, "data.csv", offset=4)["error_code"] == "version_required"
+    assert conversation_files._read_text(owner, thread, "data.csv", offset=4, expected_hash=digest)["text"] == "1,2\n"
     with pytest.raises(FileNotFoundError):
         conversation_files._read_text(owner, "other-thread", "data.csv")
     with pytest.raises(ValueError):
@@ -60,6 +63,35 @@ def test_conversation_text_files_are_bounded_and_thread_scoped(tmp_path, monkeyp
     else:
         with pytest.raises(PermissionError):
             conversation_files._read_text(owner, "other-thread", "linked.csv")
+
+
+def test_replacing_an_upload_only_publishes_complete_bytes_and_pins_unicode_pages(tmp_path, monkeypatch):
+    from deerflow.uploads.manager import atomic_upload_file
+
+    paths = Paths(str(tmp_path))
+    monkeypatch.setattr(conversation_files, "get_paths", lambda: paths)
+    directory = paths.sandbox_uploads_dir("thread", user_id="owner")
+    directory.mkdir(parents=True)
+    name = "清单.txt"
+    def read(**kwargs):
+        return conversation_files._read_text("owner", "thread", name, **kwargs)
+    (directory / name).write_bytes("甲🌱\nA".encode("utf-8-sig"))
+    first = read(limit=2)
+    follow = {"offset": first["next_offset"], "expected_hash": first["content_hash"]}
+    with pytest.raises(RuntimeError, match="cancelled"):
+        with atomic_upload_file(directory, name) as (_, stream):
+            stream.write("乙".encode())
+            stream.flush()
+            assert first["text"] + read(**follow)["text"] == "甲🌱\nA"
+            raise RuntimeError("cancelled")
+    assert read(**follow)["text"] == "\nA"
+    with atomic_upload_file(directory, name) as (_, stream):
+        stream.write("乙🌱\nB".encode("utf-8-sig"))
+    stale = read(**follow)
+    assert stale["error_code"] == "stale_version" and "text" not in stale
+    assert read()["text"] == "乙🌱\nB"
+    (directory / name).unlink()
+    assert read(**follow)["error_code"] == "stale_version"
 
 
 def test_conversation_file_tool_rejects_missing_or_wrong_worker_scope(monkeypatch):

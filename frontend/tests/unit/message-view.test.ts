@@ -24,9 +24,9 @@ describe("message turns", () => {
       new URL("../../src/features/chat/message-view.tsx", import.meta.url),
       "utf8",
     );
-    const runningActionsIndex = source.indexOf("{isStreaming ? actionPanel : null}");
+    const runningActionsIndex = source.indexOf("{isStreaming && !message.execution ? actionPanel : null}");
     const contentIndex = source.indexOf('className="msg-content"', runningActionsIndex);
-    const completedActionsIndex = source.indexOf("{!isStreaming ? actionPanel : null}", contentIndex);
+    const completedActionsIndex = source.indexOf("{!isStreaming && !message.execution ? actionPanel : null}", contentIndex);
 
     expect(source).toContain("const shouldForceOpen = isStreaming === true || hasRunningAction;");
     expect(source).toContain("open={open}");

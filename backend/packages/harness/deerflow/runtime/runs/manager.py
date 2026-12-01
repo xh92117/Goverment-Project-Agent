@@ -7,12 +7,13 @@ import logging
 import sqlite3
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from deerflow.runtime.runs.store.base import merge_run_metadata
 from deerflow.utils.time import now_iso as _now_iso
 
-from .schemas import DisconnectMode, RunStatus
+from .schemas import NDT_BUSINESS_OUTCOME_KEY, DisconnectMode, RunStatus
 
 if TYPE_CHECKING:
     from deerflow.runtime.runs.store.base import RunStore
@@ -204,16 +205,18 @@ class RunManager:
             self._store_put_payload(record, error=error),
         )
 
-    async def _persist_status(self, record: RunRecord, status: RunStatus, *, error: str | None = None) -> bool:
+    async def _persist_status(self, record: RunRecord, status: RunStatus, *, error: str | None = None,
+                              metadata_updates: dict[str, Any] | None = None) -> bool:
         """Best-effort persist a status transition to the backing store."""
         if self._store is None:
             return True
         row_recovery_payload = self._store_put_payload(record, error=error)
+        options = {"metadata_updates": metadata_updates} if metadata_updates else {}
         try:
             updated = await self._call_store_with_retry(
                 "update_status",
                 record.run_id,
-                lambda: self._store.update_status(record.run_id, status.value, error=error),
+                lambda: self._store.update_status(record.run_id, status.value, error=error, **options),
             )
             if updated is False:
                 return await self._persist_snapshot_to_store(record.run_id, row_recovery_payload)
@@ -262,6 +265,8 @@ class RunManager:
         async with self._lock:
             record = self._runs.get(run_id)
             if record is not None:
+                if outcome := kwargs.get(NDT_BUSINESS_OUTCOME_KEY):
+                    record.metadata = {**record.metadata, NDT_BUSINESS_OUTCOME_KEY: outcome}
                 for key, value in kwargs.items():
                     if key == "status":
                         continue
@@ -337,7 +342,7 @@ class RunManager:
             on_disconnect=on_disconnect,
             user_id=user_id,
             multitask_strategy=multitask_strategy,
-            metadata=metadata or {},
+            metadata={key: value for key, value in (metadata or {}).items() if key != NDT_BUSINESS_OUTCOME_KEY},
             kwargs=kwargs or {},
             created_at=now,
             updated_at=now,
@@ -434,18 +439,34 @@ class RunManager:
                     logger.warning("Failed to map store row for run %s", run_id, exc_info=True)
         return sorted(records_by_id.values(), key=lambda record: record.created_at, reverse=True)[:limit]
 
-    async def set_status(self, run_id: str, status: RunStatus, *, error: str | None = None) -> None:
+    async def set_status(self, run_id: str, status: RunStatus, *, error: str | None = None,
+                         ndt_business_outcome: dict[str, Any] | None = None) -> None:
         """Transition a run to a new status."""
         async with self._lock:
             record = self._runs.get(run_id)
             if record is None:
                 logger.warning("set_status called for unknown run %s", run_id)
                 return
+            now = _now_iso()
+            metadata_updates: dict[str, Any] = {}
+            if record.assistant_id == "ndt":
+                if status == RunStatus.waiting_approval:
+                    ndt_business_outcome = {"status": "waiting_approval", "goals": []}
+                if ndt_business_outcome is not None or NDT_BUSINESS_OUTCOME_KEY in record.metadata:
+                    metadata_updates[NDT_BUSINESS_OUTCOME_KEY] = ndt_business_outcome
+            metadata = merge_run_metadata(record.metadata, metadata_updates) if metadata_updates else record.metadata
+            must_persist = record.assistant_id == "ndt" and status in (RunStatus.success, RunStatus.waiting_approval)
+            if must_persist:
+                final = replace(record, status=status, updated_at=now, error=error, metadata=metadata)
+                if not await self._persist_status(final, status, error=error, metadata_updates=metadata_updates):
+                    raise RuntimeError("NDT run settlement could not be persisted")
             record.status = status
-            record.updated_at = _now_iso()
+            record.updated_at = now
+            record.metadata = metadata
             if error is not None:
                 record.error = error
-        await self._persist_status(record, status, error=error)
+        if not must_persist:
+            await self._persist_status(record, status, error=error, metadata_updates=metadata_updates)
         logger.info("Run %s -> %s", run_id, status.value)
 
     async def claim_resume(self, record: RunRecord, *, expected_status: RunStatus = RunStatus.waiting_approval) -> bool:
@@ -461,14 +482,18 @@ class RunManager:
                     and (other.created_at >= current.created_at or other.status in (RunStatus.pending, RunStatus.running, RunStatus.waiting_approval)
                          or (other.task is not None and not other.task.done())) for other in self._runs.values()):
                     return False
+            metadata_updates = {NDT_BUSINESS_OUTCOME_KEY: None} if NDT_BUSINESS_OUTCOME_KEY in current.metadata else {}
+            resumed = replace(current, status=RunStatus.pending, updated_at=_now_iso(), error=None,
+                              metadata=merge_run_metadata(current.metadata, metadata_updates))
+            if not await self._persist_status(resumed, RunStatus.pending, metadata_updates=metadata_updates):
+                raise RuntimeError("Continuation claim could not be persisted")
             current.store_only = False
             current.abort_event = asyncio.Event()
-            current.status = RunStatus.pending
-            current.error = None
+            current.status = resumed.status
+            current.error = resumed.error
+            current.metadata = resumed.metadata
+            current.updated_at = resumed.updated_at
             self._runs[current.run_id] = current
-            if not await self._persist_status(current, RunStatus.pending):
-                current.status = expected_status
-                raise RuntimeError("Continuation claim could not be persisted")
             return True
 
     async def adopt_waiting(self, record: RunRecord) -> None:
@@ -594,7 +619,7 @@ class RunManager:
                 on_disconnect=on_disconnect,
                 user_id=user_id,
                 multitask_strategy=multitask_strategy,
-                metadata=metadata or {},
+                metadata={key: value for key, value in (metadata or {}).items() if key != NDT_BUSINESS_OUTCOME_KEY},
                 kwargs=kwargs or {},
                 created_at=now,
                 updated_at=now,

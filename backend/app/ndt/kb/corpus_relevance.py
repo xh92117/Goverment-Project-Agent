@@ -1,11 +1,11 @@
 """Rank natural-language evidence by corpus specificity and question coverage."""
 
-import math
-import re
-import unicodedata
 from collections import Counter
 from collections.abc import Iterable
 from itertools import zip_longest
+import math
+import re
+import unicodedata
 
 from app.ndt.kb.corpus_query import text_support
 

@@ -1,11 +1,10 @@
 """Publication prerequisites and full persisted-body review using real SQL state."""
 import asyncio
-import json
 from unittest.mock import AsyncMock
 
 import pytest
-from langchain.agents.middleware.types import ModelRequest, ModelResponse
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain.agents import create_agent
+from langchain_core.messages import AIMessage, HumanMessage
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from test_ndt_action_recovery import execute_call
@@ -14,11 +13,9 @@ from test_ndt_review_20260917 import CaptureModel, real_delegate
 from test_ndt_stage4 import gateway as gateway
 from test_ndt_stage7 import ndt as ndt
 
-from app.ndt.agent import FormalDraftDelegationMiddleware
+from app.ndt.agent import NdtScopeMiddleware
 from app.ndt.models import NdtActionRow, NdtDeliverableVersionRow
-from app.ndt.planning import _assessment
 from app.ndt.schemas import NdtDeliverableCreateRequest, NdtDeliverablePatchRequest
-from app.ndt.tools import PlanNode
 
 
 def create(published=(), content="合成检测报告。结论待工程复核。", key="report"):
@@ -87,34 +84,28 @@ def test_legacy_report_requires_publication_on_agent_update(ndt, patch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("delivery_mode", ["completed", "failed", "plan"])
-def test_actual_full_body_overrides_worker_claim_and_blocks_plan(ndt, delivery_mode):
+def test_read_only_review_uses_full_body_findings_without_requiring_publication(ndt):
     async def run():
-        _, published, _ = await seed_results(ndt)
         legacy = await ndt.datasets.projects.create_deliverable(ndt.project_id,
-            NdtDeliverableCreateRequest.model_validate(create([published], "正文" * 5000 + "\nproject_id: internal")["draft"]), idempotency_key="legacy")
+            NdtDeliverableCreateRequest.model_validate(create((), "正文" * 5000 + "\nproject_id: internal")["draft"]), idempotency_key="legacy")
         read = await ndt.execute({"operation": "draft_read", "deliverable_id": legacy.deliverable_id, "max_chars": 1000})
         assert "project_id:" not in read["data"]["content"]
         assert read["data"]["report_review"]["checked_chars"] > 10000
-        data = await ndt.review_report_delivery(await receipt(ndt, [read]))
-        assert data["report_delivery"]["status"] == "needs_revision" and "仍含内部字段" in data["answer"]
-        node = PlanNode(node_id="report", worker="ndt-report-writer", task="复核", acceptance="ndt_action_verified", required_operations=["draft_read"])
-        assert _assessment(node, {"state": "succeeded", "data": data})[:3] == ("blocked", False, "report_review_required")
-        call = {"id": "delegate-report", "name": "ndt_action", "args": {"action": {"operation": "delegate"}}}
-        tool_result = {"state": "failed", "delegation_receipt": data["delegation_receipt"]} if delivery_mode == "failed" else {"state": "succeeded", "data": data}
-        if delivery_mode == "plan":
-            call["args"]["action"]["operation"] = "plan"
-            tool_result = {"state": "succeeded", "data": {"status": "blocked", "nodes": [
-                {"state": "failed", "data": None}, {"state": "failed", "data": None, "delegation_receipt": data["delegation_receipt"]}]}}
-        messages = [HumanMessage(content="更新报告"), AIMessage(content="", tool_calls=[call]),
-                    ToolMessage(name="ndt_action", tool_call_id=call["id"], content=json.dumps(tool_result))]
-        captured = []
-        async def handler(request):
-            captured.append(request)
-            return ModelResponse(result=[AIMessage(content="报告正式通过，正文已清理。")])
-        result = await FormalDraftDelegationMiddleware(operations=ndt).awrap_model_call(ModelRequest(model=None, messages=messages, tools=[]), handler)
-        assert captured[0].model_settings["stream"] is False
-        assert "正式通过" not in result.result[0].content and "仍含内部字段" in result.result[0].content
+        packet = await receipt(ndt, [read])
+        packet["answer"] = "旧稿包含内部字段，且缺少已发布来源。"
+        data = await ndt.review_report_delivery(packet)
+        observation = data["report_source_observations"]
+        assert "report_delivery" not in data and data["answer"] == packet["answer"]
+        assert observation["status"] == "needs_revision" and not observation["write_attempted"]
+        assert {"report_publication_required", "internal_fields_in_body"} <= set(observation["reviews"][0]["issues"])
+        before = await snapshot(ndt)
+        model = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"id": "read-old", "name": "ndt_action",
+            "args": {"action": {"operation": "draft_read", "deliverable_id": legacy.deliverable_id, "max_chars": 1000}}}]),
+            AIMessage(content=packet["answer"])])
+        graph = create_agent(model=model, tools=[ndt.tool(allowed_operations={"draft_read"})], middleware=[NdtScopeMiddleware(ndt)])
+        result = await graph.ainvoke({"messages": [HumanMessage(content="只读检查旧报告并列出问题。")]})
+        assert len(model.captured) == 2 and result["messages"][-1].text == packet["answer"]
+        assert await snapshot(ndt) == before
     asyncio.run(run())
 
 
@@ -176,7 +167,7 @@ def test_valid_read_preserves_answer_and_unknown_write_cannot_be_hidden(ndt, mon
         response = await receipt(ndt, [read])
         response["answer"] = "报告标明结论仍待复核。"
         reviewed = await ndt.review_report_delivery(response)
-        assert reviewed["answer"] == response["answer"] and not reviewed["report_delivery"]["write_attempted"]
+        assert reviewed["answer"] == response["answer"] and not reviewed["report_source_observations"]["write_attempted"]
         original = ndt.datasets.projects.update_deliverable
         monkeypatch.setattr(ndt.datasets.projects, "update_deliverable", AsyncMock(side_effect=RuntimeError("unconfirmed write")))
         failed = await ndt.execute({"operation": "draft_update", "deliverable_id": saved["data"]["deliverable_id"],
@@ -200,6 +191,24 @@ def test_plan_draft_is_not_subject_to_report_review(ndt, monkeypatch):
     asyncio.run(run())
 
 
+def test_plan_save_does_not_turn_an_old_report_read_into_a_report_delivery(ndt):
+    async def run():
+        old = await ndt.datasets.projects.create_deliverable(ndt.project_id,
+            NdtDeliverableCreateRequest(**create()["draft"]), idempotency_key="legacy-report")
+        read = await ndt.execute({"operation": "draft_read", "deliverable_id": old.deliverable_id})
+        plan = create(key="plan")
+        plan["draft"]["kind"] = "plan"
+        saved = await ndt.execute(plan)
+        assert saved["state"] == "succeeded"
+        packet = await receipt(ndt, [read, saved])
+        packet["answer"] = "检测方案已保存。旧报告没有已发布结果。"
+        checked = await ndt.review_report_delivery(packet)
+        assert checked["answer"] == packet["answer"] and "report_delivery" not in checked
+        assert checked["report_source_observations"]["reviews"][0]["issues"] == ["report_publication_required"]
+
+    asyncio.run(run())
+
+
 def test_cached_expert_response_rechecks_actual_report_after_external_update(ndt, monkeypatch):
     async def run():
         _, published, _ = await seed_results(ndt)
@@ -209,11 +218,14 @@ def test_cached_expert_response_rechecks_actual_report_after_external_update(ndt
             AIMessage(content="正文已清理")])
         delegate, _ = real_delegate(ndt, monkeypatch, worker)
         first = await delegate("ndt-quality-reviewer", "核对保存的报告")
-        assert first["report_delivery"]["status"] == "passed"
+        assert first["report_source_observations"]["status"] == "passed"
         await ndt.datasets.projects.update_deliverable(saved["data"]["deliverable_id"],
             NdtDeliverablePatchRequest(expected_version=1, content="source_kind: changed"), idempotency_key="human-edit")
         second = await delegate("ndt-quality-reviewer", "核对保存的报告")
-        assert second["delegation_receipt"]["reused"] and len(worker.captured) == 2
-        assert second["report_delivery"]["status"] == "needs_revision" and "仍含内部字段" in second["answer"]
-        assert first["report_delivery"]["status"] == "passed"  # No mutation of the original cached response.
+        assert not second["delegation_receipt"]["reused"] and len(worker.captured) == 4
+        observed = second["report_source_observations"]
+        assert observed["status"] == "needs_revision" and "internal_fields_in_body" in observed["reviews"][0]["issues"]
+        assert "saved_version_changed" not in observed["reviews"][0]["issues"]
+        assert second["delegation_receipt"]["actions"][0]["output_refs"]["version"] == 2
+        assert first["report_source_observations"]["status"] == "passed"
     asyncio.run(run())

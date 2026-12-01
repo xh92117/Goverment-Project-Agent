@@ -15,8 +15,9 @@ import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, uses_relative
 
 import httpx
 from langchain.tools import tool
@@ -128,6 +129,104 @@ def _clean_text(value: str) -> str:
     text = _WHITESPACE_RE.sub(" ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
+
+
+class _DirectHTMLText(HTMLParser):
+    """Keep readable anchor labels and their actual destinations in document order."""
+
+    CDATA_CONTENT_ELEMENTS = ("script", "style", "title", "textarea", "iframe", "xmp", "noembed", "noframes", "plaintext")
+    omitted = {"script", "style", "nav", "header", "footer", "template", "iframe", "noembed", "noframes"}
+    blocks = {"article", "aside", "br", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "p", "section", "td", "th", "tr"}
+
+    def __init__(self):
+        super().__init__()
+        self.parts: list[str | tuple[str, str]] = []
+        self.omitted_tags: list[str] = []
+        self.base_href: str | None = None
+        self.href: str | None = None
+        self.label: list[str] = []
+
+    def handle_data(self, data):
+        if not self.omitted_tags:
+            (self.parts if self.href is None else self.label).append(data)
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.omitted:
+            self.omitted_tags.append(tag)
+        elif not self.omitted_tags:
+            if tag == "a" or (tag == "base" and self.base_href is None):
+                href = next((value or "" for name, value in attrs if name == "href"), None)
+                if tag == "base":
+                    self.base_href = href
+                else:
+                    self._end_anchor()
+                    self.href = href
+            elif tag in self.blocks:
+                self.handle_data("\n")
+
+    def handle_endtag(self, tag):
+        if self.omitted_tags:
+            if self.omitted_tags[-1] == tag:
+                self.omitted_tags.pop()
+        elif tag == "a":
+            self._end_anchor()
+        elif tag in self.blocks:
+            self.handle_data("\n")
+
+    def _end_anchor(self):
+        if self.href is not None:
+            self.parts.append(("".join(self.label), self.href))
+            self.label.clear()
+            self.href = None
+
+    def text(self, page_url: str, max_chars: int) -> str:
+        self._end_anchor()
+        base = page_url
+        if self.base_href:
+            try:
+                candidate = urljoin(page_url, self.base_href.strip())
+                if urlparse(candidate).scheme in uses_relative:
+                    base = candidate
+            except ValueError:
+                pass
+        text = []
+        link_chars = 0
+        for part in self.parts:
+            if isinstance(part, str):
+                text.append(part)
+                continue
+            label, href = part
+            # Keep the caption, but don't publish a shortened display URL as a second destination.
+            text.append(re.sub(r"https?://[^\s<>]+", "", label, flags=re.I))
+            href = href.strip()
+            if not href or href == "#" or link_chars >= max_chars:
+                continue
+            try:
+                target = urljoin(base, href)
+                if _valid_http_url(target):
+                    destination = f"<{httpx.URL(target)}>"
+                    text.extend((" ", destination, " "))
+                    # Expanded relative URLs alone can fill the whole visible budget.
+                    link_chars += len(destination)
+            except (ValueError, httpx.InvalidURL):
+                continue
+        return re.sub(r"\n(?: *\n)+", "\n\n", _WHITESPACE_RE.sub(" ", "".join(text))).strip()
+
+
+def _direct_page_text(body: str, page_url: str, content_type: str, max_chars: int) -> str:
+    media_type = content_type.partition(";")[0].strip().lower()
+    if media_type in {"", "text/html", "application/xhtml+xml"} and re.search(r"<a\s", body, re.I):
+        parser = _DirectHTMLText()
+        parser.feed(body)
+        parser.close()
+        text = parser.text(page_url, max_chars)
+    else:
+        text = _clean_text(body)
+    if len(text) > max_chars:
+        # A clipped destination would otherwise look like a new, shorter public URL.
+        prefix = re.sub(r"<https?://[^\s<>]*\Z", "", text[:max_chars], flags=re.I)
+        return prefix.rstrip() + "\n\n[truncated]"
+    return text
 
 
 def _valid_http_url(url: str) -> bool:
@@ -581,10 +680,7 @@ def _fetch_direct_text(url: str, *, max_chars: int, tool_name: str, allowed_doma
                 break
         else:
             raise RuntimeError("too many redirects")
-    text = _clean_text(body)
-    if len(text) > max_chars:
-        return text[:max_chars].rstrip() + "\n\n[truncated]"
-    return text
+    return _direct_page_text(body, current_url, response.headers.get("content-type", ""), max_chars)
 
 
 def _flatten_json(value: Any, prefix: str = "") -> list[str]:

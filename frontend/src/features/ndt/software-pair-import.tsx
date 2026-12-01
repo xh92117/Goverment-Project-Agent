@@ -23,14 +23,16 @@ interface ImportItem {
 export function SoftwarePairImport({
   owner,
   project,
+  softwareId,
   onImported,
 }: {
   owner: string;
   project: string;
+  softwareId?: string;
   onImported: (dataset: Dataset) => void;
 }) {
   const client = useQueryClient();
-  const signal = useNdtScope(owner, `${project}:software-import`);
+  const signal = useNdtScope(owner, `${project}:software-import:${softwareId}`);
   const input = useRef<HTMLInputElement>(null);
   const [items, setItems] = useState<ImportItem[]>([]);
   const [errors, setErrors] = useState<string[]>([]);
@@ -53,6 +55,7 @@ export function SoftwarePairImport({
             item.metadata,
             item.key,
             current,
+            softwareId,
           );
           if (current.aborted) return;
           firstImported ??= dataset;
@@ -94,7 +97,7 @@ export function SoftwarePairImport({
         accept=".bin,.oac3"
         multiple
         disabled={busy}
-        aria-label="选择电杆数据文件"
+        aria-label="选择同名 BIN 与 OAC3 文件"
         onChange={(event) => {
           const paired = pairSoftwareFiles(Array.from(event.target.files ?? []));
           const next = paired.pairs.map((pair) => ({
@@ -108,10 +111,9 @@ export function SoftwarePairImport({
           if (paired.errors.length === 0) void upload(next);
         }}
       />
-      <button type="button" disabled={busy} onClick={() => input.current?.click()}>
+      <button type="button" title="选择同名 BIN 与 OAC3，可同时上传多组。" disabled={busy} onClick={() => input.current?.click()}>
         {busy ? "正在上传…" : "上传数据"}
       </button>
-      <span className={styles.muted}>选择同名 BIN 与 OAC3，可同时上传多组。</span>
       {items.some((item) => item.state === "failed") && (
         <button type="button" disabled={busy} onClick={() => void upload(items)}>
           重试未完成项

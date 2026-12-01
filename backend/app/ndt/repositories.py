@@ -18,6 +18,7 @@ from sqlalchemy import case, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.ndt.document_previews import mark_preview_saved, preview_query
 from app.ndt.models import (
     NdtAnalysisAttemptRow,
     NdtAnalysisRequestRow,
@@ -37,7 +38,9 @@ from app.ndt.models import (
     NdtProjectProfileRow,
     NdtPublishedAnalysisResultRow,
 )
-from app.ndt.reports import activity_grounding_feedback, observation_texts, report_body_issues, report_wording_feedback, unsupported_activity_claims
+from app.ndt.reports import activity_grounding_feedback, observation_texts, report_body_issues, report_wording_feedback, table_grounding_feedback, unsupported_activity_claims, unsupported_table_rows
+from app.ndt.schemas import NdtProjectRegistration, project_registered_inputs
+from app.ndt.software_adapters import adapter_for_recipe
 
 T = TypeVar("T")
 
@@ -48,6 +51,55 @@ class NdtRepositoryError(RuntimeError):
 
 class NdtIdempotencyConflict(NdtRepositoryError):
     """The same owner/operation/key was reused with another request body."""
+
+
+class NdtNativeMethodConflict(NdtRepositoryError):
+    """The selected native recipe conflicts with a confirmed project method."""
+
+
+class NdtProjectSpecimensChanged(NdtRepositoryError):
+    def __init__(self):
+        super().__init__("本次任务绑定的试件登记已变化。请重新确认项目范围后发起任务。")
+
+
+async def _preview_for_write(session, owner, project, scope, *, kind, content, deliverable_id=None, current=None):
+    if scope is None:
+        return None
+    preview = await session.scalar(preview_query(owner, project, *scope))
+    if (preview is None or kind != "report" or preview.saved_json is not None
+            or preview.content_hash != content_hash(content)):
+        raise NdtRepositoryError("Report preview changed, was already saved, or is unavailable.")
+    if deliverable_id is not None:
+        base = preview.references_json.get("base_report") or {}
+        if (base.get("deliverable_id") != deliverable_id or base.get("version_id") != current.deliverable_version_id
+                or base.get("content_hash") != current.content_hash):
+            raise NdtRepositoryError("The original report has changed. Generate a new preview from its current version.")
+    if demo_ids := preview.references_json.get("demo_result_ids"):
+        from app.ndt.demo_results import demo_report_table_present
+        from app.ndt.models import NdtDemoResultRow
+
+        rows = list(await session.scalars(select(NdtDemoResultRow).where(
+            NdtDemoResultRow.owner_user_id == owner, NdtDemoResultRow.project_id == project,
+            NdtDemoResultRow.result_id.in_(demo_ids),
+        )))
+        if len(rows) != len(demo_ids) or any(
+                (row.source_plan_version_id is not None and row.source_plan_version_id != preview.references_json.get("source_plan_version_id"))
+                or not demo_report_table_present(content, row.snapshot) for row in rows):
+            raise NdtRepositoryError("The demonstration results are unavailable or cite different plan versions.")
+    return preview
+
+
+def _snapshot_preview(version, preview, *, previous=None):
+    if preview is not None:
+        base = preview.references_json.get("base_report") or {}
+        data = {"preview_id": preview.preview_id, "based_on_version_id": base.get("version_id"),
+                "demo_result_ids": preview.references_json.get("demo_result_ids", [])}
+    elif previous is not None and previous.content_hash == version.content_hash:
+        data = previous.project_facts_snapshot_json.get("report_preview")
+    else:
+        data = None
+    if data:
+        version.project_facts_snapshot_json = {**version.project_facts_snapshot_json, "report_preview": data}
 
 
 class NdtInvalidResultReference(NdtRepositoryError):
@@ -102,14 +154,47 @@ class NdtRepository:
         self._sf = session_factory
 
     @staticmethod
-    async def _project_facts_snapshot(session: AsyncSession, owner: str, project: str) -> dict:
-        profile = await session.scalar(select(NdtProjectProfileRow).where(
+    async def _validate_native_project_method(
+        session: AsyncSession, owner: str, project: str, recipe_id: str | None, recipe_version: str | None = None,
+        method_conflicts: dict[str, str] | None = None,
+    ) -> None:
+        adapter = adapter_for_recipe(recipe_id, recipe_version) if recipe_id is not None else None
+        if adapter is None and method_conflicts is None:
+            return
+        metadata = await session.scalar(select(NdtProjectProfileRow.metadata_json).where(
             NdtProjectProfileRow.owner_user_id == owner,
             NdtProjectProfileRow.project_id == project,
-        ))
+        ).with_for_update())
+        if metadata is None:
+            raise NdtRepositoryError("Project is unavailable.")
+        if metadata.get("schema_version") == "1.1.0":
+            registration = NdtProjectRegistration.model_validate(metadata)
+            message = method_conflicts.get(registration.method) if method_conflicts is not None else adapter.project_method_conflict(registration.method)
+            if message:
+                raise NdtNativeMethodConflict(message)
+
+    @staticmethod
+    async def _project_facts_snapshot(session: AsyncSession, owner: str, project: str, *,
+                                      expected_registered_specimens: tuple[str, ...] | None = None) -> dict:
+        query = select(NdtProjectProfileRow).where(
+            NdtProjectProfileRow.owner_user_id == owner,
+            NdtProjectProfileRow.project_id == project,
+        )
+        if expected_registered_specimens is not None:
+            # PostgreSQL locks the project row; SQLite already holds the writer
+            # lock acquired by the idempotency claim before this snapshot.
+            query = query.with_for_update()
+        profile = await session.scalar(query)
         if profile is None:
             raise NdtRepositoryError("Project is unavailable.")
-        return {"project_id": project, "project_revision": profile.revision, "metadata": profile.metadata_json}
+        snapshot = {"project_id": project, "project_revision": profile.revision, "metadata": profile.metadata_json}
+        if profile.metadata_json.get("schema_version") == "1.1.0":
+            snapshot["registered_inputs"] = project_registered_inputs(NdtProjectRegistration.model_validate(profile.metadata_json))
+        if expected_registered_specimens is not None:
+            values = snapshot.get("registered_inputs", {}).get("specimen_ids", {}).get("values")
+            if not values or set(values) != set(expected_registered_specimens):
+                raise NdtProjectSpecimensChanged()
+        return snapshot
 
     @staticmethod
     async def _version_plan_id(session: AsyncSession, owner: str, project: str, version_id: str) -> str | None:
@@ -254,11 +339,18 @@ class NdtRepository:
         unsupported = unsupported_activity_claims(title + "\n" + content, observations)
         if unsupported:
             issues.append("unsupported_activity_claim")
+        table_lines = unsupported_table_rows(content, [row.snapshot_json.get("vendor_result", {}) for row in published])
+        grounding = activity_grounding_feedback(unsupported) if unsupported else None
+        if table_lines:
+            issues.append("unsupported_table_detail")
+            table_feedback = table_grounding_feedback(table_lines)
+            grounding = {**(grounding or {}), **table_feedback,
+                "instruction": ((grounding["instruction"] + " ") if grounding else "") + table_feedback["instruction"]}
         if issues:
             await session.rollback()
             raise NdtReportValidationError(issues, wording_feedback=(
                 report_wording_feedback(content, title=title) if "implementation_details_in_body" in issues else None),
-                grounding_feedback=activity_grounding_feedback(unsupported) if unsupported else None)
+                grounding_feedback=grounding)
 
     @staticmethod
     async def _attach_version_results(session: AsyncSession, owner: str, project: str, version_id: str, result_ids: list[str]) -> None:
@@ -461,9 +553,12 @@ class NdtRepository:
             if profile is None:
                 await session.rollback()
                 return IdempotentWriteResult("not_found")
+            if metadata_json is not None and profile.metadata_schema_version == "1.1.0" and metadata_json["schema_version"] == "1.0.0":
+                raise NdtRepositoryError("Project metadata already uses the explicit registration schema.")
             legacy_project = apply_legacy_project()
             if metadata_json is not None:
                 profile.metadata_json = metadata_json
+                profile.metadata_schema_version = metadata_json["schema_version"]
             profile.revision = expected_revision + 1
             profile.updated_at = _utcnow()
             await session.flush()
@@ -718,6 +813,7 @@ class NdtRepository:
 
     @staticmethod
     def _analysis_snapshot(row: NdtAnalysisRequestRow, attempt: NdtAnalysisAttemptRow | None) -> dict:
+        snapshot = row.validation_snapshot_json
         return {
             "analysis_id": row.analysis_id,
             "project_id": row.project_id,
@@ -726,12 +822,15 @@ class NdtRepository:
             "raw_sha256": row.raw_sha256,
             "recipe_id": row.recipe_id,
             "recipe_version": row.recipe_version,
-            "source_plan_version_id": row.validation_snapshot_json.get("request", {}).get("source_plan_version_id"),
+            "software_id": snapshot.get("software_id"),
+            "operation_id": snapshot.get("operation_id"),
+            "skill_name": snapshot.get("skill_name"),
+            "source_plan_version_id": snapshot.get("request", {}).get("source_plan_version_id"),
             "state": row.state,
             "revision": row.revision,
             "attempt": None if attempt is None else {"attempt_id": attempt.attempt_id, "attempt_number": attempt.attempt_number, "state": attempt.state},
             "progress": None,
-            "filename": row.validation_snapshot_json.get("dataset", {}).get("filename"),
+            "filename": snapshot.get("dataset", {}).get("filename"),
             "created_at": row.created_at.isoformat() if row.created_at else None,
         }
 
@@ -910,6 +1009,16 @@ class NdtRepository:
                 )
                 await session.commit()
                 return IdempotentWriteResult("replayed", row=existing, response_json=response_json)
+            recipe = (await session.execute(select(
+                NdtAnalysisRequestRow.recipe_id, NdtAnalysisRequestRow.recipe_version, NdtAnalysisRequestRow.validation_snapshot_json,
+            ).where(
+                NdtAnalysisRequestRow.owner_user_id == owner_user_id,
+                NdtAnalysisRequestRow.project_id == source_project_id,
+                NdtAnalysisRequestRow.analysis_id == source_analysis_id,
+            ))).one_or_none()
+            if recipe is not None:
+                recipe_id, recipe_version, validation_snapshot = recipe
+                await self._validate_native_project_method(session, owner_user_id, project_id, recipe_id, recipe_version, validation_snapshot.get("method_conflicts"))
             row = NdtPublishedAnalysisResultRow(
                 published_result_id=uuid4().hex,
                 owner_user_id=owner_user_id,
@@ -965,11 +1074,14 @@ class NdtRepository:
         published_result_ids: list[str] | None = None,
         source_plan_version_id: str | None = None,
         evidence_ref_ids: list[str] | None = None,
+        template_reference: dict | None = None,
         operation: str,
         idempotency_key: str,
         request_hash: str,
         response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow], dict],
         enforce_report_policy: bool = False,
+        preview_scope: tuple[str, str] | None = None,
+        expected_registered_specimens: tuple[str, ...] | None = None,
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         analysis_result_ids = analysis_result_ids or []
         published_result_ids = published_result_ids or []
@@ -989,6 +1101,15 @@ class NdtRepository:
                     return IdempotentWriteResult("replayed", response_json=claim.record.response_json)
                 raise NdtRepositoryError("A matching request is still being recovered.")
 
+            preview = await _preview_for_write(session, owner_user_id, project_id, preview_scope,
+                                               kind=deliverable_type, content=content)
+            template = None
+            if template_reference:
+                import asyncio
+                from app.ndt.kb.schemas import LibraryReference
+                from app.ndt.kb.templates import load_template
+                template = await asyncio.to_thread(load_template, owner_user_id, LibraryReference.model_validate(template_reference), deliverable_type,
+                                                  purpose="external_model" if enforce_report_policy else "display")
             await self._validate_result_references(session, owner_user_id, project_id, analysis_result_ids, published_result_ids)
             if enforce_report_policy and deliverable_type == "report":
                 await self._validate_agent_report(session, owner_user_id, project_id, content=content, title=title,
@@ -1016,14 +1137,21 @@ class NdtRepository:
                     version_number=1,
                     content=content,
                     content_hash=content_hash(content),
-                    project_facts_snapshot_json=await self._project_facts_snapshot(session, owner_user_id, project_id),
+                    project_facts_snapshot_json=await self._project_facts_snapshot(session, owner_user_id, project_id,
+                        expected_registered_specimens=expected_registered_specimens),
+                    template_version=(template["template_id"] + ":" + template["revision"]) if template else None,
                 )
+                if template:
+                    version.project_facts_snapshot_json = {**version.project_facts_snapshot_json, "template": template}
+                _snapshot_preview(version, preview)
                 session.add(version)
                 await session.flush()
                 await self._attach_version_results(session, owner_user_id, project_id, version.deliverable_version_id, analysis_result_ids)
                 await self._attach_version_published_results(session, owner_user_id, project_id, version.deliverable_version_id, published_result_ids)
                 await self._attach_version_plan(session, owner_user_id, project_id, version.deliverable_version_id, source_plan_version_id)
                 await self._attach_version_evidence_refs(session, owner_user_id, project_id, version.deliverable_version_id, evidence_ref_ids)
+                if preview is not None and not await mark_preview_saved(session, preview, row, version):
+                    raise NdtRepositoryError("This report preview already has a save receipt.")
                 row.current_version_id = version.deliverable_version_id
                 response_json = response_json_factory(row, version)
                 self._complete_in_session(
@@ -1085,13 +1213,16 @@ class NdtRepository:
         owner_user_id: str,
         project_id: str,
         deliverable_id: str,
-        deliverable_version_id: str,
+        deliverable_version_id: str | int,
     ) -> NdtDeliverableVersionRow | None:
+        version_match = (NdtDeliverableVersionRow.version_number == deliverable_version_id
+                         if isinstance(deliverable_version_id, int)
+                         else NdtDeliverableVersionRow.deliverable_version_id == deliverable_version_id)
         stmt = select(NdtDeliverableVersionRow).where(
             NdtDeliverableVersionRow.owner_user_id == owner_user_id,
             NdtDeliverableVersionRow.project_id == project_id,
             NdtDeliverableVersionRow.deliverable_id == deliverable_id,
-            NdtDeliverableVersionRow.deliverable_version_id == deliverable_version_id,
+            version_match,
         )
         async with self._sf() as session:
             return (await session.execute(stmt)).scalar_one_or_none()
@@ -1146,6 +1277,19 @@ class NdtRepository:
     async def get_version_evidence_ref_ids(self, owner_user_id: str, project_id: str, version_id: str) -> list[str]:
         async with self._sf() as session:
             return await self._version_evidence_ref_ids(session, owner_user_id, project_id, version_id)
+
+    async def get_document_preview(self, owner: str, project: str, thread: str, preview_id: str):
+        async with self._sf() as session:
+            return await session.scalar(preview_query(owner, project, thread, preview_id))
+
+    async def get_project_preview_evidence(self, owner: str, project: str, ref_ids: list[str]):
+        if not ref_ids:
+            return []
+        async with self._sf() as session:
+            return list(await session.scalars(select(NdtEvidenceRefRow).where(
+                NdtEvidenceRefRow.owner_user_id == owner, NdtEvidenceRefRow.project_id == project,
+                NdtEvidenceRefRow.evidence_ref_id.in_(ref_ids),
+            )))
 
     async def get_version_evidence_refs(self, owner_user_id: str, project_id: str, version_id: str) -> list[NdtEvidenceRefRow]:
         async with self._sf() as session:
@@ -1303,6 +1447,8 @@ class NdtRepository:
         resource_id_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow], str],
         response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str], list[str], str | None, list[str]], dict],
         enforce_report_policy: bool = False,
+        preview_scope: tuple[str, str] | None = None,
+        expected_registered_specimens: tuple[str, ...] | None = None,
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         async with self._sf() as session:
             claim = await self._claim_in_session(
@@ -1348,6 +1494,8 @@ class NdtRepository:
             next_revision = expected_revision + 1
             next_content = current.content if content is None else content
             next_title = head.title if title is None else title
+            preview = await _preview_for_write(session, owner_user_id, project_id, preview_scope, kind=head.deliverable_type,
+                                               content=next_content, deliverable_id=deliverable_id, current=current)
             next_result_ids = analysis_result_ids if analysis_result_ids is not None else await self._version_result_ids(session, owner_user_id, project_id, current.deliverable_version_id)
             next_published_result_ids = published_result_ids if published_result_ids is not None else await self._version_published_result_ids(session, owner_user_id, project_id, current.deliverable_version_id)
             next_plan_version_id = source_plan_version_id if source_plan_version_supplied else await self._version_plan_id(session, owner_user_id, project_id, current.deliverable_version_id)
@@ -1368,10 +1516,14 @@ class NdtRepository:
                 version_number=next_revision,
                 content=next_content,
                 content_hash=content_hash(next_content),
-                project_facts_snapshot_json=await self._project_facts_snapshot(session, owner_user_id, project_id),
+                project_facts_snapshot_json=await self._project_facts_snapshot(session, owner_user_id, project_id,
+                    expected_registered_specimens=expected_registered_specimens),
                 template_version=current.template_version,
                 prompt_version=current.prompt_version,
             )
+            if current.project_facts_snapshot_json.get("template"):
+                version.project_facts_snapshot_json = {**version.project_facts_snapshot_json, "template": current.project_facts_snapshot_json["template"]}
+            _snapshot_preview(version, preview, previous=current)
             session.add(version)
             try:
                 await session.flush()
@@ -1403,6 +1555,8 @@ class NdtRepository:
                 head.revision = next_revision
                 head.current_version_id = version.deliverable_version_id
                 head.updated_at = updated_at
+                if preview is not None and not await mark_preview_saved(session, preview, head, version):
+                    raise NdtRepositoryError("This report preview already has a save receipt.")
                 response_json = response_json_factory(head, version, next_result_ids, next_published_result_ids, next_plan_version_id, next_evidence_ref_ids)
                 self._complete_in_session(
                     claim.record,
@@ -1441,6 +1595,8 @@ class NdtRepository:
         request_hash: str,
         response_json_factory: Callable[[NdtDeliverableRow, NdtDeliverableVersionRow, list[str], list[str], str | None, list[str]], dict],
         enforce_report_policy: bool = False,
+        preview_scope: tuple[str, str] | None = None,
+        expected_registered_specimens: tuple[str, ...] | None = None,
     ) -> IdempotentWriteResult[NdtDeliverableRow]:
         return await self._update_deliverable_idempotently(
             owner_user_id,
@@ -1461,6 +1617,8 @@ class NdtRepository:
             resource_id_factory=lambda row, _version: row.deliverable_id,
             response_json_factory=response_json_factory,
             enforce_report_policy=enforce_report_policy,
+            preview_scope=preview_scope,
+            expected_registered_specimens=expected_registered_specimens,
         )
 
     async def create_deliverable_version_idempotently(

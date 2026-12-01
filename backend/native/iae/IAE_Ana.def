@@ -1,0 +1,12 @@
+LIBRARY IAE_Ana.dll
+EXPORTS
+    ??0AnaData@IAEAna@@QEAA@XZ
+    ??1AnaData@IAEAna@@QEAA@XZ
+    ?Authorize@AnaData@IAEAna@@QEAA_NXZ
+    ?GetMachineCode@AnaData@IAEAna@@QEAA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ
+    ?SetSpecParams@AnaData@IAEAna@@QEAAXHHHHHHHHMMMMMMM@Z
+    ?SetWaveAnaParams@AnaData@IAEAna@@QEAAX_NHHHMMMMHH@Z
+    ?SetBmpSize@AnaData@IAEAna@@QEAAXHH@Z
+    ?AnaFile@AnaData@IAEAna@@QEAAHAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@0@Z
+    ?GetAxis@AnaData@IAEAna@@QEAAXAEAM000@Z
+    ?GetCompIaeewrieevParams@AnaData@IAEAna@@QEAAXAEAM0AEAHAEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@0AEA_N0000000000000000@Z

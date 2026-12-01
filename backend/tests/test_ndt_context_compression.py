@@ -97,7 +97,7 @@ def test_shipped_configuration_uses_full_request_budget(monkeypatch):
     from deerflow.config.memory_config import MemoryEngineeringConfig
     bind_input_budget(middleware, FakeMessagesListChatModel(responses=[]), MemoryEngineeringConfig(), "rules", [])
     assert not middleware.input_budget_check([HumanMessage(content="short") for _ in range(50)])
-    assert middleware.input_budget_check([HumanMessage(content="x" * 200167)])
+    assert middleware.input_budget_check([HumanMessage(content="x" * 212677)])
     assert middleware.keep == ("messages", 20)
     assert middleware.trim_tokens_to_summarize is None
 
@@ -121,9 +121,10 @@ def test_explicit_trigger_compresses_previous_turns_and_does_not_resummarize_int
 def test_compression_preserves_entire_current_tool_turn_and_formal_draft_gate(delivered):
     middleware = _middleware()
     current = [HumanMessage(content="请编写一份正式检测报告。", id="current-user")]
+    document = ':::ndt-document{kind="report"}\n正式检测报告正文\n:::'
     for index in range(15):
         call_id = f"current-call-{index}"
-        action = {"operation": "delegate_temporary", "role": "报告起草", "task": "起草报告"}
+        action = {"operation": "delegate_temporary", "role": "报告起草", "task": current[0].text, "user_goal_ids": ["g1"]}
         current.extend(
             [
                 AIMessage(
@@ -146,7 +147,7 @@ def test_compression_preserves_entire_current_tool_turn_and_formal_draft_gate(de
                             "state": "succeeded" if delivered else "failed",
                             "data": {
                                 "execution_status": "completed" if delivered else "failed",
-                                "answer": "已完成报告草稿" if delivered else "",
+                                "answer": document if delivered else "",
                                 "delegation_receipt": {"schema_version": "ndt-delegation-receipt-v1"},
                             },
                         }
@@ -157,22 +158,28 @@ def test_compression_preserves_entire_current_tool_turn_and_formal_draft_gate(de
     compressed = _apply_compression(middleware.before_model({"messages": _history() + current}, _runtime()))
     assert compressed[-len(current) :] == current
     tool = StructuredTool.from_function(lambda action: action, name="ndt_action", description="Offline NDT action")
-    direct = AIMessage(content="正式检测报告正文")
+    declaration = AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "review", "args": {
+        "kind": "formal_document", "answer": document, "source_call_ids": [call_id]}}])
 
     async def handler(request):
-        return ModelResponse(result=[direct])
+        return ModelResponse(result=[declaration])
 
-    result = asyncio.run(
-        agent.FormalDraftDelegationMiddleware().awrap_model_call(
-            ModelRequest(model=None, messages=compressed, tools=[tool]),
-            handler,
-        )
-    ).result[-1]
+    async def review():
+        gate = agent.FormalDraftDelegationMiddleware()
+        async def execute(_):
+            return current[-1]
+        await gate.awrap_tool_call(SimpleNamespace(tool_call=current[-2].tool_calls[0],
+            state={"messages": compressed[:-1]}), execute)
+        return (await gate.awrap_model_call(ModelRequest(model=None, messages=compressed,
+            tools=[tool], state={"messages": compressed}), handler)).result[-1]
+
+    result = asyncio.run(review())
     if delivered:
-        assert result.content == direct.content
+        assert result.content == document
+        assert result.additional_kwargs["ndt_delivery"]["source_call_ids"] == [call_id]
     else:
         assert result.additional_kwargs["delegation_delivery_gated"] is True
-        assert result.content != direct.content
+        assert result.content != document
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

@@ -34,7 +34,7 @@ from app.gateway.project_store import (
     ProjectStore,
     now_iso,
 )
-from app.ndt.schemas import NDT_PROJECT_TYPE
+from app.ndt.schemas import NDT_PROJECT_TYPES
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
 from deerflow.knowledge.export_images import (
     ExportEvidenceDocument,
@@ -665,7 +665,7 @@ async def list_projects() -> list[ProjectResponse]:
 
 @router.post("", response_model=ProjectResponse, summary="Create Project")
 async def create_project(body: ProjectCreateRequest) -> ProjectResponse:
-    if body.type.strip() == NDT_PROJECT_TYPE:
+    if body.type.strip() in NDT_PROJECT_TYPES:
         raise HTTPException(status_code=409, detail="Use the NDT Project API for this project type.")
     return _project_store().create_owned(
         name=body.name,
@@ -694,7 +694,7 @@ async def update_project(project_id: str, body: ProjectPatchRequest) -> ProjectR
 
 
 async def _assert_legacy_mutation_allowed(project: ProjectResponse) -> None:
-    if project.type == NDT_PROJECT_TYPE:
+    if project.type in NDT_PROJECT_TYPES:
         raise HTTPException(status_code=409, detail="Use the versioned NDT workflow for this Project.")
     from app.ndt.services import NdtConflictError, assert_legacy_project_mutation_allowed
 

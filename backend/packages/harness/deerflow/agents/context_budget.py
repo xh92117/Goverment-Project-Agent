@@ -8,6 +8,8 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from deerflow.runtime.diagnostics import record
 
+NDT_COMPRESSION_THRESHOLD_PERCENT = 85
+
 
 def available_input(model, config):
     profile = getattr(model, "profile", None) or {}
@@ -57,6 +59,7 @@ def context_budget(model, config, messages, system=None, tools=()):
     return {"used_tokens": used, "input_limit": available_input(model, config),
         "count_method": method,
         "model_name": getattr(model, "model_name", None) or getattr(model, "model", None),
+        "compression_threshold_percent": NDT_COMPRESSION_THRESHOLD_PERCENT,
         "reserved_output_tokens": config.reserve_output_tokens, "safety_margin_tokens": config.safety_margin_tokens}
 
 
@@ -66,9 +69,9 @@ def bind_input_budget(summarization, model, config, prompt, tools, *, injection_
     system = SystemMessage(prompt)
     def under_input_pressure(messages):
         budget = context_budget(model, config, messages, system, tools)
-        # Use the same 80% pressure boundary as the composer, including rules,
+        # Use the same pressure boundary as the frontend, including rules,
         # tools and any memory that may be injected after the summary hook.
-        return budget["used_tokens"] + injection_allowance >= budget["input_limit"] * 0.8
+        return (budget["used_tokens"] + injection_allowance) * 100 >= budget["input_limit"] * NDT_COMPRESSION_THRESHOLD_PERCENT
     summarization.input_budget_check = under_input_pressure
 
 
@@ -76,7 +79,7 @@ def emit_context_budget(budget):
     from langgraph.config import get_stream_writer
     record("context.input_used", budget["used_tokens"])
     record("context.input_limit", budget["input_limit"])
-    if budget["used_tokens"] >= budget["input_limit"] * 0.8:
+    if budget["used_tokens"] * 100 >= budget["input_limit"] * NDT_COMPRESSION_THRESHOLD_PERCENT:
         record("context.pressure")
     if budget["used_tokens"] > budget["input_limit"]:
         record("context.over_limit")

@@ -35,6 +35,10 @@ _MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 _ARCHIVE_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp", ".gif"}
 
 
+class MinerUParseFailed(RuntimeError):
+    """The provider has confirmed a terminal failure, not an unknown result."""
+
+
 @dataclass(frozen=True)
 class ExtractedText:
     """Text extracted from a knowledge source plus ingestion metadata."""
@@ -223,6 +227,8 @@ def _safe_archive_reference(markdown_name: str, reference: str) -> PurePosixPath
 
 def _extract_full_markdown_from_zip(zip_bytes: bytes, *, source_path: Path | None = None) -> str:
     with ZipFile(io.BytesIO(zip_bytes)) as archive:
+        if sum(item.file_size for item in archive.infolist()) > 100_000_000:
+            raise ValueError("MinerU result exceeds the 100 MB extraction limit.")
         names = archive.namelist()
         preferred = next((name for name in names if name.endswith("/full.md") or name == "full.md"), None)
         if preferred is None:
@@ -349,7 +355,7 @@ def _pdf_parser_candidates() -> list[tuple[str, object]]:
     return parsers
 
 
-def _parse_pdf_with_mineru(path: Path) -> str:
+def _parse_pdf_with_mineru(path: Path, *, batch_id=None, progress=None) -> str:
     token = _mineru_token()
     base_url = _mineru_base_url()
     model_version = os.getenv("MINERU_MODEL_VERSION", "vlm")
@@ -365,20 +371,27 @@ def _parse_pdf_with_mineru(path: Path) -> str:
             "model_version": model_version,
             "language": language,
         }
-        create_response = client.post(
-            f"{base_url}/api/v4/file-urls/batch",
-            headers=_mineru_headers(token),
-            json=create_payload,
-        )
-        create_response.raise_for_status()
-        create_data = create_response.json()
-        _raise_for_mineru_error(create_data, operation="upload-url request")
+        if batch_id is None:
+            create_response = client.post(
+                f"{base_url}/api/v4/file-urls/batch",
+                headers=_mineru_headers(token),
+                json=create_payload,
+            )
+            create_response.raise_for_status()
+            create_data = create_response.json()
+            _raise_for_mineru_error(create_data, operation="upload-url request")
+            batch_id = create_data["data"]["batch_id"]
+            if progress:
+                progress("created", batch_id)
+            upload_url = create_data["data"]["file_urls"][0]
+            with path.open("rb") as source:
+                upload_response = client.put(upload_url, content=source)
+            upload_response.raise_for_status()
+            if progress:
+                progress("uploaded", batch_id)
 
-        batch_id = create_data["data"]["batch_id"]
-        upload_url = create_data["data"]["file_urls"][0]
-        with path.open("rb") as source:
-            upload_response = client.put(upload_url, content=source)
-        upload_response.raise_for_status()
+        if not isinstance(batch_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", batch_id):
+            raise ValueError("Invalid MinerU batch identifier")
 
         deadline = time.monotonic() + max_wait
         result: dict | None = None
@@ -393,6 +406,8 @@ def _parse_pdf_with_mineru(path: Path) -> str:
             results = poll_data.get("data", {}).get("extract_result", [])
             result = next((item for item in results if item.get("file_name") == path.name), results[0] if results else None)
             state = (result or {}).get("state")
+            if progress:
+                progress(state if state in {"waiting-file", "pending", "running", "converting", "done", "failed"} else "polling", batch_id)
             if state in _MINERU_TERMINAL_STATES:
                 break
             time.sleep(poll_interval)
@@ -401,6 +416,8 @@ def _parse_pdf_with_mineru(path: Path) -> str:
             raise RuntimeError("MinerU did not return a parse result.")
         if result.get("state") != "done":
             message = result.get("err_msg") or result.get("state") or "timeout"
+            if result.get("state") == "failed":
+                raise MinerUParseFailed(f"MinerU PDF parse failed: {message}")
             raise RuntimeError(f"MinerU PDF parse failed: {message}")
         zip_url = result.get("full_zip_url")
         if not zip_url:
@@ -426,18 +443,19 @@ def _pdf_cache_assets_complete(cache_path: Path, markdown: str) -> bool:
     return True
 
 
-def extract_pdf_text_with_metadata(path: Path) -> ExtractedText:
+def extract_pdf_text_with_metadata(path: Path, *, strict_mineru: bool = False, mineru_batch_id=None, mineru_progress=None) -> ExtractedText:
     """Extract a PDF to Markdown with MinerU first and local fallbacks.
 
     The historical cache name is kept as ``*.pdf.mineru.md`` for compatibility,
-    even when the cached content came from a fallback parser.
+    even when the cached content came from a fallback parser. Strict callers
+    reject fallback caches and propagate MinerU failures without local fallback.
     """
 
     cache_path = path.with_suffix(path.suffix + ".mineru.md")
-    if cache_path.exists() and cache_path.stat().st_mtime >= path.stat().st_mtime:
+    if mineru_batch_id is None and cache_path.exists() and cache_path.stat().st_mtime >= path.stat().st_mtime:
         metadata = _read_pdf_cache_metadata(path)
         cached_markdown = cache_path.read_text(encoding="utf-8")
-        if _pdf_cache_assets_complete(cache_path, cached_markdown):
+        if (not strict_mineru or metadata.get("parser") == "pdf:mineru") and _pdf_cache_assets_complete(cache_path, cached_markdown):
             parser = metadata.get("parser") or "pdf:cache"
             return ExtractedText(
                 content=cached_markdown,
@@ -446,10 +464,16 @@ def extract_pdf_text_with_metadata(path: Path) -> ExtractedText:
             )
 
     failures: list[str] = []
-    for parser, parse in _pdf_parser_candidates():
+    candidates = [("pdf:mineru", _parse_pdf_with_mineru)] if strict_mineru else _pdf_parser_candidates()
+    for parser, parse in candidates:
         try:
-            markdown = parse(path)  # type: ignore[misc]
+            if parser == "pdf:mineru" and (mineru_batch_id is not None or mineru_progress is not None):
+                markdown = parse(path, batch_id=mineru_batch_id, progress=mineru_progress)
+            else:
+                markdown = parse(path)  # type: ignore[misc]
         except Exception as exc:
+            if strict_mineru:
+                raise
             failures.append(f"{parser}: {exc}")
             logger.warning("Knowledge PDF parser failed for %s via %s: %s", path.name, parser, exc)
             continue

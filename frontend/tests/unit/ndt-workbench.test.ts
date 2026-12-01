@@ -60,6 +60,19 @@ describe("NDT workbench contracts", () => {
     expect(ndtKey("alice", "A")).not.toEqual(ndtKey("alice", "B"));
   });
 
+  it("passes the selected template reference unchanged with its source binding", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response("{}"));
+    vi.stubGlobal("fetch", fetchMock);
+    const reference = {
+      schema_version: "ndt-library-v2" as const, scope: "private" as const, owner: "alice",
+      generation: "published", document_id: "template", revision: "2", anchor: "source",
+      source_sha256: "source-hash", content_sha256: "content-hash", context_start: 4, context_end: 28,
+    };
+    await createCandidate("project", "report", "same-create-key", undefined, reference);
+    expect(JSON.parse(fetchMock.mock.calls[0]?.[1].body as string)).toEqual({ kind: "report", template_reference: reference });
+    expect(new Headers(fetchMock.mock.calls[0]?.[1].headers as HeadersInit).get("Idempotency-Key")).toBe("same-create-key");
+  });
+
   it("does not download error responses or discard cancellation revisions", async () => {
     const fetchMock = vi
       .fn()

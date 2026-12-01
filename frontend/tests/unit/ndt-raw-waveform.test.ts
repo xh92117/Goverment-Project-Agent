@@ -2,13 +2,22 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   frameSampleUpdater,
+  panSampleWindow,
+  waveformDisplayPoints,
   waveformPath,
   waveformScale,
+  zoomSampleWindow,
 } from "@/features/ndt/raw-waveform-geometry";
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe("raw waveform geometry and pointer updates", () => {
+  it("zooms into the real sample interval under the pointer and keeps original sample numbers", () => {
+    expect(zoomSampleWindow([0, 8192], 8192, 0.25, true)).toEqual([512, 6656]);
+    expect(zoomSampleWindow([512, 6656], 8192, 0.25, false)).toEqual([0, 8192]);
+    expect(zoomSampleWindow([8176, 8192], 8192, 1, true)).toEqual([8176, 8192]);
+    expect(waveformPath([{ sample: 512, value: 0 }], 800, 6144, -1, 1, 512)).toBe("M74.00,126.00");
+  });
   it("shares original amplitude bounds across channels without changing values", () => {
     const pointSets = [
       [{ sample: 0, value: -2 }, { sample: 5, value: 0.0002 }],
@@ -19,6 +28,14 @@ describe("raw waveform geometry and pointer updates", () => {
     expect(pointSets).toEqual(original);
     expect(waveformScale([[], []])).toEqual({ min: -0.001, max: 0.001 });
     expect(waveformScale([[{ sample: 0, value: -10 }]])).toEqual({ min: -10.8, max: -9.2 });
+  });
+
+  it("keeps both short-lived extrema while limiting the number of drawn points", () => {
+    const points = [0, -1, 8, 0, 1, -9, 6, 2, 0].map((value, sample) => ({ sample, value }));
+    expect(waveformDisplayPoints(points, 2).map((point) => point.sample)).toEqual([0, 1, 2, 5, 6, 8]);
+    expect(waveformDisplayPoints(points, 10)).toBe(points);
+    expect(panSampleWindow([10, 26], 32, 10)).toEqual([16, 32]);
+    expect(panSampleWindow([10, 26], 32, -20)).toEqual([0, 16]);
   });
 
   it("preserves sample coordinates and changes paths with width, total and scale", () => {

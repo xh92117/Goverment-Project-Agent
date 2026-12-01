@@ -4,13 +4,14 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Bot,
   ChartNoAxesCombined,
-  ChevronLeft,
   ChevronRight,
   FileText,
   Folder,
   Library,
   MessageSquare,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   Settings,
   ShieldCheck,
@@ -30,6 +31,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
+import { Toaster, toast } from "sonner";
 
 import type { User } from "@/features/auth/api";
 import { AUTH_STATE_QUERY_KEY } from "@/features/auth/auth-gate";
@@ -39,11 +41,16 @@ import { apiJson, jsonBody } from "@/shared/api/client";
 import { createId } from "@/shared/lib/ids";
 import { useThemeMode } from "@/shared/theme/use-theme";
 
-import type { NdtProject } from "./api";
+import type { NdtProject, NdtProjectMethod } from "./api";
 import { NotificationPermissionButton } from "./approval-notifications";
 import { useNdtQuery, useNdtScope } from "./hooks";
 import { PanelResizeHandle } from "./panel-resize-handle";
+import {
+  ProjectRegistrationFields,
+  projectRegistration,
+} from "./project-registration";
 import { ResourceActions } from "./resource-actions";
+import { WorkspaceCommands } from "./workspace-commands";
 
 import styles from "./agentic.module.css";
 
@@ -56,6 +63,7 @@ const WorkspaceShell = dynamic(() =>
 type Workspace = {
   user: User;
   project?: NdtProject;
+  workbenchHeader: HTMLDivElement | null;
   href: (path: string, extra?: Record<string, string>) => string;
   newChat: () => void;
   createProject: () => void;
@@ -106,7 +114,10 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
   const { theme, toggleTheme } = useThemeMode();
   const [collapsed, setCollapsed] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState(256);
+  const [workbenchHeader, setWorkbenchHeader] = useState<HTMLDivElement | null>(null);
   const [name, setName] = useState("");
+  const [method, setMethod] = useState<NdtProjectMethod | "">("");
+  const [specimens, setSpecimens] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
@@ -116,7 +127,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
     setChatProject(scope);
     chatDialog.current?.showModal();
   }
-  const projectRequest = useRef<{ name: string; key: string } | null>(null);
+  const projectRequest = useRef<{ signature: string; key: string } | null>(null);
   const signal = useNdtScope(user.id, "projects");
   const projects = useNdtQuery<NdtProject[]>(
     ["ndt", user.id, "projects"],
@@ -165,8 +176,13 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
     const current = signal();
     if (current.aborted) return;
     const projectName = name.trim();
-    if (projectRequest.current?.name !== projectName)
-      projectRequest.current = { name: projectName, key: createId() };
+    const body = {
+      name: projectName,
+      metadata: projectRegistration(method, specimens),
+    };
+    const signature = JSON.stringify(body);
+    if (projectRequest.current?.signature !== signature)
+      projectRequest.current = { signature, key: createId() };
     setBusy(true);
     setError("");
     try {
@@ -174,10 +190,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
         method: "POST",
         signal: current,
         headers: { "Idempotency-Key": projectRequest.current.key },
-        body: jsonBody({
-          name: projectName,
-          metadata: { schema_version: "1.0.0", method: "impact_echo" },
-        }),
+        body: jsonBody(body),
       });
       if (current.aborted) return;
       projectRequest.current = null;
@@ -185,6 +198,9 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
       if (current.aborted) return;
       dialog.current?.close();
       setName("");
+      setMethod("");
+      setSpecimens("");
+      toast.success("检测项目已创建");
       router.push(
         `/workspace/ndt?project=${encodeURIComponent(result.project_id)}`,
       );
@@ -202,52 +218,78 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
       icon: ChartNoAxesCombined,
     },
     { path: "/workspace/ndt/deliverables", label: "成果中心", icon: FileText },
-    { path: "/workspace/knowledge", label: "知识库系统", icon: Library },
+    { path: "/workspace/knowledge", label: "知识库", icon: Library },
   ];
+  const currentPage = [...entries,
+    { path: "/workspace/settings", label: "系统设置" },
+    { path: "/workspace/ndt/profile", label: "个人中心" },
+  ].find((entry) => entry.path === pathname)?.label;
+  const showProjectInBreadcrumb = pathname === "/workspace/ndt/data" || pathname === "/workspace/ndt/deliverables";
+  const themeLabel = theme === "dark" ? "切换浅色模式" : "切换深色模式";
+  const account = user.email ?? "未绑定邮箱";
+  const role = user.system_role === "admin" ? "系统管理员" : "普通用户";
   return (
     <Context.Provider
       value={{
         user,
         project,
+        workbenchHeader,
         href,
         newChat,
         createProject: () => dialog.current?.showModal(),
       }}
     >
-      <div className={styles.shell}>
+      <div className={styles.shell} data-sidebar-collapsed={collapsed}
+        style={{ "--sidebar-width": `${sidebarWidth}px` } as CSSProperties}>
         <header className={styles.topbar}>
-          <Link href={href("/workspace/ndt")} className={styles.brand}>
-            <ShieldCheck size={25} />
-            <strong>工程结构无损检测大模型</strong>
-          </Link>
-          <Link
-            className={styles.avatar}
-            href={href("/workspace/ndt/profile")}
-            aria-label="个人中心"
-          >
-            {user.email?.slice(0, 1).toUpperCase() ?? <UserRound size={18} />}
-          </Link>
-        </header>
-        <div className={styles.body}>
-          <aside
-            style={collapsed ? undefined : { "--sidebar-width": `${sidebarWidth}px` } as CSSProperties}
-            className={`${styles.sidebar} ${collapsed ? styles.collapsed : ""}`}
-          >
-            <div className={styles.collapseRow}>
+          <div className={styles.brandRail}>
+            <Link href={href("/workspace/ndt")} className={styles.brand} aria-label="升拓 NDT Agent">
+              <span className={styles.brandMark} aria-hidden="true">检</span>
+              <strong>升拓 · NDT Agent</strong>
+            </Link>
               <button
+                type="button"
                 className={styles.iconButton}
                 onClick={() => setCollapsed(!collapsed)}
                 aria-label={collapsed ? "展开导航" : "收起导航"}
                 aria-expanded={!collapsed}
+                aria-controls="ndt-workspace-sidebar"
               >
                 {collapsed ? (
-                  <ChevronRight size={17} />
+                  <PanelLeftOpen size={17} aria-hidden="true" />
                 ) : (
-                  <ChevronLeft size={17} />
+                  <PanelLeftClose size={17} aria-hidden="true" />
                 )}
               </button>
+          </div>
+          <div className={styles.topbarMain}>
+            {pathname === "/workspace/ndt" && <div className={styles.workbenchHeader} ref={setWorkbenchHeader} />}
+            <div className={styles.breadcrumb} aria-label="当前位置">
+              {project && showProjectInBreadcrumb && <>
+                <span title={project.name}>{project.name}</span>
+                <ChevronRight size={14} aria-hidden="true" />
+              </>}
+              <strong>{currentPage}</strong>
             </div>
+            <WorkspaceCommands commands={[
+              { label: "新建对话", icon: Plus, run: newChat },
+              ...entries.map(({ path, label, icon }) => ({ label, icon, run: () => router.push(href(path)) })),
+              { label: "系统设置", icon: Settings, run: () => router.push(href("/workspace/settings")) },
+              { label: "个人中心", icon: UserRound, run: () => router.push(href("/workspace/ndt/profile")) },
+              { label: themeLabel, icon: theme === "dark" ? Sun : Moon, run: toggleTheme },
+            ]} />
+          </div>
+        </header>
+        <div className={styles.body}>
+          <aside id="ndt-workspace-sidebar" className={`${styles.sidebar} ${collapsed ? styles.collapsed : ""}`}>
+            <button type="button" className={`${styles.navItem} ${styles.newChat}`}
+              aria-label="新建对话" title="新建独立对话" aria-haspopup="dialog"
+              onClick={() => chooseChat("")}>
+              <Plus size={17} aria-hidden="true" />
+              <span>新建对话</span>
+            </button>
             <nav aria-label="主导航">
+              {!collapsed && <span className={styles.sectionLabel} aria-hidden="true">工作区</span>}
               {entries.map(({ path, label, icon: Icon }) => (
                 <Link
                   key={path}
@@ -257,26 +299,19 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
                   aria-current={pathname === path ? "page" : undefined}
                   className={styles.navItem}
                 >
-                  <Icon size={19} />
+                  <Icon size={16} aria-hidden="true" />
                   <span>{label}</span>
                 </Link>
               ))}
             </nav>
             <div className={styles.recent}>
-              <button
-                className={styles.navItem}
-                aria-label="新建对话"
-                title="新建独立对话"
-                onClick={() => chooseChat("")}
-              >
-                <Plus size={19} />
-                <span>新建对话</span>
-              </button>
               <div className={styles.sectionHeading}>
                 {!collapsed && <span>项目</span>}
                 <button
                   className={styles.iconButton}
+                  type="button"
                   aria-label="创建项目"
+                  aria-haspopup="dialog"
                   title="创建项目"
                   onClick={() => dialog.current?.showModal()}
                 >
@@ -325,7 +360,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
                         }
                         href={`${pathname}?project=${encodeURIComponent(item.project_id)}`}
                       >
-                        <Folder size={17} />
+                        <Folder size={15} aria-hidden="true" />
                         <span>{item.name}</span>
                       </Link>
                       {!collapsed && (
@@ -335,6 +370,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
                           version={item.version}
                           kind="project"
                           owner={user.id}
+                          projectMetadata={item.metadata}
                           onDeleted={() => {
                             const current = new URL(window.location.href);
                             if (current.searchParams.get("project") === item.project_id) {
@@ -376,30 +412,30 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
                   pathname === "/workspace/settings" ? "page" : undefined
                 }
               >
-                <Settings size={19} />
-                <span>设置</span>
+                <Settings size={16} aria-hidden="true" />
+                <span>系统设置</span>
               </Link>
               <Link
                 href={href("/workspace/ndt/profile")}
-                className={styles.navItem}
+                className={`${styles.navItem} ${styles.accountLink}`}
                 aria-label="个人中心"
-                aria-current={
-                  pathname === "/workspace/ndt/profile" ? "page" : undefined
-                }
+                aria-current={pathname === "/workspace/ndt/profile" ? "page" : undefined}
               >
-                <UserRound size={19} />
-                <span>个人中心</span>
+                <span className={styles.accountMark} aria-hidden="true">{user.email?.[0]?.toUpperCase() ?? "检"}</span>
+                <span className={styles.accountIdentity}>
+                  <strong title={account}>{account}</strong>
+                  <small>{role}</small>
+                </span>
               </Link>
               <button
+                type="button"
                 className={styles.navItem}
                 aria-label="切换明暗主题"
                 title="切换明暗主题"
                 onClick={toggleTheme}
               >
-                {theme === "dark" ? <Sun size={19} /> : <Moon size={19} />}
-                <span>
-                  {theme === "dark" ? "切换浅色模式" : "切换深色模式"}
-                </span>
+                {theme === "dark" ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}
+                <span>{themeLabel}</span>
               </button>
             </nav>
             {!collapsed && <PanelResizeHandle side="left" width={sidebarWidth} onResize={setSidebarWidth} />}
@@ -414,7 +450,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
             {children}
           </div>
         </div>
-        <dialog ref={chatDialog} className={styles.dialog}>
+        <dialog ref={chatDialog} className={styles.dialog} aria-labelledby="ndt-new-chat-title">
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -423,7 +459,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
             }}
           >
             <header>
-              <h2>新建对话</h2>
+              <h2 id="ndt-new-chat-title">新建对话</h2>
               <button
                 type="button"
                 aria-label="关闭新建对话"
@@ -455,6 +491,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
         <dialog
           ref={dialog}
           className={styles.dialog}
+          aria-labelledby="ndt-new-project-title"
           onCancel={(e) => {
             if (busy) e.preventDefault();
           }}
@@ -466,7 +503,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
             }}
           >
             <header>
-              <h2>创建检测项目</h2>
+              <h2 id="ndt-new-project-title">创建检测项目</h2>
               <button
                 type="button"
                 aria-label="关闭"
@@ -481,12 +518,19 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
               <input
                 autoComplete="off"
                 value={name}
-                maxLength={200}
+                maxLength={120}
+                disabled={busy}
                 onChange={(e) => setName(e.target.value)}
                 required
               />
             </label>
-            <p>对话、检测数据和成果将归入此项目。</p>
+            <ProjectRegistrationFields
+              method={method}
+              specimens={specimens}
+              onMethodChange={setMethod}
+              onSpecimensChange={setSpecimens}
+              disabled={busy}
+            />
             {error && <p role="alert">{error}</p>}
             <button
               className={styles.primaryButton}
@@ -496,6 +540,7 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
             </button>
           </form>
         </dialog>
+        <Toaster position="bottom-right" theme={theme} />
       </div>
     </Context.Provider>
   );
@@ -561,7 +606,7 @@ function SidebarThreads({
               key={item.thread_id}
               className={styles.navItem}
               title={title}
-              aria-label={title}
+              aria-label={item.status === "waiting_approval" ? `${title}，等待授权` : title}
               aria-current={
                 params.get("thread") === item.thread_id ? "page" : undefined
               }
@@ -569,6 +614,8 @@ function SidebarThreads({
             >
               <MessageSquare size={16} />
               <span>{title}</span>
+              {item.status === "waiting_approval" && <span className={styles.pendingDot}
+                aria-hidden="true" title="等待授权" />}
             </Link>
             <ResourceActions
               title={title}

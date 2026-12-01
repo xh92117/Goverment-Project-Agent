@@ -46,6 +46,17 @@ def usage_metadata(metadata, by_model, totals):
     return updated
 
 
+def merge_run_metadata(metadata, updates):
+    """Apply server-owned metadata updates, removing keys with a null value."""
+    merged = dict(metadata or {})
+    for key, value in updates.items():
+        if value is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = value
+    return merged
+
+
 def aggregate_token_usage(runs, aggregate=None):
     """Accumulate one bounded batch with shared model attribution and fallback."""
     if aggregate is None:
@@ -113,8 +124,9 @@ class RunStore(abc.ABC):
         status: str,
         *,
         error: str | None = None,
+        metadata_updates: dict[str, Any] | None = None,
     ) -> bool | None:
-        """Update a run status.
+        """Update lifecycle and supplied server metadata keys together.
 
         Returns ``False`` when the store can prove no row was updated. Older or
         lightweight stores may return ``None`` when they cannot report rowcount.
@@ -148,6 +160,7 @@ class RunStore(abc.ABC):
         subagent_tokens: int = 0,
         middleware_tokens: int = 0,
         token_usage_by_model: dict | None = None,
+        ndt_business_outcome: dict | None = None,
         message_count: int = 0,
         last_ai_message: str | None = None,
         first_human_message: str | None = None,

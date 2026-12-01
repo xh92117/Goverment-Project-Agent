@@ -92,7 +92,8 @@ def test_real_parent_worker_reserves_budget_before_provider_entry(ndt, tmp_path,
         monkeypatch.setattr(agent, "load_agent_config", lambda *args, **kwargs: AgentConfig(name="ndt"))
         monkeypatch.setattr(agent, "external_tools", lambda _: tools)
         monkeypatch.setattr(executor, "create_chat_model", lambda **kwargs: worker)
-        graph = agent.make_ndt_agent({"context": {"thread_id": store.thread_id, "project_id": "", "__ndt_approval_runtime": control}}, app_config=cfg)
+        graph = agent.make_ndt_agent({"context": {"thread_id": store.thread_id, "project_id": "",
+                                     "ndt_web_search_enabled": True, "__ndt_approval_runtime": control}}, app_config=cfg)
         await graph.ainvoke({"messages": [HumanMessage(content="Check current standard status")]},
                            {"configurable": {"thread_id": store.thread_id}, "recursion_limit": 512})
         assert observed.count("model") >= 4
@@ -101,7 +102,8 @@ def test_real_parent_worker_reserves_budget_before_provider_entry(ndt, tmp_path,
     asyncio.run(run())
 
 
-def test_updated_source_replaces_current_facts_without_erasing_history():
+def test_updated_source_replaces_current_facts_without_erasing_history(monkeypatch):
+    monkeypatch.setattr("app.ndt.research.time.time", lambda: 1_750_000_000.0)
     async def run():
         research = ResearchRun(ResearchBudgetConfig())
         batch = research.begin(research_id=None, binding=("owner",), goals=["current status", "publisher"], assignment="check", limits={"web_fetch": 5})
@@ -141,6 +143,8 @@ def test_updated_source_replaces_current_facts_without_erasing_history():
         assert batch.renew()
         batch.source("https://example.com/status", old_body)
         assert new_body not in [item["statement"] for item in research.delivery_evidence()[0]["supported"]]
+        restored = ResearchRun.restore(research.config, research.export_state())
+        assert restored.delivery_evidence() == research.delivery_evidence()
 
     asyncio.run(run())
 
