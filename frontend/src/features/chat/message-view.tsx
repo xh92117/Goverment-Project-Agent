@@ -10,6 +10,7 @@ import {
   WrenchIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type RefObject } from "react";
+import { toast } from "sonner";
 
 import type { StreamAction } from "@/features/chat/api";
 import { MarkdownRenderer } from "@/features/chat/markdown-renderer";
@@ -28,8 +29,7 @@ import { executionText, hasCompleteExecutionAnswer } from "./execution-trace";
 import styles from "./message-view.module.css";
 
 function copyText(content: string, onCopied?: () => void) {
-  onCopied?.();
-  void writeClipboardText(content).catch(() => undefined);
+  void writeClipboardText(content).then(() => onCopied?.()).catch(() => undefined);
 }
 
 function UserMessage({
@@ -288,14 +288,19 @@ function AssistantMessage({
   );
 
   if (ndtPresentation) {
-    const status = { waiting: "等待授权", working: toolsRunning ? "正在调用工具" : "正在处理", streaming: "正在流式输出", settled: "" }[phase];
+    const status = {
+      waiting: "等待授权",
+      working: toolsRunning ? "正在调用工具" : "正在处理",
+      streaming: "正在流式输出…",
+      settled: answer?.status === "completed" ? "已完成" : "",
+    }[phase];
     return (
       <div className={`msg ai ${styles.ndtAssistant}`} data-ndt-assistant="" data-response-phase={phase}>
         <div className={styles.ndtAvatar} aria-hidden="true">检</div>
         <div className={`msg-body ${styles.ndtBody}`}>
           <div className={styles.ndtMeta}>
             <strong>{assistantName}</strong>
-            {status && <span className={styles.ndtStatus} role="status">{status}</span>}
+            {status && <span className={styles.ndtStatus} role={phase === "settled" ? undefined : "status"}>{status}</span>}
           </div>
           {message.execution ? <ExecutionTimeline trace={message.execution} compact /> : actionPanel}
           <div className={`msg-content ${styles.ndtAnswer}`} data-ndt-answer="" data-streaming={phase === "streaming"}>
@@ -304,7 +309,7 @@ function AssistantMessage({
           </div>
           <CitationList citations={assistant.citations} />
           {footer}
-          {(hasAnswer || canRegenerate) && controls}
+          {phase === "settled" && (hasAnswer || canRegenerate) && controls}
         </div>
       </div>
     );
@@ -384,9 +389,13 @@ export function MessageList({
   const [copyToastTick, setCopyToastTick] = useState(0);
 
   const showCopiedToast = useCallback(() => {
+    if (ndtPresentation) {
+      toast.success("已复制");
+      return;
+    }
     setCopyToastVisible(true);
     setCopyToastTick((tick) => tick + 1);
-  }, []);
+  }, [ndtPresentation]);
 
   useEffect(() => {
     if (!copyToastVisible) return undefined;

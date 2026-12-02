@@ -540,7 +540,17 @@ function AccountShell({ user, children }: { user: User; children: ReactNode }) {
             </button>
           </form>
         </dialog>
-        <Toaster position="bottom-right" theme={theme} />
+        <Toaster
+          position="bottom-right"
+          theme={theme}
+          offset={22}
+          gap={8}
+          expand
+          duration={3000}
+          containerAriaLabel="操作通知"
+          toastOptions={{ unstyled: true, className: styles.toast }}
+          icons={{ success: <span className={styles.toastDot} aria-hidden="true" /> }}
+        />
       </div>
     </Context.Provider>
   );

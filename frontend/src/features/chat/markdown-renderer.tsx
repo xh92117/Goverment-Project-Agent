@@ -99,8 +99,7 @@ export function MarkdownRenderer({ content, isStreaming = false, completeDocumen
     event.stopPropagation();
     const tableMarkdown = tableToMarkdown(table);
     if (!tableMarkdown) return;
-    onCopied?.();
-    void writeClipboardText(tableMarkdown).catch(() => undefined);
+    void writeClipboardText(tableMarkdown).then(() => onCopied?.()).catch(() => undefined);
   }
 
   return (

@@ -1105,13 +1105,13 @@ export function NdtConversation({
             disabled={!!stoppingRun}
             onClick={() => void cancel()}
           >
-            <Square size={15} />
+            <Square size={15} aria-hidden="true" />
           </button>
         ) : (
           <button
             className={styles.send}
             aria-label={busy ? "处理中…" : "发送"}
-            title="发送"
+            title={busy ? "处理中…" : "发送"}
             disabled={
               attachments.uploading ||
               attachments.uploads.some((item) => !item.dataset) ||
@@ -1124,7 +1124,7 @@ export function NdtConversation({
               (!input.trim() && !attachments.uploads.length && !standaloneFiles.length)
             }
           >
-            <ArrowUp size={18} />
+            {busy ? <LoaderCircle size={16} className={chrome.pendingSendIcon} aria-hidden="true" /> : <ArrowUp size={18} aria-hidden="true" />}
           </button>
         )}
         </div>

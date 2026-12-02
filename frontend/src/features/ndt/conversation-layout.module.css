@@ -145,9 +145,9 @@
 }
 .loadHistory:hover { background: var(--c-surface-2); color: var(--c-ink); }
 .loading { padding-block: 16px; }
-.loading svg { animation: conversation-spin 0.95s linear infinite; }
+.loading svg, .pendingSendIcon { animation: conversation-spin 0.95s linear infinite; }
 @keyframes conversation-spin { to { transform: rotate(1turn); } }
-@media (prefers-reduced-motion: reduce) { .loading svg { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .loading svg, .pendingSendIcon { animation: none; } }
 
 .welcome {
   width: min(100%, 740px);
@@ -241,11 +241,11 @@
 .composerTools > label { margin-inline-end: 4px; }
 .composerTools > label:last-child { margin: 0; }
 .composerToolbar .stop {
-  border: 1px solid var(--c-border-2);
-  background: var(--c-surface-2);
-  color: var(--c-ink);
+  background: color-mix(in srgb, var(--c-danger) 40%, #991b1b);
+  color: #fff;
 }
-.composerToolbar .stop:hover:not(:disabled) { color: var(--c-danger); }
+.composerToolbar .stop:not(:disabled):hover { background: color-mix(in srgb, var(--c-danger) 50%, #991b1b); }
+.composerToolbar .stop > svg { fill: currentColor; stroke-width: 0; }
 .layout :is(button, select, summary, a):focus-visible {
   outline: 2px solid var(--c-primary);
   outline-offset: 2px;

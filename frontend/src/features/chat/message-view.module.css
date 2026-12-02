@@ -4,8 +4,9 @@
 
 .ndtMessages:global(.messages) :global(.msg.user .msg-content) {
   max-width: min(78%, 680px);
-  padding: 10px 15px;
-  border-radius: 14px 14px 4px 14px;
+  padding: 11px 16px;
+  border: 1px solid var(--c-border);
+  border-radius: 16px 16px 4px 16px;
   background: var(--c-surface-2);
 }
 
@@ -18,9 +19,9 @@
   height: 28px;
   margin-top: 2px;
   place-items: center;
-  background: var(--c-primary-50);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--c-accent) 20%, #047857), #065f46);
   border-radius: 8px;
-  color: var(--c-primary);
+  color: #fff;
   font-size: 12px;
   font-weight: 700;
 }
@@ -41,13 +42,16 @@
 }
 [data-response-phase="streaming"] .ndtStatus { color: var(--c-primary); }
 [data-response-phase="waiting"] .ndtStatus { color: var(--c-warning); }
+[data-response-phase="settled"] .ndtStatus::before { content: none; }
 
 .ndtAnswer:global(.msg-content) {
+  --ndt-cursor-animation: ndt-cursor 0.9s step-end infinite;
   color: var(--c-ink);
-  font-size: 14px;
-  line-height: 1.8;
+  font-size: 13.8px;
+  line-height: 1.68;
 }
 .ndtAnswer :global(.markdown-stream) > :is(p, ul, ol, blockquote) { max-inline-size: 74ch; }
+.ndtAnswer :global(.markdown-stream) p:not(:last-child) { margin-block-end: 9px; }
 .ndtBody :global(.citation-list) { margin-block-start: 4px; padding-block-start: 8px; }
 .ndtBody :global(.citation-kind) {
   padding: 0;
@@ -61,8 +65,10 @@
   text-underline-offset: 0.22em;
 }
 .ndtAnswer:empty { display: none; }
-.ndtAnswer[data-streaming="true"]:has(:global(.markdown-stream) > p:last-child) :global(.stream-cursor) { display: none; }
-.ndtAnswer[data-streaming="true"] :global(.markdown-stream) > p:last-child::after {
+.ndtAnswer[data-streaming="true"] :global(.stream-cursor),
+.ndtAnswer[data-streaming="true"] :global(.markdown-stream) > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+.ndtAnswer[data-streaming="true"] :global(.markdown-stream) > :is(ul, ol):last-child > li:last-child:not(:has(> p:last-child))::after,
+.ndtAnswer[data-streaming="true"] :global(.markdown-stream) > :is(ul, ol):last-child > li:last-child > p:last-child::after {
   display: inline-block;
   width: 7px;
   height: 15px;
@@ -71,7 +77,10 @@
   border-radius: 1px;
   background: var(--c-accent);
   content: "";
-  animation: ndt-cursor 0.9s step-end infinite;
+  animation: var(--ndt-cursor-animation);
+}
+.ndtAnswer[data-streaming="true"]:has(:global(.markdown-stream) > :is(p, h1, h2, h3, h4, h5, h6, ul, ol):last-child) :global(.stream-cursor) {
+  display: none;
 }
 
 .ndtBody :global(.answer-actions) { justify-content: flex-start; opacity: 1; }
@@ -80,6 +89,5 @@
 @keyframes ndt-cursor { 50% { opacity: 0; } }
 
 @media (prefers-reduced-motion: reduce) {
-  .ndtAnswer[data-streaming="true"] :global(.markdown-stream) > p:last-child::after,
-  .ndtAnswer :global(.stream-cursor) { animation: none; }
+  .ndtAnswer:global(.msg-content) { --ndt-cursor-animation: none; }
 }

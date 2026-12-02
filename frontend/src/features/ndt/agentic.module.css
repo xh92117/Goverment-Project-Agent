@@ -23,6 +23,24 @@
   cursor: not-allowed;
   opacity: 0.5;
 }
+.toast[data-sonner-toast] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  inline-size: max-content;
+  max-inline-size: min(356px, calc(100vw - 44px));
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--c-accent) 32%, var(--c-border));
+  border-radius: 8px;
+  background: var(--c-surface-2);
+  box-shadow: var(--shadow-lg);
+  color: var(--c-ink);
+  font: 400 12.5px/1.5 var(--font-sans);
+  transition-duration: 200ms;
+}
+.toast[data-sonner-toast][data-mounted="false"] { --y: translateY(10px); }
+.toast :global([data-icon]) { display: flex; flex-shrink: 0; }
+.toastDot { inline-size: 7px; block-size: 7px; border-radius: 50%; background: var(--c-accent); }
 .topbar {
   height: 52px;
   flex-shrink: 0;

@@ -93,17 +93,17 @@ export function ExecutionTimeline({ trace, renderAnswer, compact = false }: {
       const complete = steps.every((entry) => ["completed", "no_results"].includes(entry.status));
       let label = "执行过程";
       let TraceIcon = Wrench;
-      if (running) { label = "执行过程进行中"; TraceIcon = LoaderCircle; }
+      if (running) { label = compact ? "正在执行步骤…" : "执行过程进行中"; TraceIcon = LoaderCircle; }
       else if (waiting) { label = "执行过程已暂停"; TraceIcon = Clock; }
-      else if (compact && complete) { label = "已完成的执行步骤"; TraceIcon = Check; }
+      else if (compact && complete) { label = `已完成 ${steps.length} 步执行`; TraceIcon = Check; }
       const { open, toggle } = disclosure(`trace:${compact ? "" : first.id}`, running || waiting);
       return <details key={compact ? trace.run_id : first.id} className={`${styles.trace}${compact ? ` ${styles.compact}` : ""}`}
         data-ndt-trace={compact ? "" : undefined} data-running={compact && running ? "true" : undefined}
         data-waiting={compact && waiting ? "true" : undefined} data-complete={compact && complete ? "true" : undefined} open={open}>
         <summary onClick={toggle}>
-          {compact ? <TraceIcon className={styles.traceIcon} size={14} aria-hidden /> : <ChevronRight className={styles.disclosure} size={14} aria-hidden />}
-          <span>{label}</span>
-          <span className={styles.traceCount}>{steps.length} 步</span>
+          {compact ? <TraceIcon className={styles.traceIcon} size={13} aria-hidden /> : <ChevronRight className={styles.disclosure} size={14} aria-hidden />}
+          <span className={compact ? styles.traceLabel : undefined}>{label}</span>
+          {(!compact || !complete) && <span className={styles.traceCount}>{steps.length} 步</span>}
           {compact && <ChevronRight className={styles.disclosure} size={14} aria-hidden />}
         </summary>
         <div className={styles.traceSteps}>{segment.map(renderEntry)}</div>
