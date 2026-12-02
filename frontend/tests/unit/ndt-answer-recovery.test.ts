@@ -117,14 +117,40 @@ describe("NDT answer presentation", () => {
     expect(waiting).not.toContain('class="stream-cursor"');
   });
 
-  it("shows tool activity without a text cursor before the first answer", () => {
+  it("keeps a long running trace collapsed before the first answer", () => {
     const messages: LocalMessage[] = [{ id: "m", role: "assistant", content: "", execution: {
-      ...execution, entries: execution.entries.map((entry) => ({ ...entry, status: "running" })),
+      ...execution, entries: Array.from({ length: 12 }, (_, order) => ({
+        ...execution.entries[0]!, id: `tool-${order}`, order, status: "running",
+      })),
     } }];
     const html = renderToStaticMarkup(createElement(MessageList, { messages, ndtPresentation: true, isRunning: true }));
     expect(html).toContain('data-response-phase="working"');
     expect(html).toContain("正在调用工具");
-    expect(html).toMatch(/<details[^>]*data-ndt-trace=""[^>]*\bopen=""/);
+    expect(html).toContain("执行中 · 12 步");
+    expect(html).not.toMatch(/<details[^>]*\bopen=""/);
     expect(html).not.toContain('class="stream-cursor"');
+  });
+
+  it.each([
+    ["completed", "已完成 1 步推理与工具调用 (0.9s)"],
+    ["unconfirmed", "执行结束 · 结果未确认"],
+    ["error", "执行结束 · 部分步骤失败"],
+  ] as const)("summarizes %s tool work while the lead model streams the answer", (status, summary) => {
+    const lead = { actor_id: "lead", actor_label: "主智能体" };
+    const messages: LocalMessage[] = [{ id: "m", role: "assistant", content: "正在交付正文", execution: {
+      ...execution,
+      entries: [
+        { ...execution.entries[0]!, title: "search_public_standards", status, started_at: 100, ended_at: 1000 },
+        { ...lead, id: "model", kind: "model", title: "生成回复", status: "running", order: 1, started_at: 1000 },
+        { ...lead, id: "answer", kind: "answer", title: "回答", status: "running", order: 2, started_at: 1200, text: "正在交付正文" },
+      ],
+    } }];
+    const html = renderToStaticMarkup(createElement(MessageList, { messages, ndtPresentation: true, isRunning: true }));
+    expect(html).toContain('data-response-phase="streaming"');
+    expect(html).toContain(summary);
+    expect(html).toContain("检索公共标准");
+    expect(html).toContain("生成回复");
+    expect(html).not.toMatch(/<details[^>]*\bopen=""/);
+    expect(html.includes('data-complete="true"')).toBe(status === "completed");
   });
 });

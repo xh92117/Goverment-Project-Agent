@@ -397,6 +397,7 @@ const TOOL_LABELS: Record<string, string> = {
   research_extend: "申请网页工具额度",
   read_knowledge_handoff: "读取已交接证据",
   search_public_knowledge: "检索公共资料",
+  "ndt:search_public_standards": "检索公共标准",
   search_private_knowledge: "检索私有资料",
   read_public_evidence: "读取公共原文",
   read_private_evidence: "读取私有原文",

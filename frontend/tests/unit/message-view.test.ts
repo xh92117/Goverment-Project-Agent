@@ -1,8 +1,12 @@
 import { readFileSync } from "node:fs";
 
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { buildTurns } from "@/features/chat/message-turns";
+import type { LocalMessage } from "@/features/chat/message-utils";
+import { MessageList } from "@/features/chat/message-view";
 
 describe("message turns", () => {
   it("collapses regenerated answers into the original user turn", () => {
@@ -19,21 +23,21 @@ describe("message turns", () => {
     expect(turns[0]?.assistant?.content).toBe("New answer.");
   });
 
-  it("expands stream actions while running and moves them below completed answers", () => {
-    const source = readFileSync(
-      new URL("../../src/features/chat/message-view.tsx", import.meta.url),
-      "utf8",
-    );
-    const runningActionsIndex = source.indexOf("{isStreaming && !message.execution ? actionPanel : null}");
-    const contentIndex = source.indexOf('className="msg-content"', runningActionsIndex);
-    const completedActionsIndex = source.indexOf("{!isStreaming && !message.execution ? actionPanel : null}", contentIndex);
+  it("keeps NDT actions compact while preserving the legacy order and expansion", () => {
+    const action = { id: "tool", kind: "tool" as const, title: "读取证据", status: "running" as const };
+    const message: LocalMessage = { id: "answer", role: "assistant", content: "当前结论", actions: [action] };
+    const live = renderToStaticMarkup(createElement(MessageList, { messages: [message], isRunning: true }));
+    const compact = renderToStaticMarkup(createElement(MessageList, { messages: [message], isRunning: true, ndtPresentation: true }));
+    const settled = renderToStaticMarkup(createElement(MessageList, {
+      messages: [{ ...message, actions: [{ ...action, status: "completed" }] }],
+    }));
 
-    expect(source).toContain("const shouldForceOpen = isStreaming === true || hasRunningAction;");
-    expect(source).toContain("open={open}");
-    expect(source).toContain("setOpen(shouldForceOpen);");
-    expect(runningActionsIndex).toBeGreaterThan(-1);
-    expect(contentIndex).toBeGreaterThan(runningActionsIndex);
-    expect(completedActionsIndex).toBeGreaterThan(contentIndex);
+    expect(live).toContain('<details class="stream-action-panel" open="">');
+    expect(live.indexOf("工具调用过程")).toBeLessThan(live.indexOf("当前结论"));
+    expect(compact).toContain('<details class="stream-action-panel">');
+    expect(compact).toContain("1 个进行中");
+    expect(settled).toContain('<details class="stream-action-panel">');
+    expect(settled.indexOf("当前结论")).toBeLessThan(settled.indexOf("工具调用过程"));
   });
 
   it("routes assistant markdown through the shared renderer with streaming state", () => {

@@ -119,14 +119,16 @@ function streamActionSummary(actions: StreamAction[]) {
 function StreamActionList({
   actions,
   isStreaming,
+  compact = false,
 }: {
   actions: StreamAction[];
   isStreaming?: boolean;
+  compact?: boolean;
 }) {
   const hasRunningAction = actions.some(
     (action) => action.status === "running",
   );
-  const shouldForceOpen = isStreaming === true || hasRunningAction;
+  const shouldForceOpen = !compact && (isStreaming === true || hasRunningAction);
   const [open, setOpen] = useState(shouldForceOpen);
 
   useEffect(() => {
@@ -255,7 +257,7 @@ function AssistantMessage({
   const useTraceAnswer = hasCompleteExecutionAnswer(message.execution)
     || (!message.content.trim() && Boolean(message.execution?.entries.some((entry) => entry.kind === "answer" && entry.text?.trim())));
   const actionPanel = message.actions?.length ? (
-    <StreamActionList actions={message.actions} isStreaming={isStreaming && !awaitingApproval} />
+    <StreamActionList actions={message.actions} isStreaming={isStreaming && !awaitingApproval} compact={ndtPresentation} />
   ) : null;
 
   const hasAnswer = Boolean(assistant.content.trim());
@@ -302,7 +304,7 @@ function AssistantMessage({
             <strong>{assistantName}</strong>
             {status && <span className={styles.ndtStatus} role={phase === "settled" ? undefined : "status"}>{status}</span>}
           </div>
-          {message.execution ? <ExecutionTimeline trace={message.execution} compact /> : actionPanel}
+          {message.execution ? <ExecutionTimeline trace={message.execution} compact streamingAnswer={phase === "streaming"} /> : actionPanel}
           <div className={`msg-content ${styles.ndtAnswer}`} data-ndt-answer="" data-streaming={phase === "streaming"}>
             {hasAnswer ? <MarkdownRenderer content={assistant.content} isStreaming={phase === "streaming"} onCopied={onCopied} /> :
               phase === "settled" && !message.execution && !actionPanel ? <span className="stream-placeholder">未生成完整回答，请继续或重新生成。</span> : null}

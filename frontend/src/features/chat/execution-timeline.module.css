@@ -29,6 +29,7 @@
 .compact .traceIcon { flex-shrink: 0; color: var(--c-muted); }
 .compact:is([data-running="true"], [data-complete="true"]) .traceIcon { color: var(--c-primary); }
 .compact[data-waiting="true"] .traceIcon { color: var(--c-warning); }
+.compact[data-attention="true"]:not([data-running="true"]) .traceIcon { color: var(--c-warning); }
 .compact[data-running="true"] .traceIcon { animation: spin 0.8s linear infinite; }
 .traceCount { margin-inline-start: auto; color: var(--c-muted); font-variant-numeric: tabular-nums; }
 .traceSteps { display: grid; gap: 14px; padding: 10px; border-top: 1px solid var(--c-border); }
