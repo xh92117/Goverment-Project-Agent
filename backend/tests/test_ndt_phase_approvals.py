@@ -50,6 +50,67 @@ async def setup(tmp_path, *, saved=None):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["graph", "phase", "request", "nested"])
+async def test_invalid_evidence_reset_refunds_unsent_calls_and_preserves_command(tmp_path, path):
+    from unittest.mock import AsyncMock
+
+    from langchain.agents.middleware.types import ExtendedModelResponse
+
+    from app.ndt.agent import NdtScopeMiddleware, NdtState
+    from app.ndt.tools import EvidenceContextInvalid
+    from deerflow.config.subagents_config import ResearchBudgetConfig
+
+    engine, store, control = await setup(tmp_path)
+    try:
+        run = control.research = ResearchRun(
+            ResearchBudgetConfig(max_reserved_tokens=1000, model_call_token_reserve=100),
+            persist_budget=control.persist, budget_policy_version=1,
+        )
+        approval = ApprovalMiddleware(control)
+        info = approval.phase_info()
+        ops = SimpleNamespace(
+            bind=AsyncMock(), conversation_inputs=None, invalidated_actions=set(),
+            report_delivery_from_messages=AsyncMock(return_value=None),
+            revalidate_evidence=AsyncMock(side_effect=EvidenceContextInvalid(["revoked"])),
+        )
+        scope = NdtScopeMiddleware(ops, may_summarize=lambda _: False)
+        messages = [HumanMessage(content="继续核验")]
+        if path == "graph":
+            model = CaptureModel(responses=[])
+            graph = create_agent(model=model, middleware=[approval, scope, ResearchMiddleware(run, lead=True)], state_schema=NdtState)
+            reset = await graph.ainvoke({"messages": messages})
+            assert not model.captured and len(reset["messages"]) == 1
+        else:
+            async def reset_evidence():
+                return await scope.awrap_model_call(ModelRequest(model=None, messages=messages),
+                                                    lambda _: pytest.fail("unexpected model send"))
+
+            async def reserved():
+                run.begin_closing()
+                attempt = run.reserve_model_attempt(lead=True, purpose="final_review")
+                return await run.invoke_reserved(attempt, reset_evidence)
+
+            if path == "request":
+                response = await reserved()
+            else:
+                response = await control.invoke_phase_model(info, reserved if path == "nested" else reset_evidence,
+                                                            marker="single_step_summary_used")
+            assert isinstance(response, ExtendedModelResponse)
+            reset = response.command.update
+            assert response.model_response.result[-1] is reset["messages"][-1]
+            assert type(response.model_response) is ModelResponse
+        ops.revalidate_evidence.assert_awaited_once()
+        assert reset["ndt_invalidated_actions"] == ["revoked"] and reset["todos"] == [] and reset["viewed_images"] == {}
+        saved = (await store.snapshot())["runtime"]
+        assert saved["lead"]["model_calls"] == info["model_calls"] == 0
+        assert "single_step_summary_used" not in saved["lead"]
+        assert saved["research"]["model_calls"] == run.model_calls == run.unknown_usage_calls == 0
+        assert not run.model_reservations and not run.closing["model_calls"] and not run.closing["review_calls"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("policy", [None, 1])
 async def test_server_reply_keeps_phase_and_request_budget_on_resume(tmp_path, policy, monkeypatch):
     from app.ndt.agent import FormalDraftDelegationMiddleware

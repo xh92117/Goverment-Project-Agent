@@ -1,5 +1,7 @@
 # NDT Agent 后端开发约束
 
+证据失效的重置指令必须穿过预算层。阶段和请求账本通过 `model_call.unsent_response` 识别普通与带 `Command` 的服务端回复。内层保留未发送信号供外层结算，不能由普通消息元数据触发退款。相关用例见 `test_ndt_phase_approvals.py`。
+
 编排 P0 保持审批层向下调用。共享消息检查放在 `message_inspect.py`，额外的报告复核请求走 `ApprovalRuntime.invoke_phase_model`，不得重入外层中间件。仅服务端构造的 `ServerResponse` 能退还未发送的预留，模型消息字段不能作退款依据。`lock_tool` 仅作用于当前请求，工具执行时仍要核对持久化阶段与权限。同参失败拦截统一由 Harness 处理。依赖方向和复核调用约束见 `tests/test_ndt_architecture_guards.py`。
 
 自主执行改造阶段 1：新 NDT 运行由 Gateway 固定 `ndt_delivery.protocol_version=1`，客户端与线程 metadata 不能预设交付凭证。最终 AI 正文与 `run.delivery` 引用先存入既有持久事件库，再公布终态；凭证绑定账号、线程、运行、修订、消息 ID/序号及正文 SHA-256。`success`、已保存交付与业务目标完成程度分别表达；安全失败说明不计完整完成。Memory 存储不能宣称跨重启保存。只读交付查询核验既有回执，不运行模型或重放工具；旧无版本运行维持兼容读取。原运行续行、取消与初次 worker 安装共用锁内认领，明确停止后不得复活。验收见 [阶段 1 记录](../docs/ndt/agent-autonomy-phase1-report.md)。

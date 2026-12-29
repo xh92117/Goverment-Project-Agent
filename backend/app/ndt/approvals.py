@@ -28,7 +28,7 @@ from app.ndt.json_utils import canonical_json_hash as digest
 from app.ndt.kb.access_sop import STANDARD_OPERATIONS, STANDARD_READ_OPERATIONS, STANDARD_SEARCH_OPERATIONS
 from app.ndt.kb.handoff import KnowledgeClaim, WikiNavigation, annotate_knowledge_result, record_knowledge_result, validate_claims
 from app.ndt.message_inspect import _public_standards_replies
-from app.ndt.model_call import ServerResponse, lock_tool, restrict_to_delivery
+from app.ndt.model_call import lock_tool, restrict_to_delivery, unsent_response
 from app.ndt.plan_handoff import PlanMissingInput
 from app.ndt.roles import PUBLIC_STANDARDS_LOOKUP, READ_ONLY_OPERATIONS
 from app.ndt.task_authorization import validate_task_policy
@@ -429,12 +429,13 @@ class ApprovalRuntime:
         await self.persist()
         try:
             response = await invoke()
-            if isinstance(response, ServerResponse):
+            unsent = unsent_response(response)
+            if unsent is not None:
                 with self.state_lock:
                     info["model_calls"] -= 1
                     if marker:
                         info.pop(marker, None)
-                return ModelResponse(result=response.result, structured_response=response.structured_response)
+                return unsent
             return response
         finally:
             await self.persist()

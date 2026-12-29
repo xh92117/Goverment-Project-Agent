@@ -9,7 +9,7 @@ import re
 import threading
 import time
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import chain
 from typing import Annotated, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from app.ndt.delivery_goals import (
     catalog_record_identifier, catalog_record_identifies, quoted_catalog_fields, samr_detail_heading_fields, standard_catalog_fields,
 )
-from app.ndt.model_call import ServerResponse, bind_tool_schema, lock_tool, locked_tool, select_tools
+from app.ndt.model_call import ServerResponse, bind_tool_schema, lock_tool, locked_tool, response_body, select_tools, unsent_response
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
 from deerflow.community.simple_web.tools import _valid_http_url
 from deerflow.runtime.diagnostics import record
@@ -1432,7 +1432,10 @@ class ResearchRun:
                         self.unknown_usage_calls += 1
                         record("budget.research.unknown_usage_calls", self.unknown_usage_calls)
                 raise
-            if not ticket["settled"] and isinstance(response, ServerResponse):
+            if ticket["settled"]:
+                return response
+            unsent = unsent_response(response, forward=True)
+            if unsent is not None:
                 # No provider attempt. Do not record a missing token count or
                 # consume the delivery reserve for a server-authored reply.
                 with self.lock:
@@ -1442,8 +1445,8 @@ class ResearchRun:
                         self.closing["model_calls"] -= 1
                         self.closing["review_calls"] -= purpose == "final_review"
                 await self.persist_budget_reservation()
-            elif not ticket["settled"]:
-                self._settle_model_response(response, attempt_id)
+                return unsent
+            self._settle_model_response(response_body(response), attempt_id)
             return response
         finally:
             if user_token is not None:
@@ -2576,16 +2579,18 @@ class ResearchMiddleware(AgentMiddleware):
             self._failed_model_request = (original_request, uuid4().hex)
             raise
         self._failed_model_request = None
-        if isinstance(response, ServerResponse) or not self.lead_reviewing or not response.result:
+        body = response_body(response)
+        if not self.lead_reviewing or not body.result or unsent_response(response) is not None:
             return response
-        message = response.result[-1]
+        message = body.result[-1]
         # The delegation gate has already handled its own review-only request. A bare
         # research graph can also receive a provider review directly, before any gate.
         if isinstance(message, AIMessage) and (message.tool_calls or message.invalid_tool_calls):
             failure = self.run.review_submission_failure(message)
             if failure is not None:
                 self.review_output_failed = self.lead_closing = not failure.tool_calls and not self.run.is_review_retry(failure)
-                return ModelResponse(result=[failure], structured_response=response.structured_response)
+                failed = ModelResponse(result=[failure], structured_response=body.structured_response)
+                return failed if body is response else replace(response, model_response=failed)
         return response
 
     async def awrap_tool_call(self, request, handler):

@@ -1,11 +1,31 @@
 """Server-only signals passed between NDT model middleware for a single call."""
 
-from langchain.agents.middleware.types import ModelResponse
+from langchain.agents.middleware.types import ExtendedModelResponse, ModelResponse
 from langgraph.runtime import Runtime
 
 
 class ServerResponse(ModelResponse):
     """No model was invoked. Provider message metadata cannot grant a refund."""
+
+
+class _UnsentCommand(ExtendedModelResponse):
+    """Forward a settled request to the outer phase without marking the message."""
+
+
+def response_body(response):
+    return response.model_response if isinstance(response, ExtendedModelResponse) else response
+
+
+def unsent_response(response, *, forward=False):
+    """Return a normalized server reply, or None for a provider attempt."""
+    body = response_body(response)
+    if not isinstance(body, ServerResponse) and not isinstance(response, _UnsentCommand):
+        return None
+    plain = ModelResponse(result=body.result, structured_response=body.structured_response)
+    if isinstance(response, ExtendedModelResponse):
+        envelope = _UnsentCommand if forward else ExtendedModelResponse
+        return envelope(model_response=plain, command=response.command)
+    return response if forward else plain
 
 
 class _ToolLock(str):
