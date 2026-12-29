@@ -4,9 +4,12 @@ Web Search Tool - Search the web using DuckDuckGo (no API key required).
 
 import json
 import logging
+import time
 
+import httpx
 from langchain.tools import tool
 
+from deerflow.community.simple_web.tools import _valid_http_url
 from deerflow.config import get_app_config
 
 logger = logging.getLogger(__name__)
@@ -16,6 +19,7 @@ DEFAULT_REGION = "wt-wt"
 DEFAULT_SAFESEARCH = "moderate"
 DEFAULT_WIKIPEDIA_REGION = "us-en"
 DEFAULT_MAX_RESULTS = 5
+MAX_RESULTS = 20
 DEFAULT_TIMEOUT = 30
 
 WIKIPEDIA_BACKENDS = {"auto", "all", "wikipedia"}
@@ -120,7 +124,7 @@ def _search_text(
     """
     from ddgs import DDGS
 
-    max_results = _bounded_int(max_results, DEFAULT_MAX_RESULTS, 20)
+    max_results = _bounded_int(max_results, DEFAULT_MAX_RESULTS, MAX_RESULTS)
     ddgs = DDGS(timeout=_bounded_int(timeout, DEFAULT_TIMEOUT, 120))
     backend = _normalize_backend(backend)
     safesearch = _normalize_setting(safesearch, DEFAULT_SAFESEARCH)
@@ -135,58 +139,101 @@ def _search_text(
     return list(results)[:max_results] if results else []
 
 
+def _failure_reason(error: Exception) -> str:
+    """Normalize DDGS' aggregate exceptions without treating unknown failures as empty."""
+    try:
+        from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
+    except ImportError:
+        return "provider_failed"
+    # An engine exception is wrapped as an Exception argument, even with identical text.
+    # This sentinel can also follow an expired aggregate wait; the caller checks elapsed time.
+    if type(error) is DDGSException and error.args == ("No results found.",):
+        return "no_results"
+    if type(error) is DDGSException and len(error.args) == 1 and isinstance(error.args[0], Exception):
+        error = error.args[0]
+    if isinstance(error, (TimeoutException, TimeoutError, httpx.TimeoutException)):
+        return "provider_timeout"
+    if isinstance(error, (ConnectionError, httpx.ConnectError)):
+        return "provider_connection_failed"
+    if isinstance(error, RatelimitException):
+        return "provider_rate_limited"
+    if isinstance(error, PermissionError):
+        return "provider_permission_denied"
+    return "provider_failed"
+
+
+def web_search_options(query: str, max_results: int | None) -> dict:
+    """Resolve provider options, including legacy configuration that only sets a cap."""
+    config = get_app_config().get_tool_config("web_search")
+    settings = config.model_extra if config is not None else {}
+    legacy_limit = _bounded_int(settings.get("max_results"), DEFAULT_MAX_RESULTS, MAX_RESULTS)
+    limit = legacy_limit if "max_results" in settings else MAX_RESULTS
+    default = _bounded_int(settings.get("default_max_results"), legacy_limit, limit)
+    backend = _normalize_backend(settings.get("backend"))
+    return {
+        "max_results": _bounded_int(max_results, default, limit),
+        "region": _resolve_ddgs_region(query, settings.get("region"), backend),
+        "safesearch": _normalize_setting(settings.get("safesearch"), DEFAULT_SAFESEARCH),
+        "backend": backend,
+        "timeout": _bounded_int(settings.get("timeout"), DEFAULT_TIMEOUT, 120),
+    }
+
+
+def _usable_results(rows: list[dict]) -> list[dict]:
+    results = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        url = row.get("href", row.get("link", ""))
+        if _valid_http_url(url):
+            results.append({"title": row.get("title", ""), "url": url, "content": row.get("body", row.get("snippet", ""))})
+    return results
+
+
 @tool("web_search", parse_docstring=True)
-def web_search_tool(
-    query: str,
-    max_results: int = 5,
-) -> str:
+def web_search_tool(query: str, max_results: int | None = None) -> str:
     """Search the web for information. Use this tool to find current information, news, articles, and facts from the internet.
 
     Args:
         query: Search keywords describing what you want to find. Be specific for better results.
-        max_results: Maximum number of results to return, from 1 to 20. Default is 5.
+        max_results: Requested result count, up to the configured limit and at most 20. Omit for the configured default.
     """
-    config = get_app_config().get_tool_config("web_search")
-    region = DEFAULT_REGION
-    safesearch = DEFAULT_SAFESEARCH
-    backend = DEFAULT_BACKEND
-    timeout = DEFAULT_TIMEOUT
-
-    if config is not None:
-        # Override tool call defaults from config if set.
-        max_results = config.model_extra.get("max_results", max_results)
-        region = config.model_extra.get("region", region)
-        safesearch = config.model_extra.get("safesearch", safesearch)
-        backend = config.model_extra.get("backend", backend)
-        timeout = config.model_extra.get("timeout", timeout)
-
+    options = web_search_options(query, max_results)
+    backend, region, timeout = (options[name] for name in ("backend", "region", "timeout"))
+    started = time.monotonic()
+    results = []
+    reason = None
+    error_type = None
     try:
-        results = _search_text(
-            query=query,
-            max_results=_bounded_int(max_results, DEFAULT_MAX_RESULTS, 20),
-            region=region,
-            safesearch=safesearch,
-            backend=backend,
-            timeout=_bounded_int(timeout, DEFAULT_TIMEOUT, 120),
-        )
+        results = _search_text(query=query, **options)
+        normalized_results = _usable_results(results)
+        if results and not normalized_results:
+            # Aggregated hits do not identify their origin, so resolving relative URLs
+            # would guess the destination. Auto mode can try one other search engine.
+            remaining = int(timeout - (time.monotonic() - started))
+            if backend in {"auto", "all"} and remaining > 0:
+                backend = "bing"
+                normalized_results = _usable_results(_search_text(query=query, **{**options, "backend": backend, "timeout": remaining}))
+            if not normalized_results:
+                reason = "provider_unusable_results"
     except Exception as exc:
-        logger.warning("DDGS search failed (%s) backend=%s region=%s timeout=%s", type(exc).__name__, backend, region, timeout)
+        reason = _failure_reason(exc)
+        error_type = type(exc).__name__
+        if reason == "no_results" and time.monotonic() - started >= timeout:
+            # DDGS can leave completed-late futures unconsumed and raise its empty sentinel.
+            reason = "provider_timeout"
+        if reason == "no_results" and results:
+            reason = "provider_unusable_results"
+
+    if reason and reason != "no_results":
+        logger.warning("DDGS search failed (%s) backend=%s region=%s timeout=%s", reason, backend, region, timeout)
         return json.dumps({"status": "error", "code": "search_failed", "error": "Web search provider failed.",
-                           "error_type": type(exc).__name__, "provider": "ddgs", "backend": backend, "region": region,
+                           "reason_code": reason, "error_type": error_type, "provider": "ddgs", "backend": backend, "region": region,
                            "next_action": "Provider failure is not evidence that information is absent. Read an already available relevant URL; do not repeatedly rephrase the query to retry a failed provider.",
-                           "query": query, "results": []}, ensure_ascii=False)
+                           "query": query, "total_results": 0, "results": []}, ensure_ascii=False)
 
     if not results:
-        return json.dumps({"status": "no_results", "query": query, "total_results": 0, "results": []}, ensure_ascii=False)
-
-    normalized_results = [
-        {
-            "title": r.get("title", ""),
-            "url": r.get("href", r.get("link", "")),
-            "content": r.get("body", r.get("snippet", "")),
-        }
-        for r in results
-    ]
+        return json.dumps({"status": "no_results", "reason_code": "no_results", "query": query, "total_results": 0, "results": []}, ensure_ascii=False)
 
     output = {
         "status": "completed",

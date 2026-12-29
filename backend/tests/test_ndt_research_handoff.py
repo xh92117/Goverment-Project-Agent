@@ -258,9 +258,12 @@ def test_compiled_graph_hands_off_before_exhaustion_and_streams_citation_update(
         events = [event async for event in graph.astream({"messages": [HumanMessage(content="scope")]}, config={"recursion_limit": 100}, stream_mode=["messages", "updates", "values"])]
         state = [payload for mode, payload in events if mode == "values"][-1]
         final = state["messages"][-1]
-        assert final.id == "final-answer" and final.content.startswith("已确认适用范围。") and URL in final.content
-        assert final.additional_kwargs["research_sources_appended"]
-        assert any(mode == "updates" and "research_sources_appended" in str(payload) for mode, payload in events)
+        assert final.id == "final-answer" and final.content.startswith("该办法适用于本地区公开检测业务。")
+        assert BODY[:30] in final.content and URL in final.content
+        goal, = final.additional_kwargs["ndt_delivery"]["goals"]
+        assert goal["status"] == "completed" and goal["source_call_ids"] == ["delegate"]
+        assert any(mode == "updates" and URL in str(payload) and "ndt_delivery" in str(payload) and "completed" in str(payload)
+                   for mode, payload in events)
         task = next(iter(ledger.tasks.values()))
         assert task.report["outcome"] == "ready_for_review"
         assert task.review["status"] == "model_reviewed"

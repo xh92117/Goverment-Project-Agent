@@ -24,7 +24,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, ToolMessage
@@ -571,12 +571,13 @@ class RunJournal(BaseCallbackHandler):
             content={"name": name, "hook": hook, "action": action, "changes": changes},
         )
 
-    def record_assistant_message(self, content: str, *, caller: str = "lead_agent", append: bool = False) -> None:
+    def record_assistant_message(self, content: str, *, caller: str = "lead_agent", append: bool = False,
+                                 message_id: str | None = None) -> None:
         """Record a user-visible assistant message produced outside a raw LLM callback."""
         text = content.strip()
         if not text:
             return
-        message = AIMessage(content=text)
+        message = AIMessage(content=text, id=message_id or str(uuid4()))
         self._put(
             event_type="llm.ai.response",
             category="message",

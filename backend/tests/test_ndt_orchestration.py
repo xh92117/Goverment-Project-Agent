@@ -261,6 +261,7 @@ def test_only_isolated_provider_enables_code_tools():
 
 
 def test_parent_gets_worker_delivery_but_not_source_or_worker_messages(ndt, monkeypatch):
+    user_request = "仅处理 TASK_INPUT，以下留在主会话：PARENT_PRIVATE_HISTORY"
     source = StructuredTool.from_function(lambda query: "RAW_SOURCE_ONLY_IN_WORKER", name="source_lookup", description="Find a public source")
     worker = CaptureModel(
         responses=[
@@ -272,6 +273,9 @@ def test_parent_gets_worker_delivery_but_not_source_or_worker_messages(ndt, monk
     monkeypatch.setattr(executor, "create_chat_model", lambda **kwargs: worker)
     main = CaptureModel(
         responses=[
+            AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "route", "args": {
+                "kind": "route", "routes": [{"role": "outcome", "task": user_request, "need": "expert",
+                    "outcome_basis": "完成用户指定的信息整理任务。", "output": "answer", "operation": "read"}]}}]),
             AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "public-information organizer", "task": "TASK_INPUT", "tools": ["source_lookup"]}}, "id": "delegate"}]),
             AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "delivery", "args": {
                 "kind": "professional", "answer": "DELIVERED_RESULT", "source_call_ids": ["delegate"]}}]),
@@ -283,9 +287,10 @@ def test_parent_gets_worker_delivery_but_not_source_or_worker_messages(ndt, monk
     monkeypatch.setattr(agent, "make_project_store", lambda _: None)
     monkeypatch.setattr(agent, "load_agent_config", lambda *a, **k: AgentConfig(name="ndt"))
     monkeypatch.setattr(agent, "external_tools", lambda _: [source])
-    monkeypatch.setattr(agent, "NdtTools", lambda *a, **k: ndt)
-    graph = agent.make_ndt_agent({"context": {"project_id": ndt.project_id, "thread_id": ndt.thread_id}}, app_config=config())
-    result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="仅处理 TASK_INPUT，以下留在主会话：PARENT_PRIVATE_HISTORY")]}, context={"project_id": "spoofed"}))
+    with monkeypatch.context() as factory_patch:
+        factory_patch.setattr(agent, "NdtTools", lambda *a, **k: ndt)
+        graph = agent.make_ndt_agent({"context": {"project_id": ndt.project_id, "thread_id": ndt.thread_id}}, app_config=config())
+    result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=user_request)]}, context={"project_id": "spoofed"}))
     assert worker.captured, result["messages"]
     assert result["messages"][-1].content == "DELIVERED_RESULT"
     assert main.bound_names == ["ndt_action", "ask_clarification", "ndt_delivery"]

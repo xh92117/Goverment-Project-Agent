@@ -163,6 +163,7 @@ def test_cleanup_error_keeps_original_limit_rejection_and_safe_logs(tmp_path, ca
 
 @pytest.mark.parametrize(("mode", "links"), [(stat.S_IFLNK, 1), (stat.S_IFREG, 2)])
 def test_atomic_publish_checks_the_destination_again_after_writing(tmp_path, monkeypatch, mode, links):
+    from deerflow.filesystem import io_path
     from deerflow.uploads.manager import UnsafeUploadPathError, atomic_upload_file
 
     dest = tmp_path / "original.txt"
@@ -171,7 +172,7 @@ def test_atomic_publish_checks_the_destination_again_after_writing(tmp_path, mon
     with pytest.raises(UnsafeUploadPathError, match="exclusive regular file"):
         with atomic_upload_file(tmp_path, dest.name) as (_, stream):
             stream.write(b"next version")
-            monkeypatch.setattr(type(dest), "lstat", lambda path: SimpleNamespace(st_mode=mode, st_nlink=links) if path == dest else lstat(path))
+            monkeypatch.setattr(type(dest), "lstat", lambda path: SimpleNamespace(st_mode=mode, st_nlink=links) if path in {dest, io_path(dest)} else lstat(path))
     assert dest.read_bytes() == b"previous version"
 
 

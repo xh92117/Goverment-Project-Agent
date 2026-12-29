@@ -25,6 +25,17 @@ class RunEventStore(abc.ABC):
     5. Returned dicts match the RunEvent field structure
     """
 
+    durable = False
+
+    async def commit_delivery(self, **kwargs) -> dict:
+        """Atomically save/reuse the answer and its idempotent server receipt."""
+        from deerflow.runtime.runs.delivery import DeliveryUnavailableError
+        raise DeliveryUnavailableError("This event store cannot persist delivery across restart")
+
+    async def get_delivery(self, thread_id, run_id, revision, *, user_id=None):
+        from deerflow.runtime.runs.delivery import DeliveryUnavailableError
+        raise DeliveryUnavailableError("This event store cannot recover delivery across restart")
+
     @abc.abstractmethod
     async def put(
         self,

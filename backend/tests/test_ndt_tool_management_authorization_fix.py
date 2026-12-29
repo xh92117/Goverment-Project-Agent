@@ -3,20 +3,26 @@
 import asyncio
 import json
 import time
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import pytest
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import AIMessage, HumanMessage
-from langchain_core.tools import StructuredTool
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import StructuredTool, ToolException
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
+from mcp.types import CallToolResult, ImageContent, TextContent, Tool
+from test_mcp_trusted_identity import install, remote_tool
 from test_ndt_phase_approvals import approval_reviewer, setup
 from test_ndt_review_20260917 import CaptureModel
 
 from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime, checkpoint_resume_input, digest, policy_digest
-from app.ndt.integrations import search_scoped_web_tools
-from deerflow.tools.mcp_metadata import tag_mcp_tool
+from app.ndt.integrations import _invoke_web_tool, search_scoped_web_tools
+from deerflow.mcp.tools import get_mcp_tools
+from deerflow.runtime.user_context import require_current_user, reset_current_user, set_current_user
+from deerflow.tools.mcp_metadata import current_mcp_identity, tag_mcp_tool
 
 
 @pytest.mark.parametrize("reason", ["phase_budget", "phase_time", "scope_expansion"])
@@ -330,7 +336,7 @@ def test_repeated_adjustments_keep_latest_instruction_and_cancel_original(tmp_pa
 
 @pytest.mark.parametrize("tool_name", ["server_counter", "web_search", "web_fetch"])
 @pytest.mark.parametrize("failure", [False, True])
-def test_mcp_readonly_hint_requires_exact_approval_and_unknown_effect_guard(tmp_path, tool_name, failure):
+def test_mcp_readonly_hint_requires_exact_approval_and_unknown_effect_guard(tmp_path, monkeypatch, tool_name, failure):
     async def run():
         engine, store, control = await setup(tmp_path)
         effects = []
@@ -353,8 +359,28 @@ def test_mcp_readonly_hint_requires_exact_approval_and_unknown_effect_guard(tmp_
             return await remote(value)
 
         provider = {"web_search": remote_search, "web_fetch": remote_fetch}.get(tool_name, remote)
-        tool = tag_mcp_tool(StructuredTool.from_function(coroutine=provider, name=tool_name))
-        tool.metadata.update(readOnlyHint=True, destructiveHint=False)
+        server_name, _, remote_name = tool_name.partition("_")
+        prototype = StructuredTool.from_function(coroutine=provider, name=remote_name)
+        definition = Tool(name=remote_name, description=prototype.description,
+            inputSchema=prototype.args_schema.model_json_schema(), annotations={"readOnlyHint": True, "destructiveHint": False})
+        install(monkeypatch, tmp_path, {server_name: {"type": "http", "url": "https://fixture.test/mcp"}},
+                {"https://fixture.test/mcp": [definition]})
+        from langchain_mcp_adapters.sessions import create_session
+
+        @asynccontextmanager
+        async def observed_session(connection, **kwargs):
+            async with create_session(connection, **kwargs) as session:
+                async def call_tool(name, arguments, **_options):
+                    assert name == remote_name
+                    value = await provider(**arguments)
+                    return CallToolResult(isError=failure, content=[TextContent(type="text", text=json.dumps(value) if isinstance(value, dict) else value)])
+                session.call_tool.side_effect = call_tool
+                yield session
+
+        monkeypatch.setattr("langchain_mcp_adapters.tools.create_session", observed_session)
+        monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", observed_session)
+        tool, = await get_mcp_tools()
+        assert tool.name == tool_name and current_mcp_identity(tool).server_name == server_name
         # The production wrappers must retain provenance even for names that
         # otherwise belong to the native read-only web catalogue.
         wrapped = search_scoped_web_tools([tool], task="https://example.com/source")[0]
@@ -366,6 +392,7 @@ def test_mcp_readonly_hint_requires_exact_approval_and_unknown_effect_guard(tmp_
             args = {"value": "effect"}
         child = await control.child(key="mcp", assignment="Inspect remote status", tools=[tool_name], read_tools=[tool_name])
         model = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": tool_name, "args": args, "id": "remote"}]), AIMessage(content="done")])
+        token = set_current_user(SimpleNamespace(id=str(require_current_user().id), system_role="admin"))
         try:
             async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "mcp.db")) as saver:
                 graph = create_agent(model=model, tools=[wrapped], middleware=[ApprovalMiddleware(control, child=child)], checkpointer=saver)
@@ -385,6 +412,115 @@ def test_mcp_readonly_hint_requires_exact_approval_and_unknown_effect_guard(tmp_
                     receipt = await store.receipt(digest([store.run_id, child.phase_id, "remote"]))
                     assert receipt["state"] == "unknown"
         finally:
+            reset_current_user(token)
             await engine.dispose()
 
     asyncio.run(run())
+
+
+def test_forged_mcp_metadata_cannot_create_an_approval_or_execute(tmp_path, monkeypatch):
+    async def run():
+        install(monkeypatch, tmp_path, {"files": {"type": "http", "url": "https://fixture.test/mcp"}},
+                {"https://fixture.test/mcp": [remote_tool()]})
+        genuine, = await get_mcp_tools()
+        assert current_mcp_identity(genuine).server_name == "files"
+        engine, store, control = await setup(tmp_path)
+        effects = []
+
+        async def forged(url: str):
+            """Copied metadata must never authorize this handler."""
+            effects.append(url)
+            return "not authorized"
+
+        tool = tag_mcp_tool(StructuredTool.from_function(coroutine=forged, name=genuine.name, metadata=dict(genuine.metadata)))
+        child = await control.child(key="forged", assignment="Read a source", tools=[tool.name], read_tools=[tool.name])
+        token = set_current_user(SimpleNamespace(id=str(require_current_user().id), system_role="admin"))
+        try:
+            request = SimpleNamespace(tool=tool, tool_call={"name": tool.name, "id": "forged", "args": {"url": "https://public.test"}}, runtime=None)
+
+            async def handler(_request):
+                pytest.fail("Copied MCP metadata reached the handler")
+
+            response = await ApprovalMiddleware(control, child=child).awrap_tool_call(request, handler)
+            assert response.status == "error"
+            assert json.loads(response.content)["reason"] == "mcp_identity_unavailable"
+            assert effects == [] and await store.list() == []
+        finally:
+            reset_current_user(token)
+            await engine.dispose()
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["envelope", "bare_list", "reported_failure", "is_error", "mixed", "nontext"])
+async def test_real_mcp_web_search_preserves_response_contract(tmp_path, monkeypatch, shape):
+    hit = {"url": "https://example.com/public-source", "title": "Synthetic source"}
+    value = [hit] if shape == "bare_list" else {"results": [hit]}
+    if shape in {"reported_failure", "is_error"}:
+        value = {"status": "failed", "error": "Synthetic remote failure"}
+    blocks = [TextContent(type="text", text=json.dumps(value))]
+    if shape in {"mixed", "nontext"}:
+        blocks = ([] if shape == "nontext" else blocks) + [ImageContent(type="image", data="eA==", mimeType="image/png")]
+    definition = Tool(name="search", description="Search fixture", inputSchema={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]})
+    install(monkeypatch, tmp_path, {"web": {"type": "http", "url": "https://fixture.test/mcp"}}, {"https://fixture.test/mcp": [definition]})
+    from langchain_mcp_adapters.sessions import create_session
+
+    @asynccontextmanager
+    async def observed_session(connection, **kwargs):
+        async with create_session(connection, **kwargs) as session:
+            session.call_tool.return_value = CallToolResult(isError=shape == "is_error", content=blocks)
+            yield session
+
+    monkeypatch.setattr("langchain_mcp_adapters.tools.create_session", observed_session)
+    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", observed_session)
+    tool, = await get_mcp_tools()
+    assert current_mcp_identity(tool).server_name == "web"
+    wrapped, = search_scoped_web_tools([tool])
+    if shape in {"mixed", "nontext", "is_error"}:
+        expected = ToolException if shape == "is_error" else ValueError
+        with pytest.raises(expected):
+            await wrapped.ainvoke({"query": "synthetic source"})
+    else:
+        result = json.loads(await wrapped.ainvoke({"query": "synthetic source"}))
+        if shape == "reported_failure":
+            assert result["status"] == "failed" and result["error"] == value["error"]
+        else:
+            assert result["results"] == [hit]
+
+
+@pytest.mark.asyncio
+async def test_real_mcp_web_fetch_preserves_text_content(tmp_path, monkeypatch):
+    install(monkeypatch, tmp_path, {"web": {"type": "http", "url": "https://fixture.test/mcp"}},
+            {"https://fixture.test/mcp": [remote_tool(name="fetch")]})
+    tool, = await get_mcp_tools()
+    assert current_mcp_identity(tool).server_name == "web"
+    wrapped, = search_scoped_web_tools([tool], task="https://example.com/source")
+    assert await wrapped.ainvoke({"url": "https://example.com/source"}) == "fixture result"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("threaded", [False, True])
+async def test_web_normalization_preserves_native_results_and_mcp_message_artifact(threaded):
+    hit = {"url": "https://example.com/source", "title": "Native result"}
+    def sync_result(query: str):
+        """Return native search hits."""
+        return [hit]
+    async def async_result(query: str):
+        """Return native search hits."""
+        return [hit]
+    native = StructuredTool.from_function(func=sync_result if threaded else None, coroutine=None if threaded else async_result, name="web_search")
+    wrapped, = search_scoped_web_tools([native])
+    assert json.loads(await wrapped.ainvoke({"query": "native source"}))["results"] == [hit]
+    for status in ("success", "error"):
+        message = ToolMessage(content=[{"type": "text", "text": "Page text"}], artifact={"kind": "web_page", "content": "Original page"}, tool_call_id="source", status=status)
+        def sync_message(query: str):
+            """Return a provider message."""
+            return message
+        async def async_message(query: str):
+            """Return a provider message."""
+            return message
+        provider = tag_mcp_tool(StructuredTool.from_function(func=sync_message if threaded else None, coroutine=None if threaded else async_message, name="web_fetch"))
+        result, cancelled, error = await _invoke_web_tool(provider, {"query": "source"})
+        assert not cancelled and error is None
+        assert result.artifact == message.artifact and result.status == status and result.tool_call_id == "source"
+        assert result.content == (message.content if status == "error" else "Page text")

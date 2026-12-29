@@ -183,6 +183,9 @@ def test_loop_limit_pauses_and_restarts_from_durable_marker(tmp_path):
             result = await graph.ainvoke(await checkpoint_resume_input(graph, config), config)
             assert not result.get("__interrupt__") and len(effects) == 2
             assert child.info["stage"] == 2 and "loop_approval_id" not in child.info
+            assert child.info["tool_calls"] == 2 and child.info["stage_tool_calls"] == 1
+            assert 0 < child.info["stage_tool_limit"] <= restored.app_config.subagents.approvals.max_tool_calls_per_phase
+            assert child.info["allowed_tools"] == [tool.name]
         await engine.dispose()
     asyncio.run(run())
 

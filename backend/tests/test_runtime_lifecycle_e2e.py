@@ -161,7 +161,7 @@ def isolated_deer_flow_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("AGENT_BASE_HOME", str(home))
     monkeypatch.setenv("GATEWAY_ENABLE_LOCAL_AUTH", "true")
     monkeypatch.setenv("NDT_LEGACY_ENABLED", "true")
-    monkeypatch.setattr("app.ndt.configuration.validate_ndt_assets", lambda config: None)
+    monkeypatch.setattr("app.ndt.configuration.validate_ndt_assets", lambda config, **kwargs: None)
     monkeypatch.setenv("AGENT_BASE_DB_PATH", str(home / "data/test.db"))
     monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-key-not-used")
     monkeypatch.setenv("OPENAI_API_BASE", "https://example.invalid")

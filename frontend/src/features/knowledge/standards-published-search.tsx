@@ -64,6 +64,8 @@ export function StandardsPublishedSearch({
     retry: false,
     refetchOnWindowFocus: false,
   });
+  const modelAccessUnavailable =
+    results.data?.model_readiness?.model_access_unavailable ?? 0;
   const clause = useQuery({
     queryKey: [
       "ndt-standards-published-clause",
@@ -153,6 +155,11 @@ export function StandardsPublishedSearch({
       {results.isError && <p role="alert">{results.error.message}</p>}
       {results.isSuccess && results.data.results.length === 0 && (
         <p role="status">没有找到可查看的条款。</p>
+      )}
+      {results.isSuccess && modelAccessUnavailable > 0 && (
+        <p role="status">
+          本次命中中有 {modelAccessUnavailable} 份标准的许可不含模型读取。
+        </p>
       )}
       {results.isSuccess && results.data.results.length > 0 && (
         <ul className={styles.results}>

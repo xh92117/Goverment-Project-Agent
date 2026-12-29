@@ -171,7 +171,7 @@ def test_lead_single_delegation_can_review_web_receipt_and_deliver(ndt, tmp_path
             result = await graph.ainvoke(await checkpoint_resume_input(graph, config), config)
             assert not result.get("__interrupt__") and len(await store.list()) == 1
             assert len(queries) == 1 and urls == [URL]
-            assert URL in result["messages"][-1].content and "已确认适用范围" in result["messages"][-1].content
+            assert URL in result["messages"][-1].content and "该办法适用于本地区公开检测业务。" in result["messages"][-1].content
     asyncio.run(run())
 
 
@@ -186,7 +186,7 @@ def test_web_renewal_uses_one_bound_decision(tmp_path, automatic, verdict, reque
             ledger = ResearchRun(ResearchBudgetConfig(max_fetches=request_limit))
             control.research = ledger
             ledger.authorize_tool_allowance = control.authorize_tool_allowance
-            scope = {"binding": ("owner", "thread"), "goals": ["verify date"],
+            scope = {"binding": (control.store.owner, control.store.thread_id, control.store.project_id), "goals": ["verify date"],
                      "assignment": "Read the dated supplement", "limits": {"web_fetch": 1, "web_search": 2}}
             first = ledger.begin(research_id=None, **scope)
             rid = first.task.research_id

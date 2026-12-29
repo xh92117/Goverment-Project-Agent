@@ -108,7 +108,10 @@ def preview_references(selection: DocumentPreviewSources, actions: list[dict]) -
             if refs.get("source_plan_version_id"):
                 plans.add(refs["source_plan_version_id"])
         if operation == "published_results":
-            observed_published.update(refs.get("published_result_ids", ()))
+            published_ids = refs.get("published_result_ids", ())
+            observed_published.update(published_ids)
+            if len(published_ids) == 1 and published_ids[0] in selection.published_result_ids and refs.get("source_plan_version_id"):
+                plans.add(refs["source_plan_version_id"])
         if operation in {"evidence", "read_public_standard", "read_private_standard"} and refs.get("evidence_ref_id"):
             evidence.add(refs["evidence_ref_id"])
     report = succeeded.get(selection.base_report_action_id, {})

@@ -1,0 +1,22 @@
+[
+  {
+    "group": "乙",
+    "count": 9,
+    "status": "有效"
+  },
+  {
+    "group": "甲",
+    "count": 7,
+    "status": "有效"
+  },
+  {
+    "group": "甲",
+    "count": 6,
+    "status": "有效"
+  },
+  {
+    "group": "乙",
+    "count": 100,
+    "status": "作废"
+  }
+]

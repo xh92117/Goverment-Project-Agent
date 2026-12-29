@@ -1,5 +1,7 @@
 """Configuration for memory mechanism."""
 
+from typing import Annotated
+
 from pydantic import BaseModel, Field, model_validator
 
 
@@ -16,6 +18,7 @@ class MemoryEngineeringConfig(BaseModel):
     dormant_after_tasks: int = Field(default=20, ge=1)
     promote_after_tasks: int = Field(default=3, ge=1)
     max_input_tokens: int = Field(default=272000, ge=1024)
+    model_context_windows: dict[str, Annotated[int, Field(strict=True, ge=1024)]] = Field(default_factory=dict)
     reserve_output_tokens: int = Field(default=8192, ge=256)
     safety_margin_tokens: int = Field(default=13600, ge=0)
     max_calls_per_task: int = Field(default=20, ge=1, le=200)
@@ -29,8 +32,12 @@ class MemoryEngineeringConfig(BaseModel):
     def valid_rollout(self):
         if (self.recall_enabled or self.lifecycle_enabled or self.extraction_enabled or self.distillation_enabled) and not self.archive_enabled:
             raise ValueError("Reliable archive is required before enabling memory engineering")
-        if self.reserve_output_tokens + self.safety_margin_tokens >= self.max_input_tokens:
+        reserved = self.reserve_output_tokens + self.safety_margin_tokens
+        if reserved >= self.max_input_tokens:
             raise ValueError("Input capacity must exceed output reserve and safety margin")
+        for model_name, capacity in self.model_context_windows.items():
+            if reserved >= capacity:
+                raise ValueError(f"Context window for {model_name} must exceed output reserve and safety margin")
         return self
 
 

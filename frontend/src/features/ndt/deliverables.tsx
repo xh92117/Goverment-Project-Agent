@@ -15,7 +15,7 @@ import {
 } from "./api";
 import { ArtifactPanel } from "./artifact-panel";
 import { DocumentBody } from "./document-body";
-import { useNdtQuery, useNdtScope } from "./hooks";
+import { useDeliverableTemplates, useNdtQuery, useNdtScope } from "./hooks";
 import { ReportGenerationStatus, useReportGeneration } from "./report-generation";
 import { ResourceActions } from "./resource-actions";
 import {
@@ -25,7 +25,6 @@ import {
   ndtKey,
   projectPath,
   type PublishedAnalysisResult,
-  type DeliverableTemplate,
 } from "./workbench-api";
 
 import shell from "./agentic.module.css";
@@ -59,10 +58,7 @@ export function Deliverables({
     prefix,
     `${projectPath(project)}/deliverables`,
   );
-  const templates = useNdtQuery<{ items: DeliverableTemplate[] }>(
-    [...ndtKey(owner, project), "deliverable-templates", kind],
-    `${projectPath(project)}/deliverable-templates?kind=${kind}`,
-  );
+  const templates = useDeliverableTemplates(owner, project, kind);
   const [templateId, setTemplateId] = useState("");
   const [editing, setEditing] = useState(openDraftId ?? "");
   const [editOnOpen, setEditOnOpen] = useState(false);

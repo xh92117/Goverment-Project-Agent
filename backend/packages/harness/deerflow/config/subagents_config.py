@@ -79,6 +79,8 @@ class ResearchBudgetConfig(BaseModel):
     max_searches: int = Field(default=40, ge=1, le=500)
     max_fetches: int = Field(default=60, ge=1, le=500)
     max_model_calls: int = Field(default=160, ge=4, le=2000)
+    max_tool_calls: StrictInt = Field(default=160, gt=0,
+        description="Request-wide tool dispatch limit for server task-policy runs; independent of model calls. Legacy runs retain their original limits.")
     max_reported_tokens: int | None = Field(
         default=None,
         ge=1,

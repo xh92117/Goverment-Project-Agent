@@ -4,6 +4,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import os
 import threading
 import time
 from contextvars import ContextVar
@@ -18,28 +19,33 @@ from langgraph.errors import GraphBubbleUp
 from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from app.ndt.approval_review import approved_for_presentation, consent_parameters, recovery_context, review_child_request
 from app.ndt.approval_store import ApprovalConflict, ApprovalStopped, has_stop_decision
-from app.ndt.approval_review import approved_for_presentation, consent_parameters, review_child_request
 from app.ndt.delegation import delegation_effect_unknown, delegation_rejection
 from app.ndt.document_previews import DocumentPreviewSources
 from app.ndt.expert_handoff import Finding
 from app.ndt.json_utils import canonical_json_hash as digest
-from app.ndt.kb.access_sop import STANDARD_OPERATIONS
+from app.ndt.kb.access_sop import STANDARD_OPERATIONS, STANDARD_READ_OPERATIONS, STANDARD_SEARCH_OPERATIONS
 from app.ndt.kb.handoff import KnowledgeClaim, WikiNavigation, annotate_knowledge_result, record_knowledge_result, validate_claims
-from app.ndt.roles import READ_ONLY_OPERATIONS
-from deerflow.runtime.user_context import require_current_user
+from app.ndt.plan_handoff import PlanMissingInput
+from app.ndt.roles import PUBLIC_STANDARDS_LOOKUP, READ_ONLY_OPERATIONS
+from app.ndt.task_authorization import validate_task_policy
+from app.ndt.task_contract import assigned_web_urls, project_read_scope, uses_only_conversation_inputs
+from deerflow.runtime.user_context import require_current_user, reset_current_user, set_current_user
 from deerflow.sandbox.file_versions import approved_file_versions
-from deerflow.tools.mcp_metadata import is_mcp_tool
-from deerflow.tools.results import normalize_tool_result, tool_result_succeeded
+from deerflow.tools.mcp_metadata import current_mcp_identity, is_mcp_tool, mcp_read_arguments_match, mcp_read_policy
+from deerflow.tools.results import normalize_tool_result, tool_result_outcome
 
 # A plan node keeps its identity across a pause, independently of sibling tasks.
 plan_node_identity = ContextVar("ndt_plan_node_identity", default="")
 plan_node_acceptance = ContextVar("ndt_plan_node_acceptance", default=None)
 current_tool_execution_id = ContextVar("ndt_tool_execution_id", default="")
 current_approval_runtime = ContextVar("ndt_approval_runtime", default=None)
-_READ_TOOLS = {"web_search", "web_fetch", "read_conversation_file", "read_file", "ls", "glob", "grep", "tool_search", "memory_search", "memory_get",
-               "read_knowledge_handoff",
-               "search_public_knowledge", "search_private_knowledge", "read_public_evidence", "read_private_evidence"} | STANDARD_OPERATIONS
+_EVIDENCE_TOOLS = STANDARD_OPERATIONS | {"web_search", "web_fetch", "search_public_knowledge", "search_private_knowledge",
+                                        "read_public_evidence", "read_private_evidence"}
+_EVIDENCE_OPERATIONS = _EVIDENCE_TOOLS | {PUBLIC_STANDARDS_LOOKUP, "search", "evidence", "materials_search", "materials_read"}
+_READ_TOOLS = _EVIDENCE_TOOLS | {"read_conversation_file", "read_file", "ls", "glob", "grep", "tool_search", "memory_search", "memory_get",
+                                "read_knowledge_handoff", "read_result"}
 _CONTROL_TOOLS = {"research_progress", "research_review", "research_extend", "stage_progress", "ask_clarification"}
 _WORKER_ONLY_TOOLS = frozenset({"web_search", "web_fetch", "research_progress", "memory_search", "memory_get"})
 _CONTROL_OPERATIONS = {"delegate", "delegate_temporary", "plan"}
@@ -78,14 +84,33 @@ class StageProgress(BaseModel):
     outcome: Literal["complete", "partial", "blocked"] = Field(
         description="complete: original request answered, including verified absence of requested evidence; remaining must be empty. partial: necessary original-task work is still executable with assigned tools and available data. blocked: required external data/confirmation is missing; hand off verified results and gaps without another execution stage. Never claim unsupported conclusions.")
     summary: str = Field(min_length=1, max_length=4000, description="Verified delivery, source limitations and uncertainties. Limitations of the source are not automatically unfinished work.")
+    result_body: Annotated[str, StringConstraints(strip_whitespace=False)] | None = Field(default=None,
+        description="完整可交付正文，保留用户要求的格式；summary只作有界交接。新合同的纯文本complete必须填写本字段，不能用摘要代替正文。")
     remaining: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(max_length=16,
         description="Only unfinished obligations of the original user request. Use [] when the requested explanation and its limitations have been delivered. Put optional follow-ups, absent source thresholds, and conditions for future engineering use in summary unless the original request requires resolving them.")
+    missing_inputs: list[PlanMissingInput] = Field(default_factory=list, max_length=8,
+        description="仅受阻工单填写必要缺项。每项使用唯一字段键、可直接回答的具体问题及正确的缺项类型。")
     knowledge_claims: list[KnowledgeClaim] = Field(default_factory=list, max_length=64,
         description="使用知识库时围绕原任务逐项提交关键结论、读取结果正文提供的 source_call_id（如 source_1）、连续原文 quote 和限制。同一片段的一项事实用一条陈述，不把整段逐句拆分或加入无关事实。不猜测调用编号。只可绑定成功读取的原文，不能绑定生成 Wiki 页。显式 Graph 检索命中关系路径时，至少一条关键结论必须填写 graph_search_call_id（复制搜索结果正文的 search_编号）及 graph_hit_index；所有路径出处须已读。未涉及知识库则为空。")
     wiki_navigation: list[WikiNavigation] = Field(default_factory=list, max_length=8,
         description="关联阅读须提交实际读取的主题页和其 wiki.links 中关联页的 source_call_id。每个已打开的主题页及关联页均须原样读取其自身 wiki.sources 中至少一条出处；其他页面的出处不能代替。出处原文不能冒充关联页。")
     wiki_navigation_not_needed_reason: str = Field(default="", max_length=500,
         description="仅在原任务不需要关联阅读时说明理由；用户明确要求关联页时不得以此省略。")
+
+    @model_validator(mode="before")
+    @classmethod
+    def populate_remaining_for_missing_inputs(cls, fields):
+        if isinstance(fields, dict) and "remaining" not in fields and fields.get("missing_inputs"):
+            return {**fields, "remaining": []}
+        return fields
+
+    @model_validator(mode="after")
+    def check_missing_inputs(self):
+        if self.missing_inputs and self.outcome != "blocked":
+            raise ValueError("仅受阻阶段可以登记计划节点缺项")
+        if len({item.field for item in self.missing_inputs}) != len(self.missing_inputs):
+            raise ValueError("每个计划节点缺项必须使用唯一的字段键")
+        return self
 
 
 class QualityStageProgress(StageProgress):
@@ -97,14 +122,16 @@ class DocumentStageProgress(StageProgress):
         description="本次起草的完整 Markdown 业务正文，不含交接说明或 :::ndt-document 显示边界。不能仅在summary声称已输出；原任务不要求起草或无法起草时填空字符串并说明原因。结果无来源时保留待补充，不编造数值或工程结论。")
 
 
-class PreviewStageProgress(DocumentStageProgress):
-    preview_sources: DocumentPreviewSources = Field(default_factory=DocumentPreviewSources)
-
+class CompleteDocumentStageProgress(DocumentStageProgress):
     @model_validator(mode="after")
     def require_complete_body(self):
         if self.outcome == "complete" and not self.document_body.strip():
-            raise ValueError("完成正文预览必须提供 document_body 中的实际正文")
+            raise ValueError("完成文稿必须提供 document_body 中的实际正文")
         return self
+
+
+class PreviewStageProgress(CompleteDocumentStageProgress):
+    preview_sources: DocumentPreviewSources = Field(default_factory=DocumentPreviewSources)
 
 
 def policy_digest(app_config):
@@ -129,6 +156,23 @@ def operation_of(call):
     args = call.get("args") or {}
     action = args.get("action") if call["name"] == "ndt_action" else None
     return str(action.get("operation", "unknown")) if isinstance(action, dict) else call["name"]
+
+
+def _tool_batch(request):
+    call = request.tool_call
+    messages = (getattr(request, "state", None) or {}).get("messages", [])
+    return next((message.tool_calls for message in reversed(messages) if isinstance(message, AIMessage)
+                 and any(item["id"] == call["id"] for item in message.tool_calls)), [call])
+
+
+def _evidence_stage_worker(info):
+    return info.get("require_stage_report") is True and info.get("expert_role") in {"ndt-standards-expert", "temporary"}
+
+
+def has_completed_evidence_report(info):
+    report = info.get("stage_report") or {}
+    return (_evidence_stage_worker(info) and report.get("outcome") == "complete"
+            and "knowledge_access" in report and bool(report.get("knowledge_claims")))
 
 
 def public_approval(row):
@@ -204,29 +248,204 @@ async def delivery_handoffs_settled(runtime, store):
 class ApprovalRuntime:
     """One logical run's controller; SQL always runs on its owning Gateway loop."""
 
-    def __init__(self, store, *, config, app_config, saved=None):
+    def __init__(self, store, *, config, app_config, saved=None, task_policy=None, principal_check=None, task_contract=None):
         self.store, self.config, self.app_config = store, copy.deepcopy(config), app_config
         self.auto_approve_tools = next((self.config[key]["ndt_auto_approve_tools"]
             for key in ("context", "configurable") if "ndt_auto_approve_tools" in (self.config.get(key) or {})), False) is True
         self.loop = asyncio.get_running_loop()
         self.lock = asyncio.Lock()
         self.proposal_lock = asyncio.Lock()
+        self.effect_lock = asyncio.Lock()
+        self.active_effects = {}
         self.lead_model = None
         self.review_operations = self.review_memory = None
         self.state_lock = threading.RLock()
         self.state = copy.deepcopy(saved or {"children": {}, "plans": {}, "allowed_tools": [], "stopped": False})
         self.state.setdefault("children", {})
         self.state.setdefault("plans", {})
+        if task_policy is not None:
+            if saved is not None:
+                raise ApprovalConflict("恢复运行不能重新签发任务授权。")
+            self.state["task_policy"] = copy.deepcopy(task_policy)
+        self.principal_check = principal_check
+        policy = self.task_policy
+        if task_contract is not None:
+            if saved is not None:
+                raise ApprovalConflict("恢复运行不能重新签发任务合同。")
+            self.state["task_contract"] = copy.deepcopy(task_contract)
+        self.result_refs = None
+        if self.task_contract is not None:
+            from app.ndt.result_refs import ResultReferences
+            self.result_refs = ResultReferences(self, self.result_binding_for_phase)
+        if policy is not None and not callable(principal_check):
+            raise ApprovalConflict("任务授权缺少当前身份校验，未开始执行。")
         if "lead" in self.state:
             _restrict_lead_scope(self.state["lead"])
         self.approvals = []
         self.research = None
+        if policy is not None:
+            from app.ndt.research import ResearchRun
+            if saved is not None and not isinstance(self.state.get("research"), dict):
+                raise ApprovalConflict("任务累计预算记录不可用，未继续执行。")
+            try:
+                self.research = (ResearchRun.restore(app_config.subagents.research, self.state.get("research"),
+                    persist_budget=self.persist, budget_policy_version=policy["budget_policy_version"])
+                    if saved is not None else ResearchRun(app_config.subagents.research,
+                    persist_budget=self.persist, budget_policy_version=policy["budget_policy_version"]))
+            except (TypeError, ValueError, KeyError) as exc:
+                raise ApprovalConflict("任务累计预算记录不可用，未继续执行。") from exc
+            self.research.pause_clock()
+            self.research.authorize_tool_allowance = self.authorize_tool_allowance
+            self.research.before_model_send = self.before_model_send
+        elif isinstance(self.state.get("research"), dict) and "budget_policy_version" in self.state["research"]:
+            raise ApprovalConflict("累计预算缺少对应任务授权，不能按旧运行恢复。")
         self.bridge = None
         self.execution_trace = None
         self._trace_approval_states = {}
         self.active = False
         self.graph = None
         self.graph_config = None
+
+    @property
+    def task_policy(self):
+        if "task_policy" not in self.state:
+            return None
+        return validate_task_policy(self.state["task_policy"], owner=self.store.owner,
+            thread_id=self.store.thread_id, project_id=self.store.project_id, run_id=self.store.run_id)
+
+    @property
+    def automatic_task_allocation(self):
+        return self.task_policy is not None and not any(
+            (self.config.get(key) or {}).get("ndt_auto_approve_tools") is False for key in ("context", "configurable"))
+
+    @property
+    def task_contract(self):
+        if "task_contract" not in self.state:
+            return None
+        from app.ndt.task_contract import validate_task_contract
+        return validate_task_contract(self.state["task_contract"], self.task_policy)
+
+    @property
+    def task_contract_ref(self):
+        from app.ndt.task_contract import contract_reference
+        contract = self.task_contract
+        return contract_reference(contract) if contract is not None else None
+
+    async def bind_task_goals(self, goals):
+        from app.ndt.task_contract import bind_contract_goals
+        with self.state_lock:
+            contract = self.task_contract
+            if contract is None:
+                return
+            previous = self.state["task_contract"]
+            updated = bind_contract_goals(contract, goals)
+            self.state["task_contract"] = updated
+        try:
+            await self.persist()
+        except BaseException:
+            with self.state_lock:
+                if self.state.get("task_contract") is updated:
+                    self.state["task_contract"] = previous
+            raise
+
+    def selected_inputs(self, goal_ids, *, selected_refs=None):
+        from app.ndt.task_contract import selected_contract_inputs
+        contract = self.task_contract
+        if contract is None:
+            return []
+        inputs = selected_contract_inputs(contract, goal_ids)
+        context = plan_node_acceptance.get() or {}
+        if selected_refs is None and "selected_input_refs" in context:
+            selected_refs = context["selected_input_refs"]
+        if selected_refs is not None:
+            if (not isinstance(selected_refs, list) or not all(isinstance(ref, str) for ref in selected_refs)
+                    or set(selected_refs) - {source["input_ref"] for source in inputs}):
+                raise ApprovalConflict("计划节点的输入选择不属于当前成果合同。")
+            inputs = [source for source in inputs if source["input_ref"] in selected_refs]
+        return inputs
+
+    async def validate_plan_input_source(self, source_ref, recipient_fields):
+        from app.ndt.conversation_files import conversation_input_binding
+        contract = self.task_contract
+        if (contract is None or contract["state"] != "ready" or not isinstance(source_ref, dict)
+                or not recipient_fields):
+            raise PermissionError("计划补充输入缺少当前合同引用。")
+        if source_ref.get("kind") == "goal_context":
+            from app.ndt.delivery_goals import worker_scope
+            goal = next((row for row in contract["goals"] if row["id"] == source_ref.get("goal_id")), None)
+            quote = source_ref.get("quote")
+            if (goal is None or not isinstance(quote, str) or not quote.strip() or len(quote) > 2000
+                    or not any(quote in text for text in [worker_scope(goal["text"]), *goal["worker_context"]])):
+                raise PermissionError("已有文字输入必须逐字来自该目标获准的工单范围。")
+            return {"kind": "goal_context", "goal_id": goal["id"], "quote": quote, "value": quote,
+                "input_ref": digest([self.task_contract_ref, goal["id"], quote]),
+                "content_hash": hashlib.sha256(quote.encode()).hexdigest(), "allowed_goal_ids": [goal["id"]]}
+        source = contract["inputs"].get(source_ref.get("input_ref"))
+        owners = [goal["id"] for goal in contract["goals"] if source and source["input_ref"] in goal["input_refs"]]
+        if not source or not owners or source_ref.get("content_hash") != source["content_hash"]:
+            raise PermissionError("该输入未绑定到当前成果合同。")
+        checked = await asyncio.to_thread(conversation_input_binding, owner=self.store.owner,
+            thread_id=self.store.thread_id, input_ref=source["input_ref"], inputs=[source])
+        return {**checked, "allowed_goal_ids": owners}
+
+    def result_binding_for_phase(self, phase_id):
+        contract = self.task_contract
+        with self.state_lock:
+            child = self.state["children"].get(phase_id)
+            if contract is None or contract["state"] != "ready" or not child or not child.get("attempt_id"):
+                raise ApprovalConflict("成果缺少当前合同及实际子任务尝试。")
+            goals = child.get("budget_goal_ids") or (child.get("review_scope") or {}).get("user_goal_ids") or []
+            self.selected_inputs(goals)
+            return {"version": 1, "contract_revision": contract["revision"],
+                    "attempt_id": child["attempt_id"], "goal_ids": list(goals)}
+
+    async def execution_identity(self):
+        """Refresh through authenticated ingress before any new execution effect."""
+        self.check_identity()
+        policy = self.task_policy
+        if self.principal_check is None:
+            if policy is not None:
+                raise ApprovalConflict("任务授权缺少当前身份校验。")
+            return require_current_user()
+        user = await self.on_owner_loop(self.principal_check, policy)
+        if user is None or str(user.id) != self.store.owner:
+            raise PermissionError("Execution approval identity mismatch")
+        return user
+
+    async def before_model_send(self):
+        user = await self.execution_identity()
+        if await self.check_stopped():
+            raise ApprovalConflict("本次运行已停止，未发送新的模型请求。")
+        return user
+
+    async def conversation_outputs(self, child=None, *, selected_refs=None):
+        from app.ndt.task_outputs import task_conversation_outputs
+        outputs = await self.on_owner_loop(task_conversation_outputs, self.store)
+        if selected_refs is not None:
+            if len(selected_refs) > 16:
+                raise PermissionError("单个工单最多绑定 16 个会话文件成果。")
+            with self.state_lock:
+                handed_off = {item["output_ref"] for phase in self.state["children"].values()
+                    if phase.get("status") == "completed" and (phase.get("response") or {}).get("execution_status") == "completed"
+                    for item in phase["response"].get("delegation_receipt", {}).get("conversation_outputs", [])}
+            selected = {item["output_ref"]: item for item in outputs if item["output_ref"] in selected_refs}
+            if set(selected_refs) - handed_off or set(selected) != set(selected_refs):
+                raise PermissionError("委派的文件引用缺少当前任务的真实完成回执。")
+            from app.ndt.conversation_files import conversation_file_binding
+            from deerflow.sandbox.file_versions import FileVersionConflict
+            for output in selected.values():
+                try:
+                    await asyncio.to_thread(conversation_file_binding, owner=self.store.owner, thread_id=self.store.thread_id,
+                        project_id=self.store.project_id, run_id=self.store.run_id, phase_id=output["writer_phase_id"],
+                        output_ref=output["output_ref"], expected_hash=output["content_hash"], outputs=[output])
+                except FileVersionConflict as exc:
+                    raise PermissionError("交接文件已在本任务之外变化，未启动或恢复执行。") from exc
+            return list(selected.values())
+        if child is None:
+            return outputs
+        versions = child.info.get("input_output_versions", {})
+        return [item for item in outputs if item["creator_phase_id"] == child.phase_id or item["writer_phase_id"] == child.phase_id
+                or versions.get(item["output_ref"]) == item["content_hash"]]
 
     @property
     def journal_state(self):
@@ -244,6 +463,8 @@ class ApprovalRuntime:
         return await asyncio.wrap_future(future)
 
     async def initialize(self):
+        if self.task_policy is not None or self.principal_check is not None:
+            await self.execution_identity()
         await self.refresh()
         await self.persist()
 
@@ -332,7 +553,9 @@ class ApprovalRuntime:
             await self.persist()
 
     async def check_stopped(self):
-        if not self.state.get("stopped") and await self.on_owner_loop(self.store.stop_decision) is not None:
+        if not self.state.get("stopped") and await self.on_owner_loop(self.store.execution_stopped):
+            with self.state_lock:
+                self.state["stopped"] = True
             await self.on_owner_loop(self.refresh)
         return self.state.get("stopped", False)
 
@@ -375,6 +598,10 @@ class ApprovalRuntime:
         self.check_identity()
         if not calls or self.research is not None and not self.research.can_continue_work():
             return False
+        if self.automatic_task_allocation:
+            await self.execution_identity()
+            return (not await self.check_stopped() and all(type(value) is int and value > 0 for value in calls.values())
+                    and self.research.stage_capacity(model_calls=1, tool_calls=sum(calls.values()))["reason"] is None)
         lead = ApprovalMiddleware(self).phase_info()
         args = {"scope": scope, "calls": calls, "strategy_hash": digest(summary)}
         binding = {"owner": self.store.owner, "thread_id": self.store.thread_id, "project_id": self.store.project_id,
@@ -385,7 +612,8 @@ class ApprovalRuntime:
         choice, approved = await self.resolve(row, return_row=True)
         return (choice == "once" and approved["proposal"]["binding"] == binding
                 and approved["proposal"]["arguments_hash"] == digest(args)
-                and (self.research is None or self.research.can_continue_work()))
+                and (self.research is None or self.research.can_continue_work())
+                and recovery_context(self, lead, approved["proposal"])["can_continue"])
 
     def _return_to_lead(self, phase_id, ticket, feedback, *, uncertain=False):
         feedbacks = self.state.setdefault("lead_feedback", {})
@@ -592,23 +820,94 @@ class ApprovalRuntime:
 
     async def apply_stage(self, approved, choice, child):
         """Persist the lease and its application marker together, once per decision."""
+        return await self._apply_stage(approved["proposal"], choice, child, approved["approval_id"])
+
+    async def allocate_stage(self, proposal, child):
+        """Allocate already authorized work without inventing a human decision."""
+        if not self.automatic_task_allocation:
+            return False
+        key = digest(["task_stage", self.store.run_id, proposal["binding"], proposal["reason_code"]])
+        return await self._apply_stage(proposal, "phase", child, key, automatic=True)
+
+    async def _apply_stage(self, proposal, choice, child, transition_id, *, automatic=False):
         if choice not in {"once", "phase"}:
             return
+        self.check_identity()
+        if self.task_policy is not None:
+            await self.execution_identity()
+        if await self.check_stopped():
+            return False
+        application_key = "applied_task_stages" if automatic else "applied_stage_approvals"
+        with self.state_lock:
+            info = self.state["lead"] if child is None else child.info
+            if transition_id in info.get(application_key, []):
+                return True
+        access_valid = True
+        operations = child.operations if child is not None and child.operations is not None else self.review_operations
+        if operations is not None and callable(getattr(operations, "revalidate_evidence", None)):
+            try:
+                await operations.revalidate_evidence()
+            except (PermissionError, ValueError):
+                access_valid = False
         async with self.lock:
             with self.state_lock:
                 info = self.state["lead"] if child is None else child.info
                 if child is None:
                     _restrict_lead_scope(info)
-                applied = info.setdefault("applied_stage_approvals", [])
-                if approved["approval_id"] in applied:
-                    return
-                shown = approved["proposal"].get("budget") or {}
+                applied = info.setdefault(application_key, [])
+                if transition_id in applied:
+                    return True
+                binding = proposal["binding"]
+                valid_scope = (binding.get("stage") == info["stage"]
+                    and binding.get("phase_id") == info["phase_id"]
+                    and binding.get("owner") == self.store.owner and binding.get("thread_id") == self.store.thread_id
+                    and binding.get("project_id") == self.store.project_id
+                    and binding.get("tools") == info["tools"] and binding.get("policy_hash") == policy_digest(self.app_config)
+                    and (child is None or binding.get("assignment_sha256") == digest(info.get("review_scope", {}))))
+                batch = child.batch if child is not None else None
+                if batch is not None:
+                    child.snapshot_batch()
+                recovery = recovery_context(self, info, proposal, batch=batch)
+                capacity = (self.research.stage_capacity(model_calls=self.app_config.subagents.approvals.max_model_calls_per_phase,
+                    tool_calls=self.app_config.subagents.approvals.max_tool_calls_per_phase) if self.task_policy is not None else None)
+                if capacity and capacity["reason"]:
+                    recovery.update(can_continue=False, reason_code=capacity["reason"], next_actions=["deliver_existing_evidence"])
+                if automatic and recovery["can_continue"] and proposal["reason_code"] in {"no_result", "phase_time", "graph_checkpoint"}:
+                    scope = info.get("budget_goal_ids") or (info.get("review_scope") or {}).get("user_goal_ids") or []
+                    admitted = self.research.reserve_recovery(digest(["stage_recovery", sorted(scope)]), transition_id)
+                    if not admitted:
+                        recovery.update(can_continue=False, reason_code="recovery_budget_exhausted", next_actions=["deliver_existing_evidence"])
+                renewed = False
+                if valid_scope and access_valid and recovery["can_continue"] and batch is not None and batch.stage_requires_renewal:
+                    renewed = batch.renew(required=recovery.get("required_web_tools", ()))
+                    if not renewed:
+                        # A sibling may reserve the remaining request capacity after preflight.
+                        recovery.update(can_continue=False, reason_code="web_batch_unavailable", next_actions=["deliver_existing_evidence"])
+                if not valid_scope or not access_valid or not recovery["can_continue"]:
+                    self._return_to_lead(info["phase_id"], transition_id,
+                        "本次续行未应用：" + ("当前来源许可或完整性未通过。" if not access_valid else "原授权缺少当前范围绑定或范围已变化，需重新评估。" if not valid_scope else
+                        recovery["reason_code"] + "；下一步：" + "、".join(recovery["next_actions"])))
+                    saved = copy.deepcopy(self.state)
+                    if self.research is not None:
+                        saved["research"] = self.research.export_state()
+                    # Keep counters, receipts and application markers untouched on rejection.
+                    denied = True
+                else:
+                    denied = False
+            if denied:
+                await self.store.save(config=self.config, runtime=saved,
+                    state="waiting_approval" if self.pending() else "running")
+                return False
+            with self.state_lock:
+                shown = proposal.get("budget") or {}
                 ceiling = self.app_config.subagents.approvals.max_tool_calls_per_phase
+                if capacity:
+                    ceiling = min(ceiling, capacity["tool_calls"])
                 info.update(model_calls=0, stage_tool_calls=0, successful_calls=0,
                             stage_tool_limit=min(ceiling, shown.get("next_phase_tool_calls", shown.get("phase_tool_calls", ceiling))),
                             stage=info["stage"] + 1, lease_calls=1 if choice == "once" else None,
                             allowed_tools=list(info["tools"]))
-                applied.append(approved["approval_id"])
+                applied.append(transition_id)
                 info.pop("stage_approval_id", None)
                 info.pop("stage_report", None)
                 info.pop("budget_handoff", None)
@@ -616,18 +915,17 @@ class ApprovalRuntime:
                 info.pop("single_step_summary_used", None)
                 info.pop("single_step_review_used", None)
                 info.pop("single_step_calls", None)
-                if choice == "once" and (queued := approved["proposal"]["arguments"].get("queued_calls")):
+                if choice == "once" and (queued := proposal["arguments"].get("queued_calls")):
                     info["single_step_calls"] = {item["id"]: item["signature"] for item in queued}
                 if child:
                     child.reset_execution_window()
-                if (child and child.batch and not child.batch.task.needs_budget_decision()
-                        and (child.batch.handoff_only or child.batch.closed or child.batch.report)):
-                    child.batch.renew()
+                    child.snapshot_batch(renewed=renewed)
                 saved = copy.deepcopy(self.state)
             if self.research is not None:
                 saved["research"] = self.research.export_state()
             await self.store.save(config=self.config, runtime=saved,
                                   state="waiting_approval" if self.pending() else "running")
+            return True
 
     async def child(self, *, key, assignment, tools, operations=None, read_tools=(), review_scope=None):
         self.check_identity()
@@ -639,8 +937,11 @@ class ApprovalRuntime:
             if existing is None:
                 phase_id = uuid4().hex
                 existing = {"phase_id": phase_id, "key": key, "assignment": assignment, "tools": list(tools),
-                            "model_calls": 0, "stage": 1, "status": "new", "tool_calls": 0, "stage_tool_calls": 0, "successful_calls": 0}
+                            "model_calls": 0, "stage": 1, "status": "new", "tool_calls": 0, "stage_tool_calls": 0,
+                            "stage_tool_calls_peak": 0, "successful_calls": 0}
                 self.state["children"][phase_id] = existing
+                if self.task_contract is not None:
+                    existing["attempt_id"] = digest([self.store.run_id, phase_id, key])
                 # The initial selected catalogue is the automatic read scope.
                 # Later catalogue changes are still checked against this lease.
                 existing["allowed_tools"] = list(tools)
@@ -655,8 +956,8 @@ class ApprovalRuntime:
         await self.persist()
         return ChildExecution(self, existing, operations=operations)
 
-    async def loop_checkpoint(self, warning=None):
-        return await ApprovalMiddleware(self).loop_checkpoint(warning)
+    async def loop_checkpoint(self, warning=None, *, tools=(), messages=()):
+        return await ApprovalMiddleware(self).loop_checkpoint(warning, tools=tools, messages=messages)
 
 
 class ChildExecution:
@@ -665,6 +966,7 @@ class ChildExecution:
     def __init__(self, runtime, info, *, operations=None):
         self.runtime, self.info, self.operations = runtime, info, operations
         self.batch = None
+        self.automatic_web = None
         self.trace = None
         self.graph = None
         self.restoring = info["status"] == "waiting_approval"
@@ -678,9 +980,11 @@ class ChildExecution:
     def reset_execution_window(self):
         if self.window_seconds is not None:
             self.deadline = time.monotonic() + self.window_seconds - min(30, self.window_seconds / 5)
+            if self.runtime.task_policy is not None:
+                self.deadline = min(self.deadline, time.monotonic() + self.runtime.research.snapshot()["work_seconds_remaining"])
 
-    async def loop_checkpoint(self, warning=None):
-        return await ApprovalMiddleware(self.runtime, child=self).loop_checkpoint(warning)
+    async def loop_checkpoint(self, warning=None, *, tools=(), messages=()):
+        return await ApprovalMiddleware(self.runtime, child=self).loop_checkpoint(warning, tools=tools, messages=messages)
 
     @property
     def phase_id(self):
@@ -723,15 +1027,38 @@ class ChildExecution:
         await self.hit_execution_limit("phase_time")
 
     async def hit_execution_limit(self, reason):
+        if self.runtime.automatic_task_allocation:
+            # The isolated executor has already stopped. Hand back its durable
+            # progress; a fresh delegation must share the request's remaining budget.
+            with self.runtime.state_lock:
+                self.info["status"] = "failed"
+                self.info["failure_reason"] = reason
+                self.snapshot_batch()
+                self.runtime._return_to_lead(self.phase_id, digest([self.phase_id, self.info["stage"], reason]),
+                    "本执行窗口已结束；根据已有回执在原目标与剩余总预算内重新安排，不能将中断视为完成。")
+            await self.runtime.persist()
+            return
         with self.runtime.state_lock:
             self.info["status"], self.info["resume_mode"] = "waiting_approval", "continue"
             self.info["resume_reason"] = reason
-            if self.batch is not None:
-                self.info["batch"] = self.batch.export_state()
+            self.snapshot_batch()
         row = await ApprovalMiddleware(self.runtime, child=self)._stage_proposal(reason, trigger="execution_limit")
         with self.runtime.state_lock:
-            self.info["resume_approval_id"] = row["approval_id"]
+            if row is None or self.info.get("returned_to_lead"):
+                self.info["status"] = "failed"
+                self.info.pop("resume_mode", None)
+                self.info.pop("resume_reason", None)
+                self.info.pop("resume_approval_id", None)
+            else:
+                self.info["resume_approval_id"] = row["approval_id"]
         await self.runtime.persist()
+
+    def snapshot_batch(self, *, renewed=False):
+        if self.automatic_web is not None:
+            self.automatic_web.snapshot_batch(renewed=renewed)
+            self.info.pop("batch", None)
+        elif self.batch is not None:
+            self.info["batch"] = self.batch.export_state()
 
     async def saved(self, graph, config):
         self.graph = graph
@@ -739,8 +1066,7 @@ class ChildExecution:
         waiting = any(task.interrupts for task in snapshot.tasks)
         with self.runtime.state_lock:
             self.info["status"] = "waiting_approval" if waiting else "completed"
-            if self.batch is not None:
-                self.info["batch"] = self.batch.export_state()
+            self.snapshot_batch()
         await self.runtime.persist()
         return waiting
 
@@ -767,7 +1093,15 @@ class ChildExecution:
                         "outputs_path": str(paths.sandbox_outputs_dir(store.thread_id, user_id=store.owner))}},
                         context={"thread_id": store.thread_id, "user_id": store.owner}, config={})
                 bound.update(await file_approval_binding(runtime, args["path"]))
-            if call["name"] == "write_conversation_file":
+            if (self.runtime.task_policy is not None and (call["name"] == "write_conversation_file"
+                    or call["name"] == "read_conversation_file" and args.get("output_ref"))):
+                from app.ndt.conversation_files import conversation_file_binding
+                outputs = await self.runtime.conversation_outputs(self)
+                bound.update(await asyncio.to_thread(conversation_file_binding,
+                    owner=self.runtime.store.owner, thread_id=self.runtime.store.thread_id, project_id=self.runtime.store.project_id,
+                    run_id=self.runtime.store.run_id, phase_id=self.phase_id, filename=args.get("filename", ""),
+                    output_ref=args.get("output_ref"), expected_hash=args.get("expected_hash"), outputs=outputs))
+            elif call["name"] == "write_conversation_file":
                 from app.ndt.conversation_files import _filename
                 from deerflow.config.paths import get_paths
                 name = _filename(args["filename"])
@@ -781,7 +1115,7 @@ class ChildExecution:
                 else:
                     bound["resource_version"] = "absent"
                 bound["file_guard"] = {"sandbox_id": "conversation", "path": str(path)}
-        return {"owner": self.runtime.store.owner, "thread_id": self.runtime.store.thread_id,
+        return {"owner": self.runtime.store.owner, "thread_id": self.runtime.store.thread_id, "run_id": self.runtime.store.run_id,
                 "project_id": self.runtime.store.project_id, "phase_id": self.phase_id,
                 "stage": self.info["stage"],
                 "operation": operation, "policy_hash": policy_digest(self.runtime.app_config),
@@ -800,17 +1134,25 @@ class ApprovalMiddleware(AgentMiddleware):
             and getattr(child_operations, "expert_role", None) == "ndt-report-writer")
         self.document_kind = {"ndt-plan-engineer": "plan", "ndt-report-writer": "report"}.get(
             getattr(child_operations, "expert_role", None)) if child else None
+        self.ordinary_text_draft = bool(child and child.info.get("ordinary_text_draft"))
         if child is not None and child.info.get("require_stage_report"):
             from langchain_core.tools import StructuredTool
 
-            async def stage_progress(outcome: Literal["complete", "partial", "blocked"], summary: str, remaining: list[str],
+            async def stage_progress(outcome: Literal["complete", "partial", "blocked"], summary: str, remaining: list[str] | None = None,
+                                      result_body: str | None = None,
+                                     missing_inputs: list[PlanMissingInput] | None = None,
                                      knowledge_claims: list[KnowledgeClaim] | None = None,
                                      wiki_navigation: list[WikiNavigation] | None = None,
                                      wiki_navigation_not_needed_reason: str = "", document_body: str | None = None,
                                      preview_sources: DocumentPreviewSources | None = None,
                                      findings: list[Finding] | None = None):
                 """Report actual stage delivery for lead review. complete: all original-task obligations are answered, including an explicit finding that requested evidence is absent; document source limitations in summary, not as invented unfinished work. partial: necessary work remains executable with the assigned tools and available data. blocked: required external data, permission or user input is missing; hand off verified results and gaps without requesting another execution stage. Never mark unsupported claims as complete."""
-                gaps = list(dict.fromkeys([*remaining, *self._acceptance_gaps()]))
+                scoped_work_order = runtime.task_contract_ref is not None and bool(child.info.get("budget_goal_ids"))
+                if missing_inputs and not ((child.info.get("review_scope") or {}).get("node_id") or scoped_work_order):
+                    return json.dumps({"status": "rejected", "reason": "invalid_stage_report",
+                        "issues": [{"field": "missing_inputs", "message": "只有已绑定目标的工单或计划节点可登记结构化缺项。"}]}, ensure_ascii=False)
+                missing = [PlanMissingInput.model_validate(item).model_dump(mode="json") for item in missing_inputs or []]
+                gaps = list(dict.fromkeys([*(item["question"] for item in missing), *(remaining or []), *self._acceptance_gaps()]))
                 claims = [item.model_dump() if isinstance(item, KnowledgeClaim) else item for item in knowledge_claims or []]
                 with runtime.state_lock:
                     observations = copy.deepcopy(child.info)
@@ -831,7 +1173,33 @@ class ApprovalMiddleware(AgentMiddleware):
                 report = {"outcome": "partial" if outcome == "complete" and gaps else outcome,
                           "summary": summary[:4000], "remaining": gaps[:16], "knowledge_claims": checked["claims"],
                           "knowledge_access": checked["access_checks"]}
-                if self.document_kind:
+                result_refs = getattr(runtime, "result_refs", None)
+                if result_body is not None and result_refs is None:
+                    return json.dumps({"status": "rejected", "reason": "result_contract_unavailable"})
+                if result_refs is not None and not self.document_kind and findings is None:
+                    body = document_body if self.ordinary_text_draft else result_body
+                    if outcome == "complete" and (not isinstance(body, str) or not body.strip()):
+                        return json.dumps({"status": "rejected", "reason": "missing_result_body",
+                            "message": "完整正文尚未提交；请在正文栏提供实际成果，summary不能代替。"}, ensure_ascii=False)
+                    if body:
+                        if scoped_work_order and outcome == "complete":
+                            from app.ndt.delivery_goals import summary_format_issue
+
+                            issue = summary_format_issue(runtime.task_contract["goals"], child.info["budget_goal_ids"], body,
+                                                         project_id=runtime.store.project_id, summary=summary)
+                            if issue:
+                                return json.dumps({"status": "rejected", "reason": "summary_format_mismatch",
+                                                   "message": issue}, ensure_ascii=False)
+                        if (child.info.get("review_scope") or {}).get("node_id"):
+                            # PlanStore owns the immutable full delivery; no second output cache.
+                            report["result_body"] = body
+                        else:
+                            call_id = current_tool_execution_id.get()
+                            report["result_submission"] = await result_refs.save_submission(child.phase_id, body, tool_call_id=call_id)
+                            report["result_submission_call_id"] = call_id
+                if missing:
+                    report["missing_inputs"] = missing
+                if self.document_kind or self.ordinary_text_draft:
                     report["document_body"] = document_body
                 if self.document_preview and preview_sources is not None:
                     report["preview_sources"] = DocumentPreviewSources.model_validate(preview_sources).model_dump()
@@ -850,7 +1218,8 @@ class ApprovalMiddleware(AgentMiddleware):
                     "max_knowledge_claims": 64, "note": "按原任务保留最少充分结论，合并同一片段不必要的逐句拆分；超过上限的必答内容须分批，不静默丢弃。只修订指出的问题，不重贴整份错误清单。"}, ensure_ascii=False)
 
             self.tools = [StructuredTool.from_function(coroutine=stage_progress,
-                args_schema=PreviewStageProgress if self.document_preview else DocumentStageProgress if self.document_kind
+                args_schema=PreviewStageProgress if self.document_preview else CompleteDocumentStageProgress if self.ordinary_text_draft
+                else DocumentStageProgress if self.document_kind
                 else QualityStageProgress if child.info.get("expert_role") == "ndt-quality-reviewer" else StageProgress,
                 handle_validation_error=validation_feedback)]
 
@@ -858,8 +1227,12 @@ class ApprovalMiddleware(AgentMiddleware):
         if self.child is not None:
             return self.child.info
         info = self.control.state.setdefault("lead", {
-            "phase_id": "lead", "stage": 1, "model_calls": 0, "stage_tool_calls": 0,
+            "phase_id": "lead", "stage": 1, "model_calls": 0, "stage_tool_calls": 0, "stage_tool_calls_peak": 0,
             "tools": ["ndt_action", "research_review", "ask_clarification", "read_knowledge_handoff"]})
+        if self.control.result_refs is not None:
+            for key in ("tools", "allowed_tools"):
+                if key in info and "read_result" not in info[key]:
+                    info[key].append("read_result")
         return _restrict_lead_scope(info)
 
     def _acceptance_gaps(self):
@@ -886,6 +1259,20 @@ class ApprovalMiddleware(AgentMiddleware):
             return batch
         return None
 
+    def _web_handoff_at_phase_time(self):
+        """Use the executor's remaining window to settle an already admitted read-only batch."""
+        if not self.child or not self.child.batch or self.child.batch.report or self.child.batch.closed:
+            return False
+        info = self.child.info
+        if (self._pending_stage_approval() is not None or self.document_kind is not None
+                or set(info["tools"]) - _READ_TOOLS - _CONTROL_TOOLS
+                or info.get("lease_calls") == 0
+                or info["model_calls"] >= self.control.app_config.subagents.approvals.max_model_calls_per_phase
+                or not self.child.batch.run.can_continue_work()):
+            return False
+        self.child.batch.prepare_handoff(phase_ending=True)
+        return True
+
     @hook_config(can_jump_to=["end"])
     async def abefore_model(self, state, runtime):
         self.control.check_identity()
@@ -898,15 +1285,25 @@ class ApprovalMiddleware(AgentMiddleware):
         if self.control.state.get("stopped"):
             return {"messages": [AIMessage(content=self._partial_answer(),
                     additional_kwargs={"research_delivery_gated": True, "approval_stopped": True})], "jump_to": "end"}
+        if self.child is None and self.control.research is not None:
+            if answer := self.control.research.unreviewed_delivery(only_stalled=True):
+                return {"messages": [AIMessage(content=answer,
+                                              additional_kwargs={"research_delivery_gated": True})], "jump_to": "end"}
         if self.child and self.child.info.get("stage_report"):
             report = self.child.info["stage_report"]
             answer = report["summary"]
-            if self.document_kind and report.get("document_body"):
+            if report.get("result_body"):
+                answer = report["result_body"]
+            elif self.document_kind and report.get("document_body"):
                 body = report["document_body"]
                 answer = f':::ndt-document{{kind="{self.document_kind}"}}\n' + body + ("" if body.endswith("\n") else "\n") + ":::\n\n" + answer
+            elif self.ordinary_text_draft and report.get("document_body"):
+                answer = report["document_body"]
             return {"messages": [AIMessage(content=answer)], "jump_to": "end"}
         if blocked_web := self._blocked_web_handoff():
-            return {"messages": [AIMessage(content=blocked_web.task.blocked_diagnostic())], "jump_to": "end"}
+            answer = ("已登记可供核验的来源及当前缺口。" if blocked_web.report.get("claims")
+                      else blocked_web.task.blocked_diagnostic())
+            return {"messages": [AIMessage(content=answer)], "jump_to": "end"}
         if not (self.child and self.child.batch and self.child.batch.report and
                 self.child.batch.report.get("outcome") == "ready_for_review"):
             info = self.phase_info()
@@ -923,6 +1320,8 @@ class ApprovalMiddleware(AgentMiddleware):
             tool_budget_due = self.child and info.get("require_stage_report") and info["stage_tool_calls"] >= self._tool_limit()
             reason = "phase_time" if self.child and self.child.deadline is not None and time.monotonic() >= self.child.deadline else "phase_budget" if info["model_calls"] >= limit or info.get("lease_calls") == 0 or tool_budget_due else (
                 "graph_checkpoint" if step >= config.get("recursion_limit", 512) - 16 else None)
+            if reason == "phase_time" and self._web_handoff_at_phase_time():
+                return None  # ResearchMiddleware requests the existing batch's handoff.
             # Use the remaining allowance to review delivery before asking to expand it.
             if (reason in {"phase_time", "phase_budget"} or limit > 1 and info["model_calls"] == limit - 1):
                 if await self._request_stage_report():
@@ -1012,17 +1411,26 @@ class ApprovalMiddleware(AgentMiddleware):
             }}}])
         # Only the audited action recorded by the tool can satisfy this plan node.
         actions = self.child.trace.snapshot() if self.child.trace is not None else self.child.info.get("trace", [])
-        published = any(action.get("operation") == "result_publish" and action.get("state") == "succeeded"
-                        and (refs := action.get("output_refs") or {}).get("published_result_id")
-                        and (refs.get("analysis_id"), refs.get("result_id"), refs.get("output_sha256"))
-                        == (source.analysis_id, source.result_id, source.output_sha256)
-                        for action in actions)
+        published = next((refs for action in actions if action.get("operation") == "result_publish" and action.get("state") == "succeeded"
+                          and (refs := action.get("output_refs") or {}).get("published_result_id")
+                          and (refs.get("analysis_id"), refs.get("result_id"), refs.get("output_sha256"))
+                          == (source.analysis_id, source.result_id, source.output_sha256)), None)
         summary = "已将本轮绑定的 IAE 分析结果发布到当前项目。" if published else "尚未取得绑定结果的发布成功回执。"
         return AIMessage(content="", tool_calls=[{"name": "stage_progress", "id": f"report-publish-stage-{self.child.phase_id}",
             "args": {"outcome": "complete" if published else "blocked", "summary": summary,
+                     **({"result_body": summary + "\n发布编号：" + published["published_result_id"]}
+                        if published and self.control.result_refs is not None else {}),
                      "remaining": [] if published else ["确认绑定的分析结果是否已发布。"]}}])
 
     async def awrap_model_call(self, request, handler):
+        user = await self.control.execution_identity()
+        token = set_current_user(user)
+        try:
+            return await self._execute_model_call(request, handler)
+        finally:
+            reset_current_user(token)
+
+    async def _execute_model_call(self, request, handler):
         if self.child and self.child.info.get("returned_to_lead"):
             return ModelResponse(result=[AIMessage(content="原委派已撤回，由主智能体重新评估。", additional_kwargs={"stage_blocked": True})])
         if publication := self._pinned_publication_step(request):
@@ -1127,18 +1535,27 @@ class ApprovalMiddleware(AgentMiddleware):
         # Resume the durable proposal even when a restarted execution window
         # no longer reproduces the original time/budget boundary.
         row = self._pending_stage_approval()
+        if row is None and self.control.automatic_task_allocation:
+            proposal = await self._stage_proposal(reason, tool_call_ids=tool_call_ids, queued_calls=queued_calls, internal=True)
+            if proposal is None:
+                return "return_to_lead"
+            applied = await self.control.on_owner_loop(self.control.allocate_stage, proposal, self.child)
+            return "phase" if applied else "return_to_lead"
         if row is None:
             row = (await self._stage_proposal(reason, tool_call_ids=tool_call_ids, queued_calls=queued_calls)
                    if tool_call_ids else await self._stage_proposal(reason))
+            if row is None:
+                return "return_to_lead"
         with self.control.state_lock:
             self.phase_info()["stage_approval_id"] = row["approval_id"]
         await self.control.persist()
         choice, approved = await self.control.resolve(row, return_row=True)
         if choice != "stop":
-            await self.control.on_owner_loop(self.control.apply_stage, approved, choice, self.child)
+            if await self.control.on_owner_loop(self.control.apply_stage, approved, choice, self.child) is False:
+                choice = "return_to_lead"
         return choice
 
-    async def loop_checkpoint(self, warning=None):
+    async def loop_checkpoint(self, warning=None, *, tools=(), messages=()):
         info = self.phase_info()
         row_id = info.get("loop_approval_id")
         if row_id is None:
@@ -1150,8 +1567,21 @@ class ApprovalMiddleware(AgentMiddleware):
                 and row["proposal"]["binding"]["stage"] == info["stage"]), None)
         if row_id is None and warning is None:
             return None
+        if row_id is None and self.control.automatic_task_allocation:
+            choice = await self._stage_request("no_result")
+            return (AIMessage(content="当前阻塞已交回主智能体处理。", additional_kwargs={"stage_blocked": True})
+                    if choice == "return_to_lead" else choice)
         if row_id is None:
+            if self.child is None and tools and set(tools) == {"research_review"}:
+                evidence = self.control.research.unreviewed_delivery() if self.control.research is not None else None
+                return AIMessage(content=evidence or self._partial_answer("证据复核未取得新进展，已保留可交付结果及缺口。"),
+                                 additional_kwargs={"research_delivery_gated": True})
+            if (self.child is not None and self.child.batch is None and tools and set(tools) <= STANDARD_OPERATIONS
+                    and self._local_standard_lookup_blocked(messages)):
+                return await self._standard_lookup_handoff()
             row = await self._stage_proposal("no_result", trigger="loop_detection")
+            if row is None:
+                return AIMessage(content="当前阻塞已交回主智能体处理。", additional_kwargs={"stage_blocked": True})
             with self.control.state_lock:
                 info["loop_approval_id"] = row["approval_id"]
             await self.control.persist()
@@ -1161,14 +1591,21 @@ class ApprovalMiddleware(AgentMiddleware):
                 info["loop_approval_id"] = row_id
         choice, approved = await self.control.resolve(row, return_row=True)
         if choice != "stop":
-            await self.control.on_owner_loop(self.control.apply_stage, approved, choice, self.child)
+            if await self.control.on_owner_loop(self.control.apply_stage, approved, choice, self.child) is False:
+                choice = "return_to_lead"
         with self.control.state_lock:
             info.pop("loop_approval_id", None)
         await self.control.persist()
+        if choice == "return_to_lead":
+            return AIMessage(content="当前阻塞已交回主智能体处理。", additional_kwargs={"stage_blocked": True})
         return choice
 
-    async def _stage_proposal(self, reason, *, trigger=None, tool_call_ids=(), queued_calls=()):
+    async def _stage_proposal(self, reason, *, trigger=None, tool_call_ids=(), queued_calls=(), internal=False):
         info = self.phase_info()
+        batch = self.child.batch if self.child is not None else None
+        if batch is not None:
+            with self.control.state_lock:
+                self.child.snapshot_batch()
         stage = info["stage"]
         binding = {"owner": self.control.store.owner, "thread_id": self.control.store.thread_id,
                    "project_id": self.control.store.project_id, "phase_id": info["phase_id"], "stage": stage,
@@ -1178,7 +1615,7 @@ class ApprovalMiddleware(AgentMiddleware):
             binding["assignment_sha256"] = digest(info["review_scope"]) if "review_scope" in info else None
             if assignment := (info.get("review_scope") or {}).get("task"):
                 binding["display"].append(assignment[:300])
-        summary = (self.child.batch.report or {}).get("summary", "") if self.child and self.child.batch else ""
+        summary = (batch.report or {}).get("summary", "") if batch is not None else ""
         report = info.get("stage_report") or {}
         summary = summary or report.get("summary") or info.get("assignment", "原任务的协调与交付")
         gaps = list(dict.fromkeys([*report.get("remaining", []), *self._acceptance_gaps()]))
@@ -1186,10 +1623,22 @@ class ApprovalMiddleware(AgentMiddleware):
             summary += "\n未完成：" + "；".join(gaps)
         budget = self.control.research.snapshot() if self.control.research is not None else {}
         budget.update(self._phase_budget())
-        return await self.control.request(info["phase_id"], reason=reason, operation="stage_continue",
-            arguments={"stage": stage, "reason": reason, **({"trigger": trigger} if trigger else {}),
+        arguments = {"stage": stage, "reason": reason, **({"trigger": trigger} if trigger else {}),
                        **({"tool_call_ids": list(tool_call_ids)} if tool_call_ids else {}),
-                       **({"queued_calls": queued_calls} if queued_calls else {})}, binding=binding, summary=summary,
+                       **({"queued_calls": queued_calls} if queued_calls else {})}
+        recovery = recovery_context(self.control, info, {"operation": "stage_continue", "reason_code": reason, "arguments": arguments}, batch=batch)
+        if not recovery["can_continue"]:
+            with self.control.state_lock:
+                self.control._return_to_lead(info["phase_id"], digest([binding, recovery["reason_code"]]),
+                    "当前续行无法解除阻塞：" + recovery["reason_code"] + "；下一步：" + "、".join(recovery["next_actions"]))
+            await self.control.persist()
+            return None
+        arguments["recovery"] = recovery
+        if internal:
+            return {"reason_code": reason, "operation": "stage_continue", "binding": binding,
+                    "arguments": arguments, "summary": summary, "budget": budget}
+        return await self.control.request(info["phase_id"], reason=reason, operation="stage_continue",
+            arguments=arguments, binding=binding, summary=summary,
             budget=budget)
 
     async def _cancelled_tool_result(self, call, call_id, phase_id):
@@ -1211,6 +1660,10 @@ class ApprovalMiddleware(AgentMiddleware):
     async def _tool_stage_request(self, request, reason):
         phase_id = self.child.phase_id if self.child else "lead"
         call = request.tool_call
+        if reason == "phase_time" and self._web_handoff_at_phase_time():
+            return ToolMessage(content=json.dumps({"status": "blocked", "effect_status": "not_started",
+                "reason": "research_handoff", "message": "本批读取窗口即将结束，请先提交已有证据和缺口。"}, ensure_ascii=False),
+                tool_call_id=call["id"], name=call["name"], status="error")
         if reason == "phase_budget" and self._single_step_handoff() and self._pending_stage_approval() is None:
             return ToolMessage(content="本次单步额度已用完，请先汇总已取得的结果。", tool_call_id=call["id"],
                                name=call["name"], status="error")
@@ -1271,6 +1724,34 @@ class ApprovalMiddleware(AgentMiddleware):
         return admitted
 
     async def awrap_tool_call(self, request, handler):
+        user = await self.control.execution_identity()
+        token = set_current_user(user)
+        lease = object()
+        call_id = digest([self.control.store.run_id, self.child.phase_id if self.child else "lead", request.tool_call["id"]])
+        try:
+            return await self._execute_tool_call(request, handler, lease=lease)
+        finally:
+            with self.control.state_lock:
+                if self.control.active_effects.get(call_id) is lease:
+                    del self.control.active_effects[call_id]
+            reset_current_user(token)
+
+    async def _mcp_access_error(self, request):
+        if not is_mcp_tool(getattr(request, "tool", None)):
+            return None
+        try:
+            if getattr(require_current_user(), "system_role", None) != "admin":
+                raise PermissionError("MCP tools require the current administrator role")
+            await asyncio.to_thread(current_mcp_identity, request.tool)
+        except PermissionError:
+            call = request.tool_call
+            return ToolMessage(content=json.dumps({"state": "failed", "error_code": "permission_denied",
+                "reason": "mcp_identity_unavailable", "effect_status": "not_started",
+                "message": "MCP 工具的当前身份、配置或账号权限未通过校验，未执行。"}, ensure_ascii=False),
+                tool_call_id=call["id"], name=call["name"], status="error")
+        return None
+
+    async def _execute_tool_call(self, request, handler, *, lease):
         self.control.check_identity()
         call = request.tool_call
         if self.child is None and call["name"] in _WORKER_ONLY_TOOLS:
@@ -1282,18 +1763,50 @@ class ApprovalMiddleware(AgentMiddleware):
         if self.child and self.child.info.get("returned_to_lead"):
             call_id = digest([self.control.store.run_id, self.child.phase_id, call["id"]])
             return await self._cancelled_tool_result(call, call_id, self.child.phase_id)
-        if self.child is None:
-            await self.control.check_stopped()
+        await self.control.check_stopped()
         while not self.control.state.get("stopped") and self.control.pending():
             interrupt({"approval_ids": [row["approval_id"] for row in self.control.pending()]})
         if self.control.state.get("stopped"):
             return ToolMessage(content="用户已停止本次任务，未执行该操作。", tool_call_id=call["id"], name=call["name"], status="error")
+        local_only = ((self.control.task_policy or {}).get("local_sources_only")
+                      or self.child is not None and self.child.info.get("local_sources_only"))
+        if local_only and (call["name"] in {"web_search", "web_fetch"} or is_mcp_tool(getattr(request, "tool", None))):
+            return ToolMessage(content=json.dumps({"state": "failed", "reason": "local_sources_only", "effect_status": "not_started",
+                "message": "本任务限定使用本地资料，未调用外部检索或 MCP 工具。"}, ensure_ascii=False),
+                tool_call_id=call["id"], name=call["name"], status="error")
+        if self.child is not None and (call["name"] == "ndt_action" or operation in _EVIDENCE_OPERATIONS):
+            goal_ids = self.child.info.get("budget_goal_ids") or (self.child.info.get("review_scope") or {}).get("user_goal_ids")
+            contract = self.control.task_contract
+            if call["name"] in {"web_search", "web_fetch"}:
+                urls = assigned_web_urls(contract, goal_ids)
+                url = (call.get("args") or {}).get("url")
+                if urls is not None and (call["name"] != "web_fetch" or not isinstance(url, str) or url not in urls):
+                    return ToolMessage(content=json.dumps({"state": "failed", "error_code": "permission_denied",
+                        "reason": "web_source_scope", "effect_status": "not_started",
+                        "message": "仅可读取本工单指定的原始网址，未执行搜索或访问其他页面。"}, ensure_ascii=False),
+                        tool_call_id=call["id"], name=call["name"], status="error")
+            reads = project_read_scope(contract, goal_ids)
+            if reads and operation not in reads:
+                return ToolMessage(content=json.dumps({"state": "failed", "error_code": "permission_denied",
+                    "reason": "project_registration_only" if reads == {"project"} else "project_source_scope",
+                    "effect_status": "not_started", "message": "本工单仅允许读取：" + ", ".join(sorted(reads))},
+                    ensure_ascii=False), tool_call_id=call["id"], name=call["name"], status="error")
+            if uses_only_conversation_inputs(contract, goal_ids):
+                return ToolMessage(content=json.dumps({"state": "failed", "error_code": "permission_denied",
+                    "reason": "attachment_source_only", "effect_status": "not_started",
+                    "message": "本工单的资料来源为已绑定的会话附件。请用 read_conversation_file 读取工单提供的引用。"},
+                    ensure_ascii=False), tool_call_id=call["id"], name=call["name"], status="error")
+        if message := await self._mcp_access_error(request):
+            return message
         phase_id = self.child.phase_id if self.child else "lead"
         call_id = digest([self.control.store.run_id, phase_id, call["id"]])
         argument_hash = digest(call.get("args") or {})
         receipt = await self.control.on_owner_loop(self.control.store.receipt, call_id)
         if receipt is not None and receipt["arguments_hash"] != argument_hash:
             raise ApprovalConflict("恢复的工具参数与原调用不一致。")
+        if receipt is None or receipt["state"] != "completed":
+            if message := self._evidence_handoff_gate(request, operation):
+                return message
         if self.child is not None and call["name"] == "ndt_action" and self.child.operations is not None:
             from app.ndt.tools import NdtTools
             if isinstance(self.child.operations, NdtTools):
@@ -1308,15 +1821,42 @@ class ApprovalMiddleware(AgentMiddleware):
                         "effect_status": "not_started", "message": "本角色无权执行该操作，请交回主智能体分配给对应专家；批准不能扩大角色权限。"}, ensure_ascii=False),
                         tool_call_id=call["id"], name=call["name"], status="error")
             await self.child.operations.revalidate_evidence()
+        knowledge_search = {}
+        duplicate_in_batch = False
+        if self.child is not None and not is_mcp_tool(getattr(request, "tool", None)):
+            from app.ndt.kb.handoff import knowledge_search_key
+
+            search_key = knowledge_search_key(call)
+            if search_key is not None:
+                batch = _tool_batch(request)
+                position = next(index for index, item in enumerate(batch) if item["id"] == call["id"])
+                duplicate_in_batch = any(knowledge_search_key(item) == search_key for item in batch[:position])
+                with self.control.state_lock:
+                    prior_search = self.child.info.get("pending_knowledge_searches", {}).get(call_id)
+                if receipt is not None and receipt["state"] == "completed" and prior_search is not None:
+                    knowledge_search = prior_search
+                else:
+                    knowledge_search["round_id"] = digest([item["id"] for item in batch])
+                if receipt is None or receipt["state"] != "completed":
+                    from app.ndt.kb.runtime import general_search_revision, standard_search_revision
+
+                    search_operation = search_key["operation"]
+                    scope = "public" if search_operation.startswith("search_public_") else "private"
+                    revision = standard_search_revision if search_operation in STANDARD_SEARCH_OPERATIONS else general_search_revision
+                    knowledge_search["source_revision"] = await asyncio.to_thread(revision, self.control.store.owner, scope)
         if receipt is not None and receipt["state"] == "completed":
             message = ToolMessage.model_validate(receipt["response"])
-            message = self._record_success(call_id, call, message)
+            message = self._record_success(call_id, call, message, **knowledge_search)
             await self.control.persist()
             return message
-        if self.child is not None:
+        if knowledge_search:
             from app.ndt.kb.handoff import knowledge_search_stop
+            stopped_search = None
             with self.control.state_lock:
-                stopped_search = knowledge_search_stop(self.child.info, call)
+                if duplicate_in_batch:
+                    stopped_search = "同一轮已提交相同的标准或资料查询，请使用该查询的结果。"
+                elif knowledge_search.get("source_revision") is not None:
+                    stopped_search = knowledge_search_stop(self.child.info, call, **knowledge_search)
             if stopped_search:
                 return ToolMessage(content=json.dumps({"status": "blocked", "reason": "knowledge_search_no_progress",
                     "message": stopped_search, "retry_allowed": False}, ensure_ascii=False),
@@ -1330,12 +1870,19 @@ class ApprovalMiddleware(AgentMiddleware):
             call["name"] == "ndt_action" and operation in READ_ONLY_OPERATIONS | _CONTROL_OPERATIONS)
         if self.child is not None and call["name"] in self.child.info.get("read_tools", []):
             read_only = True
+        if call["name"] == "ndt_action" and operation == "software_preflight":
+            read_only = False  # A configured plugin may launch a host process.
         mcp_sourced = is_mcp_tool(getattr(request, "tool", None))
         if mcp_sourced:
-            read_only = False
+            declared = await asyncio.to_thread(mcp_read_policy, request.tool)
+            read_only = (self.control.task_policy is not None and "read" in self.control.task_policy["effects"]
+                         and declared is not None and mcp_read_arguments_match(declared, call.get("args") or {}))
         resuming_dispatch = (self.child is None and call["name"] == "ndt_action" and operation in _CONTROL_OPERATIONS
                              and receipt is not None and receipt["state"] == "waiting")
-        if operation not in _CONTROL_TOOLS:
+        closing_control = (self.control.task_policy is not None and self.child is None
+                           and self.control.research.closing["started"]
+                           and call["name"] in {"ndt_delivery", "research_review", "report_source_review"})
+        if operation not in _CONTROL_TOOLS and not closing_control:
             if self.child and self.child.deadline is not None and time.monotonic() >= self.child.deadline:
                 if message := await self._tool_stage_request(request, "phase_time"):
                     return message
@@ -1354,7 +1901,63 @@ class ApprovalMiddleware(AgentMiddleware):
             if self.child and not await self._admit_repeat_work_order(call["name"]):
                 return ToolMessage(content="本次工具额度未获批准，请交接已有资料与缺口。",
                                    tool_call_id=call["id"], name=call["name"], status="error")
-        preflight_error = None
+        preflight_error, binding = None, {}
+        input_binding = None
+        if self.child is not None and self.control.task_contract is not None:
+            sources = self.control.selected_inputs(self.child.info.get("budget_goal_ids", []),
+                selected_refs=self.child.info.get("input_refs"))
+            if call["name"] == "read_conversation_file" and (call.get("args") or {}).get("input_ref"):
+                from app.ndt.conversation_files import conversation_input_binding
+                input_binding = await asyncio.to_thread(conversation_input_binding,
+                    owner=self.control.store.owner, thread_id=self.control.store.thread_id,
+                    input_ref=call["args"]["input_ref"], inputs=sources)
+            elif call["name"] == "read_conversation_file" and not (call.get("args") or {}).get("output_ref"):
+                return ToolMessage(content="请使用本工单已经绑定的 input_ref 读取输入，或使用已交接的 output_ref 读取成果。",
+                    tool_call_id=call["id"], name=call["name"], status="error")
+            if call["name"] == "stage_progress" and (call.get("args") or {}).get("outcome") == "complete" and sources:
+                from app.ndt.conversation_files import conversation_input_binding, conversation_input_coverage
+                receipts = await self.control.on_owner_loop(self.control.store.effect_receipts)
+                missing = []
+                for source in sources:
+                    await asyncio.to_thread(conversation_input_binding, owner=self.control.store.owner,
+                        thread_id=self.control.store.thread_id, input_ref=source["input_ref"], inputs=sources)
+                    coverage = conversation_input_coverage(source, receipts, owner=self.control.store.owner,
+                        thread_id=self.control.store.thread_id, project_id=self.control.store.project_id,
+                        run_id=self.control.store.run_id, phase_ids={self.child.phase_id})
+                    if not coverage["complete"]:
+                        missing.append(coverage)
+                if missing:
+                    return ToolMessage(content=json.dumps({"status": "rejected", "reason": "incomplete_input_read",
+                        "inputs": missing, "message": "尚未读齐本工单所选输入。按 input_ref 继续读取缺失范围后再交付。"}, ensure_ascii=False),
+                        tool_call_id=call["id"], name=call["name"], status="error")
+            if (call["name"] == "stage_progress" and (call.get("args") or {}).get("outcome") == "complete"
+                    and not (self.child.info.get("review_scope") or {}).get("node_id")):
+                from app.ndt.contract_delivery import file_body_matches
+                from app.ndt.conversation_files import conversation_file_binding
+                targets = [goal.get("delivery_target") for goal in self.control.task_contract["goals"]
+                    if goal["id"] in self.child.info.get("budget_goal_ids", [])
+                    and (goal.get("delivery_target") or {}).get("kind") == "conversation_file"]
+                outputs = await self.control.conversation_outputs(self.child) if targets else []
+                for target in targets:
+                    matches = [item for item in outputs if item["writer_phase_id"] == self.child.phase_id
+                        and (not target.get("filename") or os.path.normcase(item["filename"]) == os.path.normcase(target["filename"]))]
+                    if not matches:
+                        return ToolMessage(content=json.dumps({"status": "rejected", "reason": "missing_required_output",
+                            "target": target, "message": "本任务要求交付会话文件，但尚无本工单的成功写入回执。请实际写入成果，再报告complete。"}, ensure_ascii=False),
+                            tool_call_id=call["id"], name=call["name"], status="error")
+                    for output in matches:
+                        await asyncio.to_thread(conversation_file_binding, owner=self.control.store.owner,
+                            thread_id=self.control.store.thread_id, project_id=self.control.store.project_id,
+                            run_id=self.control.store.run_id, phase_id=self.child.phase_id, output_ref=output["output_ref"],
+                            expected_hash=output["content_hash"], outputs=outputs)
+                    body = call["args"].get("result_body")
+                    if isinstance(body, str) and not file_body_matches(self.control.task_contract,
+                            self.child.info["budget_goal_ids"], matches, hashlib.sha256(body.encode("utf-8")).hexdigest()):
+                        return ToolMessage(content=json.dumps({"status": "rejected", "reason": "file_body_mismatch",
+                            "target": target, "message": "文件与提交正文不一致。核对写入回执，必要时修订原文件，再将保存的完整原文逐字填入 result_body，保留换行。"},
+                            ensure_ascii=False), tool_call_id=call["id"], name=call["name"], status="error")
+        if self.child is not None and call["name"] == "read_conversation_file" and (call.get("args") or {}).get("output_ref"):
+            binding = await self.child.binding(call, runtime=request.runtime)
         if self.child is not None and not read_only:
             binding = await self.child.binding(call, runtime=request.runtime)
             if (receipt is None and not mcp_sourced and not binding.get("resource_unavailable")
@@ -1371,17 +1974,52 @@ class ApprovalMiddleware(AgentMiddleware):
             return ToolMessage(content="用户已停止执行。", tool_call_id=call["id"], name=call["name"], status="error")
         if self.child and self.child.info.get("returned_to_lead"):
             return await self._cancelled_tool_result(call, call_id, phase_id)
-        if operation not in _CONTROL_TOOLS and not resuming_dispatch:
+        handoff_control = operation in {"stage_progress", "research_progress", "ask_clarification"} and not mcp_sourced
+        if self.control.task_policy is not None and not closing_control and not handoff_control:
+            if not self.control.research.reserve_tool_attempt(call_id, operation):
+                return ToolMessage(content=json.dumps({"status": "blocked", "reason": "request_budget_exhausted",
+                    "effect_status": "not_started", "message": "本请求的执行预算已用完，请交接已核实成果与剩余缺口。"}, ensure_ascii=False),
+                    tool_call_id=call["id"], name=call["name"], status="error")
+            await self.control.persist()
+        if operation not in _CONTROL_TOOLS and not resuming_dispatch and not closing_control:
             if not self._reserve_tool_slot():
                 if message := await self._tool_stage_request(request, "phase_budget"):
                     return message
                 return await self.awrap_tool_call(request, handler)
+            if knowledge_search:
+                with self.control.state_lock:
+                    self.child.info.setdefault("pending_knowledge_searches", {})[call_id] = knowledge_search
             await self.control.persist()
+        # Waiting for a human decision does not preserve the old account or
+        # server configuration. The enclosing wrapper resets this fresh context.
+        set_current_user(await self.control.execution_identity())
+        if message := await self._mcp_access_error(request):
+            return message
+        if await self.control.check_stopped():
+            return ToolMessage(content="用户已停止执行。", tool_call_id=call["id"], name=call["name"], status="error")
+        if self.child is not None and call["name"] == "ndt_action":
+            check_permissions = getattr(self.child.operations, "check_action_permissions", None)
+            if callable(check_permissions):
+                await check_permissions(call["args"]["action"])
+        if self.control.task_policy is not None and self.child is not None and not read_only and preflight_error is None:
+            if message := await self.control.on_owner_loop(self._reserve_effect, call, call_id, binding, lease):
+                return message
         await self.control.on_owner_loop(self.control.store.record_call, call_id, phase_id=phase_id,
             tool_name=call["name"], arguments_hash=argument_hash, state="started")
         token = current_tool_execution_id.set(call_id)
         runtime_token = current_approval_runtime.set(self.control)
+        from app.ndt.kb.search_results import current_search_scope
+
+        search_scope_token = current_search_scope.set((self.control, phase_id))
         file_token = None
+        conversation_token = None
+        input_token = None
+        if input_binding is not None:
+            from app.ndt.conversation_files import conversation_input_access
+            input_token = conversation_input_access.set(input_binding)
+        if binding.get("conversation_output"):
+            from app.ndt.conversation_files import conversation_file_access
+            conversation_token = conversation_file_access.set(binding)
         if self.child is not None and not read_only and binding.get("file_guard"):
             guard = binding["file_guard"]
             file_token = approved_file_versions.set({(guard["sandbox_id"], guard["path"]): binding["resource_version"]})
@@ -1390,7 +2028,13 @@ class ApprovalMiddleware(AgentMiddleware):
                 rejected = await self.child.operations.execute(call["args"]["action"], runtime=request.runtime, preflight_error=preflight_error)
                 result = ToolMessage(content=json.dumps(rejected, ensure_ascii=False), tool_call_id=call["id"], name=call["name"])
             else:
-                result = await handler(request)
+                if self.control.task_policy is None:
+                    result = await handler(request)
+                else:
+                    budget = self.control.research.snapshot()
+                    remaining = budget["seconds_remaining" if closing_control or handoff_control else "work_seconds_remaining"]
+                    async with asyncio.timeout(remaining):
+                        result = await handler(request)
         except GraphBubbleUp:
             await self.control.on_owner_loop(self.control.store.record_call, call_id, phase_id=phase_id,
                 tool_name=call["name"], arguments_hash=argument_hash, state="waiting")
@@ -1404,10 +2048,15 @@ class ApprovalMiddleware(AgentMiddleware):
                                    tool_call_id=call["id"], name=call["name"], status="error")
             raise
         finally:
+            if input_token is not None:
+                conversation_input_access.reset(input_token)
+            if conversation_token is not None:
+                conversation_file_access.reset(conversation_token)
             if file_token is not None:
                 approved_file_versions.reset(file_token)
             current_tool_execution_id.reset(token)
             current_approval_runtime.reset(runtime_token)
+            current_search_scope.reset(search_scope_token)
         if isinstance(result, ToolMessage):
             result = normalize_tool_result(result)
             if self.child is not None and call["name"] == "stage_progress":
@@ -1436,13 +2085,34 @@ class ApprovalMiddleware(AgentMiddleware):
                 return await self.awrap_tool_call(request, handler)
             if uncertain_effect and self.child is not None:
                 await self._unknown_effect(call, call_id, operation)
-            result = self._record_success(call_id, call, result)
+            result = self._record_success(call_id, call, result, **knowledge_search)
         await self.control.persist()
         # A replayed interrupt can return an earlier wake-up. A newly discovered
         # sibling approval must pause this tool again, not commit its waiting result.
         while self.child is None and not self.control.state.get("stopped") and self.control.pending():
             interrupt({"approval_ids": [row["approval_id"] for row in self.control.pending()]})
         return result
+
+    def _evidence_handoff_gate(self, request, operation):
+        if (self.child is None or not _evidence_stage_worker(self.child.info) or operation not in _EVIDENCE_OPERATIONS
+                or is_mcp_tool(getattr(request, "tool", None))):
+            return None
+        report = self.child.info.get("stage_report") or {}
+        if report.get("outcome") in {"complete", "blocked"}:
+            reason = "evidence_stage_settled"
+            detail = "当前阶段已交接，请由主智能体复核已有证据和缺口。"
+        else:
+            # Parallel tools cannot run ahead of a terminal handoff in their batch.
+            reports = [call.get("args") or {} for call in _tool_batch(request) if call["name"] == "stage_progress"]
+            if not any(item.get("outcome") == "blocked" or
+                       item.get("outcome") == "complete" and item.get("remaining") == [] and not self._acceptance_gaps()
+                       for item in reports):
+                return None
+            reason = "evidence_handoff_pending"
+            detail = "同批已提交阶段交接。请先使用交接结果，若交接被退回，再单独提交仍然必要的操作。"
+        call = request.tool_call
+        return ToolMessage(content=json.dumps({"status": "blocked", "reason": reason, "effect_status": "not_started",
+            "message": detail}, ensure_ascii=False), tool_call_id=call["id"], name=call["name"], status="error")
 
     async def _authorize_child_write(self, call, request, *, phase_id, call_id, argument_hash, operation, receipt, binding):
         """Resolve exact write grants or return a saved/blocked outcome."""
@@ -1457,6 +2127,25 @@ class ApprovalMiddleware(AgentMiddleware):
             await self.control.persist()
             return message
         uncertain = bool(receipt and receipt["state"] in {"started", "unknown"})
+        if self.control.task_policy is not None:
+            with self.control.state_lock:
+                active = call_id in self.control.active_effects
+            if active:
+                return self._effect_in_progress(call)
+            if uncertain:
+                await self._unknown_effect(call, call_id, operation)
+                return ToolMessage(content=json.dumps({"status": "blocked", "reason": "unknown_effect",
+                    "effect_status": "unknown", "retry_allowed": False}, ensure_ascii=False),
+                    tool_call_id=call["id"], name=call["name"], status="error")
+            if message := await self._task_effect_conflict(call, call_id, binding):
+                return message
+            if await self._task_write_admitted(call, binding):
+                with self.control.state_lock:
+                    self.child.info.setdefault("write_authorizations", {})[call_id] = {
+                        "operation": operation, "status": "task_authorized", "scope": "task",
+                        "engineering_approval": False,
+                        "notice": "操作在本次任务的既有授权内自动执行；未追加用户确认，执行授权不构成工程批准。"}
+                return None
         granted = None if uncertain else next((row for row in reversed(self.control.approvals)
             if row["state"] == "decided" and row["phase_id"] == phase_id and row.get("grant") and approved_for_presentation(row)
             and row["proposal"]["operation"] == operation
@@ -1489,6 +2178,159 @@ class ApprovalMiddleware(AgentMiddleware):
                 "notice": "本次操作已触发执行审批，并已获得用户确认后执行。不能表述为未触发审批、无需审批或未暂停。执行授权不构成工程批准。"}
         return None
 
+    async def _task_write_admitted(self, call, binding):
+        effects = self.control.task_policy["effects"]
+        if binding.get("resource_unavailable"):
+            return False
+        if call["name"] == "ndt_action":
+            from app.ndt.task_outputs import stable_effect_key, task_owned_draft
+            from app.ndt.tools import NdtTools
+            if not isinstance(self.child.operations, NdtTools):
+                return False
+            operation = operation_of(call)
+            if operation == "draft_create" and "draft_create" in effects:
+                if (binding.get("create_slot") or {}).get("state") != "absent":
+                    return False
+                goals = self.child.info.get("budget_goal_ids") or (self.child.info.get("review_scope") or {}).get("user_goal_ids") or ()
+                key = stable_effect_key(call, binding, original_goal_ids=goals)
+                prior = self.control.state.get("effect_slots", {}).get(key)
+                call_id = digest([self.control.store.run_id, self.child.phase_id, call["id"]])
+                return bool(key) and (prior is None or prior["call_id"] == call_id)
+            if operation == "draft_update" and "draft_update_owned" in effects:
+                return await self.control.on_owner_loop(task_owned_draft, self.control.store, binding)
+            if operation == "demo_calculate" and "compute" in effects:
+                return True
+            if operation in {"submit", "software_preflight"} and "compute" in effects:
+                return (binding.get("compute") or {}).get("compute_allowed") is True
+        if call["name"] == "write_conversation_file":
+            return (binding.get("resource_version") == "absent" and "file_create" in effects
+                    or binding.get("output_owned") is True and (binding.get("conversation_output") or {}).get("created_in_task") is True
+                    and "file_update_owned" in effects)
+        return False
+
+    def _effect_key(self, call, binding):
+        from app.ndt.task_outputs import stable_effect_key
+        if call["name"] in {"write_conversation_file", "write_file", "str_replace"} and binding.get("file_guard"):
+            guard = binding["file_guard"]
+            return digest(["file_effect", self.control.store.owner, self.control.store.thread_id, self.control.store.run_id,
+                           guard["sandbox_id"], guard["path"]])
+        goals = self.child.info.get("budget_goal_ids") or (self.child.info.get("review_scope") or {}).get("user_goal_ids") or ()
+        key = stable_effect_key(call, binding, original_goal_ids=goals)
+        if key is not None:
+            return key
+        # Unknown adapters expose no reliable effect target. Preserve one broad
+        # tool slot across model argument/call-id changes until its result is known.
+        return digest(["unclassified_effect", self.control.store.run_id, call["name"], operation_of(call)])
+
+    @staticmethod
+    def _effect_arguments(call):
+        args = copy.deepcopy(call.get("args") or {})
+        action = args.get("action") if call["name"] == "ndt_action" else args
+        if isinstance(action, dict):
+            action.pop("idempotency_key", None)
+        return digest(args)
+
+    async def _task_effect_conflict(self, call, call_id, binding):
+        key = self._effect_key(call, binding)
+        with self.control.state_lock:
+            prior = copy.deepcopy(self.control.state.get("effect_slots", {}).get(key))
+        if prior is None or prior["call_id"] == call_id:
+            return None
+        receipt = await self.control.on_owner_loop(self.control.store.receipt, prior["call_id"])
+        if receipt is not None and receipt["state"] in {"completed", "failed"}:
+            if (receipt["state"] == "completed" and prior.get("effect_arguments_hash") == self._effect_arguments(call)
+                    and receipt.get("response")):
+                message = ToolMessage.model_validate(receipt["response"])
+                if tool_result_outcome(message) == "succeeded":
+                    if binding.get("file_guard"):
+                        from app.ndt.conversation_files import conversation_output_from_receipt
+                        proof = conversation_output_from_receipt(receipt, owner=self.control.store.owner,
+                            thread_id=self.control.store.thread_id, project_id=self.control.store.project_id,
+                            run_id=self.control.store.run_id, phase_id=receipt["phase_id"], call_id=receipt["call_id"])
+                        # A historical "OK" has no current-file proof. A new
+                        # invocation must use its own real grant in that case.
+                        if proof is None or proof["after_version"] != binding.get("resource_version"):
+                            return None
+                    return message.model_copy(update={"tool_call_id": call["id"], "name": call["name"]})
+            return None
+        return ToolMessage(content=json.dumps({"status": "blocked", "reason": "unknown_effect",
+            "effect_status": "unknown", "retry_allowed": False,
+            "message": "同一输出或资源的上次操作尚未确认，不能通过新调用或新幂等键重复执行。"}, ensure_ascii=False),
+            tool_call_id=call["id"], name=call["name"], status="error")
+
+    @staticmethod
+    def _effect_in_progress(call):
+        return ToolMessage(content=json.dumps({"status": "blocked", "reason": "effect_in_progress",
+            "effect_status": "not_started", "retry_allowed": False,
+            "message": "同一调用仍在执行，未重复发送；请使用原调用回执。"}, ensure_ascii=False),
+            tool_call_id=call["id"], name=call["name"], status="error")
+
+    def _named_file_target(self, call, binding):
+        """A requested filename is stable across worker attempts. A physical path is not."""
+        if call["name"] != "write_conversation_file":
+            return None
+        output = binding.get("conversation_output")
+        contract = self.control.task_contract
+        if not output or not contract or contract["state"] != "ready":
+            return None
+        name = os.path.normcase(output["filename"])
+        for goal in contract["goals"]:
+            target = goal.get("delivery_target") or {}
+            if target.get("kind") == "conversation_file" and os.path.normcase(target.get("filename") or "") == name:
+                return name
+        return None
+
+    async def _reserve_effect(self, call, call_id, binding, lease):
+        """Reserve on the owning loop before journaling started or sending work."""
+        async with self.control.effect_lock:
+            with self.control.state_lock:
+                if call_id in self.control.active_effects:
+                    return self._effect_in_progress(call)
+            receipt = await self.control.store.receipt(call_id)
+            if receipt is not None:
+                if receipt["arguments_hash"] != digest(call.get("args") or {}):
+                    raise ApprovalConflict("同一调用的参数已变化。")
+                if receipt["state"] == "completed" and receipt.get("response"):
+                    return ToolMessage.model_validate(receipt["response"])
+                if receipt["state"] in {"started", "unknown", "waiting"}:
+                    return ToolMessage(content=json.dumps({"status": "blocked", "reason": "unknown_effect",
+                        "effect_status": "unknown", "retry_allowed": False}, ensure_ascii=False),
+                        tool_call_id=call["id"], name=call["name"], status="error")
+            if message := await self._task_effect_conflict(call, call_id, binding):
+                return message
+            key = self._effect_key(call, binding)
+            name = self._named_file_target(call, binding)
+            if name and binding.get("resource_version") == "absent":
+                # A worker can fail between a confirmed write and its final report.
+                # Check under the reservation lock, including after a restart.
+                with self.control.state_lock:
+                    # Legacy reservations lack a filename, so an unresolved
+                    # conversation write cannot be ruled out as the same target.
+                    other_calls = [slot["call_id"] for slot in self.control.state.get("effect_slots", {}).values()
+                                   if slot["call_id"] != call_id and slot.get("operation") == "write_conversation_file"
+                                   and slot.get("named_file", name) == name]
+                for previous in other_calls:
+                    saved = await self.control.store.receipt(previous)
+                    if saved is None or saved["state"] not in {"completed", "failed"}:
+                        return ToolMessage(content=json.dumps({"status": "blocked", "reason": "unknown_effect",
+                            "effect_status": "unknown", "retry_allowed": False}),
+                            tool_call_id=call["id"], name=call["name"], status="error")
+                # Older snapshots have only path-based slots. Native receipts also
+                # cover those without granting the next worker access to the file.
+                if any(os.path.normcase(item["filename"]) == name for item in await self.control.conversation_outputs()):
+                    return ToolMessage(content=json.dumps({"status": "blocked", "reason": "existing_task_output",
+                        "effect_status": "not_started", "retry_allowed": False,
+                        "message": "本任务已写入该成果，不可重复新建。仅可按已交接的原文件引用和版本修订，否则报告待核对。"},
+                        ensure_ascii=False), tool_call_id=call["id"], name=call["name"], status="error")
+            with self.control.state_lock:
+                self.control.active_effects[call_id] = lease
+                self.control.state.setdefault("effect_slots", {})[key] = {"call_id": call_id,
+                    "phase_id": self.child.phase_id, "operation": operation_of(call),
+                    **({"named_file": name} if name else {}),
+                    "effect_arguments_hash": self._effect_arguments(call)}
+            await self.control.persist()
+        return None
+
     def _reserve_tool_slot(self):
         """Reserve before awaiting: parallel calls share the stage allowance."""
         info = self.phase_info()
@@ -1497,6 +2339,10 @@ class ApprovalMiddleware(AgentMiddleware):
                 return False
             info["tool_calls"] = info.get("tool_calls", 0) + 1
             info["stage_tool_calls"] += 1
+            # Older snapshots cannot prove a historical peak; preserve unknown.
+            peak = info.get("stage_tool_calls_peak")
+            if type(peak) is int and peak >= 0:
+                info["stage_tool_calls_peak"] = max(peak, info["stage_tool_calls"])
             if info.get("lease_calls") is not None:
                 info["lease_calls"] -= 1
             return True
@@ -1524,7 +2370,8 @@ class ApprovalMiddleware(AgentMiddleware):
                 pass
         return waiting, uncertain_effect, version_changed
 
-    def _record_success(self, call_id, call, result):
+    def _record_success(self, call_id, call, result, **knowledge_search):
+        """Observe search outcomes before registering successful evidence and actions."""
         if self.child is not None and call["name"] == "ndt_action":
             authorization = self.child.info.get("write_authorizations", {}).get(call_id)
             if authorization:
@@ -1535,12 +2382,21 @@ class ApprovalMiddleware(AgentMiddleware):
                 if isinstance(body, dict):
                     body["execution_authorization"] = authorization
                     result = result.model_copy(update={"content": json.dumps(body, ensure_ascii=False)})
-        if (self.child is None or operation_of(call) in _CONTROL_TOOLS
-                or call["name"] == "read_tool_output" or not tool_result_succeeded(result)):
+        if self.child is None or operation_of(call) in _CONTROL_TOOLS or call["name"] == "read_tool_output":
             return result
+        outcome = tool_result_outcome(result)
         with self.control.state_lock:
+            seen_query = call["id"] in self.child.info.get("knowledge_queries", {})
+            identifiers = record_knowledge_result(self.child.info, call, result, outcome=outcome, **knowledge_search)
+            self.child.info.get("pending_knowledge_searches", {}).pop(call_id, None)
+            observation = self.child.info.get("knowledge_queries", {}).get(call["id"], {})
             applied = self.child.info.setdefault("successful_call_ids", [])
-            identifiers = record_knowledge_result(self.child.info, call, result)
+            if call_id not in applied and not seen_query and (outcome == "succeeded" or outcome != "failed" and observation.get("empty")):
+                denials = self.child.info.get("permission_denials", {})
+                for denied_id in [key for key, row in denials.items() if row.get("operation") == operation_of(call)]:
+                    del denials[denied_id]
+            if outcome != "succeeded" or observation.get("empty"):
+                return result
             if call_id in applied:
                 return annotate_knowledge_result(result, identifiers)
             applied.append(call_id)
@@ -1551,10 +2407,47 @@ class ApprovalMiddleware(AgentMiddleware):
         return annotate_knowledge_result(result, identifiers)
 
     async def _unknown_effect(self, call, call_id, operation):
+        if self.control.task_policy is not None:
+            with self.control.state_lock:
+                self.child.info["effect_status"] = "unknown"
+                self.control._return_to_lead(self.child.phase_id, call_id,
+                    "操作结果未知，必须先核验；已阻止自动重放和新幂等键绕过。", uncertain=True)
+            await self.control.persist()
+            return "return_to_lead"
         row = await self.control.request(self.child.phase_id, reason="unknown_result", operation=operation,
             arguments=call.get("args") or {}, binding=await self.child.binding(call),
             invocation_id=call_id, summary="工具报告异常，执行结果需要核验；不会自动重试。")
         return await self.control.resolve(row)
+
+    def _local_standard_lookup_blocked(self, messages):
+        info = self.child.info
+        tools = set(info["tools"])
+        standard_lookup_tools = STANDARD_OPERATIONS | _CONTROL_TOOLS | _WORKER_ONLY_TOOLS
+        if info.get("expert_role") == "ndt-standards-expert" and not info.get("successful_calls"):
+            # The project standards expert also exposes its read-only operation wrapper.
+            standard_lookup_tools |= READ_ONLY_OPERATIONS | {"ndt_action"}
+        if (self.document_kind is not None or not tools & STANDARD_SEARCH_OPERATIONS
+                or tools - standard_lookup_tools
+                or info.get("knowledge_reads") or self._acceptance_gaps() or self._pending_stage_approval() is not None):
+            return False
+        searches = [row for row in info.get("knowledge_queries", {}).values()
+                    if row.get("operation") in STANDARD_SEARCH_OPERATIONS]
+        if not searches:
+            return False
+        if not any(not item.startswith("catalog:") for row in searches for item in row.get("candidates", ())):
+            return True
+        return any(isinstance(message, ToolMessage) and (
+            message.name in STANDARD_READ_OPERATIONS and tool_result_outcome(message) == "failed"
+            or message.name in STANDARD_SEARCH_OPERATIONS and "knowledge_search_no_progress" in message.text
+        ) for message in messages)
+
+    async def _standard_lookup_handoff(self):
+        answer = "本轮本地检索未取得可核验的条款原文。"
+        with self.control.state_lock:
+            self.child.info["stage_report"] = {"outcome": "blocked", "summary": answer,
+                "remaining": ["取得并核对适用版本的条款原文。"], "knowledge_claims": []}
+        await self.control.persist()
+        return AIMessage(content=answer, additional_kwargs={"stage_blocked": True})
 
     @hook_config(can_jump_to=["model"])
     async def aafter_agent(self, state, runtime):
@@ -1566,10 +2459,21 @@ class ApprovalMiddleware(AgentMiddleware):
             return None
         batch = self.child.batch
         report = self.child.info.get("stage_report")
+        if has_completed_evidence_report(self.child.info) and not self._acceptance_gaps():
+            return None
         if self._blocked_web_handoff():
             return None
         if batch is not None and batch.report and batch.task.needs_budget_decision():
             return None  # Return the research receipt for the lead's decision before requesting another stage.
+        if batch is not None and batch.report and self.document_kind is None and not self._acceptance_gaps():
+            from app.ndt.integrations import WEB_TOOL_NAMES
+            local_results = set(self.child.info.get("successful_tools", ())) - WEB_TOOL_NAMES - _CONTROL_TOOLS
+            if (not self.child.info.get("require_stage_report") or not local_results) and (
+                batch.report["outcome"] in {"complete", "ready_for_review", "blocked"}
+            ):
+                return None  # The settled batch is the handoff. Only its lead may verify and extend it.
+        if batch is None and (report is None or report.get("outcome") != "blocked") and self._local_standard_lookup_blocked(messages):
+            return {"messages": [await self._standard_lookup_handoff()]}
         if self.child.info.get("require_stage_report") and report is None and not self.child.info.get("report_requested"):
             with self.control.state_lock:
                 self.child.info["report_requested"] = True
@@ -1617,8 +2521,5 @@ class ApprovalMiddleware(AgentMiddleware):
             return {"messages": [AIMessage(content="原委派已撤回，由主智能体重新评估。", additional_kwargs={"stage_blocked": True})]}
         if choice == "stop":
             return {"messages": [AIMessage(content=self._partial_answer(), additional_kwargs={"approval_stopped": True})]}
-        if batch is not None and (batch.report or batch.handoff_only):
-            if not batch.renew():
-                return {"messages": [AIMessage(content="请求执行额度已达上限，已保留现有资料及未完成的问题。") ]}
         instruction = "只继续原任务尚未完成的部分；换用可补齐缺口的策略，不重复无进展操作。"
         return {"messages": [HumanMessage(content=instruction, name="stage_authorization")], "jump_to": "model"}

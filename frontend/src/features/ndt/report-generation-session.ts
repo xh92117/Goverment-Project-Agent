@@ -6,6 +6,7 @@ import { createId } from "@/shared/lib/ids";
 import type { NdtDeliverable, NdtDeliverableVersion } from "./api";
 import { messageAnswerText } from "./document-message";
 import { normalizeNdtMessages } from "./messages";
+import { checkRunDelivery, createDeliveryBackoff, deliveryNotice, type DeliveryCheck } from "./run-delivery";
 import { deliverablePath } from "./workbench-api";
 
 export interface ReportGenerationTask {
@@ -92,8 +93,9 @@ export class ReportGenerationSession {
   private decisionBusy = false;
   private deliveryBusy = false;
   private pausedProgressKey = "";
-  private outputReads = 0;
-  private deliveryStatusReads = 0;
+  private progressMessages: ChatMessage[] = [];
+  private deliveryDelay = createDeliveryBackoff();
+  private checkedDelivery?: { version: string; result: DeliveryCheck };
 
   constructor(
     private readonly project: string,
@@ -118,6 +120,7 @@ export class ReportGenerationSession {
   restore(task: ReportGenerationTask | null) {
     this.confirmedVersion = undefined;
     this.finishedRun = "";
+    this.checkedDelivery = undefined;
     if (!task) { this.set({ ...initialGenerationState, canStart: true }); return; }
     this.task(task);
     this.set({ status: "checking", message: "正在核对上次生成任务…", canStart: false });
@@ -135,8 +138,9 @@ export class ReportGenerationSession {
     this.finishedRun = "";
     this.confirmedVersion = undefined;
     this.observedRunVersion = "";
-    this.outputReads = 0;
-    this.deliveryStatusReads = 0;
+    this.progressMessages = [];
+    this.deliveryDelay = createDeliveryBackoff();
+    this.checkedDelivery = undefined;
     this.pausedProgressKey = "";
     this.set({ status: "starting", active: true, canStart: false, canResumeDelivery: false, message: "正在创建报告编制任务…", approvals: null, trace: undefined, action: undefined, answer: undefined });
     try {
@@ -194,7 +198,8 @@ export class ReportGenerationSession {
         this.retryStreamAt = Date.now() + this.streamDelay;
         this.streamDelay = Math.min(this.streamDelay * 2, 30000);
       }
-      if (!this.controller.signal.aborted) this.schedule(0);
+      if (!this.controller.signal.aborted && this.state.task?.threadId === task.threadId
+        && (!task.runId || this.state.task.runId === task.runId)) this.schedule(0);
     });
   }
 
@@ -209,10 +214,12 @@ export class ReportGenerationSession {
       `/api/threads/${encodeURIComponent(task.threadId)}/runs/${encodeURIComponent(run.run_id)}/messages?limit=50`, { signal },
     );
     signal.throwIfAborted();
+    if (this.state.task?.threadId !== task.threadId || this.state.task.runId !== run.run_id) return false;
+    this.progressMessages = page.data.filter((item) => item.run_id === run.run_id);
     const messages = normalizeNdtMessages(page.data.filter((item) => item.run_id === run.run_id), [run]);
     const trace = messages.find((item) => item.execution)?.execution;
     const action = messages.flatMap((item) => item.actions ?? []).at(-1);
-    const answer = readAnswer ? messages.filter((item) => item.role === "assistant"
+    const answer = readAnswer && !run.ndt_delivery ? messages.filter((item) => item.role === "assistant"
       && (!item.execution || hasCompleteExecutionAnswer(item.execution)))
       .map(messageAnswerText).filter((text) => text.trim()).at(-1) ?? "" : undefined;
     this.set({ ...(trace ? { trace: mergeExecutionTrace(this.state.trace, trace) } : {}),
@@ -253,10 +260,9 @@ export class ReportGenerationSession {
       this.task(task);
       this.delay = 3000;
       const businessStatus = run.ndt_business_outcome?.status;
-      const runVersion = JSON.stringify([run.status, businessStatus, run.updated_at ?? ""]);
+      const runVersion = JSON.stringify([run.status, businessStatus, run.updated_at ?? "", run.ndt_delivery]);
       if (this.observedRunVersion !== runVersion && this.finishedRun === run.run_id) {
         this.finishedRun = "";
-        this.outputReads = 0;
         this.set({ answer: undefined, canStart: false });
       }
       this.observedRunVersion = runVersion;
@@ -267,23 +273,28 @@ export class ReportGenerationSession {
         const firstCheck = this.finishedRun !== run.run_id;
         if (firstCheck) this.set({ status: run.status, active: false, canStart: false, canResumeDelivery: false, approvals: null,
           message: endMessage + "正在核对正文版本…" });
-        if (run.status === "error" && !recoverable && this.deliveryStatusReads < 3) {
-          this.deliveryStatusReads += 1;
-          this.schedule();
-        }
         this.connection?.abort();
         this.connection = null;
         // A terminal run may beat the last stream event, or be restored after
         // reload. Read its durable reply instead of relying on the lost stream.
-        if (!this.state.answer || (!recoverable && this.state.trace?.reset !== true && this.outputReads < 3)) {
-          this.outputReads += 1;
+        let delivery: DeliveryCheck = this.checkedDelivery?.version === runVersion ? this.checkedDelivery.result
+          : { state: "unknown", legacy: !run.ndt_delivery, receipt: run.ndt_delivery ?? undefined };
+        if (delivery.state !== "persisted") {
           try {
             await this.readProgress(task, run, true);
           } catch {
             signal.throwIfAborted(); // A reply read failure must not erase a confirmed saved version.
+            this.progressMessages = [];
           }
-          if ((!this.state.answer || (!recoverable && this.state.trace?.reset !== true)) && this.outputReads < 3) this.schedule();
+          try {
+            delivery = await checkRunDelivery(run, this.progressMessages, signal);
+            signal.throwIfAborted();
+            if (this.state.task?.threadId !== task.threadId || this.state.task.runId !== run.run_id) return;
+            if (delivery.answer !== undefined) this.set({ answer: delivery.answer });
+          } catch { signal.throwIfAborted(); }
+          this.checkedDelivery = { version: runVersion, result: delivery };
         }
+        const replyPending = delivery.state !== "persisted";
         const endedAt = Date.now();
         this.set({
           trace: this.state.trace && { ...this.state.trace, entries: this.state.trace.entries.map((entry) =>
@@ -312,18 +323,17 @@ export class ReportGenerationSession {
           if (listAvailable) this.finishedRun = run.run_id;
         }
         const write = this.confirmedVersion ? `已核实本次写入的正文版本 ${this.confirmedVersion}。` : "尚未确认本次运行写入的正文版本。";
-        const next = recoverable ? "可以重试生成最终答复。" : !listAvailable ? "正在重新读取版本列表。"
+        const next = replyPending ? deliveryNotice(delivery) : recoverable ? "可以重试生成最终答复。" : !listAvailable ? "正在重新读取版本列表。"
           : this.confirmedVersion && !deliveryPending ? "请核对生成内容。" : "可在原任务查看交付与复核意见。";
-        this.set({ status: run.status === "success" ? (this.confirmedVersion && !deliveryPending ? "updated" : "needs_attention") : run.status,
-          active: false, canStart: !recoverable && listAvailable, canResumeDelivery: recoverable, approvals: null,
+        this.set({ status: replyPending ? "unknown" : run.status === "success" ? (this.confirmedVersion && !deliveryPending ? "updated" : "needs_attention") : run.status,
+          active: false, canStart: !replyPending && !recoverable && listAvailable, canResumeDelivery: recoverable, approvals: null,
           message: (recoverable ? "报告编制停在答复环节。" : endMessage) + write + next });
         if (listAvailable && (firstCheck || this.confirmedVersion !== previousVersion)) this.updated();
-        if (recoverable || !listAvailable) this.schedule();
+        if (replyPending || recoverable || !listAvailable) this.schedule(this.deliveryDelay(run, delivery));
         return;
       }
       this.set({ status: run.status, active: true, canStart: false, canResumeDelivery: false, message: run.status === "waiting_approval"
         ? "报告编制正在等待你的授权。" : "报告编制运行中，正在同步实际进度…" });
-      this.deliveryStatusReads = 0;
       if (run.status === "waiting_approval" || run.pending_approval) {
         const approvals = await apiJson<RunApprovals>(this.approvalsPath(), { signal });
         signal.throwIfAborted();
@@ -366,8 +376,9 @@ export class ReportGenerationSession {
     if (!task?.runId || !this.state.canResumeDelivery || this.deliveryBusy || this.checking || signal.aborted) return;
     this.deliveryBusy = true;
     this.finishedRun = "";
-    this.outputReads = 0;
-    this.deliveryStatusReads = 0;
+    this.progressMessages = [];
+    this.deliveryDelay = createDeliveryBackoff();
+    this.checkedDelivery = undefined;
     this.set({ canResumeDelivery: false, active: true, answer: undefined, message: "正在请求生成最终答复…" });
     try {
       const result = await resumeRunDelivery(task.threadId, task.runId, signal);

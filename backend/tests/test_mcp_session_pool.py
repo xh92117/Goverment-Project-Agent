@@ -156,7 +156,7 @@ async def test_close_scope():
     assert cms[1].closed is False
 
     # t2 session still exists.
-    assert ("s", "t2") in pool._entries
+    assert ("s", "t2") in {key[:2] for key in pool._entries}
 
 
 @pytest.mark.asyncio
@@ -424,7 +424,7 @@ async def test_session_pool_tool_extracts_thread_id():
 
     # Verify the session was created with the correct scope key.
     pool = get_session_pool()
-    assert ("server", "from-config") in pool._entries
+    assert ("server", "from-config") in {key[:2] for key in pool._entries}
 
 
 def test_mcp_session_scope_includes_user_id():
@@ -473,7 +473,7 @@ async def test_session_pool_tool_default_scope():
         await wrapped.coroutine(runtime=None, x=1)
 
     pool = get_session_pool()
-    assert ("server", "default") in pool._entries
+    assert ("server", "default") in {key[:2] for key in pool._entries}
 
 
 @pytest.mark.asyncio
@@ -513,7 +513,7 @@ async def test_session_pool_tool_get_config_fallback():
         await wrapped.coroutine(runtime=None, x=1)
 
     pool = get_session_pool()
-    assert ("server", "from-langgraph-config") in pool._entries
+    assert ("server", "from-langgraph-config") in {key[:2] for key in pool._entries}
 
 
 def test_session_pool_tool_sync_wrapper_path_is_safe():
@@ -592,12 +592,12 @@ async def test_http_transport_tools_not_pooled():
     mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
     mock_cm.__aexit__ = AsyncMock(return_value=False)
 
-    extensions_config = MagicMock()
-    extensions_config.get_enabled_mcp_servers.return_value = {
-        "myserver": MagicMock(type="http", url="http://localhost:8000/mcp", headers=None, command=None, args=[], env=None),
-        "playwright": MagicMock(type="stdio", command="npx", args=["-y", "@anthropic/mcp-server-playwright"], env=None, url=None, headers=None),
-    }
-    extensions_config.model_extra = {}
+    from deerflow.config.extensions_config import ExtensionsConfig
+
+    extensions_config = ExtensionsConfig(mcpServers={
+        "myserver": {"type": "http", "url": "http://localhost:8000/mcp"},
+        "playwright": {"type": "stdio", "command": "npx", "args": ["-y", "@anthropic/mcp-server-playwright"]},
+    })
 
     servers_config = {
         "myserver": {"transport": "http", "url": "http://localhost:8000/mcp"},
@@ -613,7 +613,7 @@ async def test_http_transport_tools_not_pooled():
         patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm),
     ):
         mock_client_instance = MockClient.return_value
-        mock_client_instance.get_tools = AsyncMock(return_value=[http_tool, stdio_tool])
+        mock_client_instance.get_tools = AsyncMock(side_effect=lambda *, server_name: [http_tool] if server_name == "myserver" else [stdio_tool])
 
         tools = await get_mcp_tools()
 
@@ -716,7 +716,7 @@ async def test_close_scope_does_not_cross_tasks():
 
     assert cms[0].closed is True
     assert cms[1].closed is False
-    assert ("s", "t2") in pool._entries
+    assert ("s", "t2") in {key[:2] for key in pool._entries}
 
 
 @pytest.mark.asyncio
@@ -782,7 +782,7 @@ def test_get_session_replaces_session_from_closed_loop():
         # asyncio.run (mirrors the sync-tool path). asyncio.run cancels the
         # pending owner task and runs its __aexit__ on the same loop.
         asyncio.run(pool.get_session("s", "t1", {"transport": "stdio", "command": "x", "args": []}))
-        assert ("s", "t1") in pool._entries
+        assert ("s", "t1") in {key[:2] for key in pool._entries}
 
         # Now request the same key from a fresh loop: the stale entry (closed
         # loop) must be evicted and replaced with a fresh session.
@@ -790,7 +790,7 @@ def test_get_session_replaces_session_from_closed_loop():
 
     assert session is not None
     assert len(cms) == 2
-    assert pool._entries[("s", "t1")][0] is session
+    assert next(value for key, value in pool._entries.items() if key[:2] == ("s", "t1"))[0] is session
 
 
 class _BlockingInitCm:
@@ -968,7 +968,7 @@ async def test_close_all_during_in_flight_creation_does_not_resurrect_session():
         call = asyncio.create_task(pool.get_session("s", "t1", conn))
         # Let the owner task enter the CM and reach the blocking initialize().
         await asyncio.sleep(0.01)
-        assert ("s", "t1") in pool._inflight
+        assert ("s", "t1") in {key[:2] for key in pool._inflight}
 
         # Close everything while the creation is still in-flight.
         await pool.close_all()

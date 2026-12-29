@@ -61,7 +61,7 @@ def serialize_lc_object(obj: Any) -> Any:
             state = {key: payload[key] for key in ("state", "error_code", "action_id") if isinstance(payload, dict) and key in payload}
             return {**{key: obj[key] for key in ("id", "name", "type", "tool_call_id", "status", "result_status") if key in obj},
                     "content": json.dumps(state, ensure_ascii=False)}
-        return {k: serialize_lc_object(v) for k, v in obj.items() if k != "ndt_review_retry"}
+        return {k: serialize_lc_object(v) for k, v in obj.items() if k not in {"ndt_review_retry", "ndt_lookup_followup"}}
     if isinstance(obj, (list, tuple)):
         return [serialize_lc_object(item) for item in obj]
     # Pydantic v2

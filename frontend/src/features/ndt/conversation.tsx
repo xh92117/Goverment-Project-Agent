@@ -21,7 +21,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import {
   cancelRun,
@@ -53,6 +53,7 @@ import {
   attachmentReferences,
   useConversationUploads,
 } from "./conversation-attachments";
+import { ConversationTemplatePicker, type ConversationTemplateRefs } from "./conversation-template-picker";
 import { DocumentDraftDialog } from "./document-draft-dialog";
 import { documentTitle, messageAnswerText, splitDocumentMessage } from "./document-message";
 import {
@@ -62,6 +63,7 @@ import {
 } from "./history";
 import { normalizeNdtMessages, visibleNdtAnswer, withApprovalDecisions } from "./messages";
 import { reportPreviewSource, type ReportPreviewSource } from "./report-preview-source";
+import { checkRunDelivery, createDeliveryBackoff, deliveryNotice, type DeliveryCheck } from "./run-delivery";
 import { bindStreamFollow } from "./stream-follow";
 import { createNdtLiveHistory, createTextFrameBuffer } from "./stream-rendering";
 import { modes } from "./workbench";
@@ -112,6 +114,29 @@ function previewQueryKey(owner: string, project: string, thread: string, preview
   return ["ndt", owner, project, thread, "document-preview", previewId];
 }
 
+const defaultRunOptions = { ndt_web_search_enabled: true, ndt_auto_approve_tools: true };
+type RunOptions = typeof defaultRunOptions;
+
+function runOptionsKey(owner: string, project: string, mode: NdtMode, thread: string) {
+  return `ndt-run-options:${JSON.stringify([owner, project, mode, thread])}`;
+}
+
+function readRunOptions(key: string): RunOptions {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(key) ?? "null");
+    return {
+      ndt_web_search_enabled: saved?.ndt_web_search_enabled !== false,
+      ndt_auto_approve_tools: saved?.ndt_auto_approve_tools !== false,
+    };
+  } catch {
+    return defaultRunOptions;
+  }
+}
+
+function saveRunOptions(key: string, options: RunOptions) {
+  try { window.localStorage.setItem(key, JSON.stringify(options)); } catch { /* The current composer still owns the selection. */ }
+}
+
 function PreviewSaveStatus({ owner, project, thread, previewId, receipt }: {
   owner: string; project: string; thread: string; previewId: string;
   receipt?: DocumentPreviewSaveReceipt | NdtDeliverable;
@@ -157,22 +182,27 @@ export function NdtConversation({
   const compressionSaving = useIsMutating({ mutationKey: ["ndt", user.id, "compression"] }) > 0;
   const models = useQuery({ queryKey: ["models"], queryFn: loadModels });
   const [model, setModel] = useState("");
-  const [webSearchEnabled, setWebSearchEnabled] = useState(false);
-  const [autoApproveTools, setAutoApproveTools] = useState(false);
+  const [runOptions, setRunOptions] = useState(defaultRunOptions);
   const [documentPreview, setDocumentPreview] = useState(false);
   const [previewSource, setPreviewSource] = useState<ReportPreviewSource | null>(null);
   const previewEnabled = !!project && documentPreview;
-  const effectiveWebSearchEnabled = webSearchEnabled && !previewEnabled;
   const [thread, setThread] = useState(initialThread);
   const [threadValid, setThreadValid] = useState(!initialThread);
   const [title, setTitle] = useState(modes[mode] as string);
   const [messages, setMessages] = useState<LocalMessage[]>([]);
+  const visibleMessages = useRef(messages);
+  visibleMessages.current = messages;
+  const localReply = useRef<{ runId: string; messageId: string; previousStatus?: string; previousRevision?: number } | null>(null);
   const [input, setInput] = useState("");
   const composerInput = useRef<HTMLTextAreaElement>(null);
   const [contextBudget, setContextBudget] = useState<ContextBudget | null>(null);
   const [contextOutputBytes, setContextOutputBytes] = useState(0);
   const [contextPressure, setContextPressure] = useState<number | null>(null);
   const attachments = useConversationUploads(user.id, project);
+  const templatePickerId = useId();
+  const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
+  const [templateSelection, setTemplateSelection] = useState<ConversationTemplateRefs>({});
+  const hasSelectedTemplate = !!(templateSelection.plan ?? templateSelection.report);
   const [standaloneFiles, setStandaloneFiles] = useState<File[]>([]);
   const artifacts = useQuery({
     queryKey: ["ndt", user.id, thread, "thread-artifacts"],
@@ -192,10 +222,15 @@ export function NdtConversation({
   const historyRuns = useRef<RunRecord[]>([]);
   const [reload, setReload] = useState(0);
   const [remoteRun, setRemoteRun] = useState<RunRecord | null>(null);
+  const effectiveWebSearchEnabled = !previewEnabled && (remoteRun
+    ? remoteRun.metadata?.ndt_web_search_enabled === true && remoteRun.metadata.ndt_document_preview !== true
+    : runOptions.ndt_web_search_enabled);
+  const effectiveAutoApproveTools = remoteRun ? remoteRun.metadata?.ndt_auto_approve_tools === true : runOptions.ndt_auto_approve_tools;
   const [stoppingRun, setStoppingRun] = useState("");
   const stoppedRun = useRef("");
   const [businessRun, setBusinessRun] = useState<RunRecord | null>(null);
   const [deliveryRetry, setDeliveryRetry] = useState<RunRecord | null>(null);
+  const [deliveryNoticeText, setDeliveryNoticeText] = useState("");
   const [approvals, setApprovals] = useState<RunApprovals | null>(null);
   const [saveAnswer, setSaveAnswer] = useState<LocalMessage | null>(null);
   const closeDocument = useRef<(() => boolean) | null>(null);
@@ -244,17 +279,19 @@ export function NdtConversation({
     const current = new AbortController();
     controller.current = current;
     setThread(initialThread);
-    setWebSearchEnabled(false);
-    setAutoApproveTools(false);
+    setRunOptions(initialThread ? readRunOptions(runOptionsKey(user.id, project, mode, initialThread)) : defaultRunOptions);
     const selectedSource = reportPreviewSource({ deliverable_id: sourceDraft, version_id: sourceVersion });
     const invalidSourceVersion = expectsSourceVersion && selectedSource === null;
     setDocumentPreview(previewFromUrl);
     setPreviewSource(selectedSource);
     clearAttachments();
+    setTemplatePickerOpen(false);
+    setTemplateSelection({});
     setStandaloneFiles([]);
     setThreadValid(!initialThread && !invalidSourceVersion);
     setTitle(modes[mode]);
     setMessages([]);
+    localReply.current = null;
     setContextBudget(null);
     setContextOutputBytes(0);
     setContextPressure(null);
@@ -284,6 +321,7 @@ export function NdtConversation({
     stoppedRun.current = "";
     setBusinessRun(null);
     setDeliveryRetry(null);
+    setDeliveryNoticeText("");
     setApprovals(null);
     setRunChecked(false);
     setSaveAnswer(null);
@@ -343,9 +381,9 @@ export function NdtConversation({
           if (!current.signal.aborted) setLoading(false);
         });
     } else setLoading(false);
-  }, [initialThread, project, mode, reload, clearAttachments, requestedPreview, previewFromUrl, sourceDraft, sourceVersion, expectsSourceVersion, analysisSeed]);
+  }, [user.id, initialThread, project, mode, reload, clearAttachments, requestedPreview, previewFromUrl, sourceDraft, sourceVersion, expectsSourceVersion, analysisSeed]);
   useEffect(() => {
-    if (!thread || busy || !threadValid) return;
+    if (!thread || !threadValid || (busy && !runId)) return;
     const current = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     let reconnect: AbortController | null = null;
@@ -355,11 +393,15 @@ export function NdtConversation({
     let streamRetryAt = 0;
     let lastEventSequence = -1;
     let pollRetryDelay = 3000;
-    let settlingPolls = 0;
-    let deliveryStatusReads = 0;
+    let observedActive = false;
+    const deliveryDelay = createDeliveryBackoff();
     let live: LocalMessage | null = null;
     let output: ReturnType<typeof createTextFrameBuffer> | undefined;
     const savedHistory = createNdtLiveHistory();
+    function visibleReply(run: RunRecord) {
+      return localReply.current?.runId === run.run_id
+        ? visibleMessages.current.find((item) => item.id === localReply.current?.messageId) : undefined;
+    }
     function renderLive() {
       if (current.signal.aborted || !live) return;
       setMessages([...savedHistory(history.current, historyRuns.current, joinedRun), { ...live }]);
@@ -367,8 +409,6 @@ export function NdtConversation({
     function joinRun(run: RunRecord) {
       if (run.run_id === stoppingRun) return;
       const preview = !!project && run.metadata?.ndt_document_preview === true;
-      setWebSearchEnabled(!preview && run.metadata?.ndt_web_search_enabled === true);
-      setAutoApproveTools(run.metadata?.ndt_auto_approve_tools === true);
       setDocumentPreview(preview);
       if (preview) {
         const boundSource = reportPreviewSource(run.metadata?.ndt_preview_source);
@@ -389,7 +429,7 @@ export function NdtConversation({
       joinedRun = run.run_id;
       joinedStatus = run.status;
       const saved = normalizeNdtMessages(history.current.filter((item) => item.run_id === run.run_id));
-      if (!sameRun || !live) live = {
+      if (!sameRun || !live) live = visibleReply(run) ?? {
         id: `running-${run.run_id}`, role: "assistant",
         content: saved.filter((item) => item.role === "assistant").at(-1)?.content ?? "",
         actions: saved.flatMap((item) => item.actions ?? []),
@@ -480,11 +520,29 @@ export function NdtConversation({
     setRunChecked(false);
     async function poll() {
       try {
-        const runs = await apiJson<RunRecord[]>(
+        const listedRuns = await apiJson<RunRecord[]>(
           `/api/threads/${encodeURIComponent(thread)}/runs`,
           { signal: current.signal },
         );
         if (current.signal.aborted) return;
+        const runs = listedRuns.filter((run) => run.thread_id === thread);
+        if (busy) {
+          // Status reads also cover an initial POST whose final SSE frame/EOF
+          // never arrives. Close that transport, then recover the same run.
+          const streaming = runs.find((run) => run.run_id === runId);
+          if (streaming && ["pending", "running"].includes(streaming.status)) observedActive = true;
+          const progressed = observedActive || streaming?.status !== localReply.current?.previousStatus
+            || (streaming?.ndt_delivery?.revision ?? 0) > (localReply.current?.previousRevision ?? 0);
+          if (streaming && progressed && ["waiting_approval", "success", "error", "timeout", "interrupted"].includes(streaming.status)) {
+            activeOutput.current?.flush();
+            controller.current?.abort();
+            controller.current = new AbortController();
+            activeOutput.current = null;
+            setBusy(false);
+            refreshRunOutputs(client, user.id, project, thread);
+          } else timer = setTimeout(() => void poll(), 3000);
+          return;
+        }
         const previousRuns = new Map(
           historyRuns.current.map((run) => [run.run_id, run.status]),
         );
@@ -511,9 +569,6 @@ export function NdtConversation({
         )[0];
         const recoverable = !active && latest?.thread_id === thread && latest.can_resume_delivery === true ? latest : null;
         setDeliveryRetry(recoverable);
-        const checkingDelivery = !active && latest?.status === "error" && !recoverable && deliveryStatusReads < 3;
-        if (checkingDelivery) deliveryStatusReads += 1;
-        if (active) deliveryStatusReads = 0;
         if (
           !active &&
           latest &&
@@ -521,7 +576,7 @@ export function NdtConversation({
           !(latest.status === "interrupted" && latest.run_id === (stoppedRun.current || stoppingRun))
         ) {
           setError(recoverable ? "上次运行停在答复环节。" : latest.status === "timeout"
-            ? "上次运行超时，请重试。" : "上次运行未完成，请重试；若问题持续，请联系管理员查看运行记录。");
+            ? "上次运行超时。" : "上次运行未完成。");
         }
         setRemoteRun(active);
         if (stoppingRun && !active && latest?.run_id === stoppingRun) {
@@ -556,11 +611,25 @@ export function NdtConversation({
             break;
           after = next;
         }
-        // A terminal status can close old steps without new messages. Preserve
-        // the live response until this run's messages have reached history.
-        const settling = !active && live !== null && !historyUpdated && settlingPolls < 3;
+        let delivery: DeliveryCheck | undefined;
+        if (!active && latest && ["success", "error", "timeout", "interrupted"].includes(latest.status)) {
+          if (!live) {
+            live = visibleReply(latest) ?? null;
+            if (live) joinedRun = latest.run_id;
+          }
+          output?.flush();
+          reconnect?.abort();
+          setDeliveryNoticeText("正在核对最终答复，稍后自动更新。");
+          delivery = await checkRunDelivery(latest, history.current, current.signal);
+          if (current.signal.aborted) return;
+          const receipt = delivery.receipt;
+          if (receipt) historyRuns.current = runs.map((run) => run.run_id === latest.run_id
+            ? { ...run, ndt_delivery: receipt } : run);
+          if (delivery.message) history.current = mergeNdtHistory(history.current, [delivery.message]);
+        }
+        const awaitingDelivery = delivery !== undefined && delivery.state !== "persisted";
+        setDeliveryNoticeText(delivery && awaitingDelivery ? deliveryNotice(delivery) : "");
         if (active) {
-          settlingPolls = 0;
           joinRun(active);
           if (live && historyUpdated) {
             const savedMessages = normalizeNdtMessages(history.current.filter((item) => item.run_id === active.run_id));
@@ -573,12 +642,12 @@ export function NdtConversation({
               if (message.execution) live = withExecution(live, message.execution);
           }
           renderLive();
-        } else if (settling) {
-          // Run status can become terminal just before the journal is flushed.
-          output?.flush();
-          reconnect?.abort();
-          settlingPolls += 1;
-        } else if (!current.signal.aborted && (historyUpdated || newlyEndedVisibleRun)) {
+        } else if (awaitingDelivery) {
+          // Unrelated history and a terminal run are not proof of its final reply.
+          // Keep every already-visible chunk while the durable receipt is pending.
+          if (live) renderLive();
+          else if (historyUpdated || newlyEndedVisibleRun) setMessages(normalizeNdtMessages(history.current, historyRuns.current));
+        } else if (!current.signal.aborted && (delivery?.state === "persisted" || historyUpdated || newlyEndedVisibleRun)) {
           output?.flush();
           reconnect?.abort();
           joinedRun = "";
@@ -590,9 +659,8 @@ export function NdtConversation({
           : null);
         setRunChecked(true);
         pollRetryDelay = 3000;
-        // The run can report an error before its delivery checkpoint is settled.
-        if (!current.signal.aborted && (active || settling || checkingDelivery))
-          timer = setTimeout(() => void poll(), 3000);
+        if (!current.signal.aborted && (active || awaitingDelivery || recoverable))
+          timer = setTimeout(() => void poll(), active || !delivery || !latest ? 3000 : deliveryDelay(latest, delivery));
       } catch (caught) {
         if (leaveMissingThread(caught, thread, current.signal)) return;
         if (!current.signal.aborted) {
@@ -608,7 +676,7 @@ export function NdtConversation({
       reconnect?.abort();
       clearTimeout(timer);
     };
-  }, [thread, busy, reload, threadValid, project, mode, client, user.id, stoppingRun]);
+  }, [thread, busy, runId, reload, threadValid, project, mode, client, user.id, stoppingRun]);
   async function loadEarlier() {
     const before = history.current[0]?.seq;
     if (before === undefined || loadingEarlier || busy || !threadValid) return;
@@ -626,6 +694,12 @@ export function NdtConversation({
       if (!signal.aborted) setLoadingEarlier(false);
     }
   }
+  function changeRunOption(key: keyof RunOptions, enabled: boolean) {
+    const options = { ...runOptions, [key]: enabled };
+    setRunOptions(options);
+    if (thread) saveRunOptions(runOptionsKey(user.id, project, mode, thread), options);
+  }
+
   async function send(prompt?: string) {
     const signal = controller.current!.signal;
     const pendingFiles = project ? [] : standaloneFiles;
@@ -679,6 +753,7 @@ export function NdtConversation({
         });
         if (signal.aborted) return;
         createdThread.current = created.thread_id;
+        saveRunOptions(runOptionsKey(user.id, project, mode, created.thread_id), runOptions);
         setThread(created.thread_id);
         setTitle(content.slice(0, 60));
         const query = new URLSearchParams(params.toString());
@@ -719,6 +794,7 @@ export function NdtConversation({
       });
       const streamOutput = output;
       activeOutput.current = streamOutput;
+      const runMetadata = { ...runOptions, ndt_web_search_enabled: effectiveWebSearchEnabled, ndt_document_preview: previewEnabled };
       await streamRun({
         threadId: currentThread,
         agentId: "ndt",
@@ -733,22 +809,24 @@ export function NdtConversation({
         context: {
           project_id: project,
           ndt_mode: mode,
-          ndt_web_search_enabled: effectiveWebSearchEnabled,
-          ndt_auto_approve_tools: autoApproveTools,
-          ndt_document_preview: previewEnabled,
+          ...runMetadata,
           ...(previewEnabled && previewSource ? { ndt_preview_source: previewSource } : {}),
           ...(selected.length
             ? { ndt_dataset_attachments: attachmentReferences(selected) }
             : {}),
+          ...(project && hasSelectedTemplate ? { ndt_template_refs: templateSelection } : {}),
           output_language: "zh-CN",
           ...(model ? { model_name: model } : {}),
         },
         signal,
         onRunId: (id) => {
           if (!signal.aborted) {
+            localReply.current = { runId: id, messageId: answerId };
             setRunId(id);
             attachments.remember(currentThread, selected);
             clearAttachments();
+            setTemplatePickerOpen(false);
+            setTemplateSelection({});
             setStandaloneFiles([]);
           }
         },
@@ -757,7 +835,7 @@ export function NdtConversation({
             streamOutput.flush();
             setApprovals(value);
             if (value.approvals.some((item) => item.state === "pending"))
-              setRemoteRun({ run_id: value.run_id, thread_id: currentThread, status: "waiting_approval" });
+              setRemoteRun({ run_id: value.run_id, thread_id: currentThread, status: "waiting_approval", metadata: runMetadata });
           }
         },
         onText: (chunk) => {
@@ -848,6 +926,8 @@ export function NdtConversation({
   async function retryFinalAnswer() {
     if (deliveryRetry?.thread_id !== thread || !threadValid || busy || remoteRun) return;
     const originalRun = deliveryRetry.run_id;
+    if (localReply.current?.runId === originalRun) localReply.current = { ...localReply.current,
+      previousStatus: deliveryRetry.status, previousRevision: deliveryRetry.ndt_delivery?.revision };
     approvalRequest.current?.abort();
     const request = new AbortController();
     approvalRequest.current = request;
@@ -858,7 +938,7 @@ export function NdtConversation({
       if (request.signal.aborted) return;
       setDeliveryRetry(null);
       if (["pending", "running"].includes(result.status)) {
-        followRunSegment(originalRun, result, true);
+        followRunSegment(originalRun, result, true, deliveryRetry);
       } else {
         setBusy(false);
       }
@@ -870,14 +950,18 @@ export function NdtConversation({
     }
   }
 
-  function followRunSegment(originalRun: string, result: { status: string; cursor?: string | null }, finalOnly = false) {
+  function followRunSegment(originalRun: string, result: { status: string; cursor?: string | null }, finalOnly = false, previousRun = historyRuns.current.find((run) => run.run_id === originalRun)) {
     activeOutput.current?.flush();
     controller.current?.abort();
     const current = new AbortController();
     controller.current = current;
     setBusy(true); setError("");
-    setRemoteRun({ run_id: originalRun, thread_id: thread, status: result.status });
+    setRemoteRun({ run_id: originalRun, thread_id: thread, status: result.status,
+      metadata: historyRuns.current.find((run) => run.run_id === originalRun)?.metadata });
     const answerId = createId();
+    localReply.current = { runId: originalRun, messageId: answerId,
+      previousStatus: previousRun?.status, previousRevision: previousRun?.ndt_delivery?.revision };
+    setRunId(originalRun);
     const assistant: LocalMessage = { id: answerId, role: "assistant", content: "" };
     if (finalOnly) {
       const original = normalizeNdtMessages(history.current.filter((item) => item.run_id === originalRun));
@@ -1019,6 +1103,16 @@ export function NdtConversation({
           }
         }}
       />
+      {!!project && templatePickerOpen && (
+        <ConversationTemplatePicker
+          id={templatePickerId}
+          owner={user.id}
+          project={project}
+          selection={templateSelection}
+          disabled={busy || !!remoteRun || loading}
+          onSelect={(kind, reference) => setTemplateSelection((current) => ({ ...current, [kind]: reference }))}
+        />
+      )}
       <div className={`${styles.composerToolbar} ${chrome.composerToolbar}`}>
         <div className={chrome.composerTools}>
         <label
@@ -1062,23 +1156,34 @@ export function NdtConversation({
           aria-pressed={effectiveWebSearchEnabled}
           title={`联网搜索已${effectiveWebSearchEnabled ? "开启" : "关闭"}`}
           disabled={busy || !!remoteRun || loading || previewEnabled}
-          onClick={() => setWebSearchEnabled((enabled) => !enabled)}
+          onClick={() => changeRunOption("ndt_web_search_enabled", !runOptions.ndt_web_search_enabled)}
         >
           <Globe size={17} aria-hidden="true" />
         </button>
-        <label className={styles.compressionToggle} title="开启后由主智能体审批工具额度追加，关闭时由你确认。保存、发布等操作仍由你确认。">
-          <input type="checkbox" role="switch" aria-label="自动审批工具额度" checked={autoApproveTools}
+        {!!project && (
+          <button
+            type="button"
+            className={chrome.templateToggle}
+            aria-expanded={templatePickerOpen}
+            aria-controls={templatePickerOpen ? templatePickerId : undefined}
+            data-selected={hasSelectedTemplate}
             disabled={busy || !!remoteRun || loading}
-            onChange={(event) => setAutoApproveTools(event.target.checked)} />
-          自动审批
+            onClick={() => setTemplatePickerOpen((open) => !open)}
+          >
+            <FileText size={15} aria-hidden="true" />
+            {hasSelectedTemplate ? "模板已选" : "业务模板"}
+          </button>
+        )}
+        <label className={styles.compressionToggle} title="在本轮预算内自动分配工具额度；关闭后追加额度由你确认。操作仍按当前任务授权与权限执行。">
+          <input type="checkbox" role="switch" aria-label="自动分配工具额度" checked={effectiveAutoApproveTools}
+            disabled={busy || !!remoteRun || loading}
+            onChange={(event) => changeRunOption("ndt_auto_approve_tools", event.target.checked)} />
+          自动分配额度
         </label>
         {!!project && <label className={styles.compressionToggle} title="生成可编辑的报告正文，本轮不保存或发布成果">
           <input type="checkbox" aria-label="仅生成报告正文" checked={previewEnabled}
             disabled={busy || !!remoteRun || loading}
-            onChange={(event) => {
-              setDocumentPreview(event.target.checked);
-              if (event.target.checked) setWebSearchEnabled(false);
-            }} />
+            onChange={(event) => setDocumentPreview(event.target.checked)} />
           仅生成报告正文
         </label>}
         </div>
@@ -1318,7 +1423,7 @@ export function NdtConversation({
           {error}
           {!busy && !remoteRun && threadValid && deliveryRetry ? (
             <button type="button" onClick={() => void retryFinalAnswer()}>重试生成最终答复</button>
-          ) : !busy && !remoteRun && threadValid && (
+          ) : !busy && !remoteRun && threadValid && !deliveryNoticeText && (
             <button
               type="button"
               onClick={() => {
@@ -1334,6 +1439,7 @@ export function NdtConversation({
           )}
         </p>
       )}
+      {deliveryNoticeText && <p className={styles.messageNotice} role="status">{deliveryNoticeText}</p>}
       {!busy && !remoteRun && businessRun?.thread_id === thread && businessRun.ndt_business_outcome
         && businessOutcomeMessages[businessRun.ndt_business_outcome.status] && (
         <p className={styles.messageNotice} role="status">

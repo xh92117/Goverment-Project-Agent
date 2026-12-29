@@ -24,6 +24,42 @@ def observe(info, call_id, data, name="read_private_evidence", args=None):
         ToolMessage(content=json.dumps(data, ensure_ascii=False), tool_call_id=call_id))
 
 
+def test_lead_requires_read_original_for_the_requested_clause():
+    from app.ndt.agent import _observed_lookup
+    from app.ndt.delivery_goals import clause_goals
+
+    target = clause_goals("核对 GB 5000-2025 第5.2条的原文")
+    assert len(target) == 1
+    action = {"operation": "lookup_public_standards", "state": "succeeded",
+              "output_refs": {"evidence": [{"standard_id": "candidate"}]}}
+    delegation = {"delegation_receipt": {"actions": [action]}}
+    assert not _observed_lookup(delegation, standard=True, clauses=target)
+    action["operation"] = "read_public_standard"
+    assert not _observed_lookup(delegation, standard=True, clauses=target)
+
+    packet = {"status": "available", "sources": [{"content": "有已读原文。",
+        "metadata": {"standard_number": "GB 5000-2024", "number": "5.2"}}]}
+    delegation["knowledge_evidence"] = packet
+    assert not _observed_lookup(delegation, standard=True, clauses=target)
+    packet["sources"][0]["metadata"]["standard_number"] = "GB 5000-2025"
+    assert _observed_lookup(delegation, standard=True, clauses=target)
+
+
+def test_only_bound_standard_reads_reach_the_lead_handoff():
+    from app.ndt.experts import _standard_handoff_results
+
+    messages = [{"tool_calls": [
+        {"name": "read_public_standard", "id": "selected"},
+        {"name": "ndt_action", "args": {"action": {"operation": "read_private_standard"}}, "id": "unselected"},
+        {"name": "read_public_evidence", "id": "other"},
+    ]}]
+    rows = [{"tool_call_id": cid, "succeeded": True} for cid in ("selected", "unselected", "other")]
+    report = {"knowledge_access": {}, "knowledge_claims": [{"sources": [{"actual_source_call_id": "selected"}]}]}
+    assert _standard_handoff_results(messages, rows, report) == [rows[0], rows[2]]
+    assert _standard_handoff_results(messages, rows, {"knowledge_access": {}, "knowledge_claims": []}) == [rows[2]]
+    assert _standard_handoff_results(messages, rows, {}) == rows
+
+
 @pytest.mark.parametrize("name", ["search_public_standards", "search_private_standards", "search_public_knowledge", "search_private_knowledge"])
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_search_candidates_are_explicitly_unread_without_changing_content(name, wrapped):

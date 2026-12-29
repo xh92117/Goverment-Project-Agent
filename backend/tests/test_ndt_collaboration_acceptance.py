@@ -199,7 +199,7 @@ def test_online_stage_rechecks_a_local_receipt_from_a_different_assignment(ndt, 
     def search_local(owner, scope, query):
         searches.append(query.query)
         return {"results": [], "count": 0}
-    monkeypatch.setattr("app.ndt.tools.standard_search", search_local)
+    monkeypatch.setattr("app.ndt.kb.runtime.standard_search", search_local)
     queries = ["材料验收", "现场测量"]
     local = [m for idx, q in enumerate(queries) for m in (
         call("search_public_standards", {"search": {"query": q}}, f"local-{idx}"), AIMessage(content="已查本地目录。"))]

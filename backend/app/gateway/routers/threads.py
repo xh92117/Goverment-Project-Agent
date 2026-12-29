@@ -22,8 +22,9 @@ from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 from app.gateway.authz import require_permission
 from app.gateway.deps import get_checkpointer, get_run_event_store
-from app.gateway.services import is_ndt_thread, ndt_bound_project
+from app.gateway.services import clean_task_policy_controls, is_ndt_thread, ndt_bound_project
 from app.gateway.utils import sanitize_log_param
+from app.ndt.task_authorization import TASK_POLICY_RESERVED_KEYS
 from deerflow.config.paths import Paths, get_paths
 from deerflow.runtime import serialize_channel_values
 from deerflow.runtime.user_context import get_effective_user_id
@@ -39,14 +40,14 @@ router = APIRouter(prefix="/api/threads", tags=["threads"])
 # owner identity through the API surface. Defense-in-depth — the
 # row-level invariant is still ``threads_meta.user_id`` populated from
 # the auth contextvar; this list closes the metadata-blob echo gap.
-_SERVER_RESERVED_METADATA_KEYS: frozenset[str] = frozenset({"owner_id", "user_id", "step", "writes", "parents"})
+_SERVER_RESERVED_METADATA_KEYS: frozenset[str] = frozenset({"owner_id", "user_id", "step", "writes", "parents"}) | TASK_POLICY_RESERVED_KEYS
 
 
 def _strip_reserved_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
     """Return ``metadata`` with server-controlled keys removed."""
     if not metadata:
         return metadata or {}
-    return {k: v for k, v in metadata.items() if k not in _SERVER_RESERVED_METADATA_KEYS}
+    return {k: v for k, v in clean_task_policy_controls(metadata).items() if k not in _SERVER_RESERVED_METADATA_KEYS}
 
 
 # ---------------------------------------------------------------------------

@@ -94,6 +94,11 @@ def table_grounding_feedback(lines):
             "保留原有数量、明确缺项、限制及合成性质，不改写其余事实。行号从1开始；修订仍须保存授权与版本校验。"}
 
 
+def internal_field_names(text: str) -> set[str]:
+    """Known service fields, for comparison with an explicit request for diagnostics."""
+    return {match[0].casefold() for match in _INTERNAL_FIELDS.finditer(text)}
+
+
 def report_body_issues(content: str, internal_values=()) -> list[str]:
     """Scan the full body; return fixed issue codes, never copied sensitive text."""
     issues = []

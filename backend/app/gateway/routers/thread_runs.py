@@ -29,9 +29,10 @@ from app.gateway.deps import (
     get_stream_bridge,
 )
 from app.gateway.pagination import trim_run_message_page
-from app.gateway.services import sse_consumer, start_run, wait_for_run_completion
+from app.gateway.services import clean_task_policy_controls, sse_consumer, start_run, wait_for_run_completion
 from deerflow.runtime import RunRecord, RunStatus, serialize_channel_values
-from deerflow.runtime.runs.schemas import NDT_BUSINESS_OUTCOME_KEY, NdtBusinessOutcome
+from deerflow.runtime.runs.delivery import DeliveryProtocolError, DeliveryUnavailableError, get_delivery, read_delivery
+from deerflow.runtime.runs.schemas import NDT_BUSINESS_OUTCOME_KEY, NdtBusinessOutcome, NdtDelivery
 from deerflow.runtime.serialization import public_event_record
 
 logger = logging.getLogger(__name__)
@@ -88,6 +89,7 @@ class RunResponse(BaseModel):
     pending_approval: bool = False
     can_resume_delivery: bool = False
     ndt_business_outcome: NdtBusinessOutcome | None = None
+    ndt_delivery: NdtDelivery | None = None
 
 
 class ThreadTokenUsageModelBreakdown(BaseModel):
@@ -122,9 +124,26 @@ def _cancel_conflict_detail(run_id: str, record: RunRecord) -> str:
     return f"Run {run_id} is not cancellable (status: {record.status.value})"
 
 
+def _delivery_receipt(record: RunRecord) -> dict | None:
+    try:
+        return get_delivery(record.metadata) if record.assistant_id == "ndt" else None
+    except DeliveryProtocolError as exc:
+        raise HTTPException(503, "交付协议暂不支持，交付状态未知，请稍后重试。") from exc
+
+
 def _record_to_response(record: RunRecord, *, can_resume_delivery: bool = False) -> RunResponse:
+    metadata = clean_task_policy_controls(record.metadata)
+    summary = record.metadata.get("ndt_task_policy")
+    if (record.assistant_id == "ndt" and isinstance(summary, dict) and set(summary) == {"version", "revision"}
+            and all(type(summary[key]) is int and summary[key] > 0 for key in summary)):
+        metadata["ndt_task_policy"] = dict(summary)
+    contract = record.metadata.get("ndt_task_contract")
+    if (record.assistant_id == "ndt" and contract == {"version": 1} and type(contract["version"]) is int):
+        metadata["ndt_task_contract"] = {"version": 1}
     outcome = None
-    if record.assistant_id == "ndt" and record.status in (RunStatus.success, RunStatus.waiting_approval):
+    delivery = _delivery_receipt(record)
+    if record.assistant_id == "ndt" and (record.status in (RunStatus.success, RunStatus.waiting_approval)
+                                       or (delivery and delivery["state"] == "persisted")):
         if stored := record.metadata.get(NDT_BUSINESS_OUTCOME_KEY):
             try:
                 candidate = NdtBusinessOutcome.model_validate(stored)
@@ -140,8 +159,8 @@ def _record_to_response(record: RunRecord, *, can_resume_delivery: bool = False)
         assistant_id=record.assistant_id,
         status=record.status.value,
         error="运行失败，请检查模型配置后重试；联系管理员时提供运行 ID。" if record.status == RunStatus.error else None,
-        metadata=record.metadata,
-        kwargs=record.kwargs,
+        metadata=metadata,
+        kwargs=clean_task_policy_controls(record.kwargs),
         multitask_strategy=record.multitask_strategy,
         created_at=record.created_at,
         updated_at=record.updated_at,
@@ -156,7 +175,61 @@ def _record_to_response(record: RunRecord, *, can_resume_delivery: bool = False)
         pending_approval=record.status == RunStatus.waiting_approval,
         can_resume_delivery=can_resume_delivery,
         ndt_business_outcome=outcome,
+        ndt_delivery=delivery,
     )
+
+
+async def _reconcile_run_delivery(record: RunRecord, request: Request) -> RunRecord:
+    delivery = _delivery_receipt(record)
+    if delivery is None or (delivery["state"] == "persisted"
+                            and record.status not in {RunStatus.pending, RunStatus.running}):
+        return record
+    try:
+        return await get_run_manager(request).reconcile_delivery(record, get_run_event_store(request))
+    except DeliveryProtocolError as exc:
+        raise HTTPException(503, "交付协议暂不支持，交付状态未知，请稍后重试。") from exc
+
+
+async def _owned_run(run_id: str, owner: str | None, request: Request) -> RunRecord | None:
+    try:
+        return await get_run_manager(request).get(run_id, user_id=owner, raise_on_store_error=True)
+    except DeliveryUnavailableError as exc:
+        raise HTTPException(503, "运行记录暂不可读取，交付状态未知，请稍后重试。") from exc
+
+
+async def _owned_runs(thread_id: str, owner: str | None, request: Request) -> list[RunRecord]:
+    try:
+        return await get_run_manager(request).list_by_thread(thread_id, user_id=owner, raise_on_store_error=True)
+    except DeliveryUnavailableError as exc:
+        raise HTTPException(503, "运行记录暂不可读取，交付状态未知，请稍后重试。") from exc
+
+
+async def run_delivery_response(record: RunRecord, request: Request) -> dict:
+    """Read only this owned run's server-issued final receipt and public message."""
+    if _delivery_receipt(record) is None:
+        return {"run_id": record.run_id, "ndt_delivery": None, "message": None}
+    record = await _reconcile_run_delivery(record, request)
+    receipt = _delivery_receipt(record)
+    try:
+        saved = await read_delivery(record, get_run_event_store(request))
+    except DeliveryProtocolError as exc:
+        raise HTTPException(503, "交付协议暂不支持，交付状态未知，请稍后重试。") from exc
+    except DeliveryUnavailableError:
+        receipt = {"protocol_version": receipt["protocol_version"], "revision": receipt["revision"],
+                   "state": "unknown", "reason": "storage_unavailable"}
+        saved = None
+    return {"run_id": record.run_id, **(saved or {"ndt_delivery": receipt, "message": None})}
+
+
+async def ndt_wait_response(record: RunRecord, request: Request) -> dict | None:
+    if _delivery_receipt(record) is None:
+        return None
+    delivery = await run_delivery_response(record, request)
+    message = delivery["message"]
+    outcome = _record_to_response(record).ndt_business_outcome
+    return {"status": record.status.value, "ndt_delivery": delivery["ndt_delivery"],
+            "ndt_business_outcome": outcome.model_dump() if outcome is not None else None,
+            "messages": [message["content"]] if message is not None else []}
 
 
 async def _recoverable_delivery_run(records: list[RunRecord], request: Request) -> str | None:
@@ -225,6 +298,9 @@ async def wait_run(thread_id: str, body: RunCreateRequest, request: Request) -> 
     if record.task is not None:
         completed = await wait_for_run_completion(bridge, record, request, run_mgr)
 
+    if delivery := await ndt_wait_response(record, request):
+        return delivery
+
     if completed:
         checkpointer = get_checkpointer(request)
         config = {"configurable": {"thread_id": thread_id}}
@@ -244,9 +320,9 @@ async def wait_run(thread_id: str, body: RunCreateRequest, request: Request) -> 
 @require_permission("runs", "read", owner_check=True, require_existing=True)
 async def list_runs(thread_id: str, request: Request) -> list[RunResponse]:
     """List all runs for a thread."""
-    run_mgr = get_run_manager(request)
     user_id = await get_current_user(request)
-    records = await run_mgr.list_by_thread(thread_id, user_id=user_id)
+    records = await _owned_runs(thread_id, user_id, request)
+    records = [await _reconcile_run_delivery(record, request) for record in records]
     recoverable = await _recoverable_delivery_run(records, request)
     return [_record_to_response(r, can_resume_delivery=r.run_id == recoverable) for r in records]
 
@@ -255,17 +331,27 @@ async def list_runs(thread_id: str, request: Request) -> list[RunResponse]:
 @require_permission("runs", "read", owner_check=True, require_existing=True)
 async def get_run(thread_id: str, run_id: str, request: Request) -> RunResponse:
     """Get details of a specific run."""
-    run_mgr = get_run_manager(request)
     user_id = await get_current_user(request)
-    record = await run_mgr.get(run_id, user_id=user_id)
+    record = await _owned_run(run_id, user_id, request)
     if record is None or record.thread_id != thread_id:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+    record = await _reconcile_run_delivery(record, request)
     recoverable = None
     if record.assistant_id == "ndt" and record.status == RunStatus.error:
-        records = await run_mgr.list_by_thread(thread_id, user_id=user_id)
+        records = await _owned_runs(thread_id, user_id, request)
         if records and records[0].run_id == run_id:
             recoverable = await _recoverable_delivery_run(records, request)
     return _record_to_response(record, can_resume_delivery=run_id == recoverable)
+
+
+@router.get("/{thread_id}/runs/{run_id}/delivery")
+@require_permission("runs", "read", owner_check=True, require_existing=True)
+async def get_run_delivery(thread_id: str, run_id: str, request: Request) -> dict:
+    owner = await get_current_user(request)
+    record = await _owned_run(run_id, owner, request)
+    if record is None or record.thread_id != thread_id:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+    return await run_delivery_response(record, request)
 
 
 @router.post("/{thread_id}/runs/{run_id}/cancel")
@@ -284,13 +370,13 @@ async def cancel_run(
     - wait=true: Block until the run fully stops, return 204
     - wait=false: Return immediately with 202
     """
-    run_mgr = get_run_manager(request)
     user_id = await get_current_user(request)
-    record = await run_mgr.get(run_id, user_id=user_id)
+    record = await _owned_run(run_id, user_id, request)
     if record is None or record.thread_id != thread_id:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
 
     from app.gateway.approval_service import cancel_execution
+    _delivery_receipt(record)
     cancelled = await cancel_execution(record, request, action=action)
     if not cancelled:
         raise HTTPException(status_code=409, detail=_cancel_conflict_detail(run_id, record))
@@ -311,7 +397,7 @@ async def join_run(thread_id: str, run_id: str, request: Request) -> StreamingRe
     """Join an existing run's SSE stream."""
     run_mgr = get_run_manager(request)
     user_id = await get_current_user(request)
-    record = await run_mgr.get(run_id, user_id=user_id)
+    record = await _owned_run(run_id, user_id, request)
     if record is None or record.thread_id != thread_id:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
     if record.store_only:
@@ -352,7 +438,7 @@ async def stream_existing_run(
     """
     run_mgr = get_run_manager(request)
     user_id = await get_current_user(request)
-    record = await run_mgr.get(run_id, user_id=user_id)
+    record = await _owned_run(run_id, user_id, request)
     if record is None or record.thread_id != thread_id:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
     if record.store_only and action is None:
@@ -361,6 +447,7 @@ async def stream_existing_run(
     # Cancel if an action was requested (stop-button / interrupt flow)
     if action is not None:
         from app.gateway.approval_service import cancel_execution
+        _delivery_receipt(record)
         cancelled = await cancel_execution(record, request, action=action)
         if not cancelled:
             raise HTTPException(status_code=409, detail=_cancel_conflict_detail(run_id, record))
@@ -485,10 +572,10 @@ async def _approval_record(thread_id, run_id, request):
     owner = await get_current_user(request)
     if owner is None:
         raise HTTPException(401, "需要已登录账号才能访问执行授权。")
-    record = await get_run_manager(request).get(run_id, user_id=owner)
+    record = await _owned_run(run_id, owner, request)
     if record is None or record.thread_id != thread_id or record.assistant_id != "ndt":
         raise HTTPException(404, "授权运行不存在。")
-    return record
+    return await _reconcile_run_delivery(record, request)
 
 
 @router.get("/{thread_id}/runs/{run_id}/approvals")

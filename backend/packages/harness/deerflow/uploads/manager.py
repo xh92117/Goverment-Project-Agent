@@ -15,6 +15,7 @@ from tempfile import mkdtemp
 from urllib.parse import quote
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
+from deerflow.filesystem import io_path
 from deerflow.runtime.user_context import get_effective_user_id
 
 
@@ -67,6 +68,8 @@ def ensure_private_upload_tree(base_dir: Path, thread_dir: Path) -> Path:
     No sibling tree or existing uploaded file is traversed here.
     """
     relative_thread = thread_dir.relative_to(base_dir)
+    logical_uploads = thread_dir / "user-data" / "uploads"
+    base_dir = io_path(base_dir)
     base_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     base_stat = os.lstat(base_dir)
     if not stat.S_ISDIR(base_stat.st_mode):
@@ -84,7 +87,7 @@ def ensure_private_upload_tree(base_dir: Path, thread_dir: Path) -> Path:
                 and previous.st_mode & 0o777 == 0o770 and previous.st_gid > 0):
             # Preserve only the exact explicit provider grant, never legacy 777.
             set_upload_permissions(path, group_id=previous.st_gid, directory=True)
-    return path
+    return logical_uploads
 
 
 def set_upload_permissions(
@@ -102,6 +105,7 @@ def set_upload_permissions(
     """
     if group_id is not None and (type(group_id) is not int or group_id <= 0):
         raise ValueError("sandbox.upload_gid must be a positive integer")
+    path = io_path(path)
     if os.name == "nt":
         if group_id is not None:
             raise PermissionError("Shared-group uploads require a POSIX host")
@@ -192,7 +196,7 @@ def validate_path_traversal(path: Path, base: Path) -> None:
         PathTraversalError: If a path traversal is detected.
     """
     try:
-        path.resolve().relative_to(base.resolve())
+        io_path(path).resolve().relative_to(io_path(base).resolve())
     except ValueError:
         raise PathTraversalError("Path traversal detected") from None
 
@@ -211,9 +215,10 @@ def open_upload_file_no_symlink(base_dir: Path, filename: str) -> tuple[Path, ob
     """
     safe_name = normalize_filename(filename)
     dest = base_dir / safe_name
+    physical_dest = io_path(dest)
 
     try:
-        st = os.lstat(dest)
+        st = os.lstat(physical_dest)
     except FileNotFoundError:
         st = None
 
@@ -231,7 +236,7 @@ def open_upload_file_no_symlink(base_dir: Path, filename: str) -> tuple[Path, ob
             flags |= os.O_NONBLOCK
 
         try:
-            fd = os.open(dest, flags, 0o600)
+            fd = os.open(physical_dest, flags, 0o600)
         except OSError as exc:
             if exc.errno in {errno.ELOOP, errno.EISDIR, errno.ENOTDIR, errno.ENXIO, errno.EAGAIN}:
                 raise UnsafeUploadPathError(f"Unsafe upload destination: {safe_name}") from exc
@@ -265,7 +270,7 @@ def open_upload_file_no_symlink(base_dir: Path, filename: str) -> tuple[Path, ob
         flags |= os.O_BINARY
 
     try:
-        pre_open_st = os.lstat(dest)
+        pre_open_st = os.lstat(physical_dest)
     except FileNotFoundError:
         pre_open_st = None
 
@@ -275,7 +280,7 @@ def open_upload_file_no_symlink(base_dir: Path, filename: str) -> tuple[Path, ob
         raise UnsafeUploadPathError(f"Upload destination has multiple links: {safe_name}")
 
     try:
-        fd = os.open(dest, flags, 0o600)
+        fd = os.open(physical_dest, flags, 0o600)
     except OSError as exc:
         if exc.errno in {errno.EISDIR, errno.ENOTDIR, errno.ENXIO, errno.EAGAIN}:
             raise UnsafeUploadPathError(f"Unsafe upload destination: {safe_name}") from exc
@@ -301,7 +306,8 @@ def open_upload_file_no_symlink(base_dir: Path, filename: str) -> tuple[Path, ob
 def atomic_upload_file(base_dir: Path, filename: str):
     """Publish a complete upload in one rename; interrupted writes leave the prior file readable."""
     dest = Path(base_dir) / normalize_filename(filename)
-    staging = Path(mkdtemp(prefix=".upload-", dir=base_dir))
+    physical_dest = io_path(dest)
+    staging = Path(mkdtemp(prefix=".upload-", dir=io_path(base_dir)))
     staged = staging / "content"
     staging_fd = None
     created = False
@@ -322,7 +328,7 @@ def atomic_upload_file(base_dir: Path, filename: str):
         with stream:
             yield dest, stream
         try:
-            previous = dest.lstat()
+            previous = physical_dest.lstat()
         except FileNotFoundError:
             previous = None
         if previous is not None:
@@ -331,9 +337,9 @@ def atomic_upload_file(base_dir: Path, filename: str):
             _require_upload_owner(previous)
         validate_path_traversal(dest, Path(base_dir))
         if staging_fd is None:
-            os.replace(staged, dest)
+            os.replace(staged, physical_dest)
         else:
-            os.replace(staged.name, dest, src_dir_fd=staging_fd)
+            os.replace(staged.name, physical_dest, src_dir_fd=staging_fd)
     finally:
         try:
             if created and staging_fd is None:
@@ -370,6 +376,8 @@ def list_files_in_dir(directory: Path) -> dict:
         Each file entry has ``size`` as *int* (bytes).  Call
         :func:`enrich_file_listing` to add virtual / artifact URLs.
     """
+    logical_directory = directory
+    directory = io_path(directory)
     if not directory.is_dir():
         return {"files": [], "count": 0}
 
@@ -383,7 +391,7 @@ def list_files_in_dir(directory: Path) -> dict:
                 {
                     "filename": entry.name,
                     "size": st.st_size,
-                    "path": entry.path,
+                    "path": str(logical_directory / entry.name),
                     "extension": Path(entry.name).suffix,
                     "modified": st.st_mtime,
                 }

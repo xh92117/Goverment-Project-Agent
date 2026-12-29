@@ -398,8 +398,13 @@ export interface Hit {
     traversal?: "forward" | "reverse";
   }[];
 }
+export interface RecallModelReadiness {
+  model_access_unavailable: number;
+  standard_status_unverified: number;
+}
 export interface Recall {
   warnings?: string[];
+  model_readiness?: RecallModelReadiness;
   usage?: { embedding_calls?: number; rerank_pairs?: number };
   results: Hit[];
   count: number;

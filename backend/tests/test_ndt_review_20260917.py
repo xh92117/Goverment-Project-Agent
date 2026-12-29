@@ -58,7 +58,6 @@ def real_delegate(ndt, monkeypatch, model, *, integrations=(), web_search_enable
 @pytest.mark.parametrize("scope", ["public", "private"])
 def test_standards_web_tools_require_orchestrator_authorization(ndt, monkeypatch, scope):
     from app.ndt.roles import ORCHESTRATOR_OPERATIONS
-    from app.ndt import tools as ndt_tools
 
     assert "allow_web" in json.dumps(ndt.tool(allowed_operations=ORCHESTRATOR_OPERATIONS).args_schema.model_json_schema())
     model = CaptureModel(responses=[
@@ -70,7 +69,7 @@ def test_standards_web_tools_require_orchestrator_authorization(ndt, monkeypatch
     def standard_search(owner, selected_scope, request):
         searches.append((owner, selected_scope, request.query))
         return {"results": [], "count": 0, "generation": None, "legacy_generation": None}
-    monkeypatch.setattr(ndt_tools, "standard_search", standard_search)
+    monkeypatch.setattr("app.ndt.kb.runtime.standard_search", standard_search)
     search = StructuredTool.from_function(lambda query: query, name="web_search", description="Search public pages")
     fetch = StructuredTool.from_function(lambda url: url, name="web_fetch", description="Read public pages")
     delegate, _ = real_delegate(ndt, monkeypatch, model, integrations=[search, fetch])
@@ -338,7 +337,7 @@ def test_ndt_main_repairs_unpaired_tool_history(ndt, monkeypatch):
     monkeypatch.setattr(agent, "get_session_factory", lambda: ndt.sf)
     monkeypatch.setattr(agent, "make_project_store", lambda owner: None)
     monkeypatch.setattr(agent, "load_agent_config", lambda *a, **k: AgentConfig(name="ndt"))
-    monkeypatch.setattr(agent, "NdtTools", lambda *a, **k: ndt)
+    monkeypatch.setattr(agent, "DatasetService", lambda **kwargs: ndt.datasets)
     main = CaptureModel(responses=[AIMessage(content="continued")])
     monkeypatch.setattr(agent, "create_chat_model", lambda **kwargs: main)
     cfg = _make_app_config([_make_model("test", supports_thinking=False)])

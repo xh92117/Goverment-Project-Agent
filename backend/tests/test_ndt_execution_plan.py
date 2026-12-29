@@ -251,6 +251,148 @@ def test_plan_passes_verified_references_and_only_reviewed_interpretations(ndt, 
     assert len(seen) == 2
 
 
+def test_required_dependency_reads_need_unique_direct_reviewed_sources():
+    source = {"node_id": "source", "worker": "temporary", "role": "reader", "task": "source"}
+    consumer = {"node_id": "consumer", "worker": "temporary", "role": "writer", "task": "consumer", "depends_on": ["source"]}
+    for ids in (["missing"], ["source", "source"]):
+        with pytest.raises(ValidationError, match="unique direct dependencies"):
+            PlanNode.model_validate({**consumer, "required_dependency_reads": ids})
+    with pytest.raises(ValidationError, match="need review_answer"):
+        PlanInput(operation="plan", nodes=[source, {**consumer, "required_dependency_reads": ["source"]}])
+
+
+@pytest.mark.parametrize("size", [18, 9000])
+def test_required_dependency_read_coverage_is_bound_to_each_node_attempt(size):
+    from app.ndt.planning import dependency_reader
+
+    source_text = "甲" * size
+    digest = hashlib.sha256(source_text.encode()).hexdigest()
+    source = PlanNode(node_id="source", worker="temporary", role="reader", task="source", review_answer=True)
+    leaves = [PlanNode(node_id=name, worker="temporary", role="writer", task=name, depends_on=["source"],
+                       required_dependency_reads=["source"]) for name in ("complete", "skip", "wrong", "gap")]
+    previous = [{"node_id": "source", "state": "completed", "answer_sha256": digest,
+                 "lead_review": {"answer_sha256": digest}, "data": accepted_delivery(source_text)}]
+
+    async def exercise():
+        read_complete = asyncio.Event()
+
+        async def worker(action):
+            role = action["task"].splitlines()[0]
+            packet, = json.loads(action["task"].splitlines()[-1])
+            assert not packet["answer"] and packet["read_dependency"]["required_full_answer"]
+            reader = dependency_reader.get()
+            if role == "complete":
+                offset, parts = 0, []
+                while offset is not None:
+                    page = await reader.ainvoke({"node_id": "source", "sha256": digest, "offset": offset, "limit": 4000})
+                    parts.append(page["content"])
+                    offset = page["next_offset"]
+                assert "".join(parts) == source_text
+                read_complete.set()
+            else:
+                await read_complete.wait()
+                if role == "wrong":
+                    wrong = await reader.ainvoke({"node_id": "source", "sha256": "0" * 64})
+                    assert wrong["status"] == "unavailable"
+                if role == "gap":
+                    await reader.ainvoke({"node_id": "source", "sha256": digest, "limit": 1})
+                    skip_page = await reader.ainvoke({"node_id": "source", "sha256": digest, "offset": 2})
+                    assert skip_page["reason"] == "dependency_read_must_be_contiguous" and skip_page["next_offset"] == 1
+            return {"state": "succeeded", "data": accepted_delivery("child delivered")}
+
+        out = await execute_plan([source, *leaves], worker, previous_results=previous)
+        accepted = {row["node_id"]: row for row in out["nodes"]}
+        assert accepted["complete"]["state"] == "completed"
+        assert accepted["complete"]["attempts"][0]["dependency_reads"]["source"] == {
+            "answer_sha256": digest, "total_chars": size, "read_chars": size}
+        for role, count in (("skip", 0), ("wrong", 0), ("gap", 1)):
+            assert accepted[role]["reason"] == "required_dependency_reads_incomplete"
+            assert accepted[role]["attempts"][0]["dependency_reads"]["source"]["read_chars"] == count
+        assert dependency_reader.get() is None
+
+    asyncio.run(exercise())
+
+
+def test_required_dependency_reads_survive_the_same_paused_attempt():
+    from app.ndt.planning import dependency_reader
+
+    result = "甲" * 4200
+    digest = hashlib.sha256(result.encode()).hexdigest()
+    source = PlanNode(node_id="source", worker="temporary", role="reader", task="source", review_answer=True)
+    child = PlanNode(node_id="child", worker="temporary", role="writer", task="child", depends_on=["source"],
+                     required_dependency_reads=["source"])
+    parent = {"node_id": "source", "state": "completed", "answer_sha256": digest,
+              "lead_review": {"answer_sha256": digest}, "data": accepted_delivery(result)}
+
+    async def exercise():
+        async def pause(action):
+            first = await dependency_reader.get().ainvoke({"node_id": "source", "sha256": digest})
+            assert first["next_offset"] == 4000
+            return {"state": "waiting_approval"}
+
+        initial = await execute_plan([source, child], pause, previous_results=[parent])
+        pending = initial["nodes"][-1]
+        assert pending["attempts"][0]["dependency_reads"]["source"]["read_chars"] == 4000
+
+        async def resume(action):
+            last = await dependency_reader.get().ainvoke({"node_id": "source", "sha256": digest, "offset": 4000})
+            assert last["content"] == result[4000:]
+            return {"state": "succeeded", "data": accepted_delivery("complete")}
+
+        final = await execute_plan([source, child], resume, previous_results=initial["nodes"])
+        assert final["status"] == "completed"
+        attempts = final["nodes"][-1]["attempts"]
+        assert len(attempts) == 1 and attempts[0]["attempt"] == 1
+        assert attempts[0]["dependency_reads"]["source"]["read_chars"] == len(result)
+
+    asyncio.run(exercise())
+
+
+def test_required_dependency_reads_gate_project_tools_in_the_worker(ndt, monkeypatch):
+    from langchain_core.messages import ToolMessage
+
+    source_text = "复核通过的上游正文"
+    digest = hashlib.sha256(source_text.encode()).hexdigest()
+    project = {"name": "ndt_action", "args": {"action": {"operation": "project"}}}
+    model = CaptureModel(responses=[
+        AIMessage(content="", tool_calls=[{**project, "id": "too-early"}]),
+        AIMessage(content="", tool_calls=[{"name": "read_dependency", "id": "required-read", "args": {"node_id": "source", "sha256": digest}}]),
+        AIMessage(content="", tool_calls=[{**project, "id": "after-read"}]),
+        AIMessage(content="已核对上游正文和项目。"),
+    ])
+    ndt.delegate, _ = real_delegate(ndt, monkeypatch, model)
+    source = PlanNode(node_id="source", worker="temporary", role="reader", task="source", review_answer=True)
+    child = PlanNode(node_id="child", worker="temporary", role="reader", task="child", depends_on=["source"],
+                     required_dependency_reads=["source"], acceptance="ndt_action_verified", tools=["ndt_action"],
+                     required_operations=["project"])
+
+    async def exercise():
+        async def worker(action):
+            if action["task"] == "source":
+                return {"state": "succeeded", "data": accepted_delivery(source_text)}
+            return await ndt.execute(action)
+
+        store = ndt.plan_store
+        initial = await execute_persisted_plan(PlanInput(operation="plan", nodes=[source, child]), store=store,
+                                               execute_action=worker, node_factory=PlanNode.model_validate)
+        assert initial["status"] == "review_required" and not model.captured
+        resume = PlanInput(operation="plan", resume_plan_id=initial["plan_id"], expected_revision=initial["revision"],
+                           reviewed_nodes=[{"node_id": "source", "answer_sha256": digest, "note": "已核对上游的完整复核正文。"}])
+        await execute_persisted_plan(resume, store=store, execute_action=worker, node_factory=PlanNode.model_validate)
+        saved = await store.read(initial["plan_id"])
+        assert saved.results[-1]["attempts"][-1]["dependency_reads"]["source"] == {
+            "answer_sha256": digest, "total_chars": len(source_text), "read_chars": len(source_text)}
+        return await ndt.trace()
+
+    trace = asyncio.run(exercise())
+    messages = {m.tool_call_id: m for m in model.captured[-1] if isinstance(m, ToolMessage)}
+    rejected = json.loads(messages["too-early"].content)
+    assert rejected["reason"] == "required_dependency_reads_incomplete" and rejected["effect_status"] == "not_started"
+    assert json.loads(messages["required-read"].content)["content"] == source_text
+    assert json.loads(messages["after-read"].content)["state"] == "succeeded"
+    assert sum(row["operation"] == "project" for row in trace) == 1
+
+
 def test_plan_executes_through_real_delegate_and_keeps_receipt(ndt, monkeypatch):
     worker = CaptureModel(responses=[AIMessage(content="planned")])
     ndt.delegate, _ = real_delegate(ndt, monkeypatch, worker)
@@ -574,7 +716,10 @@ def test_plan_stops_at_human_parameter_gate(ndt):
 
 
 def test_failed_acceptance_blocks_dependants(ndt):
+    calls = []
+
     async def delegate(expert, task, **kwargs):
+        calls.append(task)
         return delivery("text only")
 
     ndt.delegate = delegate
@@ -587,7 +732,7 @@ def test_failed_acceptance_blocks_dependants(ndt):
                 "task": "write",
                 "acceptance": "ndt_action_verified",
                 "required_operations": ["draft_create"],
-                "max_attempts": 1,
+                "max_attempts": 3,
             },
             {"node_id": "review", "worker": "temporary", "role": "reviewer", "task": "review", "depends_on": ["must_write"]},
         ],
@@ -598,6 +743,7 @@ def test_failed_acceptance_blocks_dependants(ndt):
     assert nodes["must_write"]["reason"] == "required_operations_missing:draft_create"
     assert nodes["review"]["state"] == "blocked"
     assert nodes["review"]["attempts"] == []
+    assert calls == ["write"]
 
 
 def test_tool_acceptance_requires_each_named_tool(ndt):
@@ -899,6 +1045,66 @@ def test_research_continues_then_stops_for_lead_review(ndt):
     assert nodes["research"]["state"] == "review_required"
     assert len(nodes["research"]["attempts"]) == 2
     assert nodes["write"]["state"] == "blocked"
+
+
+@pytest.mark.parametrize("has_new_evidence", [False, True])
+def test_plan_allows_one_exploration_without_source_bound_goal_progress(ndt, has_new_evidence):
+    calls = []
+
+    async def delegate(expert, task, **kwargs):
+        calls.append(kwargs.get("research_id"))
+        count = len(calls)
+        claims = [{"goal_id": "q1", "evidence_id": "source-1", "content_hash": "body-hash", "quote": "The issued notice."}]
+        return delivery("staged result", status="lead_review_required", research={
+            "research_id": "research-1",
+            "goals": {"q1": "Confirm the published policy", "q2": "Check the application scope"},
+            "outcome": "needs_more" if count <= 2 else "ready_for_review",
+            "next_strategy": f"Check the next official source ({count})",
+            "claims": claims if count >= 2 and has_new_evidence else [],
+            "gaps": ["Need supporting evidence" if count == 1 else "Check another required fact"],
+        })
+
+    ndt.delegate = delegate
+    result = asyncio.run(ndt.execute({"operation": "plan", "nodes": [
+        {"node_id": "research", "worker": "ndt-policy-expert", "task": "research policy",
+         "allow_web": True, "research_goals": ["confirm policy"], "max_attempts": 3},
+    ]}))
+    node = result["data"]["nodes"][0]
+    if has_new_evidence:
+        assert calls == [None, "research-1", "research-1"]
+        assert node["state"] == "review_required"
+    else:
+        assert calls == [None, "research-1"]
+        assert node["state"] == "blocked" and node["reason"] == "research_no_progress"
+        assert node["data"]["research"]["gaps"] == ["Check another required fact"]
+
+
+def test_plan_restores_research_continuation_without_resetting_attempt_limit():
+    calls = []
+    node = PlanNode(node_id="research", worker="ndt-policy-expert", task="Research the policy",
+                    allow_web=True, research_goals=["Confirm requirements"], max_attempts=2)
+
+    async def execute(action):
+        calls.append(action)
+        if len(calls) == 2:
+            return {"state": "waiting_approval", "error_code": None, "data": None}
+        research = {"research_id": "research-1", "goals": {"q1": "Confirm requirements"},
+                    "outcome": "needs_more", "next_strategy": "Read the official source"}
+        if len(calls) == 3:
+            research["claims"] = [{"goal_id": "q1", "evidence_id": "source-1", "content_hash": "body-hash",
+                                   "quote": "The issued notice."}]
+        return {"state": "succeeded", "data": delivery("staged result", status="lead_review_required", research=research)}
+
+    async def exercise():
+        paused = await execute_plan([node], execute)
+        assert paused["nodes"][0]["state"] == "waiting_approval"
+        return await execute_plan([node], execute, plan_id=paused["plan_id"], previous_results=paused["nodes"])
+
+    result = asyncio.run(exercise())
+    final = result["nodes"][0]
+    assert [action.get("research_id") for action in calls] == [None, "research-1", "research-1"]
+    assert final["state"] == "blocked" and final["reason"] == "research_attempts_exhausted"
+    assert [attempt["attempt"] for attempt in final["attempts"]] == [1, 2]
 
 
 def test_subagent_usage_cache_accumulates_plan_children():
@@ -1224,7 +1430,7 @@ def test_explicitly_resumed_plan_replays_paused_attempt_only_in_its_original_run
     async def persist():
         pass
 
-    control = SimpleNamespace(store=SimpleNamespace(run_id="original-run"), state={"plans": {}}, persist=persist)
+    control = SimpleNamespace(store=SimpleNamespace(run_id="original-run"), state={"plans": {}}, persist=persist, task_contract=None)
 
     async def execute(action):
         attempts.append(current_tool_execution_id.get())

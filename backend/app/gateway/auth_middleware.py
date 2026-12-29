@@ -150,6 +150,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # None" branch short-circuits instead of running the entire
         # JWT-decode + DB-lookup pipeline a second time per request).
         request.state.user = user
+        request.state.ndt_auth_kind = "internal_channels" if internal_user is not None else "local"
         request.state.auth = AuthContext(user=user, permissions=internal_permissions if internal_user is not None else _ALL_PERMISSIONS)
         request_id = str(uuid4())
         request.state.request_id = request_id

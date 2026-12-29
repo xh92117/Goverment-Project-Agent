@@ -560,6 +560,22 @@
           ],
           "default": null,
           "title": "Context End"
+        },
+        "continuation": {
+          "anyOf": [
+            {
+              "enum": [
+                "snippets",
+                "external_model"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Continuation"
         }
       },
       "required": [
@@ -681,6 +697,39 @@
         "target_labels"
       ],
       "title": "QualityReview",
+      "type": "object"
+    },
+    "ResultRef": {
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": 1,
+          "default": 1,
+          "title": "Version",
+          "type": "integer"
+        },
+        "ref_id": {
+          "pattern": "^[a-f0-9]{32}$",
+          "title": "Ref Id",
+          "type": "string"
+        },
+        "content_hash": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Content Hash",
+          "type": "string"
+        },
+        "total_chars": {
+          "exclusiveMinimum": 0,
+          "title": "Total Chars",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ref_id",
+        "content_hash",
+        "total_chars"
+      ],
+      "title": "ResultRef",
       "type": "object"
     },
     "ReviewSection": {
@@ -965,6 +1014,17 @@
       "description": "兼容答复字段 answer 的完整 UTF-8 SHA-256，摘要截短时仍指向完整答复。",
       "title": "Answer Sha256",
       "type": "string"
+    },
+    "result_ref": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ResultRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "remaining": {
       "items": {

@@ -37,10 +37,34 @@ export interface RunRecord {
   message_count?: number;
   pending_approval?: boolean;
   can_resume_delivery?: boolean;
+  ndt_delivery?: NdtDelivery | null;
   ndt_business_outcome?: {
     status: "completed" | "partial" | "blocked" | "waiting_approval" | "waiting_input";
     goals: { goal_id: string; status: "completed" | "partial" | "gap" }[];
   } | null;
+}
+
+export interface NdtDelivery {
+  protocol_version: number;
+  revision: number;
+  state: "pending" | "persisted" | "unknown";
+  final_message_id?: string | null;
+  final_message_seq?: number | null;
+  content_hash?: string | null;
+  reason?: string | null;
+}
+
+export interface RunDeliveryResponse {
+  run_id: string;
+  ndt_delivery: NdtDelivery | null;
+  message: ChatMessage | null;
+}
+
+export function readRunDelivery(threadId: string, runId: string, signal: AbortSignal) {
+  return apiJson<RunDeliveryResponse>(
+    `/api/threads/${encodeURIComponent(threadId)}/runs/${encodeURIComponent(runId)}/delivery`,
+    { signal },
+  );
 }
 
 export interface ContextBudget {

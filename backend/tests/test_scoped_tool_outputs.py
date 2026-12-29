@@ -218,6 +218,7 @@ def test_non_mcp_worker_has_no_paging_tool(ndt, monkeypatch):
 @pytest.mark.parametrize("payload", [{"status": "failed", "error": "x" * 20000}, {"status": "ok", "results": [], "diagnostics": "x" * 20000}])
 def test_reading_failed_or_empty_diagnostics_does_not_clear_no_result(tmp_path, monkeypatch, payload):
     from app.ndt.approvals import ApprovalMiddleware
+    from deerflow.config.app_config import get_app_config
 
     store, output_middleware, request = middleware_request(tmp_path)
     source = output_middleware.wrap_tool_call(request, lambda _: ToolMessage(
@@ -226,8 +227,10 @@ def test_reading_failed_or_empty_diagnostics_does_not_clear_no_result(tmp_path, 
     page = store.read(ref["output_id"], ref["sha256"], 2000, 4000, runtime=request.runtime)
     read = ToolMessage(content=json.dumps(page), name=READ_TOOL_OUTPUT, tool_call_id="page")
     assert tool_result_outcome(read) == "succeeded"
-    child = SimpleNamespace(info={"successful_calls": 0, "stage_tool_calls": 2}, batch=None, trace=None)
-    control = SimpleNamespace(state_lock=threading.RLock(), state={"stopped": False, "children": {}}, research=None)
+    child = SimpleNamespace(info={"successful_calls": 0, "stage_tool_calls": 2, "model_calls": 0,
+                                  "tools": ["mcp_source", READ_TOOL_OUTPUT]}, batch=None, trace=None, deadline=None)
+    control = SimpleNamespace(state_lock=threading.RLock(), state={"stopped": False, "children": {}}, research=None,
+                              app_config=get_app_config())
     approval = ApprovalMiddleware(control, child=child)
     approval._record_success("source-call", request.tool_call, source)
     approval._record_success("page", {"name": READ_TOOL_OUTPUT, "id": "page"}, read)

@@ -13,6 +13,7 @@ from test_ndt_library import activate, build
 from test_ndt_library import request as build_request
 from test_ndt_library_audit_fixes import standard
 
+from app.ndt.delivery_goals import clause_goals
 from app.ndt.kb import corpus_retrieval as corpus
 from app.ndt.kb import runtime
 from app.ndt.kb.corpus_import import DATABASE_NAME, MANIFEST_NAME, RECORD_COLUMNS
@@ -102,6 +103,26 @@ def test_tail_search_returns_fixed_model_excerpt_and_binds_exact_quote(migrated)
     validated = validate_claims(migrated.owner, [{"statement": "合成结论", "sources": [
         {"source_call_id": ids["source_call_id"], "quote": TEXT[:20]}]}], observations, complete=True)
     assert validated["status"] == "bindings_verified"
+
+
+def test_standard_spelling_matches_through_search_record_read_and_clause_review(migrated):
+    request = StandardsLookup(standard_number="GBT 90001：2026", edition="２０２６年版", clause_number="1.1")
+    hit, = runtime.standard_search(migrated.owner, "public", request)["results"]
+    evidence = runtime.read_standard_evidence(migrated.owner, LibraryReference.model_validate(hit["reference"]))
+    goal, = clause_goals("请引用 GBT 90001:2026 第1.1条")
+    assert goal.sources([evidence]) == [evidence]
+    assert not runtime.standard_search(migrated.owner, "public", request.model_copy(update={"edition": "2025版"}))["results"]
+    assert not goal.sources([{**evidence, "metadata": {**evidence["metadata"], "edition": "2025版"}}])
+
+    ordinary = {**standard(), "standard_number": "GB/T 90001-2026", "edition": "2026年版"}
+    generation = build(migrated, build_request(migrated, "# 第1.1条 合成条款\n合成检测依据。",
+                                               document_type="standard", standard=ordinary))
+    activate(migrated, generation)
+    hits = runtime.standard_search(migrated.owner, "public", request)["results"]
+    ordinary_hit = next(hit for hit in hits if hit["reference"]["generation"] == generation)
+    ordinary_source = runtime.read_standard_evidence(migrated.owner, LibraryReference.model_validate(ordinary_hit["reference"]))
+    assert goal.sources([ordinary_source]) == [ordinary_source]
+    assert goal.sources([evidence, ordinary_source]) == []
 
 
 @pytest.mark.parametrize("include", [(), ("context",)])

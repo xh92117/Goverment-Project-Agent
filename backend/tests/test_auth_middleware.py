@@ -370,9 +370,9 @@ def test_internal_real_routes_create_owned_thread_and_list_models(real_gateway, 
 def test_internal_real_runs_preserve_owner_and_permissions(monkeypatch, real_gateway, internal_headers, local_auth, endpoint):
     import asyncio
     import importlib
-    from types import SimpleNamespace
 
     from app.gateway.routers import thread_runs
+    from deerflow.runtime import DisconnectMode, RunRecord, RunStatus
 
     monkeypatch.setenv("GATEWAY_ENABLE_LOCAL_AUTH", local_auth)
     monkeypatch.setattr("app.gateway.config._gateway_config", None)
@@ -385,7 +385,8 @@ def test_internal_real_runs_preserve_owner_and_permissions(monkeypatch, real_gat
 
     async def start_run(_body, thread_id, request):
         calls.append((thread_id, request.state.user.id, request.state.auth.permissions))
-        return SimpleNamespace(run_id="test-run", task=None, status=SimpleNamespace(value="success"), error=None)
+        return RunRecord(run_id="test-run", thread_id=thread_id, assistant_id="ndt",
+                         status=RunStatus.success, on_disconnect=DisconnectMode.cancel, user_id=str(request.state.user.id))
 
     async def stream_events(*_args):
         yield "event: end\ndata: {}\n\n"

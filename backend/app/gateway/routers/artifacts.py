@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from app.gateway.authz import require_permission
 from app.gateway.path_utils import resolve_thread_virtual_path
+from deerflow.filesystem import io_path
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +120,7 @@ def _extract_file_from_skill_archive(zip_path: Path, internal_path: str) -> byte
 
 
 def _scan_artifacts(thread_id: str, outputs_root: Path) -> ArtifactListResponse:
+    outputs_root = io_path(outputs_root)
     if not outputs_root.exists() or not outputs_root.is_dir():
         return ArtifactListResponse(thread_id=thread_id, artifacts=[], total=0)
 
@@ -224,7 +226,7 @@ async def get_artifact(thread_id: str, path: str, request: Request, download: bo
         skill_file_path = path[: marker_pos + len(".skill")]  # e.g., "mnt/user-data/outputs/my-skill.skill"
         internal_path = path[marker_pos + len(skill_marker) :]  # e.g., "SKILL.md"
 
-        actual_skill_path = resolve_thread_virtual_path(thread_id, skill_file_path)
+        actual_skill_path = io_path(resolve_thread_virtual_path(thread_id, skill_file_path))
 
         if not actual_skill_path.exists():
             raise HTTPException(status_code=404, detail=f"Skill file not found: {skill_file_path}")
@@ -254,7 +256,7 @@ async def get_artifact(thread_id: str, path: str, request: Request, download: bo
         except UnicodeDecodeError:
             return Response(content=content, media_type=mime_type or "application/octet-stream", headers=cache_headers)
 
-    actual_path = resolve_thread_virtual_path(thread_id, path)
+    actual_path = io_path(resolve_thread_virtual_path(thread_id, path))
 
     logger.info(f"Resolving artifact path: thread_id={thread_id}, requested_path={path}, actual_path={actual_path}")
 

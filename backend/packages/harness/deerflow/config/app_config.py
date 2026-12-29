@@ -3,7 +3,7 @@ import os
 from collections.abc import Mapping
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 import yaml
 from dotenv import load_dotenv
@@ -103,6 +103,10 @@ class AppConfig(BaseModel):
     )
     token_usage: TokenUsageConfig = Field(default_factory=TokenUsageConfig, description="Token usage tracking configuration")
     models: list[ModelConfig] = Field(default_factory=list, description="Available models")
+    ndt_new_run_bundle: Literal["authorization-v1", "coordination-v1"] = Field(
+        default="coordination-v1",
+        description="Server-only bundle selected when creating an NDT run; saved protocols govern recovery. Both bundles retain delivery and task authorization v1.",
+    )
     knowledge_model: str | None = Field(
         default=None,
         description="Model selected in the knowledge page for semantic chunking, metadata classification, and vision extraction when supported.",

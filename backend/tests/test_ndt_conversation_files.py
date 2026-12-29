@@ -34,6 +34,7 @@ def test_conversation_text_files_are_bounded_and_thread_scoped(tmp_path, monkeyp
     digest = hashlib.sha256(b"a,b\n1,2\n").hexdigest()
     assert conversation_files._read_text(owner, thread, "data.csv", limit=4) == {
         "filename": "data.csv", "text": "a,b\n", "next_offset": 4, "content_hash": digest,
+        "byte_size": 8, "total_chars": 8, "offset": 0, "end_offset": 4,
     }
     assert conversation_files._read_text(owner, thread, "data.csv", offset=4)["error_code"] == "version_required"
     assert conversation_files._read_text(owner, thread, "data.csv", offset=4, expected_hash=digest)["text"] == "1,2\n"

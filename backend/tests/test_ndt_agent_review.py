@@ -251,10 +251,34 @@ def test_unavailable_input_is_named_in_final_answer():
     question = "请只根据我上传的测点对照表核对编号"
     reason = "本轮没有上传测点对照表"
     decision = tool_call("ndt_delivery", {"kind": "route", "routes": [
-        {"task": question, "need": "unavailable", "reason": reason}]}, "route")
+        {"role": "outcome", "outcome_basis": "需要回答本项问题或制作请求的成果", "task": question, "need": "unavailable", "reason": reason}]}, "route")
     _, final = run([HumanMessage(content=question)], decision)
     assert final.additional_kwargs["ndt_delivery"]["goals"][0]["status"] == "gap"
     assert "没有上传" in final.text or "请上传" in final.text, final.text
+
+
+def test_final_delivery_preserves_trusted_plan_blocker():
+    question = "核对已发布的检测结果"
+    action = {"operation": "plan", "nodes": [{
+        "node_id": "check", "worker": "ndt-data-analyst", "task": question, "user_goal_ids": ["g1"],
+    }]}
+
+    def block_plan(action: dict):
+        assert action["nodes"][0]["user_goal_ids"] == ["g1"]
+        return {"state": "blocked", "data": {"plan_id": "saved-check", "status": "blocked", "nodes": [
+            {"node_id": "check", "state": "blocked", "reason": "human_input_required"},
+        ]}}
+
+    tool = StructuredTool.from_function(block_plan, name="ndt_action", description="Record a blocked plan.")
+    model = CaptureModel(responses=[
+        route(question),
+        tool_call("ndt_action", {"action": action}, "check"),
+        AIMessage(content="已完成检查。"),
+    ])
+    graph = create_agent(model, tools=[tool], middleware=[FormalDraftDelegationMiddleware()])
+    final = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=question)]}))["messages"][-1]
+    assert "所需的输入或参数确认" in final.text
+    assert final.additional_kwargs["ndt_delivery"]["goals"][0]["status"] == "gap"
 
 
 def test_disabled_delegation_prompt_matches_runtime(ndt, monkeypatch):

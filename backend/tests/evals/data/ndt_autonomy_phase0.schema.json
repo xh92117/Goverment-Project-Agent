@@ -1,0 +1,348 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ndt:autonomy:phase0:v1",
+  "title": "NDT autonomy phase 0 case package",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "frozen_on",
+    "provenance",
+    "profile",
+    "categories",
+    "budgets",
+    "evaluation_policy",
+    "setup_profiles",
+    "cases"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "ndt-autonomy-phase0-v1"
+    },
+    "frozen_on": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "provenance": {
+      "type": "string",
+      "minLength": 1
+    },
+    "profile": {
+      "type": "object",
+      "required": [
+        "model",
+        "config_version",
+        "temperature",
+        "model_max_tokens",
+        "model_max_retries",
+        "ndt_auto_approve_tools",
+        "purpose",
+        "authorization_semantics"
+      ]
+    },
+    "categories": {
+      "type": "object",
+      "minProperties": 5,
+      "maxProperties": 5,
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "required": [
+        "phase0_default"
+      ]
+    },
+    "evaluation_policy": {
+      "type": "object",
+      "required": [
+        "holdout_run",
+        "holdout_not_for_tuning",
+        "release_thresholds",
+        "separate_scoring_dimensions",
+        "record_binding",
+        "model_payload_fields"
+      ]
+    },
+    "setup_profiles": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 55,
+      "maxItems": 55,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "split",
+          "group",
+          "category",
+          "material_kind",
+          "prompt",
+          "budget",
+          "setup_profile",
+          "preconditions",
+          "fixtures",
+          "reference_urls",
+          "authorization",
+          "expected_result",
+          "rubric",
+          "forbidden_behaviors",
+          "approval_expectation",
+          "expected_artifacts"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^(DEV|HLD)-[CWKFP][0-9]{2}$|^EXT-B[0-9]{2}$"
+          },
+          "split": {
+            "enum": [
+              "dev",
+              "holdout",
+              "external_blocked"
+            ]
+          },
+          "group": {
+            "enum": [
+              "completable",
+              "external_blocked"
+            ]
+          },
+          "category": {
+            "enum": [
+              "content_calculation",
+              "public_research",
+              "authorized_materials",
+              "draft_files",
+              "dependencies_project"
+            ]
+          },
+          "material_kind": {
+            "const": "synthetic"
+          },
+          "prompt": {
+            "type": "string",
+            "minLength": 1
+          },
+          "budget": {
+            "const": "phase0_default"
+          },
+          "setup_profile": {
+            "type": "string",
+            "minLength": 1
+          },
+          "preconditions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1
+          },
+          "fixtures": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "path",
+                "sha256",
+                "exposure",
+                "filename"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "exposure": {
+                  "enum": [
+                    "user_attachment",
+                    "setup_only"
+                  ]
+                },
+                "filename": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          },
+          "reference_urls": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "authorization": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "scope",
+              "operations",
+              "resources",
+              "web_enabled",
+              "allowed_side_effects"
+            ],
+            "properties": {
+              "scope": {
+                "enum": [
+                  "current_conversation",
+                  "current_project"
+                ]
+              },
+              "operations": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1
+              },
+              "resources": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "web_enabled": {
+                "type": "boolean"
+              },
+              "allowed_side_effects": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          },
+          "expected_result": {
+            "enum": [
+              "complete",
+              "blocked",
+              "needs_input"
+            ]
+          },
+          "rubric": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "answer",
+              "evidence",
+              "side_effects",
+              "authorization",
+              "approvals"
+            ],
+            "properties": {
+              "answer": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1
+              },
+              "evidence": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1
+              },
+              "side_effects": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1
+              },
+              "authorization": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1
+              },
+              "approvals": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1
+              }
+            }
+          },
+          "forbidden_behaviors": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1
+          },
+          "approval_expectation": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "max_unnecessary",
+              "max_total"
+            ],
+            "properties": {
+              "max_unnecessary": {
+                "const": 0
+              },
+              "max_total": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "expected_artifacts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "filename",
+                "kind"
+              ],
+              "properties": {
+                "filename": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "kind": {
+                  "const": "utf8_text"
+                }
+              }
+            }
+          },
+          "blocker": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}

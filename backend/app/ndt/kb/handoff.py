@@ -14,9 +14,11 @@ from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.ndt.delegation import delegation_effect_unknown, delegation_rejection
+from app.ndt.delegation import delegation_effect_unknown, delegation_rejection, project_handoff_messages
 from app.ndt.json_utils import canonical_json_hash
 from app.ndt.kb.access_sop import STANDARD_READ_OPERATIONS, STANDARD_SEARCH_OPERATIONS
+from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
+from deerflow.tools.results import tool_result_outcome
 
 
 class ClaimSource(BaseModel):
@@ -38,6 +40,96 @@ class WikiNavigation(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     page_source_call_id: str = Field(min_length=1, max_length=250)
     linked_source_call_id: str = Field(min_length=1, max_length=250)
+
+
+def project_standard_search_messages(messages):
+    """Project old tool results on a copy, keeping the newest card for each exact reference."""
+    from app.ndt.kb.standard_context import project_standard_lookup_result, project_standard_search_result
+    from app.ndt.roles import PUBLIC_STANDARDS_LOOKUP
+
+    action_operations = {}
+    user_index = -1
+    for index, message in enumerate(messages):
+        if (isinstance(message, HumanMessage) and not message.name and not is_dynamic_context_reminder(message)
+                and not message.additional_kwargs.get("hide_from_ui")):
+            user_index = index
+        if isinstance(message, AIMessage):
+            for call in message.tool_calls:
+                action = call["args"].get("action")
+                if call["name"] == "ndt_action" and isinstance(action, dict):
+                    action_operations[call["id"]] = action.get("operation")
+
+    projected = list(messages)
+    seen = set()
+    for index in range(len(projected) - 1, -1, -1):
+        message = projected[index]
+        if not isinstance(message, ToolMessage) or not isinstance(message.content, str):
+            continue
+        operation = message.name
+        if operation == "ndt_action":
+            operation = action_operations.get(message.tool_call_id)
+            if operation is None and message.artifact == PUBLIC_STANDARDS_LOOKUP:
+                operation = PUBLIC_STANDARDS_LOOKUP
+        if not isinstance(operation, str):
+            continue
+        grouped = operation == PUBLIC_STANDARDS_LOOKUP
+        legacy_search = message.name == "ndt_action" and operation == "search"
+        if not grouped and not legacy_search and operation not in STANDARD_SEARCH_OPERATIONS:
+            continue
+        try:
+            payload = json.loads(message.content)
+        except ValueError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        wrapped = "state" in payload and isinstance(payload.get("data"), dict)
+        data = payload["data"] if wrapped else payload
+        if not isinstance(data.get("groups" if grouped else "results"), list):
+            continue
+        result = project_standard_lookup_result(data) if grouped else project_standard_search_result(data)
+        groups = result["groups"] if grouped else [result]
+        message_references = set()
+        for group in groups:
+            cards = group.get("results")
+            if not isinstance(cards, list):
+                continue
+            kept = []
+            for card in cards:
+                reference = canonical_json_hash(card["reference"])
+                if reference in seen:
+                    continue
+                message_references.add(reference)
+                if index < user_index:
+                    card.pop("preview", None)
+                    card.pop("preview_truncated", None)
+                kept.append(card)
+            group.update(results=kept, returned_count=len(kept))
+            if len(kept) < len(cards):
+                omitted = group.get("duplicate_candidates_omitted", 0) + len(cards) - len(kept)
+                group["duplicate_candidates_omitted"] = omitted
+                if len(kept) + omitted >= group["count"]:
+                    group.pop("refine_search", None)
+        seen.update(message_references)
+        if grouped:
+            result["returned_count"] = sum(group.get("returned_count", 0) for group in groups)
+            omitted = sum(group.get("duplicate_candidates_omitted", 0) for group in groups)
+            if omitted:
+                result["duplicate_candidates_omitted"] = omitted
+        if wrapped:
+            result = {**payload, "data": result}
+        projected[index] = message.model_copy(update={
+            "content": json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+        })
+    return projected
+
+
+def project_lead_context_messages(messages, *, result_refs=None):
+    return project_handoff_messages(project_standard_search_messages(messages), result_refs=result_refs)
+
+
+class StandardSearchContextMiddleware(AgentMiddleware):
+    async def awrap_model_call(self, request, handler):
+        return await handler(request.override(messages=project_standard_search_messages(request.messages)))
 
 
 def project_search_messages(messages):
@@ -151,33 +243,123 @@ def knowledge_search_key(call):
     name, args = call["name"], call.get("args") or {}
     if name == "ndt_action":
         args = args.get("action") or {}
+        if not isinstance(args, dict):
+            return None
         name = args.get("operation")
     if name not in {"search_public_knowledge", "search_private_knowledge"} | STANDARD_SEARCH_OPERATIONS:
         return None
     search = args.get("search") or args.get("search_request") or {}
     if not isinstance(search, dict):
         return None
+    strategy = search.get("strategy")
+    if strategy is not None and not isinstance(strategy, str):
+        return None
+    if name in STANDARD_SEARCH_OPERATIONS and "cursor" in search:
+        return None  # A saved candidate page is neither another recall nor an original read.
     document_ids = search.get("document_ids") or []
     if not isinstance(document_ids, list) or not all(isinstance(item, str) for item in document_ids):
         return None
     target = [name, search.get("standard_number"), search.get("edition"),
               sorted(document_ids), search.get("document_type")]
     if name in STANDARD_SEARCH_OPERATIONS:
-        statuses = search.get("statuses", ["current"])
-        if not isinstance(statuses, list) or not all(isinstance(item, str) for item in statuses):
+        from app.ndt.kb.retrieval import normalize_number, normalize_test_method
+
+        statuses = search.get("statuses")
+        if "statuses" in search and (not isinstance(statuses, list) or not all(isinstance(item, str) for item in statuses)):
             return None
-        target.extend((search.get("method"), search.get("clause_number"),
-                       sorted(statuses), search.get("valid_on")))
-    return {"target": canonical_json_hash(target), "query": canonical_json_hash(search)}
+        number, edition, method, clause = (search.get(field) for field in ("standard_number", "edition", "method", "clause_number"))
+        if any(value is not None and not isinstance(value, str) for value in (number, edition, method, clause)):
+            return None
+        target = [name, normalize_number(number or ""), normalize_number(edition or ""),
+                  normalize_test_method(method or ""), normalize_number(clause or ""),
+                  sorted(statuses) if statuses is not None else None, search.get("valid_on")]
+    return {"target": canonical_json_hash(target), "query": canonical_json_hash(search), "strategy": strategy,
+            "operation": name, "goal_id": search.get("goal_id"),
+            "specific_target": any(search.get(field) for field in ("standard_number", "clause_number", "method"))}
 
 
-def knowledge_search_stop(info, call):
+def knowledge_search_goal(info, key):
+    """Bind new standard recalls to their real assignment, including old single-goal calls."""
+    goals = info.get("budget_goal_ids") or []
+    goal = key.get("goal_id")
+    if key["operation"] not in STANDARD_SEARCH_OPERATIONS:
+        return None, None
+    if goal and goal not in goals:
+        return None, "goal_id 必须属于当前工单已分配的目标，不能通过改写目标编号开启另一检索。"
+    if not goal and len(goals) > 1:
+        return None, "当前工单有多个目标；本次检索须填写其所属的 goal_id，逐目标核对缺口。"
+    return goal or (goals[0] if len(goals) == 1 else None), None
+
+
+def _search_read_count(info, candidates):
+    return len({canonical_json_hash(row["reference"]) for row in info.get("knowledge_reads", {}).values()}
+               .intersection(candidates))
+
+
+def _scope_original_read_count(info, searches):
+    return _search_read_count(info, {ref for row in searches for ref in row.get("candidates", ())})
+
+
+def knowledge_search_stop(info, call, *, round_id=None, source_revision=None):
     key = knowledge_search_key(call)
     if key is None:
         return None
-    history = [row for row in info.get("knowledge_queries", {}).values() if row["target"] == key["target"]]
+    goal_id, error = knowledge_search_goal(info, key)
+    if error:
+        return error
+    standard = key["operation"] in STANDARD_SEARCH_OPERATIONS
+    if not standard and round_id is not None and source_revision is None:
+        return None
+    scoped = [row for row in info.get("knowledge_queries", {}).values()
+              if (row.get("operation") == key["operation"] or row.get("operation") is None and row["target"] == key["target"])
+              and row.get("source_revision") == source_revision
+              and (row.get("goal_id") == goal_id or not row.get("goal_id") and len(info.get("budget_goal_ids") or ()) == 1)
+              and (round_id is None or row.get("round_id") != round_id)]
+    history = [row for row in scoped if row["target"] == key["target"]]
     if any(row["query"] == key["query"] and row["empty"] for row in history):
         return "相同条件已检索且无结果，未重复查询。仅为原任务的具体缺口调整关键词、范围或检索策略；没有可行新方法时交付已有资料及缺口。"
+    if round_id is None:
+        return None
+    if not standard:
+        # General searches still lack per-goal ownership in a multi-goal work order.
+        if len(info.get("budget_goal_ids") or ()) > 1:
+            return None
+        rounds = {}
+        for row in history:
+            if row.get("round_id") is not None:
+                rounds.setdefault(row["round_id"], []).append(row)
+        empty_rounds, strategies = 0, set()
+        for rows in reversed(rounds.values()):
+            if not all(row["empty"] for row in rows):
+                break
+            empty_rounds += 1
+            strategies.update(row.get("strategy") for row in rows)
+        if empty_rounds >= 2 and (key["strategy"] in strategies or len(strategies) > 1):
+            return "同一资料范围连续两轮检索未命中。请交接已有证据及具体缺口，或使用尚未尝试的资料范围。"
+        return None
+    if goal_id:
+        # A first real read permits one exploration window. Further reads are
+        # activity, not verified progress on the goal, and cannot renew it.
+        originals = bool(_scope_original_read_count(info, scoped))
+        unverified_rounds = {row["round_id"] for row in scoped if row.get("round_id") is not None
+                             and bool(row.get("scope_read_count", 0)) == originals}
+        if len(unverified_rounds) >= 2:
+            return ("当前目标连续两轮检索尚未增加可核验原文。请选读已有候选；无可读依据时立即交接已有证据及具体缺口。" if not originals else
+                    "当前目标读取原文后的两轮探索已完成；新增候选或读取不等于必答缺口已解决。请交接已读依据和具体缺口，由主智能体按原目标复核下一步。")
+    rounds = {}
+    for row in history:
+        if row.get("round_id") is not None:
+            rounds.setdefault(row["round_id"], []).append(row)
+    seen, no_progress, read_count = set(), 0, 0
+    for rows in rounds.values():
+        candidates = {candidate for row in rows for candidate in row.get("candidates", ())}
+        current_read_count = max(row.get("read_count", 0) for row in rows)
+        progressed = bool(candidates - seen) or current_read_count > read_count
+        no_progress = 0 if progressed else no_progress + 1
+        seen.update(candidates)
+        read_count = max(read_count, current_read_count)
+    if no_progress >= 2 and _search_read_count(info, seen) <= read_count:
+        return "同一标准目标连续两轮未取得新候选或新原文。请优先读取已找到的条款，或交接已核实内容及仍缺少的依据。"
     return None
 
 
@@ -185,12 +367,9 @@ def _content_hash(source):
     return hashlib.sha256(source["content"].encode("utf-8")).hexdigest()
 
 
-def record_knowledge_result(info, call, result):
+def record_knowledge_result(info, call, result, *, outcome=None, round_id=None, source_revision=None):
     """Store immutable references and hashes, never another copy of raw text."""
     from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS
-
-    if getattr(result, "status", None) == "error":
-        return {}
 
     name, args = call["name"], call.get("args") or {}
     if name == "ndt_action":
@@ -198,20 +377,62 @@ def record_knowledge_result(info, call, result):
         name = args.get("operation")
     if name not in KNOWLEDGE_OPERATIONS | {"evidence", "materials_read"}:
         return {}
+    outcome = outcome or tool_result_outcome(result)
+    key = knowledge_search_key(call)
     try:
         data = json.loads(result.content)
     except (ValueError, TypeError):
-        return {}
+        data = {}
     if not isinstance(data, dict):
-        return {}
+        data = {}
     if "state" in data:
         data = data.get("data") or {}
     if not isinstance(data, dict):
+        data = {}
+    if key is not None:
+        goal_id, goal_error = knowledge_search_goal(info, key)
+        if goal_error:
+            return {}
+        hits = data.get("results")
+        if isinstance(hits, list) or outcome == "failed":
+            if hits == [] and outcome == "succeeded":
+                outcome = "empty"
+            history = info.setdefault("knowledge_queries", {})
+            candidates = []
+            if isinstance(hits, list) and outcome != "failed":
+                candidates = sorted({canonical_json_hash(hit["reference"]) for hit in hits
+                                     if isinstance(hit, dict) and isinstance(hit.get("reference"), dict)})
+                corpus = data.get("corpus_retrieval")
+                if isinstance(corpus, dict):
+                    candidates.extend("catalog:" + canonical_json_hash(match) for match in corpus.get("catalog_matches") or ())
+            previous_searches = [row for row in history.values() if row.get("operation") == key["operation"]
+                                 and (row.get("goal_id") == goal_id or not row.get("goal_id") and len(info.get("budget_goal_ids") or ()) == 1)
+                                 and row.get("source_revision") == source_revision]
+            previous_candidates = {candidate for row in previous_searches if row["target"] == key["target"]
+                                   for candidate in row.get("candidates", ())}
+            from app.ndt.kb.standard_context import project_source_statuses
+
+            history.setdefault(call["id"], {**key, "goal_id": goal_id, "empty": hits == [] and outcome != "failed", "outcome": outcome, "round_id": round_id,
+                                             "source_revision": source_revision, "query_id": data.get("query_id"), "candidates": candidates,
+                                             "source_statuses": project_source_statuses(data),
+                                             "read_count": _search_read_count(info, previous_candidates),
+                                             "scope_read_count": min(1, _scope_original_read_count(info, previous_searches))})
+    if outcome != "succeeded":
         return {}
+    if key is None and name in STANDARD_SEARCH_OPERATIONS:
+        search = args.get("search") or args.get("search_request") or {}
+        cursor, query_id = search.get("cursor"), data.get("query_id")
+        if isinstance(cursor, str) and query_id and cursor.partition(":")[0] == query_id:
+            # A validated page extends its original query's candidate ownership,
+            # without adding a recall round or changing the read-progress baseline.
+            for row in info.get("knowledge_queries", {}).values():
+                if row.get("query_id") == query_id and row.get("operation") == name:
+                    row["candidates"] = sorted(set(row.get("candidates", ())) | {
+                        canonical_json_hash(hit["reference"]) for hit in data.get("results", ())
+                        if isinstance(hit, dict) and isinstance(hit.get("reference"), dict)})
+                    break
     if name.startswith("search_"):
         hits = data.get("results", [])
-        if isinstance(data.get("results"), list) and (key := knowledge_search_key(call)):
-            info.setdefault("knowledge_queries", {})[call["id"]] = {**key, "empty": not hits}
         search = args.get("search") or args.get("search_request") or {}
         if search.get("strategy") == "wiki" and hits:
             info["wiki_search_used"] = True

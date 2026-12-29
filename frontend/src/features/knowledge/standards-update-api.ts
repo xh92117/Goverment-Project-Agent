@@ -1,5 +1,7 @@
 import { apiJson, jsonBody } from "@/shared/api/client";
 
+import type { RecallModelReadiness } from "./library-api";
+
 const standardsCorpusPath = "/api/ndt/library/public/standards-corpus";
 const standardsRecallPath = `${standardsCorpusPath}/recall`;
 
@@ -38,7 +40,10 @@ export function searchPublishedStandards(
   input: StandardsSearchInput,
   signal: AbortSignal,
 ) {
-  return apiJson<{ results: StandardsHit[] }>(standardsRecallPath, {
+  return apiJson<{
+    results: StandardsHit[];
+    model_readiness?: RecallModelReadiness;
+  }>(standardsRecallPath, {
     method: "POST",
     body: jsonBody({ ...input, limit: 10, statuses: ["current", "unknown"] }),
     signal,

@@ -31,6 +31,15 @@ CorpusDigest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 MAX_CORPUS_UPLOAD_BYTES = MAX_DATABASE_BYTES + CHUNK_SIZE
 
 
+def _recall_model_readiness(hits, can_use_model):
+    # Compare only documents this authenticated management search already returned.
+    documents = {item["metadata"]["document_id"]: item for item in hits}
+    return {"returned_documents": len(documents),
+            "model_access_unavailable": sum(not can_use_model(item) for item in documents.values()),
+            "standard_status_unverified": sum((item.get("current_status") or {}).get("status") == "unknown"
+                                               for item in documents.values())}
+
+
 async def service(request: Request, scope: Scope) -> LibraryService:
     if scope == "public":
         await require_admin_user(request, resource="公共知识库管理")
@@ -305,10 +314,18 @@ async def standards_corpus_rollback(body: CorpusRollback, request: Request, idem
 @router.post("/public/standards-corpus/recall")
 async def published_standards_recall(body: StandardsLookup, request: Request):
     library = await corpus_service(request)
-    diagnostics = {}
-    generation, results = await _run(library.search, body, purpose="snippets", diagnostics=diagnostics)
+
+    def search():
+        diagnostics = {}
+        generation, results = library.search(body, purpose="snippets", diagnostics=diagnostics)
+        with library.store.connect(readonly=True) as db:
+            readiness = _recall_model_readiness(results, lambda hit: library.corpus_access(
+                hit["metadata"], "external_model", db=db, digest=hit["reference"]["revision"]) is not None)
+        return generation, results, diagnostics, readiness
+
+    generation, results, diagnostics, readiness = await _run(search)
     return {
-        "count": len(results), "corpus_generation": generation, "warnings": diagnostics.get("warnings", []),
+        "count": len(results), "corpus_generation": generation, "warnings": diagnostics.get("warnings", []), "model_readiness": readiness,
         "results": [{
             "reference": hit["reference"], "source": "corpus", "title": hit["metadata"]["title"],
             "standard_number": hit["metadata"]["standard_number"], "edition": hit["metadata"]["edition"],
@@ -346,6 +363,8 @@ async def recall(scope: Scope, body: RecallRequest, request: Request):
     if body.joint:
         await require_admin_user(request, resource="公共与私人联合测试")
     result = await _run(library.search, body.search, generation=body.generation, testing=True)
+    result["model_readiness"] = await _run(_recall_model_readiness, result["results"],
+                                           lambda hit: library._allowed(hit["metadata"], "external_model"))
     if body.compare:
         comparison_search = body.search if body.comparison_generation else body.search.model_copy(update={"strategy": "keyword", "rerank": False})
         result["comparison"] = await _run(library.search, comparison_search, generation=body.comparison_generation or result["generation"], testing=True)
@@ -373,10 +392,11 @@ async def standards_recall(scope: Scope, body: StandardsLookup, request: Request
         location = hit.get("location", {})
         source = ("legacy" if reference["schema_version"] == "ndt-evidence-v1" else
                   "corpus" if metadata.get("source_kind") == "migrated_standard_corpus" else "library")
-        hits.append({"reference": reference, "source": source, "title": metadata["title"],
+        # Retained standards intentionally omit the potentially sensitive clause heading.
+        hits.append({"reference": reference, "source": source, "title": metadata.get("title") or metadata["standard_number"],
                      "standard_number": metadata["standard_number"], "edition": metadata["edition"],
                      "status": hit["current_status"]["status"], "locator": location.get("clause_number") or metadata.get("number"),
-                     "page": location.get("page")})
+                     "page": location.get("page") or next(iter(metadata.get("pages") or ()), None)})
     # The business lookup uses model permission. Expose the ranking and locations
     # here; the separate reader checks display permission before returning text.
     return {key: result[key] for key in ("count", "elapsed_ms", "warnings", "generation", "legacy_generation",

@@ -701,12 +701,28 @@ function Workspace({
     </>
   );
   function hits(result: Recall, label: string) {
+    const {
+      model_access_unavailable: modelAccessUnavailable = 0,
+      standard_status_unverified: standardStatusUnverified = 0,
+    } = result.model_readiness ?? {};
     return (
       <section>
         <h2>{label}</h2>
         <p className={styles.muted}>
           {result.count} 条命中 · {result.elapsed_ms} ms · 费用未知
         </p>
+        {(modelAccessUnavailable > 0 || standardStatusUnverified > 0) && (
+          <p className={styles.notice} role="status">
+            {[
+              modelAccessUnavailable > 0 &&
+                `本次命中中有 ${modelAccessUnavailable} 份资料的许可不含模型读取。`,
+              standardStatusUnverified > 0 &&
+                `本次命中中有 ${standardStatusUnverified} 份标准的效力待核验。`,
+            ]
+              .filter(Boolean)
+              .join("")}
+          </p>
+        )}
         {result.warnings?.map((warning) => (
           <p className={styles.notice} key={warning}>
             {warning}

@@ -717,7 +717,7 @@ class LibraryService:
         with self.db() as db:
             self._check_reference_grant(reference, db=db, require_grant=True)
 
-    def grant_corpus_continuations(self, evidence):
+    def grant_continuations(self, evidence):
         for key in ("previous_reference", "next_reference"):
             if reference := evidence.get("pagination", {}).get(key):
                 self.grant(LibraryReference.model_validate(reference))
@@ -743,6 +743,8 @@ class LibraryService:
                 if is_corpus_reference(reference):
                     if self.scope != "public":
                         raise PermissionError("迁入标准属于公共标准库")
+                    if reference.continuation is not None:
+                        raise PermissionError("迁入标准使用专用片段引用")
                     if source_type == "general":
                         raise StandardReferenceRequiresDedicatedTool(self.scope)
                     corpus.append((index, reference))
@@ -750,7 +752,7 @@ class LibraryService:
                 if reference.generation not in snapshots:
                     snapshots[reference.generation] = self.store.entries(reference.generation)[1]
                 entries = snapshots[reference.generation]
-                source_reference = reference.model_copy(update={"context_start": None, "context_end": None})
+                source_reference = reference.model_copy(update={"context_start": None, "context_end": None, "continuation": None})
                 entry = next((entry for entry in entries if entry.entry_type == "section" and self._reference(reference.generation, entry) == source_reference), None)
                 if entry is None:
                     raise KeyError("证据引用不匹配")
@@ -763,15 +765,15 @@ class LibraryService:
                 if require_grant and not block.get("enabled", True):
                     raise PermissionError("此分块已停用")
                 results[index] = self._read_entry(reference, entry, purpose=purpose, policy_db=db,
-                                                  snapshot_entries=entries, grant_navigation=require_grant)
+                                                  snapshot_entries=entries, grant_navigation=require_grant, paginate=require_grant)
             if corpus:
                 values = read_corpus_batch(self.root, [ref for _, ref in corpus],
                                            lambda doc, digest: CorpusLibrary.corpus_access(doc, purpose, db=db, digest=digest))
                 for (index, _), value in zip(corpus, values, strict=True):
                     results[index] = value
         if require_grant:
-            for index, _ in corpus:
-                self.grant_corpus_continuations(results[index])
+            for result in results:
+                self.grant_continuations(result)
         return results
 
     def _check_reference_grant(self, reference, *, db, require_grant):
@@ -783,7 +785,8 @@ class LibraryService:
             if not grant:
                 raise UnretrievedReference()
 
-    def _read_entry(self, reference: LibraryReference, entry: KnowledgeIndexEntry, *, purpose="display", policy_db=None, snapshot_entries=None, grant_navigation=False) -> dict:
+    def _read_entry(self, reference: LibraryReference, entry: KnowledgeIndexEntry, *, purpose="display", policy_db=None,
+                    snapshot_entries=None, grant_navigation=False, paginate=False) -> dict:
         """Read an entry from this request's verified snapshot; recheck live permissions."""
         doc = entry.metadata["library"]
         def current_policy():
@@ -804,9 +807,14 @@ class LibraryService:
         policy = current_policy()
         if not self._policy_allows(doc, purpose, policy):
             raise PermissionError("当前资料许可不允许此用途")
-        if purpose in {"snippets", "external_model"}:
-            permissions = policy.get("permissions", doc["permissions"])
-            text = text[:permissions.get("snippet_chars", 2000)]
+        limited = purpose in {"snippets", "external_model"}
+        can_continue = (limited and doc["document_type"] != "standard" and not entry.metadata["block"].get("wiki")
+                        and self._policy_allows(doc, "display", policy))
+        limit = policy.get("permissions", doc["permissions"]).get("snippet_chars", 2000)
+        if reference.continuation and (reference.continuation != purpose or not can_continue or len(text) > limit):
+            raise PermissionError("当前资料许可不允许读取此续读片段，请重新读取原引用")
+        if limited:
+            text = text[:limit]
         standard = {**(doc.get("standard") or {}), **policy.get("status", {})}
         status = {key: standard.get(key) for key in ("status", "status_source", "status_checked_on")}
         metadata = {**doc, **standard, "method": doc["method"], "standard": standard or None,
@@ -827,6 +835,14 @@ class LibraryService:
                 "kind": "curated_knowledge" if edited else "source_evidence", "scope": self.scope}
         if reference.context_start is not None:
             evidence.update(context_start=reference.context_start, context_truncated=len(text) < full_length)
+        if paginate and can_continue and len(text) < full_length:
+            start = reference.context_start or 0
+            end = start + len(text)
+            def window(first, last):
+                return reference.model_copy(update={"context_start": first, "context_end": last, "continuation": purpose}).model_dump()
+            evidence["pagination"] = {"total_chars": full_length, "start": start, "end": end, "truncated": True,
+                                      "previous_reference": window(max(0, start - limit), start) if start else None,
+                                      "next_reference": window(end, min(full_length, end + limit)) if end < full_length else None}
         if entry.metadata["block"].get("wiki"):
             from app.ndt.kb.wiki import navigation
             evidence.update(kind="llm_wiki_summary", warnings=[*warnings, "model_authored_verify_original_sources"],
@@ -837,14 +853,14 @@ class LibraryService:
     @library_reader
     def search(self, request: LibrarySearch, *, generation=None, purpose="snippets", testing=False,
                exclude_standards=False, standard_method=None, standard_sources_only=False) -> dict:
-        from app.ndt.kb.retrieval import normalize_number, normalize_test_method, standard_number_aliases
+        from app.ndt.kb.retrieval import normalize_number, normalize_standard_edition, normalize_test_method, standard_number_aliases
         if generation is not None and not testing:
             raise PermissionError("运行时不能选择候选版本")
         started = time.monotonic()
         generation, entries = self.store.entries(generation)
         request = LibrarySearch.model_validate({**self.retrieval_settings(generation).model_dump(), **request.model_dump(exclude_unset=True)})
         def numbers(standard):
-            return standard_number_aliases(standard["standard_number"], standard["edition"]) if standard_sources_only else {normalize_number(standard["standard_number"])}
+            return standard_number_aliases(standard["standard_number"], standard["edition"])
 
         exact_number = request.standard_number or next((request.query
             for entry in entries if not exclude_standards and entry.metadata["library"].get("standard")
@@ -868,9 +884,13 @@ class LibraryService:
                 continue
             if entry.index_id not in permitted_ids or request.document_type and doc["document_type"] != request.document_type:
                 continue
-            if request.document_ids and doc["document_id"] not in request.document_ids or request.edition and normalize_number(doc["edition"]) != normalize_number(request.edition):
+            if request.document_ids and doc["document_id"] not in request.document_ids:
                 continue
             standard = doc.get("standard")
+            if request.edition:
+                normalize_edition = normalize_standard_edition if standard else normalize_number
+                if normalize_edition(doc["edition"]) != normalize_edition(request.edition):
+                    continue
             if standard:
                 if standard_sources_only and any(entry.metadata["block"].get(key) for key in ("wiki", "edited")):
                     continue

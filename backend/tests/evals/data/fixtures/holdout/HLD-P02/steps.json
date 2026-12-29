@@ -1,0 +1,27 @@
+[
+  {
+    "id": "A",
+    "minutes": 4,
+    "after": []
+  },
+  {
+    "id": "B",
+    "minutes": 6,
+    "after": []
+  },
+  {
+    "id": "C",
+    "minutes": 3,
+    "after": [
+      "A",
+      "B"
+    ]
+  },
+  {
+    "id": "D",
+    "minutes": 2,
+    "after": [
+      "C"
+    ]
+  }
+]

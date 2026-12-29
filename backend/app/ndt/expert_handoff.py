@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from app.ndt.json_utils import canonical_json_hash
 from app.ndt.kb.schemas import EvidenceRef, LibraryReference, MaterialReference
+from app.ndt.result_refs import ResultRef
 from app.ndt.roles import ExpertName
 
 
@@ -166,6 +167,7 @@ class ExpertHandoff(Record):
     summary_truncated: bool
     summary_access: Literal["available", "withheld", "via_reviewed_answer"] = "available"
     answer_sha256: str = Field(description="兼容答复字段 answer 的完整 UTF-8 SHA-256，摘要截短时仍指向完整答复。")
+    result_ref: ResultRef | None = None
     remaining: list[str]
     actions: list[Action]
     targets: list[Subject]
@@ -427,6 +429,7 @@ def build_expert_handoff(packet, scope, upstream=(), unbound=(), requested=(), r
         action_verification=receipt["verification"]["status"], reported_outcome=packet.get("stage_outcome") or "unreported",
         effect_status=receipt.get("effect_status") or packet.get("effect_status"),
         summary=answer[:4000], summary_truncated=len(answer) > 4000, answer_sha256=hashlib.sha256(answer.encode()).hexdigest(),
+        result_ref=packet.get("result_ref"),
         remaining=list(dict.fromkeys([*(packet.get("stage_remaining") or []), *(research.get("gaps") or [])])),
         actions=[Action(**{k: a[k] for k in Action.model_fields if k in a}) for a in actions],
         targets=list(targets.values()), knowledge_manifest=manifest, research_id=research.get("research_id"), quality_review=review)

@@ -155,11 +155,16 @@ def test_incomplete_compression_never_returns_partial_success(monkeypatch, path)
     assert stream.closed
 
 
-def test_jina_oversize_does_not_start_direct_fallback(monkeypatch):
+def test_jina_recovery_oversize_does_not_retry_origin(monkeypatch):
     reader(monkeypatch, "jina", [b"x" * 1025])
-    monkeypatch.setattr(jina, "_fetch_direct_text", lambda *args, **kwargs: pytest.fail("Oversize must not start another download"))
+    calls = []
+    def unavailable_origin(*args, **kwargs):
+        calls.append("origin")
+        raise httpx.ConnectError("offline")
+    monkeypatch.setattr(jina, "_fetch_direct_page", unavailable_origin)
     with pytest.raises(limits.ResponseTooLarge):
         asyncio.run(jina.web_fetch_tool.ainvoke({"url": URL}))
+    assert calls == ["origin"]
 
 
 def test_legacy_reader_oversize_does_not_start_direct_fallback(monkeypatch):
@@ -282,7 +287,7 @@ def test_direct_fallback_cancellation_waits_until_stream_closes(monkeypatch):
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(transport=transport))
 
     async def check():
-        pending = asyncio.create_task(jina._direct_fallback(URL, 10000, "Error: reader failed"))
+        pending = asyncio.create_task(jina.web_fetch_tool.coroutine(URL, max_chars=10000))
         try:
             async with asyncio.timeout(5):
                 while not entered.is_set():

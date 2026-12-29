@@ -16,7 +16,7 @@ from fastapi.responses import StreamingResponse
 from app.gateway.authz import require_permission
 from app.gateway.deps import get_checkpointer, get_run_event_store, get_run_manager, get_run_store, get_stream_bridge, get_thread_store
 from app.gateway.pagination import trim_run_message_page
-from app.gateway.routers.thread_runs import RunCreateRequest
+from app.gateway.routers.thread_runs import RunCreateRequest, _owned_run, ndt_wait_response, run_delivery_response
 from app.gateway.services import sse_consumer, start_run, wait_for_run_completion
 from deerflow.runtime import serialize_channel_values
 from deerflow.runtime.serialization import public_event_record
@@ -87,6 +87,9 @@ async def stateless_wait(body: RunCreateRequest, request: Request) -> dict:
     if record.task is not None:
         completed = await wait_for_run_completion(bridge, record, request, run_mgr)
 
+    if delivery := await ndt_wait_response(record, request):
+        return delivery
+
     if completed:
         checkpointer = get_checkpointer(request)
         config = {"configurable": {"thread_id": thread_id}}
@@ -110,7 +113,11 @@ async def stateless_wait(body: RunCreateRequest, request: Request) -> dict:
 async def _resolve_run(run_id: str, request: Request) -> dict:
     """Fetch run by run_id with user ownership check. Raises 404 if not found."""
     run_store = get_run_store(request)
-    record = await run_store.get(run_id)  # user_id=AUTO filters by contextvar
+    try:
+        record = await run_store.get(run_id)  # user_id=AUTO filters by contextvar
+    except Exception as exc:
+        logger.warning("Could not read run %s", run_id, exc_info=True)
+        raise HTTPException(503, "运行记录暂不可读取，交付状态未知，请稍后重试。") from exc
     if record is None:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
     return record
@@ -145,3 +152,13 @@ async def run_messages(
     )
     data, has_more = trim_run_message_page(rows, limit=limit, after_seq=after_seq)
     return {"data": [public_event_record(row, ndt_run=run.get("assistant_id") == "ndt") for row in data], "has_more": has_more}
+
+
+@router.get("/{run_id}/delivery")
+@require_permission("runs", "read")
+async def run_delivery(run_id: str, request: Request) -> dict:
+    stored = await _resolve_run(run_id, request)
+    record = await _owned_run(run_id, stored.get("user_id"), request)
+    if record is None or record.thread_id != stored["thread_id"]:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+    return await run_delivery_response(record, request)

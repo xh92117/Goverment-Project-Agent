@@ -102,6 +102,23 @@ def test_real_parent_worker_reserves_budget_before_provider_entry(ndt, tmp_path,
     asyncio.run(run())
 
 
+def test_superseded_worker_cannot_renew_or_restore_an_old_batch():
+    run = ResearchRun(ResearchBudgetConfig())
+    scope = ("owner", "thread", "", "expert", "reader", ("web_fetch",), True)
+    params = {"binding": scope, "goals": ["Verify the public notice"], "assignment": "Verify the public notice",
+              "limits": {"web_fetch": 1}}
+    first = run.begin(research_id=None, **params)
+    first.close()
+    saved = first.export_state()
+    current = run.begin(research_id=first.task.research_id, **params)
+    assert not first.renew()
+    assert current.task.active and current.task.batches == 2 and run.reserved["web_fetch"] == 1
+    current.close()
+    with pytest.raises(PermissionError, match="superseded"):
+        run.restore_batch(saved)
+    assert run.reserved["web_fetch"] == 0
+
+
 def test_updated_source_replaces_current_facts_without_erasing_history(monkeypatch):
     monkeypatch.setattr("app.ndt.research.time.time", lambda: 1_750_000_000.0)
     async def run():

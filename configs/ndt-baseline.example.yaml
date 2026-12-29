@@ -9,6 +9,8 @@ sandbox:
   allow_host_bash: false
 database:
   backend: sqlite
+run_events:
+  backend: db
 skills:
   path: skills
 subagents:

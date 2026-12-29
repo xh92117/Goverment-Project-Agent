@@ -220,6 +220,47 @@ def test_exact_clause_quote_reports_unavailable_page_or_edition_as_partial():
     assert all(text in final.text for text in ("第十条", "记录测点。", "版本待核", "页码待核"))
 
 
+def test_split_citation_requirement_is_checked_for_its_own_standard_goal():
+    first, requirement, second = "核对 SAMPLE-01 第1.1条", "标注页码", "解释术语边界"
+    source = {"metadata": {"standard_number": "SAMPLE-01", "number": "1.1"}, "content": "保留测点编号。"}
+    packet = accepted_delivery(source["content"], actions=[{"operation": "read_public_standard", "state": "succeeded"}])
+    packet["knowledge_evidence"] = {"status": "available", "sources": [source]}
+    messages = exchange(f"{first}；{requirement}；{second}", packet,
+                        {"operation": "delegate", "task": first, "user_goal_ids": ["g1"]})
+    messages[0].id = "citation-turn"
+    messages.insert(1, AIMessage(content="", additional_kwargs={"ndt_goal_progress": {"turn": "citation-turn", "goals": [
+        {"id": "g1", "text": first, "need": "standard", "context": [requirement],
+         "delivery_requirements": [{"kind": "citation", "text": requirement}]},
+        {"id": "g2", "text": second, "need": "self_contained"},
+    ]}}))
+    candidate = AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "review", "args": {
+        "kind": "professional", "goal_results": [
+            {"goal_id": "g1", "answer": source["content"], "source_call_ids": ["worker"]},
+            {"goal_id": "g2", "status": "gap"},
+        ]}}])
+    final = asyncio.run(deliver(FormalDraftDelegationMiddleware(), messages, candidate))
+    first_result = final.additional_kwargs["ndt_delivery"]["goals"][0]
+    assert first_result["status"] == "partial" and "页码待核" in first_result["answer"]
+
+
+def test_lead_grounds_a_slash_qualified_standard_and_corpus_source_page():
+    question = "只查本地知识库：JTG/T H21—2011《公路桥梁技术状况评定标准》第1.0.3条规定采用什么方法？请引用原文并标注来源页码，仅解释这个版本。"
+    goal, = clause_goals(question)
+    assert goal.standard == "JTG/TH21-2011"
+    source = {"metadata": {"standard_number": "JTG/T H21", "edition": "2011", "number": "1.0.3"},
+              "location": {"source_page": 6}, "content": "测试用已核验摘录。"}
+    wrong_edition = {**source, "metadata": {**source["metadata"], "edition": "2020"}}
+    assert goal.sources([wrong_edition, source]) == [source]
+    assert not goal.missing_location(source)
+    packet = accepted_delivery(source["content"], actions=[{"operation": "read_public_standard", "state": "succeeded"}])
+    packet["knowledge_evidence"] = {"status": "available", "sources": [source]}
+    action = {"operation": "delegate", "expert": "ndt-standards-expert", "task": question}
+    final = asyncio.run(deliver(FormalDraftDelegationMiddleware(), exchange(question, packet, action),
+                                declaration("professional", source["content"], "worker")))
+    assert final.additional_kwargs["ndt_delivery"]["goals"][0]["status"] == "completed"
+    assert "第 6 页" in final.text and source["content"] in final.text
+
+
 def test_inserted_article_cannot_be_fulfilled_with_the_parent_article():
     goals = clause_goals("请核对第十条之一，不用注明版本和页码。")
     parent = {"metadata": {"number": "10"}, "content": "母条原文。"}

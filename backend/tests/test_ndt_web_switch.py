@@ -81,7 +81,7 @@ def test_disabled_run_does_not_offer_web_to_temporary_workers(ndt, monkeypatch):
 def test_enabled_switch_gives_every_expert_web_tools_by_default_without_starting_research(ndt, monkeypatch, role):
     model = CaptureModel(responses=[AIMessage(content="本地任务已完成，无须联网。")])
     delegate, _ = real_delegate(ndt, monkeypatch, model, integrations=public_tools(), web_search_enabled=True)
-    result = asyncio.run(delegate(role, "仅本地说明本角色能力，不使用网页。", **({"role": "local editor"} if role == "temporary" else {})))
+    result = asyncio.run(delegate(role, "说明本角色能力。", **({"role": "local editor"} if role == "temporary" else {})))
     assert {"web_search", "web_fetch", "research_progress"} <= set(model.bound_names)
     assert "research" not in result and not result.get("web_audit")
 
@@ -291,6 +291,183 @@ def test_compiled_weather_lookup_delegates_web_and_keeps_lead_review(ndt, monkey
         assert sources == [] and not worker.captured and not run.tasks
         assert not replies and len(lead.captured) == 1
         assert "开启" in result["messages"][-1].text and weather not in result["messages"][-1].text
+
+
+@pytest.mark.parametrize("mode", ["body", "catalog", "candidate_only", "local_body", "mixed_catalog", "off", "local_only"])
+def test_standard_lookup_switches_source_only_when_local_read_evidence_is_insufficient(ndt, monkeypatch, tmp_path, mode):
+    from test_ndt_library import activate, build, request as build_request
+    from test_ndt_library_audit_fixes import standard
+    from test_ndt_phase_approvals import setup
+
+    from app.ndt.kb import runtime as knowledge
+    from app.ndt.kb.library import LibraryService
+    from app.ndt.kb.schemas import StandardsLookup
+    from deerflow.config.paths import Paths
+
+    question = "帮我查询一下当前桥梁裂缝检测最新规范的技术指标要求"
+    if mode == "local_only":
+        question += "，仅查本地知识库"
+    url = "https://example.com/current-standard"
+    catalog = "示例标准 ST 100-2025，自2025年12月1日起实施。"
+    clause = "第5.2条在指定照明条件下，测量记录应精确到0.1毫米。"
+    catalog_only = mode in {"catalog", "mixed_catalog"}
+    excerpt = catalog if catalog_only else catalog + clause
+    synthetic_clause = "合成测试条文。桥梁裂缝检测在模拟照明条件下采用示例精度标识 TEST-ONLY。"
+    calls = []
+    paths = Paths(tmp_path / "knowledge")
+    monkeypatch.setattr("app.ndt.kb.library.get_paths", lambda: paths)
+    monkeypatch.setattr("app.ndt.kb.service.get_paths", lambda: paths)
+    monkeypatch.setattr("app.ndt.kb.corpus_store.get_paths", lambda: paths)
+
+    actual_standard_search = knowledge.standard_search
+    actual_standard_read = knowledge.read_standard_evidence
+    if mode in {"candidate_only", "local_body"}:
+        library = LibraryService(ndt.owner, "public")
+        body = f"# 5.2 桥梁裂缝检测规范\n\n{synthetic_clause}" if mode == "local_body" else "# 5.2 检测\n\n合成检索候选。"
+        contents = build_request(library, body, document_type="standard", standard=standard())
+        activate(library, build(library, contents))
+    if mode == "candidate_only":
+        candidate_result = knowledge.standard_search(ndt.owner, "public", StandardsLookup(
+            standard_number="SYNTHETIC-IE", query="合成检索候选", strategy="keyword"))
+        assert candidate_result["count"] > 0
+
+    def standard_search(owner, scope, request):
+        calls.append("local")
+        if mode == "candidate_only":
+            return candidate_result
+        if mode == "local_body":
+            return actual_standard_search(owner, scope, request)
+        return {"results": [], "count": 0, "status": "insufficient_evidence"}
+
+    def read_standard(owner, reference, **options):
+        calls.append("read")
+        return actual_standard_read(owner, reference, **options)
+
+    def search(query: str):
+        calls.append("search")
+        return {"results": [{"title": "Standard source", "url": url}]}
+
+    def fetch(url: str):
+        calls.append("fetch")
+        return {"status": "ok", "content": excerpt}
+
+    def tool_call(name, args, key):
+        return AIMessage(content="", tool_calls=[{"id": key, "name": name, "args": args}])
+
+    class Worker(CaptureModel):
+        def _generate(self, messages, *args, **kwargs):
+            receipts = {m.name: m for m in messages if isinstance(m, ToolMessage)}
+            if "search_public_standards" in self.bound_names and (mode != "mixed_catalog" or "search_public_standards" not in receipts):
+                if mode != "mixed_catalog":
+                    assert not {"web_search", "web_fetch"} & set(self.bound_names)
+                if "search_public_standards" not in receipts:
+                    reply = tool_call("search_public_standards", {"search_request": {"query": "桥梁裂缝检测规范"}}, "local")
+                elif mode == "local_body":
+                    if "read_public_standard" not in receipts:
+                        candidates = json.loads(receipts["search_public_standards"].content)["results"]
+                        reply = tool_call("read_public_standard", {"reference": candidates[0]["reference"]}, "local-read")
+                    else:
+                        assert "stage_progress" not in receipts
+                        original = json.loads(receipts["read_public_standard"].content)
+                        assert synthetic_clause in original["content"]
+                        reply = tool_call("stage_progress", {"outcome": "complete", "summary": synthetic_clause, "remaining": [],
+                            "knowledge_claims": [{"statement": synthetic_clause,
+                                "sources": [{"source_call_id": original["source_call_id"], "quote": synthetic_clause}]}]}, "local-stage")
+                elif mode != "off" and "stage_progress" not in receipts and "stage_progress" in self.bound_names:
+                    reply = tool_call("stage_progress", {"outcome": "blocked", "summary": "标准库未取得原文。",
+                        "remaining": ["可核验的技术指标条款"]}, "local-stage")
+                else:
+                    reply = AIMessage(content="标准库未取得原文。")
+            elif "web_search" not in receipts:
+                reply = tool_call("web_search", {"query": "桥梁裂缝检测现行规范"}, "search")
+            elif "web_fetch" not in receipts:
+                reply = tool_call("web_fetch", {"url": url}, "fetch")
+            elif "research_progress" in receipts:
+                assert "recorded" in receipts["research_progress"].text, receipts["research_progress"].text
+                reply = AIMessage(content=excerpt)
+            else:
+                source = json.loads(receipts["web_fetch"].content)
+                reply = tool_call("research_progress", {"outcome": "blocked" if catalog_only else "complete",
+                    "summary": excerpt, "gaps": ["技术指标条款原文"] if catalog_only else [],
+                    "claims": [{"goal_id": "g1", "evidence_id": source["evidence_id"], "quote": excerpt, "statement": excerpt}]}, "progress")
+            return ChatResult(generations=[ChatGeneration(message=reply)])
+
+    class Lead(CaptureModel):
+        def _generate(self, messages, *args, **kwargs):
+            assert not {"web_search", "web_fetch"} & set(self.bound_names)
+            if self.bound_names == ["research_review"]:
+                reply = tool_call("research_review", {"decisions": [{"claim_index": 0, "verdict": "supported",
+                    "statement": excerpt, "source_kind": "catalog_record" if catalog_only else "document",
+                    "support_level": "metadata" if catalog_only else "body", "reason": "对应版本的公开来源逐字支持。"}],
+                    **({"goal_gaps": {"g1": "未取得技术指标条款原文"}} if catalog_only else {})}, "review")
+            elif mode == "local_body" and any(isinstance(m, ToolMessage) and m.name == "ndt_action" for m in messages):
+                reply = tool_call("ndt_delivery", {"kind": "professional", "answer": synthetic_clause,
+                    "source_call_ids": ["lead-local"]}, "lead-delivery")
+            else:
+                assert not any(isinstance(m, ToolMessage) and m.name == "ndt_action" for m in messages)
+                tools = ["search_public_standards"]
+                if mode == "local_body":
+                    tools.append("read_public_standard")
+                if mode == "mixed_catalog":
+                    tools += ["web_search", "web_fetch"]
+                reply = tool_call("ndt_action", {"action": {"operation": "delegate_temporary", "role": "标准核验",
+                    "task": question, "tools": tools}}, "lead-local")
+            return ChatResult(generations=[ChatGeneration(message=reply)])
+
+    async def exercise():
+        engine, store, control = await setup(tmp_path)
+        try:
+            worker, lead = Worker(responses=[]), Lead(responses=[])
+            integrations = [StructuredTool.from_function(search, name="web_search", description="Offline standard search"),
+                            StructuredTool.from_function(fetch, name="web_fetch", description="Offline standard fetch")]
+            _, executor = real_delegate(ndt, monkeypatch, worker, integrations=integrations)
+            monkeypatch.setattr(knowledge, "standard_search", standard_search)
+            monkeypatch.setattr(knowledge, "read_standard_evidence", read_standard)
+            monkeypatch.setattr(agent, "get_session_factory", lambda: ndt.sf)
+            monkeypatch.setattr(agent, "load_agent_config", lambda *a, **k: AgentConfig(name="ndt"))
+            monkeypatch.setattr(agent, "create_chat_model", lambda **k: lead)
+            monkeypatch.setattr("deerflow.agents.runtime.create_chat_model", lambda **k: lead)
+            monkeypatch.setattr(executor, "create_chat_model", lambda **k: worker)
+            monkeypatch.setattr(agent, "external_tools", lambda _: integrations)
+            control.app_config.models = config().models
+            control.app_config.subagents.enabled = True
+            control.config["context"].update(ndt_web_search_enabled=mode != "off", ndt_auto_approve_tools=True)
+            graph = agent.make_ndt_agent({"context": {**control.config["context"], "__ndt_approval_runtime": control}},
+                                         app_config=control.app_config)
+            result = await graph.ainvoke({"messages": [HumanMessage(content=question)]}, config={"recursion_limit": 100})
+            assert not result.get("__interrupt__"), control.pending()
+            final = result["messages"][-1]
+            if mode == "local_body":
+                assert calls == ["local", "read"]
+                assert synthetic_clause in final.text and await store.list() == []
+                worker_info, = control.state["children"].values()
+                stage = worker_info["stage_report"]
+                assert stage["outcome"] == "complete" and stage["remaining"] == []
+                claim, = stage["knowledge_claims"]
+                source, = claim["sources"]
+                assert source["actual_source_call_id"] == "local-read"
+                goal, = final.additional_kwargs["ndt_delivery"]["goals"]
+                assert goal["status"] == "completed" and goal["source_call_ids"] == ["lead-local"]
+            elif mode in {"body", "catalog", "candidate_only", "mixed_catalog"}:
+                assert calls == ["local", "search", "fetch"], [(m.type, m.text) for m in result["messages"]]
+                assert excerpt in final.text and url in final.text, [(m.type, m.text) for m in result["messages"]]
+                review, = (m for m in result["messages"] if m.name == "research_review")
+                assert json.loads(review.content)["status"] == "recorded"
+                goal, = final.additional_kwargs["ndt_delivery"]["goals"]
+                assert goal["status"] == ("partial" if catalog_only else "completed")
+                if catalog_only:
+                    assert "待核验" in final.text and clause not in final.text
+                if mode == "mixed_catalog":
+                    worker_info, = control.state["children"].values()
+                    assert worker_info["expert_role"] == "temporary"
+            else:
+                assert calls == ["local"]
+                assert "可核验原文" in final.text
+                assert final.text.count("请先开启") == (1 if mode == "off" else 0)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("failure", ["search", "fetch", "irrelevant_body"])

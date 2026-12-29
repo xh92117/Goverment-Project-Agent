@@ -80,12 +80,12 @@ if TYPE_CHECKING:
 T = TypeVar("T")
 
 
-async def _mark_latest_recovered_threads_error(
+async def _mark_latest_recovered_threads(
     run_manager: RunManager,
     thread_store: ThreadMetaStore,
     recovered_runs: list[RunRecord],
 ) -> None:
-    """Mark thread status as error only when its newest run was recovered."""
+    """Reflect a recovered final state only when it is the thread's newest run."""
     recovered_by_thread: dict[str, set[str]] = {}
     for record in recovered_runs:
         recovered_by_thread.setdefault(record.thread_id, set()).add(record.run_id)
@@ -99,9 +99,11 @@ async def _mark_latest_recovered_threads_error(
         if not latest_runs or latest_runs[0].run_id not in recovered_run_ids:
             continue
         try:
-            await thread_store.update_status(thread_id, "error", user_id=None)
+            status = getattr(latest_runs[0], "status", "error")
+            status = getattr(status, "value", status)
+            await thread_store.update_status(thread_id, "idle" if status == "success" else status, user_id=None)
         except Exception:
-            logger.warning("Failed to mark thread %s as error during run reconciliation", thread_id, exc_info=True)
+            logger.warning("Failed to update thread %s during run reconciliation", thread_id, exc_info=True)
 
 
 def get_config() -> AppConfig:
@@ -224,7 +226,9 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         app.state.run_event_store = make_run_event_store(run_events_config)
 
         # RunManager with store backing for persistence
-        app.state.run_manager = RunManager(store=app.state.run_store)
+        app.state.run_manager = RunManager(store=app.state.run_store, delivery_protocol_version=1,
+                                          event_store=app.state.run_event_store)
+        app.state.recovered_runs = []
         if getattr(config.database, "backend", None) == "sqlite":
             from deerflow.utils.time import now_iso
 
@@ -234,7 +238,8 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
                 error="Gateway restarted before this run reached a durable final state.",
                 before=now_iso(),
             )
-            await _mark_latest_recovered_threads_error(app.state.run_manager, app.state.thread_store, recovered_runs)
+            app.state.recovered_runs = recovered_runs
+            await _mark_latest_recovered_threads(app.state.run_manager, app.state.thread_store, recovered_runs)
 
         try:
             yield

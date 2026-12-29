@@ -259,6 +259,8 @@ def test_expert_loads_selected_sop_and_records_version(ndt, synthetic_catalog, t
         assert result["data"]["skill_instructions"] == f"Instructions for {software}.\n"
         assert result["data"]["skill_sha256"] == package["skill_sha256"]
     trace = call(ndt, operation="trace")["data"]
+    catalog_entry = next(entry for entry in trace if entry["action_id"] == catalog["action_id"])
+    assert catalog_entry["references"]["analysis_available"] is False
     assert {entry["references"]["software_id"] for entry in trace if entry["references"].get("sop_version") == "1.0"} == {"wave-a", "wave-b"}
     skills["ndt-wave-b"].skill_file.write_text("Changed under the same package version.", encoding="utf-8")
     rejected = call(

@@ -31,7 +31,7 @@ async def control_for(ndt, thread, run_id, cfg):
 
 @pytest.mark.parametrize("durable", [False, True])
 def test_repeat_status_reads_observe_the_background_worker(ndt, monkeypatch, tmp_path, durable):
-    from app.ndt.analysis.repository import RECIPE_ID
+    from app.ndt.software_runtime import RECIPE_ID
     from app.ndt.models import NdtAnalysisRequestRow
 
     async def run():
@@ -126,7 +126,14 @@ def test_worker_cannot_create_an_undeclared_draft(ndt, monkeypatch, tmp_path, ap
     asyncio.run(run())
 
 
-def test_saved_approval_rechecks_original_node_scope(ndt):
+def legacy_approval_record(store, monkeypatch):
+    # A legacy run has no task-policy marker, but still needs a live owner.
+    lookup = AsyncMock(return_value=SimpleNamespace(id=store.owner, token_version=0))
+    monkeypatch.setattr("app.gateway.deps.get_local_provider", lambda: SimpleNamespace(get_user=lookup))
+    return SimpleNamespace(thread_id=store.thread_id, run_id=store.run_id, user_id=store.owner, metadata={}), lookup
+
+
+def test_saved_approval_rechecks_original_node_scope(ndt, monkeypatch):
     from app.gateway.approval_service import validate_pending_proposal
     from app.ndt.approvals import policy_digest
 
@@ -142,7 +149,7 @@ def test_saved_approval_rechecks_original_node_scope(ndt):
                 "kind": "plan", "title": "Prior proposal", "content": "Prior body"}}},
             "binding": {"operation": "draft_create", "policy_hash": policy_digest(cfg)},
             "options": [{"id": ident} for ident in ("once", "adjust", "stop")]})
-        record = SimpleNamespace(thread_id=ndt.thread_id)
+        record, lookup = legacy_approval_record(control.store, monkeypatch)
         ctx = SimpleNamespace(app_config=cfg)
         with pytest.raises(ApprovalConflict):
             await validate_pending_proposal(record, control.store, original["approval_id"], ctx)
@@ -150,6 +157,7 @@ def test_saved_approval_rechecks_original_node_scope(ndt):
         replacement, = [row for row in await control.store.list() if row["state"] == "pending"]
         assert [option["id"] for option in replacement["proposal"]["options"]] == ["adjust", "stop"]
         await validate_pending_proposal(record, control.store, replacement["approval_id"], ctx)
+        lookup.assert_awaited_with(control.store.owner)
         with pytest.raises(ApprovalConflict):
             await control.store.decide(replacement["approval_id"], revision=replacement["revision"], option_id="once", idempotency_key="reject")
         assert not await ndt.datasets.projects.list_deliverables(ndt.project_id)
@@ -193,8 +201,9 @@ def test_declared_write_waits_for_user_consent_then_commits_once(ndt, monkeypatc
             if as_plan:
                 control.state["children"][pending["phase_id"]].pop("expert_role")
             await control.persist()
-            await validate_pending_proposal(SimpleNamespace(thread_id=ndt.thread_id), control.store, pending["approval_id"],
-                                            SimpleNamespace(app_config=cfg))
+            record, lookup = legacy_approval_record(control.store, monkeypatch)
+            await validate_pending_proposal(record, control.store, pending["approval_id"], SimpleNamespace(app_config=cfg))
+            lookup.assert_awaited_once_with(control.store.owner)
             await control.store.decide(pending["approval_id"], revision=pending["revision"], option_id="once", idempotency_key="allow")
             await control.refresh()
             approved = await ndt.execute(action, runtime=runtime)
@@ -226,7 +235,7 @@ def test_automatic_research_phases_keep_distinct_replayable_identities(ndt, monk
         web_reads.append(query)
         return {"status": "ok", "results": [{"title": "Public source", "url": URL}]}
 
-    monkeypatch.setattr("app.ndt.tools.standard_search", lookup)
+    monkeypatch.setattr("app.ndt.kb.runtime.standard_search", lookup)
     integrations = [StructuredTool.from_function(search, name="web_search", description="Search public resources."),
                     StructuredTool.from_function(lambda url: {"status": "ok", "content": BODY}, name="web_fetch", description="Read public resource.")]
     stage = {"outcome": "complete", "summary": "已完成本地标准核验。", "remaining": []}

@@ -5,6 +5,9 @@ import { useEffect, useMemo, useRef } from "react";
 
 import { apiJson } from "@/shared/api/client";
 
+import type { NdtDeliverableKind } from "./api";
+import { ndtKey, projectPath, type DeliverableTemplate } from "./workbench-api";
+
 // Each mounted project owns its requests. A late response cannot populate another project.
 export function useNdtScope(owner: string, project: string) {
   const client = useQueryClient();
@@ -32,4 +35,12 @@ export function useNdtQuery<T>(key: readonly unknown[], path: string) {
     gcTime: 0,
     retry: false,
   });
+}
+
+export function useDeliverableTemplates(owner: string, project: string, kind: NdtDeliverableKind, purpose: "display" | "external_model" = "display") {
+  const external = purpose === "external_model";
+  return useNdtQuery<{ items: DeliverableTemplate[] }>(
+    [...ndtKey(owner, project), "deliverable-templates", kind, ...(external ? [purpose] : [])],
+    `${projectPath(project)}/deliverable-templates?kind=${kind}${external ? "&purpose=external_model" : ""}`,
+  );
 }

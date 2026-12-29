@@ -66,7 +66,8 @@ async def agent_probe(client, sessions):
         elif messages[-1].get("name") == "goal_intake":
             assert has_delivery and user_task
             delta, finish = invoke("ndt_delivery", "lead-intake", {"kind": "route",
-                "routes": [{"task": user_task, "need": "expert" if file_mode else "project"}]})
+                "routes": [{"outcome_basis": user_task, "task": user_task, "role": "outcome", "need": "expert" if file_mode else "project",
+                            "output": "answer", "operation": "read"}]})
         elif has_stage_progress and (not names or (tool_messages and (not file_mode or len(tool_messages) >= 2))):
             summary = "文件已处理，请在会话文件区下载。" if file_mode else "合成模型流程检查完成。"
             if file_mode:

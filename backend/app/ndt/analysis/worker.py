@@ -110,6 +110,7 @@ class NativeAnalysisWorker:
         native = None
         artifact = None
         image_artifacts = []
+        task_store = None
         requires_image = False
         execution = {
             "schema_version": "ndt-native-execution-v1",
@@ -163,12 +164,29 @@ class NativeAnalysisWorker:
             elif self.stopping.is_set():
                 execution.update(outcome="needs_attention", error_code="worker_interrupted")
             else:
+                if "task_execution" in frozen:
+                    from app.ndt.analysis import AnalysisSubmitRequest
+                    from app.ndt.analysis.authorization import verify_task_execution
+                    from app.ndt.approval_store import ApprovalStore
+                    from app.ndt.json_utils import canonical_json_hash
+                    submitted = AnalysisSubmitRequest.model_validate(frozen["request"])
+                    request_hash = canonical_json_hash({"project_id": request.project_id, **submitted.model_dump(mode="json")})
+                    if request_hash != request.payload_hash:
+                        raise NativeExecutionError("execution_authorization_unavailable")
+                    await datasets.projects.get_project(request.project_id)
+                    raw, metadata = await adapter.input_paths(datasets, snapshot)
+                    await verify_task_execution(self.repository._sf, frozen["task_execution"], owner=request.owner_user_id,
+                        project_id=request.project_id, request=submitted, request_hash=request_hash)
+                    scope = frozen["task_execution"]["scope"]
+                    task_store = ApprovalStore(self.repository._sf, owner=request.owner_user_id, project_id=request.project_id,
+                                               thread_id=scope["thread_id"], run_id=scope["run_id"])
                 work = analysis_root(self.paths, request.owner_user_id) / request.analysis_id / attempt.attempt_id / "native"
                 execution_options = {"frozen": frozen} if package.is_plugin else {}
                 native = asyncio.create_task(asyncio.to_thread(adapter.execute, work, raw, metadata, frozen["dataset"], stop, parameters, **execution_options))
                 while not native.done():
                     current = await self.repository.get_analysis_status(request.owner_user_id, request.project_id, request.analysis_id)
-                    if self.stopping.is_set() or current is None or current["state"] != "running":
+                    if (self.stopping.is_set() or current is None or current["state"] != "running"
+                            or task_store is not None and await task_store.execution_stopped()):
                         stop.set()
                     await asyncio.sleep(0.1)
                 execution.update(await native)

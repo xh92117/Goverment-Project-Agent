@@ -94,6 +94,8 @@ def _snapshot_preview(version, preview, *, previous=None):
         base = preview.references_json.get("base_report") or {}
         data = {"preview_id": preview.preview_id, "based_on_version_id": base.get("version_id"),
                 "demo_result_ids": preview.references_json.get("demo_result_ids", [])}
+        if "template_source" in preview.references_json:
+            data["template_source"] = preview.references_json["template_source"]
     elif previous is not None and previous.content_hash == version.content_hash:
         data = previous.project_facts_snapshot_json.get("report_preview")
     else:
@@ -1106,10 +1108,17 @@ class NdtRepository:
             template = None
             if template_reference:
                 import asyncio
+
                 from app.ndt.kb.schemas import LibraryReference
                 from app.ndt.kb.templates import load_template
-                template = await asyncio.to_thread(load_template, owner_user_id, LibraryReference.model_validate(template_reference), deliverable_type,
-                                                  purpose="external_model" if enforce_report_policy else "display")
+                purpose = "external_model" if enforce_report_policy or preview is not None else "display"
+                try:
+                    template = await asyncio.to_thread(load_template, owner_user_id, LibraryReference.model_validate(template_reference), deliverable_type,
+                                                        purpose=purpose)
+                except (PermissionError, ValueError, KeyError) as exc:
+                    if preview is None:
+                        raise
+                    raise NdtRepositoryError("报告预览所用模板已不可用，请重新生成预览。") from exc
             await self._validate_result_references(session, owner_user_id, project_id, analysis_result_ids, published_result_ids)
             if enforce_report_policy and deliverable_type == "report":
                 await self._validate_agent_report(session, owner_user_id, project_id, content=content, title=title,

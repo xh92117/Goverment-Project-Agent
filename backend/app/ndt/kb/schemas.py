@@ -143,6 +143,8 @@ class StandardsLookup(StrictModel):
     strategy: Literal["auto", "keyword", "hybrid"] = Field(default="auto", exclude_if=lambda value: value == "auto")
     vector_profile: Literal["legacy", "contextual"] = Field(default="legacy", exclude_if=lambda value: value == "legacy",
         description="Contextual is an explicit hybrid trial using a separately verified local index.")
+    goal_id: str | None = Field(default=None, pattern=r"^g[1-9]\d{0,2}$", exclude_if=lambda value: value is None,
+        description="Assigned user goal for this query. Required when the worker has multiple goals; a single goal is bound automatically.")
 
     @model_validator(mode="after")
     def search_target(self):
@@ -153,6 +155,11 @@ class StandardsLookup(StrictModel):
         if self.vector_profile != "legacy" and self.strategy != "hybrid":
             raise ValueError("试用向量索引需要显式指定 hybrid 策略")
         return self
+
+
+class StandardSearchPage(StrictModel):
+    cursor: str = Field(pattern=r"^[a-f0-9]{32}:[a-f0-9]{64}:[0-9]{1,2}$",
+        description="Copy next_cursor from this same search tool to read the next page of its finite candidate set. Do not send new query filters.")
 
 
 class EvidenceRef(StrictModel):
@@ -177,10 +184,11 @@ class LibraryReference(StrictModel):
     content_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     context_start: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
     context_end: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
+    continuation: Literal["snippets", "external_model"] | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def context_bounds(self):
-        if (self.context_start is None) != (self.context_end is None):
+        if (self.context_start is None) != (self.context_end is None) or self.continuation is not None and self.context_start is None:
             raise ValueError("证据片段需要完整的起止位置")
         if self.context_start is not None and self.context_end <= self.context_start:
             raise ValueError("证据片段结束位置须大于开始位置")

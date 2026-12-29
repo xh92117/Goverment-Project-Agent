@@ -28,8 +28,10 @@ class _FakeRunManager:
     recovered_runs = [SimpleNamespace(run_id="run-1", thread_id="thread-1")]
     latest_by_thread: dict[str, list[SimpleNamespace]] = {}
 
-    def __init__(self, *, store):
+    def __init__(self, *, store, delivery_protocol_version=None, event_store=None):
         self.store = store
+        self.delivery_protocol_version = delivery_protocol_version
+        self.event_store = event_store
         self.reconcile_calls: list[dict] = []
         self.list_by_thread_calls: list[dict] = []
         self.shutdown_calls: int = 0
@@ -90,6 +92,8 @@ async def test_sqlite_runtime_reconciles_orphaned_runs_on_startup(monkeypatch):
         pass
 
     assert len(_FakeRunManager.instances) == 1
+    assert _FakeRunManager.instances[0].delivery_protocol_version == 1
+    assert _FakeRunManager.instances[0].event_store is app.state.run_event_store
     assert _FakeRunManager.instances[0].reconcile_calls
     assert _FakeRunManager.instances[0].reconcile_calls[0]["error"]
     assert _FakeRunManager.instances[0].list_by_thread_calls == [{"thread_id": "thread-1", "user_id": None, "limit": 1}]
@@ -131,3 +135,14 @@ async def test_sqlite_runtime_does_not_mark_thread_error_when_newer_run_is_succe
     assert len(_FakeRunManager.instances) == 1
     assert _FakeRunManager.instances[0].list_by_thread_calls == [{"thread_id": "thread-1", "user_id": None, "limit": 1}]
     assert thread_store.status_updates == []
+
+
+@pytest.mark.anyio
+async def test_recovered_final_receipt_restores_thread_idle_instead_of_error():
+    from unittest.mock import AsyncMock
+
+    recovered = SimpleNamespace(run_id="saved-final", thread_id="thread", status="success")
+    manager = SimpleNamespace(list_by_thread=AsyncMock(return_value=[recovered]))
+    thread_store = _FakeThreadStore()
+    await gateway_deps._mark_latest_recovered_threads(manager, thread_store, [recovered])
+    assert thread_store.status_updates == [("thread", "idle", None)]

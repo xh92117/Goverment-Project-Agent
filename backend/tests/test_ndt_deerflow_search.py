@@ -84,6 +84,21 @@ def test_failed_responses_do_not_authorize_urls(response):
     assert audit["searches"][0]["status"] == "failed"
 
 
+@pytest.mark.parametrize("urls", [["/opaque/redirect"], ["/opaque/redirect", URL]])
+def test_guard_reports_filtered_results_without_false_empty_cache(urls):
+    response = {"status": "completed", "total_results": len(urls), "results": [{"url": url} for url in urls]}
+    search = StructuredTool.from_function(lambda query: json.dumps(response), name="web_search", description="Search")
+    audit = {"searches": [], "fetches": []}
+    wrapped, = search_scoped_web_tools([search], audit=audit)
+    result = json.loads(asyncio.run(wrapped.ainvoke({"query": "public article"})))
+    if URL in urls:
+        assert result["status"] == "completed" and result["total_results"] == 1
+    else:
+        assert result["status"] == "failed" and result["total_results"] == 0
+        assert result["reason_code"] == "provider_unusable_results"
+        assert not audit["searches"][0].get("empty_result")
+
+
 @pytest.mark.parametrize("url", ["http://127.0.0.1/", "http://localhost/", "https://user:pass@example.com/", "https://example.com/?token=secret", "https://[broken/"])
 def test_task_urls_still_pass_public_url_guard(url):
     fetch = StructuredTool.from_function(lambda url: pytest.fail("Unsafe URL reached provider"), name="web_fetch", description="Fetch")

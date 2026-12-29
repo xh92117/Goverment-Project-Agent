@@ -1,5 +1,7 @@
 """Template contracts bind drafts to a retained source; examples never fill facts."""
+import os
 from datetime import date
+from typing import Literal
 
 from app.ndt.kb.library import LibraryService
 from app.ndt.kb.library_lock import library_reader
@@ -7,7 +9,9 @@ from app.ndt.kb.library_schemas import LibraryReference
 
 
 @library_reader
-def _available_templates(library: LibraryService, kind: str) -> list[dict]:
+def _available_templates(
+    library: LibraryService, kind: str, *, document_id: str | None = None, purpose: Literal["display", "external_model"] = "display",
+) -> list[dict]:
     generation = library.store.state()["active"]
     if generation is None:
         return []
@@ -18,10 +22,14 @@ def _available_templates(library: LibraryService, kind: str) -> list[dict]:
             continue
         doc = entry.metadata["library"]
         contract = doc.get("contract")
+        if document_id is not None and doc["document_id"] != document_id:
+            continue
         if (doc["document_id"] in seen or not contract or not contract["confirmed"]
                 or contract["purpose"] != kind + "_template"):
             continue
         if not library._allowed(doc, "display"):
+            continue
+        if purpose == "external_model" and not library._allowed(doc, purpose):
             continue
         reference = library._reference(generation, entry)
         # Discovery uses the same immutable-content and current-permission checks
@@ -38,9 +46,9 @@ def _available_templates(library: LibraryService, kind: str) -> list[dict]:
     return result
 
 
-def available_templates(owner: str, kind: str) -> dict:
+def available_templates(owner: str, kind: str, *, purpose: Literal["display", "external_model"] = "display") -> dict:
     return {"items": [item for scope in ("private", "public")
-                      for item in _available_templates(LibraryService(owner, scope), kind)]}
+                      for item in _available_templates(LibraryService(owner, scope), kind, purpose=purpose)]}
 
 
 def load_template(owner: str, reference: LibraryReference, kind: str, *, purpose="display") -> dict:
@@ -57,6 +65,30 @@ def load_template(owner: str, reference: LibraryReference, kind: str, *, purpose
         raise ValueError("模板用途不匹配或字段契约尚未确认")
     return {"template_id": doc["document_id"], "revision": doc["revision"], "source_sha256": doc["source_sha256"],
             "reference": reference.model_dump(), "contract": contract}
+
+
+def resolve_template(
+    owner: str, kind: Literal["plan", "report"], reference: LibraryReference | None = None, *,
+    purpose: Literal["display", "external_model"] = "external_model",
+) -> dict:
+    """Select an authorized template, or let the workflow decide how to fill the gap."""
+    if reference is not None:
+        return {"status": "ready", "source": "selected", "template": load_template(owner, reference, kind, purpose=purpose)}
+
+    document_id = os.getenv(f"NDT_DEFAULT_{kind.upper()}_TEMPLATE_DOCUMENT_ID", "").strip()
+    if not document_id:
+        return {"status": "missing", "reason": "default_not_configured"}
+
+    missing = {"status": "missing", "reason": "default_unavailable"}
+    items = _available_templates(LibraryService(owner, "public"), kind, document_id=document_id, purpose=purpose)
+    if not items:
+        return missing
+    reference = LibraryReference.model_validate(items[0]["reference"])
+    try:
+        template = load_template(owner, reference, kind, purpose=purpose)
+    except PermissionError:
+        return missing
+    return {"status": "ready", "source": "knowledge_base", "template": template}
 
 
 def _value(data, path):

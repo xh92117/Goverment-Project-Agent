@@ -72,16 +72,29 @@ def test_admission_keeps_the_exact_report_reference_in_both_context_forms(ndt, m
 
 
 def test_run_launch_stamps_preview_source_into_the_recovery_config(ndt, monkeypatch):
+    from app.gateway import approval_service, deps
+    from app.ndt.task_authorization import build_task_policy
+    from deerflow.runtime.runs.manager import RunManager
+
     async def check():
         report = await make_report(ndt)
         selected = {"deliverable_id": report.deliverable_id, "version_id": report.version_id}
-        record = SimpleNamespace(run_id="preview-run")
-        manager = SimpleNamespace(create_or_reject=AsyncMock(return_value=record))
+        manager = RunManager()
+        manager.create_or_reject = AsyncMock(wraps=manager.create_or_reject)
         store = SimpleNamespace(get=AsyncMock(return_value=None), create=AsyncMock())
         config = gateway_config()
         config.subagents.approvals.enabled = True
         run_context = SimpleNamespace(thread_store=store, app_config=config)
-        prepare = AsyncMock(return_value=run_context)
+        user = SimpleNamespace(id=ndt.owner, token_version=0)
+        get_user = AsyncMock(return_value=user)
+        monkeypatch.setattr(deps, "get_local_provider", lambda: SimpleNamespace(get_user=get_user))
+        async def checked_prepare(record, _config, context, *, request_message, principal):
+            scope = SimpleNamespace(owner=ndt.owner, thread_id=record.thread_id, project_id=ndt.project_id, run_id=record.run_id)
+            policy = build_task_policy(owner=scope.owner, thread_id=scope.thread_id, project_id=scope.project_id,
+                run_id=scope.run_id, request_message=request_message, principal=principal, preview_only=True)
+            assert await approval_service.principal_check_for(record, scope)(policy) is user
+            return context
+        prepare = AsyncMock(side_effect=checked_prepare)
         agent = AsyncMock()
         monkeypatch.setattr(services, "ndt_bound_project", AsyncMock(return_value=None))
         monkeypatch.setattr(services, "get_stream_bridge", lambda _: None)
@@ -100,9 +113,10 @@ def test_run_launch_stamps_preview_source_into_the_recovery_config(ndt, monkeypa
             on_disconnect="continue", multitask_strategy="reject", stream_mode=["messages"], stream_subgraphs=True,
             interrupt_before=None, interrupt_after=None,
         )
-        request = SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(id=ndt.owner)))
+        request = SimpleNamespace(state=SimpleNamespace(user=user, ndt_auth_kind="local"))
         launched = await services.start_run(body, ndt.thread_id, request)
         await launched.task
+        get_user.assert_awaited_once_with(ndt.owner)
         assert manager.create_or_reject.call_args.kwargs["metadata"][REPORT_PREVIEW_SOURCE_KEY] == selected
         assert store.create.call_args.kwargs["metadata"][REPORT_PREVIEW_SOURCE_KEY] == selected
         snapshot_config = prepare.call_args.args[1]

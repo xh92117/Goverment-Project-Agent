@@ -8,6 +8,7 @@ frames, and consuming stream bridge events.  Router modules
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import re
@@ -22,7 +23,9 @@ from langchain_core.messages.utils import convert_to_messages
 from app.gateway.deps import get_run_context, get_run_manager, get_stream_bridge
 from app.gateway.internal_auth import INTERNAL_SYSTEM_ROLE
 from app.gateway.utils import sanitize_log_param
-from deerflow.config.app_config import get_app_config
+from app.ndt.conversation_templates import TEMPLATE_REFS_KEY, ConversationTemplates
+from app.ndt.task_authorization import TASK_POLICY_RESERVED_KEYS
+from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.execution_modes_config import DEFAULT_EXECUTION_MODE, normalize_execution_mode
 from deerflow.runtime import (
     END_SENTINEL,
@@ -37,8 +40,28 @@ from deerflow.runtime import (
     run_agent,
 )
 from deerflow.runtime.runs.naming import resolve_root_run_name
+from deerflow.runtime.runs.schemas import NDT_DELIVERY_KEY
 
 logger = logging.getLogger(__name__)
+
+
+def _new_ndt_protocol_markers(app_config: AppConfig) -> dict[str, dict[str, int]]:
+    """Select once at creation; continuations use their persisted markers."""
+    bundle = app_config.ndt_new_run_bundle
+    if bundle not in {"authorization-v1", "coordination-v1"}:
+        raise ValueError("Unsupported NDT new-run bundle")
+    markers = {"ndt_task_policy": {"version": 1, "revision": 1}}
+    if bundle == "coordination-v1":
+        markers["ndt_task_contract"] = {"version": 1}
+    return markers
+
+
+def clean_task_policy_controls(value):
+    """Strip authority from control envelopes, preserving user message content."""
+    if not isinstance(value, dict):
+        return value
+    return {key: clean_task_policy_controls(item) if key in {"config", "metadata", "context", "configurable"} else copy.deepcopy(item)
+            for key, item in value.items() if key not in TASK_POLICY_RESERVED_KEYS}
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +211,7 @@ _CONTEXT_CONFIGURABLE_KEYS: frozenset[str] = frozenset(
         "ndt_document_preview",
         "ndt_preview_source",
         "ndt_dataset_attachments",
+        TEMPLATE_REFS_KEY,
         "project_name",
         "applicant_id",
     }
@@ -225,10 +249,12 @@ def apply_execution_mode_budget(config: dict[str, Any], app_config: Any | None) 
     _write_runtime_container_value(config, "execution_mode", mode)
     preview_only = _runtime_container_value(config, "ndt_document_preview") is True
     _write_runtime_container_value(config, "ndt_document_preview", preview_only)
-    _write_runtime_container_value(config, "ndt_web_search_enabled", not preview_only and _runtime_container_value(config, "ndt_web_search_enabled") is True)
+    ndt_defaults = _runtime_container_value(config, "agent_name") == "ndt"
+    web_search = _runtime_container_value(config, "ndt_web_search_enabled")
+    _write_runtime_container_value(config, "ndt_web_search_enabled", not preview_only and (ndt_defaults if web_search is None else web_search))
     tool_approval_mode = _runtime_container_value(config, "ndt_auto_approve_tools")
-    if tool_approval_mode is not None:
-        _write_runtime_container_value(config, "ndt_auto_approve_tools", tool_approval_mode)
+    if ndt_defaults or tool_approval_mode is not None:
+        _write_runtime_container_value(config, "ndt_auto_approve_tools", True if tool_approval_mode is None else tool_approval_mode)
 
     if app_config is None:
         return
@@ -436,11 +462,15 @@ async def validate_ndt_run(thread_id, existing, assistant_id, config, metadata):
     is_ndt = bound_project is not None or is_ndt_thread(existing)
     requested = _runtime_container_value(config, "agent_name")
     wants_ndt = assistant_id == "ndt" or requested == "ndt"
+    template_data = _runtime_container_value(config, TEMPLATE_REFS_KEY)
+    recorded_templates = (metadata or {}).get(TEMPLATE_REFS_KEY)
     if is_ndt and (assistant_id not in (None, "ndt") or requested not in (None, "ndt")):
         raise HTTPException(409, "NDT conversations require the NDT assistant.")
     if wants_ndt and existing and not is_ndt:
         raise HTTPException(409, "Start a new NDT conversation for this project.")
     if not (is_ndt or wants_ndt):
+        if template_data is not None or recorded_templates is not None:
+            raise HTTPException(400, "业务模板只适用于 NDT 项目对话。")
         return
     target = config.setdefault("context" if "context" in config else "configurable", {})
     target["agent_name"] = "ndt"
@@ -448,14 +478,42 @@ async def validate_ndt_run(thread_id, existing, assistant_id, config, metadata):
         provided = _runtime_container_value(config, key)
         if expected is not None and (provided not in (None, expected) or (metadata or {}).get(key, expected) != expected):
             raise HTTPException(409, f"NDT conversation {key} cannot be changed.")
-        if expected is not None:
-            target[key] = expected
+        value = expected if expected is not None else provided
+        if value is not None:
+            target[key] = value
     if target.get("project_id") is None:
         raise HTTPException(400, "NDT requires a selected project or explicit standalone scope.")
     if target.get("ndt_mode", "general") not in {"general", "qa", "plan", "analysis", "report"}:
         raise HTTPException(400, "Unknown NDT mode.")
     if _runtime_container_value(config, "ndt_document_preview") is True and not target.get("project_id"):
         raise HTTPException(400, "报告正文预览需要项目范围。")
+    if recorded_templates is not None and recorded_templates != template_data:
+        raise HTTPException(409, "业务模板引用和原运行绑定的版本不一致。")
+    if template_data is not None:
+        if not target.get("project_id"):
+            raise HTTPException(400, "业务模板必须绑定当前项目。")
+        from app.gateway.routers.ndt_projects import get_ndt_service
+        from app.ndt.services import NdtNotFoundError
+
+        try:
+            templates = ConversationTemplates.model_validate(template_data)
+        except ValueError as exc:
+            raise HTTPException(422, "业务模板引用无效，请重新选择。") from exc
+        selection = templates.model_dump(mode="json", exclude_none=True)
+        try:
+            if selection:
+                projects = get_ndt_service()
+                if templates.plan is not None:
+                    await projects.resolve_deliverable_template(target["project_id"], "plan", templates.plan, purpose="external_model")
+                if templates.report is not None:
+                    await projects.resolve_deliverable_template(target["project_id"], "report", templates.report, purpose="external_model")
+        except PermissionError as exc:
+            raise HTTPException(403, "当前账号不能在对话中使用所选业务模板。") from exc
+        except NdtNotFoundError as exc:
+            raise HTTPException(404, "当前项目不存在。") from exc
+        except (LookupError, FileNotFoundError, ValueError) as exc:
+            raise HTTPException(409, "所选业务模板或版本已不可用，请重新选择。") from exc
+        _write_runtime_container_value(config, TEMPLATE_REFS_KEY, selection)
     from app.ndt.document_previews import REPORT_PREVIEW_SOURCE_KEY, ReportPreviewSource, load_report_preview_source
 
     source_data = _runtime_container_value(config, REPORT_PREVIEW_SOURCE_KEY)
@@ -518,6 +576,10 @@ async def start_run(
     request : Request
         FastAPI request — used to retrieve singletons from ``app.state``.
     """
+    body = copy.deepcopy(body)
+    for field in ("metadata", "config", "context"):
+        if hasattr(body, field):
+            setattr(body, field, clean_task_policy_controls(getattr(body, field)))
     bridge = get_stream_bridge(request)
     run_mgr = get_run_manager(request)
     run_ctx = get_run_context(request)
@@ -532,9 +594,13 @@ async def start_run(
     agent_factory = resolve_agent_factory(body.assistant_id, config=config)
     assistant_id = "ndt" if _runtime_container_value(config, "agent_name") == "ndt" else body.assistant_id
     thread_metadata = dict(body.metadata or {})
+    thread_metadata.pop(TEMPLATE_REFS_KEY, None)
+    thread_metadata.pop(NDT_DELIVERY_KEY, None)
     if assistant_id == "ndt":
         _reject_ndt_graph_controls(body)
         graph_input = _normalize_ndt_input(body.input)
+        from app.gateway.approval_service import request_principal
+        principal = request_principal(request, thread_id)
         thread_metadata.update(source="ndt-workbench", project_id=_runtime_container_value(config, "project_id"), ndt_mode=_runtime_container_value(config, "ndt_mode") or "qa")
         if preview_source := _runtime_container_value(config, "ndt_preview_source"):
             thread_metadata["ndt_preview_source"] = preview_source
@@ -567,9 +633,11 @@ async def start_run(
             thread_id,
             assistant_id,
             on_disconnect=disconnect,
-            metadata={**(body.metadata or {}), **({key: _runtime_container_value(config, key)
-                for key in ("ndt_web_search_enabled", "ndt_auto_approve_tools", "ndt_document_preview", "ndt_preview_source")} if assistant_id == "ndt" else {})},
-            kwargs={"input": body.input, "config": body.config},
+            metadata={**(body.metadata or {}), **({**{key: _runtime_container_value(config, key)
+                for key in ("ndt_web_search_enabled", "ndt_auto_approve_tools", "ndt_document_preview", "ndt_preview_source", TEMPLATE_REFS_KEY)},
+                **_new_ndt_protocol_markers(run_ctx.app_config)} if assistant_id == "ndt" else {})},
+            kwargs={"input": {"messages": [message.model_dump(mode="json") for message in graph_input["messages"]]}
+                    if assistant_id == "ndt" else body.input, "config": body.config},
             multitask_strategy=body.multitask_strategy,
             model_name=model_name,
             user_id=run_user_id,
@@ -596,17 +664,18 @@ async def start_run(
 
     stream_modes = normalize_stream_modes(body.stream_mode)
 
-    if assistant_id == "ndt" and (run_ctx.app_config.subagents.approvals.enabled
-            or _runtime_container_value(config, "ndt_auto_approve_tools") is not None):
+    if assistant_id == "ndt":
         from app.gateway.approval_service import prepare_controller
         try:
-            run_ctx = await prepare_controller(record, config, run_ctx)
-        except Exception:
-            await run_mgr.set_status(record.run_id, RunStatus.error, error="Execution approval initialization failed")
+            run_ctx = await prepare_controller(record, config, run_ctx,
+                                               request_message=graph_input["messages"][0], principal=principal)
+        except BaseException:
+            await asyncio.shield(run_mgr.restore_continuation_claim(record, RunStatus.error))
+            await finish_unstarted_stream(bridge, record)
             raise
 
-    task = asyncio.create_task(
-        run_agent(
+    attached = await run_mgr.attach_continuation(
+        record, lambda: run_agent(
             bridge,
             run_mgr,
             record,
@@ -620,13 +689,21 @@ async def start_run(
             interrupt_after=body.interrupt_after,
         )
     )
-    record.task = task
+    if not attached:
+        await finish_unstarted_stream(bridge, record)
 
     # Title sync is handled by worker.py's finally block which reads the
     # title from the checkpoint and calls thread_store.update_display_name
     # after the run completes.
 
     return record
+
+
+async def finish_unstarted_stream(bridge: StreamBridge, record: RunRecord) -> None:
+    """Close a stopped segment when no worker was installed to emit its END."""
+    if (record.status in {RunStatus.success, RunStatus.error, RunStatus.timeout, RunStatus.interrupted}
+            and (record.task is None or record.task.done())):
+        await bridge.publish_end(record.run_id)
 
 
 async def sse_consumer(

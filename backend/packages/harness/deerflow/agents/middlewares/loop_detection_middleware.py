@@ -52,7 +52,7 @@ from typing import TYPE_CHECKING, override
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.runtime import Runtime
 
 if TYPE_CHECKING:
@@ -692,7 +692,15 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                     if warning:
                         self._queue_pending_warning(runtime, warning)
                     return None
-                choice = await self.execution_controller.loop_checkpoint(warning)
+                messages = state["messages"]
+                calls = messages[-1].tool_calls
+                choice = await self.execution_controller.loop_checkpoint(warning, tools=[call["name"] for call in calls], messages=messages)
+            if isinstance(choice, AIMessage):
+                last_msg = state["messages"][-1]
+                update = self._build_hard_stop_update(last_msg, choice.content)
+                update["additional_kwargs"].pop("loop_termination", None)
+                update["additional_kwargs"].update(choice.additional_kwargs)
+                return {"messages": [last_msg.model_copy(update=update)]}
             if choice != "stop":
                 thread_id = self._get_thread_id(runtime)
                 with self._lock:

@@ -15,14 +15,16 @@ from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool, Tool
 from pydantic import BaseModel, Field, create_model
 
+from app.ndt.json_utils import canonical_json_hash
 from app.ndt.research import canonical_url, reader_marked_truncated, source_withdrawn_response, split_reader_notes, webpage_prose
-
+from app.ndt.standard_catalog_search import OFFICIAL_CATALOG_PROVIDER, official_catalog_query, official_catalog_search
+from deerflow.community.ddg_search import tools as ddg_search
 from deerflow.community.simple_web.tools import _valid_http_url
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.mcp.cache import get_cached_mcp_tools
 from deerflow.reflection import resolve_variable
 from deerflow.runtime.user_context import get_current_user
-from deerflow.tools.mcp_metadata import is_mcp_tool, tag_mcp_tool
+from deerflow.tools.mcp_metadata import copy_mcp_identity, is_mcp_tool, tag_mcp_tool
 from deerflow.tools.results import tool_result_outcome
 
 WEB_TOOL_NAMES = {"web_search", "web_fetch"}
@@ -32,6 +34,7 @@ _ISOLATED_PROVIDERS = {
     "deerflow.community.aio_sandbox.aio_sandbox_provider:AioSandboxProvider",
 }
 logger = logging.getLogger(__name__)
+_OFFICIAL_CATALOG_TOOL = StructuredTool.from_function(official_catalog_search, name=OFFICIAL_CATALOG_PROVIDER)
 
 
 class WebLookupUnavailable(RuntimeError):
@@ -118,8 +121,51 @@ def _public_urls(text: str) -> set[str]:
     return urls
 
 
+def _approved_url_hint(url: str, approved_urls: set[str]) -> str:
+    """Offer a known spelling for retry without authorizing the supplied URL."""
+    def address(value):
+        parts = urlparse(value)
+        return parts._replace(netloc=parts.netloc.lower(), path=parts.path or "/")
+
+    target = address(url)
+    matches = [candidate for candidate in approved_urls.copy() if len(candidate) <= 2048 and address(candidate) == target]
+    if len(matches) != 1:
+        return ""
+    return " Retry with this exact authorized URL: " + json.dumps(matches[0], ensure_ascii=False)
+
+
+def _search_signature(tool, kwargs):
+    """Bind empty results to the effective request, including provider defaults."""
+    try:
+        if tool is ddg_search.web_search_tool:
+            query = kwargs["query"]
+            arguments = {"query": query, **ddg_search.web_search_options(query, kwargs.get("max_results"))}
+            provider = "ddgs"
+        else:
+            schema = tool.args_schema
+            arguments = schema.model_validate(kwargs).model_dump(mode="json") if isinstance(schema, type) and issubclass(schema, BaseModel) else kwargs
+            implementation = getattr(tool, "func", None) or getattr(tool, "coroutine", None) or type(tool)
+            provider = (getattr(implementation, "__module__", type(implementation).__module__),
+                        getattr(implementation, "__qualname__", type(implementation).__qualname__))
+        return canonical_json_hash([provider, arguments])
+    except (TypeError, ValueError):
+        return None  # A provider-specific argument that cannot be compared safely.
+
+
 async def _invoke_web_tool(tool, args):
     """Settle LangChain's sync worker before allowing its caller to cancel."""
+    def normalize(result):
+        if not is_mcp_tool(tool) or isinstance(result, ToolMessage) and result.status == "error":
+            return result
+        content = result.content if isinstance(result, ToolMessage) else result
+        if isinstance(content, list):
+            if not content or any(not isinstance(block, dict) or block.get("type") != "text"
+                                  or not isinstance(block.get("text"), str) for block in content):
+                raise ValueError("MCP web tools must return text content.")
+            text = ToolMessage(content=content, tool_call_id="web_result").text
+            return result.model_copy(update={"content": text}) if isinstance(result, ToolMessage) else text
+        return result
+
     implementation = type(tool).ainvoke
     threaded = (
         implementation in (StructuredTool.ainvoke, Tool.ainvoke) and not tool.coroutine
@@ -127,7 +173,7 @@ async def _invoke_web_tool(tool, args):
     )
     if not threaded:
         try:
-            return await tool.ainvoke(args), False, None
+            return normalize(await tool.ainvoke(args)), False, None
         except Exception as exc:
             return None, False, exc
     pending = asyncio.create_task(tool.ainvoke(args))
@@ -142,7 +188,7 @@ async def _invoke_web_tool(tool, args):
         except Exception:
             break
     try:
-        return pending.result(), cancelled, None
+        return normalize(pending.result()), cancelled, None
     except Exception as exc:
         return None, cancelled, exc
 
@@ -242,26 +288,39 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
     if research is not None and audit is None:
         audit = research.audit
     approved_urls = research.task.approved_urls if research else set()
-    approved_urls.update(_public_urls(task))
+    task_urls = _public_urls(task)
+    approved_urls.update(task_urls)
+    catalog_query = official_catalog_query(task) if research is not None and not task_urls and not preferred_engines else None
+    tried_catalog = bool(catalog_query and any(row.get("provider") == OFFICIAL_CATALOG_PROVIDER for row in research.task.searches))
     scoped = []
     for original in selected:
         if original.name == "web_search":
             async def search(_tool=original, **kwargs):
+                nonlocal tried_catalog
                 query = kwargs.get("query")
                 if not isinstance(query, str) or not query.strip() or len(query) > 200 or "\n" in query:
                     if audit is not None:
                         audit["searches"].append({"status": "rejected", "reason": "invalid_public_query"})
                     return json.dumps({"error": "Use a short public search query without project data.", "results": []})
+                query = kwargs["query"] = query.strip()
                 fields = getattr(_tool.args_schema, "model_fields", {})
                 if preferred_engines and "engines" in fields and not kwargs.get("engines"):
                     kwargs["engines"] = ",".join(preferred_engines)
+                sites = re.findall(r"\bsite:([\w.-]+)", query, re.I)
+                use_catalog = (catalog_query and not tried_catalog and _tool is ddg_search.web_search_tool
+                               and all(site.lower() in {"samr.gov.cn", "openstd.samr.gov.cn", "std.samr.gov.cn"} for site in sites))
                 entry = {
-                    "query": query.strip(),
-                    "engines": kwargs.get("engines") or kwargs.get("engine"),
+                    "query": catalog_query if use_catalog else query,
+                    "engines": OFFICIAL_CATALOG_PROVIDER if use_catalog else kwargs.get("engines") or kwargs.get("engine"),
                     "status": "started",
                     "result_count": 0,
                 }
                 if research:
+                    if research.report or research.closed:
+                        return json.dumps({"status": "blocked", "reason": "checkpoint_submitted", "results": []})
+                    signature = canonical_json_hash([OFFICIAL_CATALOG_PROVIDER, catalog_query]) if use_catalog else _search_signature(_tool, kwargs)
+                    if signature is not None:
+                        entry["search_signature"] = signature
                     # A transport outage applies to the index, independently of keywords.
                     # Reuse only its failure status across this run's authorized workers.
                     now = time.time()
@@ -269,6 +328,12 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                         cooling = any(row.get("engines") == entry["engines"] and 0 <= now - row["provider_failed_at"] < 60
                                       for peer in research.run.tasks.values() if peer.binding[:3] == research.task.binding[:3]
                                       for row in peer.searches if "provider_failed_at" in row)
+                        previous = next((row for row in reversed(research.task.searches)
+                                         if signature is not None and row.get("search_signature") == signature), {})
+                    if previous.get("empty_result"):
+                        audit["searches"].append({**entry, "status": "no_results", "cached_in_research": True})
+                        return json.dumps({"status": "no_results", "reason_code": "no_results", "results": [],
+                            "cached_in_research": True, "next_action": "The same query and search options already returned no results. Change a relevant search option, use another authorized source, or hand off the gap."})
                     if cooling:
                         audit["searches"].append({**entry, "status": "blocked", "reason": "provider_cooldown"})
                         return json.dumps({"status": "blocked", "code": "provider_cooldown", "results": [],
@@ -276,6 +341,9 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                     denied = research.take("web_search")
                     if denied:
                         return json.dumps({"status": "blocked", "reason": denied, "results": [], "next_action": "Submit research_progress with gaps and next_strategy; the orchestrator can renew this batch within the run budget."})
+                if use_catalog:
+                    tried_catalog = True
+                    entry["provider"] = OFFICIAL_CATALOG_PROVIDER
                 started = time.monotonic()
                 cancelled = False
                 try:
@@ -283,7 +351,8 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                         if checkpoint is not None:
                             checkpoint()
                         await research.run.persist_budget_reservation()
-                    result, cancelled, error = await _invoke_web_tool(_tool, kwargs)
+                    provider, arguments = (_OFFICIAL_CATALOG_TOOL, {"query": catalog_query}) if use_catalog else (_tool, kwargs)
+                    result, cancelled, error = await _invoke_web_tool(provider, arguments)
                     if error is not None:
                         raise error
                 except Exception as exc:
@@ -314,9 +383,18 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                     failed = payload.get("error") or payload.get("status") in {"error", "failed", "rejected", "blocked"}
                     if "results" not in payload and not failed:
                         raise ValueError("Missing search results")
-                    results = [] if failed else [item for item in payload.get("results", [])
+                    empty_result = not failed and not payload.get("results") and payload.get("status") in {
+                        None, "no_results", "ok", "completed", "succeeded", "success"}
+                    reported_results = payload.get("results", [])
+                    results = [] if failed else [item for item in reported_results
                                                  if isinstance(item, dict) and isinstance(item.get("url"), str) and _valid_http_url(item["url"])]
+                    if not failed and reported_results and not results:
+                        failed = True
+                        payload.update(status="failed", reason_code="provider_unusable_results",
+                                       error="Search provider returned no usable public source links.")
                     payload["results"] = results
+                    if "total_results" in payload:
+                        payload["total_results"] = len(results)
                     approved_urls.update(item["url"] for item in results)
                     entry.update(
                         status=payload.get("status") or ("failed" if payload.get("error") else "completed"),
@@ -324,9 +402,14 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                         reported_error=str(payload.get("error"))[:160] if payload.get("error") else None,
                         provider=payload.get("provider"),
                     )
+                    if payload.get("reason_code"):
+                        entry["reason_code"] = payload["reason_code"]
                     if research:
-                        if (failed and payload.get("code") == "search_failed" and payload.get("error_type") in {
-                                "TimeoutError", "ConnectError", "ConnectTimeout", "ReadTimeout", "ConnectionError"}):
+                        cooling_failure = (payload.get("reason_code") in {
+                            "provider_timeout", "provider_connection_failed", "provider_rate_limited"}
+                            if payload.get("reason_code") else payload.get("code") == "search_failed" and payload.get("error_type") in {
+                                "TimeoutError", "TimeoutException", "ConnectError", "ConnectTimeout", "ReadTimeout", "ConnectionError", "RatelimitException"})
+                        if failed and cooling_failure:
                             entry["provider_failed_at"] = time.time()
                         duplicates = 0
                         for item in results:
@@ -337,11 +420,17 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                         entry.update(duplicate_count=duplicates, new_url_count=len(results) - duplicates)
                         payload["research_feedback"] = {"duplicate_count": duplicates, "new_url_count": len(results) - duplicates,
                                                         "remaining_batch": dict(research.remaining), "note": "New URLs are candidates, not verified evidence. Check relevance; rewrite query or switch an available engine when unproductive."}
+                        if use_catalog and results:
+                            payload["research_feedback"]["note"] = (
+                                "已按原任务的完整标准号查询官方目录。先读对应详情页，核实编号、版次和所问字段；"
+                                "读到足够原文后直接提交 research_progress。")
                         if failed:
                             payload["research_feedback"]["note"] = (
                                 "搜索入口执行失败。任务指定了备用来源时，下一步切换到该来源：已有获准链接就直接读取；"
                                 "若只给出入口名称，在下一次 query 中原样写入其名称或标识及主题。仅改写主题关键词仍在使用同一入口。")
                     result = json.dumps(payload, ensure_ascii=False)
+                    if empty_result:
+                        entry["empty_result"] = True
                 except (TypeError, ValueError, KeyError):
                     entry.update(status="failed", reported_error="invalid_search_response")
                     result = json.dumps({"status": "failed", "error": "Search provider returned an unrecognized response.", "results": []})
@@ -355,13 +444,13 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                     raise asyncio.CancelledError
                 return result
 
-            scoped.append(StructuredTool(
+            scoped.append(copy_mcp_identity(original, StructuredTool(
                 name=original.name,
                 description=original.description + " In this task, use a short public query of at most 200 characters; omit private project data.",
                 args_schema=original.args_schema,
                 coroutine=search,
                 metadata=original.metadata,
-            ))
+            )))
         elif original.name == "web_fetch":
             async def fetch(_tool=original, **kwargs):
                 refresh = kwargs.pop("refresh", False)
@@ -375,7 +464,8 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                 if url not in approved_urls:
                     if audit is not None:
                         audit["fetches"].append({"domain": domain, "status": "blocked", "reason": "url_not_from_current_search"})
-                    return "Fetch blocked: use an exact public URL from this task, its search results, or a readable fetched page."
+                    return ("Fetch blocked: use an exact public URL from this task, its search results, or a readable fetched page."
+                            + _approved_url_hint(url, approved_urls))
                 if research:
                     if research.report or research.closed:
                         return json.dumps({"status": "blocked", "reason": "checkpoint_submitted"})
@@ -522,13 +612,13 @@ def search_scoped_web_tools(selected, *, task: str = "", preferred_engines=(), a
                     if research:
                         research.finish_call()
 
-            scoped.append(StructuredTool(
+            scoped.append(copy_mcp_identity(original, StructuredTool(
                 name=original.name,
                 description=original.description + " Fetch exact public URLs from the assignment, this task's web_search results, or its successfully read web_fetch pages.",
                 args_schema=research_tool_schema(original),
                 coroutine=fetch if is_mcp_tool(original) else _coalesced_web_fetch(fetch, audit=audit),
                 metadata=original.metadata,
-            ))
+            )))
         else:
             scoped.append(original)
     return scoped

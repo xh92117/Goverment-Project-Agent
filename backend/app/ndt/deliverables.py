@@ -2,6 +2,8 @@
 
 from typing import Literal
 
+from pydantic import Field
+
 from app.ndt.kb.schemas import LibraryReference
 from app.ndt.schemas import _RequestModel
 
@@ -32,6 +34,8 @@ SECTIONS = {
 class CandidateRequest(_RequestModel):
     kind: Literal["plan", "report"]
     template_reference: LibraryReference | None = None
+    published_result_id: str | None = Field(default=None, min_length=1, max_length=64)
+    require_template: bool = False
 
 
 def candidate_markdown(kind: Literal["plan", "report"]) -> str:

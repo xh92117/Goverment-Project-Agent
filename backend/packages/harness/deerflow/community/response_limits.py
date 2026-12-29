@@ -1,5 +1,6 @@
 """Bounded text responses shared by synchronous and asynchronous web readers."""
 
+import re
 import zlib
 
 import httpx
@@ -11,6 +12,14 @@ ACCEPT_ENCODING = "gzip, deflate"
 
 class ResponseTooLarge(ValueError):
     """The reader must reject this response without starting another download."""
+
+
+def truncate_response_text(text: str, max_chars: int) -> tuple[str, bool]:
+    """Keep the output cap without turning a cut URL into a new source URL."""
+    if len(text) <= max_chars:
+        return text, False
+    prefix = text[:max_chars]
+    return re.sub(r"(?:<|\]\()?https?://[^\s<>]*\Z", "", prefix), True
 
 
 class _ResponseBody:

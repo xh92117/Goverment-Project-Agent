@@ -1,0 +1,26 @@
+[
+  {
+    "id": "J1",
+    "status": "有效",
+    "score": 65,
+    "quantity": 4
+  },
+  {
+    "id": "J2",
+    "status": "有效",
+    "score": 80,
+    "quantity": 6
+  },
+  {
+    "id": "J3",
+    "status": "作废",
+    "score": 90,
+    "quantity": 50
+  },
+  {
+    "id": "J4",
+    "status": "有效",
+    "score": 70,
+    "quantity": 8
+  }
+]

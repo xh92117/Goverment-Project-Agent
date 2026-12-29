@@ -649,7 +649,8 @@ class _PublicDirectTransport(httpx.HTTPTransport):
         return super().handle_request(pinned)
 
 
-def _fetch_direct_text(url: str, *, max_chars: int, tool_name: str, allowed_domains: list[str] | None = None, public: bool = False) -> str:
+def _fetch_direct_page(url: str, *, tool_name: str, allowed_domains: list[str] | None = None, public: bool = False) -> tuple[str, str, str]:
+    """Read bounded origin bytes using the validated socket and redirect scope."""
     domains = _DEFAULT_OFFICIAL_DOMAINS if allowed_domains is None else allowed_domains
     if not _is_official_domain(_domain(url), domains):
         raise PermissionError("direct fallback is limited to configured official domains")
@@ -680,7 +681,12 @@ def _fetch_direct_text(url: str, *, max_chars: int, tool_name: str, allowed_doma
                 break
         else:
             raise RuntimeError("too many redirects")
-    return _direct_page_text(body, current_url, response.headers.get("content-type", ""), max_chars)
+    return body, current_url, response.headers.get("content-type", "")
+
+
+def _fetch_direct_text(url: str, *, max_chars: int, tool_name: str, allowed_domains: list[str] | None = None, public: bool = False) -> str:
+    body, final_url, content_type = _fetch_direct_page(url, tool_name=tool_name, allowed_domains=allowed_domains, public=public)
+    return _direct_page_text(body, final_url, content_type, max_chars)
 
 
 def _flatten_json(value: Any, prefix: str = "") -> list[str]:

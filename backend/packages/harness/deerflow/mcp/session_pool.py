@@ -34,6 +34,8 @@ itself, guaranteeing enter and exit always happen in the same task.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import threading
 from collections import OrderedDict
@@ -45,7 +47,7 @@ logger = logging.getLogger(__name__)
 
 
 class MCPSessionPool:
-    """Manages persistent MCP sessions scoped by ``(server_name, scope_key)``."""
+    """Sessions are scoped by server, tenant/thread and exact connection."""
 
     MAX_SESSIONS = 256
     SESSION_CLOSE_TIMEOUT = 5.0  # seconds to wait when closing a session on a foreign loop
@@ -53,7 +55,7 @@ class MCPSessionPool:
     def __init__(self) -> None:
         # Each entry: (session, owning_loop, owner_task, close_event).
         self._entries: OrderedDict[
-            tuple[str, str],
+            tuple[str, str, str],
             tuple[
                 ClientSession,
                 asyncio.AbstractEventLoop,
@@ -61,11 +63,11 @@ class MCPSessionPool:
                 asyncio.Event,
             ],
         ] = OrderedDict()
-        # In-flight creations, keyed by (server, scope). Lets concurrent callers
+        # In-flight creations, keyed by (server, scope, connection). Lets concurrent callers
         # on the same loop share a single creation instead of each spawning a
         # duplicate session. Value: (loop, ready_future, owner_task, close_event).
         self._inflight: dict[
-            tuple[str, str],
+            tuple[str, str, str],
             tuple[
                 asyncio.AbstractEventLoop,
                 asyncio.Future[ClientSession],
@@ -143,7 +145,11 @@ class MCPSessionPool:
         Returns:
             An initialized ``ClientSession``.
         """
-        key = (server_name, scope_key)
+        # A newly loaded tool must not reuse a process launched with old command,
+        # environment or credentials. Old in-flight calls keep their lifecycle;
+        # close_scope/close_server still close every connection generation.
+        connection_hash = hashlib.sha256(json.dumps(connection, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        key = (server_name, scope_key, connection_hash)
         current_loop = asyncio.get_running_loop()
 
         # Phase 1: inspect/mutate the registry under the thread lock (no awaits).

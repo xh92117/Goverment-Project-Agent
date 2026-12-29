@@ -1,5 +1,6 @@
 """Tests for JinaClient async crawl method."""
 
+import json
 import logging
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -37,7 +38,7 @@ def isolated_reader_state(monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "stream", _mock_post_stream)
     def unavailable_direct(*args, **kwargs):
         raise RuntimeError("offline direct reader")
-    monkeypatch.setattr("deerflow.community.jina_ai.tools._fetch_direct_text", unavailable_direct)
+    monkeypatch.setattr("deerflow.community.jina_ai.tools._fetch_direct_page", unavailable_direct)
 
 
 @pytest.fixture
@@ -284,7 +285,7 @@ async def test_web_fetch_tool_returns_markdown_on_success(monkeypatch):
     result = await web_fetch_tool.ainvoke("https://example.com")
     assert "Hello world" in result
     assert not result.startswith("Error:")
-    assert "Reader notice:" not in result
+    assert "source=jina_ai_recovery" in result
 
 
 @pytest.mark.anyio
@@ -439,7 +440,10 @@ async def test_web_fetch_rejects_non_public_or_sensitive_urls_before_crawl(monke
 @pytest.mark.parametrize(
     ("config", "arguments", "expected_size"),
     [({}, {}, 12000), ({}, {"max_chars": 8000}, 8000), ({}, {"max_chars": 100000}, 60000),
-     ({"max_chars": 15000}, {}, 15000), ({"max_chars": 15000}, {"max_chars": 20000}, 15000)],
+     ({"max_chars": 15000}, {}, 15000), ({"max_chars": 15000}, {"max_chars": 20000}, 15000),
+     ({"default_max_chars": 12000, "max_chars": 60000}, {}, 12000),
+     ({"default_max_chars": 12000, "max_chars": 60000}, {"max_chars": 49000}, 49000),
+     ({"default_max_chars": 12000, "max_chars": 60000}, {"max_chars": 90000}, 60000)],
 )
 async def test_web_fetch_character_limits_preserve_longer_body(monkeypatch, config, arguments, expected_size):
     async def mock_crawl(*args, **kwargs):
@@ -453,10 +457,47 @@ async def test_web_fetch_character_limits_preserve_longer_body(monkeypatch, conf
     monkeypatch.setattr("deerflow.community.jina_ai.tools.get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: SimpleNamespace(model_extra=config)))
     monkeypatch.setattr("deerflow.community.jina_ai.tools.readability_extractor.extract_article", mock_extract)
     result = await web_fetch_tool.ainvoke({"url": "https://example.com/article", **arguments})
-    content, notice = result.rsplit("\n\n", 1)
+    content, notice = result.split("\n\n[Reader notice:", 1)
     assert len(content) == expected_size
-    assert notice == f"[Reader notice: content truncated to {expected_size} characters.]"
+    assert notice.startswith(f" content truncated to {expected_size} characters.]")
+    assert "source=jina_ai_recovery" in notice
+    assert ("If required evidence is missing" in notice) is (expected_size < config.get("max_chars", 60000))
     assert result.startswith("# Title\n\n")
+
+
+@pytest.mark.asyncio
+async def test_long_public_capture_can_be_reviewed_in_pages_without_fetching_again(monkeypatch):
+    from app.ndt.research import ResearchRun
+    from app.ndt.web_access import LeadWebAccess
+    from deerflow.config.subagents_config import ResearchBudgetConfig
+
+    url = "https://example.com/public-document"
+    tail = "The last section identifies the inspection interval."
+    calls = []
+
+    async def mock_crawl(self, target, **kwargs):
+        calls.append(target)
+        return "<p>Public document</p>"
+
+    def mock_extract(html, *, url):
+        return Article("Public document", "Published text. " * 1000 + tail + " More text." * 1700, url=url)
+
+    settings = {"default_max_chars": 12000, "max_chars": 20000}
+    monkeypatch.setattr(JinaClient, "crawl", mock_crawl)
+    monkeypatch.setattr("deerflow.community.jina_ai.tools.get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: SimpleNamespace(model_extra=settings)))
+    monkeypatch.setattr("deerflow.community.jina_ai.tools.readability_extractor.extract_article", mock_extract)
+    run = ResearchRun(ResearchBudgetConfig())
+    access = LeadWebAccess([web_fetch_tool], run, owner="owner", thread_id="thread", project_id="", assignment=url)
+    result = json.loads(await access.call("web_fetch", {"url": url, "max_chars": 30000}))
+    assert result["truncated"] and len(result["content"]) == 20000
+    assert result["content"].index(tail) > 12000
+    await access.progress(outcome="blocked", summary="Read the public document.", gaps=["The source needs review."])
+    reference = access.batch.result("")
+    run.goal_review_handoff(reference, "turn", {"g1": "What is the inspection interval?"}, ["g1"])
+    page = await run.review_tool().ainvoke({"read_source": {"research_id": reference["research_id"], "batch": reference["batch"],
+        "evidence_id": result["evidence_id"], "offset": 12000}})
+    assert tail in page["body"] and page["source_truncated"] and page["next_offset"] is None
+    assert calls == [url] and run.used["web_fetch"] == 1
 
 
 @pytest.mark.anyio
@@ -474,31 +515,29 @@ async def test_web_fetch_returns_error_when_extraction_has_no_body(monkeypatch, 
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("failure", ["reader", "extraction"])
-async def test_web_fetch_falls_back_only_after_jina_failure_for_official_catalog(monkeypatch, failure):
+@pytest.mark.parametrize("media_type", ["text/html", "text/plain"])
+async def test_web_fetch_reads_origin_before_provider(monkeypatch, media_type):
     calls = []
 
     async def mock_crawl(*args, **kwargs):
         calls.append("jina")
-        return "Error: Jina API returned status 422" if failure == "reader" else "<html></html>"
+        pytest.fail("Readable origin must not start a provider request")
 
-    def mock_direct(url, *, max_chars, tool_name, allowed_domains, public):
+    def mock_direct(url, *, tool_name, allowed_domains, public):
         calls.append("direct")
         assert url == "https://std.samr.gov.cn/gb/search/gbDetailed?id=known-standard"
-        assert max_chars == 1200
         assert tool_name == "web_fetch"
         assert allowed_domains == ["std.samr.gov.cn"] and public
-        return "标准号 GB/T 11345-2023\n" + "目录正文" * 200 + "\n\n[truncated]"
+        return "标准号 GB/T 11345-2023\n" + "目录正文" * 500, url, media_type
 
     monkeypatch.setattr(JinaClient, "crawl", mock_crawl)
     monkeypatch.setattr("deerflow.community.jina_ai.tools.get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: None))
-    monkeypatch.setattr("deerflow.community.jina_ai.tools._fetch_direct_text", mock_direct)
-    monkeypatch.setattr("deerflow.community.jina_ai.tools.readability_extractor.extract_article", lambda html, **kwargs: Article("Title", ""))
+    monkeypatch.setattr("deerflow.community.jina_ai.tools._fetch_direct_page", mock_direct)
     result = await web_fetch_tool.ainvoke({"url": "https://std.samr.gov.cn/gb/search/gbDetailed?id=known-standard", "max_chars": 1200})
-    assert calls == ["jina", "direct"]
+    assert calls == ["direct"]
     assert "GB/T 11345-2023" in result
-    assert "[truncated]" in result
-    assert "source=public_direct" in result
+    assert "content truncated to 1200 characters" in result
+    assert "source=public_origin" in result
     assert not result.startswith("Error:")
 
 
@@ -512,26 +551,26 @@ async def test_web_fetch_preserves_failure_if_official_catalog_direct_fails(monk
 
     monkeypatch.setattr(JinaClient, "crawl", mock_crawl)
     monkeypatch.setattr("deerflow.community.jina_ai.tools.get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: None))
-    monkeypatch.setattr("deerflow.community.jina_ai.tools._fetch_direct_text", failed_direct)
+    monkeypatch.setattr("deerflow.community.jina_ai.tools._fetch_direct_page", failed_direct)
     result = await web_fetch_tool.ainvoke({"url": "https://openstd.samr.gov.cn/bzgk/gb/newGbInfo?id=known-standard"})
     assert result.startswith("Error:")
     assert "422" in result
-    assert "direct fallback failed (RuntimeError)" in result
+    assert "Public origin reading and the reader recovery" in result
     assert "secret-network-information" not in result
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("url", ["https://example.com/gb/search/gbDetailed", "https://std.samr.gov.cn/other", "https://sub.std.samr.gov.cn/gb/search/gbDetailed"])
-async def test_web_fetch_uses_public_fallback_outside_catalog_routes(monkeypatch, url):
+async def test_web_fetch_uses_public_origin_outside_catalog_routes(monkeypatch, url):
     async def mock_crawl(*args, **kwargs):
         return "Error: Jina API returned status 422"
 
     def direct(*args, **kwargs):
         assert kwargs["public"] is True
-        return "Public page body"
+        return "Public page body", args[0], "text/plain"
 
     monkeypatch.setattr(JinaClient, "crawl", mock_crawl)
     monkeypatch.setattr("deerflow.community.jina_ai.tools.get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: None))
-    monkeypatch.setattr("deerflow.community.jina_ai.tools._fetch_direct_text", direct)
+    monkeypatch.setattr("deerflow.community.jina_ai.tools._fetch_direct_page", direct)
     result = await web_fetch_tool.ainvoke({"url": url})
-    assert "Public page body" in result and "source=public_direct" in result
+    assert "Public page body" in result and "source=public_origin" in result

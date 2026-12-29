@@ -1,0 +1,4 @@
+08:00 INFO start
+08:10 ERROR cache unavailable
+08:30 WARN retry
+09:02 ERROR read timeout

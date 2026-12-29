@@ -53,6 +53,20 @@ def answers_clarification(question, reply, options=()):
     return _clarification_value(question, reply, options) is not None
 
 
+def issued_clarification(interval):
+    """Match a question shown to the user to its tool result and issuing assistant call."""
+    last = next((m for m in reversed(interval) if isinstance(m, AIMessage) and m.text.strip()), None)
+    if last is None or last.name != "ask_clarification":
+        return None
+    result = next((m for m in reversed(interval) if isinstance(m, ToolMessage) and m.name == "ask_clarification"
+                   and m.status != "error" and m.text == last.text
+                   and (not (last.id or "").startswith("clarification:") or last.id == f"{m.id}:assistant")), None)
+    if result is None:
+        return None
+    return next(((m, call, last) for m in reversed(interval) if isinstance(m, AIMessage) for call in m.tool_calls
+                 if call["id"] == result.tool_call_id and call["name"] == "ask_clarification"), None)
+
+
 def active_input_fields(messages):
     """Keep each accepted reply paired with the clarification that requested it."""
     users = [(i, m.text) for i, m in enumerate(messages) if isinstance(m, HumanMessage) and not m.name]
@@ -73,14 +87,11 @@ def active_input_fields(messages):
     fields = []
     while first:
         interval = messages[users[first - 1][0]+1:users[first][0]]
-        last = next((m for m in reversed(interval) if isinstance(m, AIMessage) and m.text.strip()), None)
-        if last is None or last.name != "ask_clarification":
+        issued = issued_clarification(interval)
+        if issued is None:
             break
-        result = next((m for m in reversed(interval) if isinstance(m, ToolMessage) and m.name == "ask_clarification"
-                       and m.status != "error" and m.text == last.text
-                       and (not (last.id or "").startswith("clarification:") or last.id == f"{m.id}:assistant")), None)
-        args = next((call["args"] for m in reversed(interval) if isinstance(m, AIMessage) for call in m.tool_calls
-                     if result and call["id"] == result.tool_call_id and call["name"] == "ask_clarification"), None)
+        _, call, last = issued
+        args = call["args"]
         if not args:
             break
         value = _clarification_value(args.get("question") or last.text, users[first][1], args.get("options"))
@@ -137,21 +148,28 @@ class LeadWebAccess(AgentMiddleware):
         if self.control is not None and actor == "lead-web":
             previous_persist = self.run.persist_budget
             async def persist():
-                self._snapshot()
+                self.snapshot_batch()
                 if previous_persist is not None:
                     await previous_persist()
             self.run.persist_budget = persist
 
-    def _snapshot(self):
+    def snapshot_batch(self, *, renewed=False):
         if self.control is not None and self.batch is not None:
-            snapshot = {**self.batch.export_state(), "closed": self.batch.closed, "progress_requested": self.progress_requested}
             with self.control.state_lock:
+                if renewed:
+                    self.progress_requested = False
+                with self.batch.run.lock:
+                    snapshot = {**self.batch.export_state(), "closed": self.batch.closed, "progress_requested": self.progress_requested}
                 self.scope_state[self.state_key] = snapshot
 
     async def _persist(self):
-        self._snapshot()
+        self.snapshot_batch()
         if self.control is not None:
             await self.control.persist()
+
+    def restore_saved_batch(self):
+        if self.scope_state.get(self.state_key):
+            return self._ensure_batch()
 
     def _ensure_batch(self):
         if not self.originals or not self.question:
@@ -197,7 +215,7 @@ class LeadWebAccess(AgentMiddleware):
         if self._scoped_batch != scope:
             # Retain in-flight fetch sharing within this authorized batch, including parallel tool calls.
             self._scoped_tools = {tool.name: tool for tool in search_scoped_web_tools(
-                list(self.originals.values()), task=self.question, research=batch, checkpoint=self._snapshot)}
+                list(self.originals.values()), task=self.question, research=batch, checkpoint=self.snapshot_batch)}
             self._scoped_batch = scope
         try:
             result = await self._scoped_tools[name].ainvoke(args)
@@ -223,7 +241,7 @@ class LeadWebAccess(AgentMiddleware):
 
     def invalid_progress(self, error):
         result = self._ensure_batch().invalid_progress(error)
-        self._snapshot()
+        self.snapshot_batch()
         return result
 
     async def awrap_model_call(self, request, handler):
@@ -239,6 +257,11 @@ class LeadWebAccess(AgentMiddleware):
                 additional_kwargs={"research_delivery_gated": True})])
         if self.batch is not None and not self.batch.closed:
             request = request.override(messages=[*request.messages, HumanMessage(name="lead_web_scope", content=self.batch.prompt())])
+            if self.worker and self.batch.handoff_only:
+                tools = [tool for tool in request.tools if getattr(tool, "name", None) == "research_progress"]
+                request = request.override(tools=tools, tool_choice="research_progress" if tools else None,
+                    messages=[*request.messages, HumanMessage(name="research_handoff",
+                        content="本批执行窗口即将结束，请提交已读证据和缺口。")])
         return await handler(request)
 
     @hook_config(can_jump_to=["model"])

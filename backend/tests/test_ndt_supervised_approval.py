@@ -60,8 +60,12 @@ async def test_no_approval_when_review_cannot_run_or_the_lead_returns_work(tmp_p
                 pass
         else:
             control.lead_model = CaptureModel(responses=[approval_review("return_to_lead")])
-        with pytest.raises((ApprovalConflict, PermissionError, RuntimeError)):
-            await ApprovalMiddleware(control, child=child)._stage_proposal("no_result")
+        middleware = ApprovalMiddleware(control, child=child)
+        if reason == "run_limit":
+            assert await middleware._stage_proposal("no_result") is None
+        else:
+            with pytest.raises((ApprovalConflict, PermissionError, RuntimeError)):
+                await middleware._stage_proposal("no_result")
         assert not await store.list() and child.info["returned_to_lead"]
         assert len(control.lead_model.captured) == (1 if reason == "returned" else 0)
     finally:

@@ -19,6 +19,35 @@ from app.ndt.approvals import ApprovalRuntime
 from app.ndt.delegation import DelegationExecutionError
 
 
+def test_joined_worker_failure_settles_saved_child_without_graph_completion(ndt, monkeypatch, tmp_path):
+    class DisconnectedModel(CaptureModel):
+        def _generate(self, messages, *args, **kwargs):
+            self.captured.append(list(messages))
+            raise ConnectionError("connection interrupted")
+
+    async def run():
+        cfg = config()
+        cfg.database.backend = "sqlite"
+        cfg.subagents.approvals.enabled = True
+        monkeypatch.setenv("AGENT_BASE_DB_PATH", str(tmp_path / "interrupted.db"))
+        store = ApprovalStore(ndt.sf, owner=ndt.owner, thread_id=ndt.thread_id, project_id=ndt.project_id, run_id="interrupted")
+        control = ApprovalRuntime(store, config={"context": {"thread_id": ndt.thread_id, "project_id": ndt.project_id}}, app_config=cfg)
+        await control.initialize()
+        model = DisconnectedModel(responses=[])
+        delegate, _ = real_delegate(ndt, monkeypatch, model, approval_runtime=control)
+        runtime = SimpleNamespace(tool_call_id="lost-connection", state={}, context={})
+        with pytest.raises(DelegationExecutionError) as failure:
+            await delegate("temporary", "Review the provided summary", role="reviewer", runtime=runtime)
+        assert model.captured
+        assert failure.value.receipt["execution_status"] == "failed"
+        child = (await store.snapshot())["runtime"]["children"][failure.value.receipt["delegation_id"]]
+        assert child["status"] == "failed"
+        assert child["failure_reason"] == "worker_failed"
+        assert not child.get("cleanup_incomplete") and "response" not in child
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("user_cancel", [False, True], ids=["timeout", "cancel"])
 def test_parent_exits_bounded_cleanup_and_blocks_saved_phase_retry(ndt, monkeypatch, user_cancel):
     _, module = real_delegate(ndt, monkeypatch, CaptureModel(responses=[AIMessage(content="unused")]))

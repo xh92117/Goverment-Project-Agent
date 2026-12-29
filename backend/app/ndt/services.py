@@ -21,6 +21,7 @@ from app.gateway.project_store import ProjectResponse, ProjectStore
 from app.ndt.deliverables import candidate_markdown
 from app.ndt.document_previews import DocumentPreviewResponse, DocumentPreviewSaveReceipt, SaveDocumentPreviewRequest
 from app.ndt.json_utils import canonical_json_hash
+from app.ndt.kb.schemas import LibraryReference
 from app.ndt.models import NdtDeletedResourceRow, NdtDeliverableRow, NdtDeliverableVersionRow, NdtEvidenceRefRow, NdtProjectProfileRow, NdtPublishedAnalysisResultRow
 from app.ndt.repositories import NdtIdempotencyConflict, NdtReportValidationError, NdtRepository, NdtRepositoryError
 from app.ndt.schemas import (
@@ -283,27 +284,48 @@ class NdtProjectService:
         rows = await self._repository.list_published_analysis_results(self._owner_user_id, project_id)
         return [published_result_response(row) for row in rows]
 
-    async def list_deliverable_templates(self, project_id: str, kind: str) -> dict:
+    async def list_deliverable_templates(self, project_id: str, kind: str, *, purpose: Literal["display", "external_model"] = "display") -> dict:
         await self.get_project(project_id)
         from app.ndt.kb.templates import available_templates
-        return await asyncio.to_thread(available_templates, self._owner_user_id, kind)
+        return await asyncio.to_thread(available_templates, self._owner_user_id, kind, purpose=purpose)
 
-    async def create_candidate(self, project_id: str, kind: str, *, idempotency_key: str, template_reference=None) -> NdtDeliverableResponse:
-        content = candidate_markdown(kind)
-        published_ids, evidence_ids = [], []
-        if template_reference:
-            from app.ndt.kb.templates import load_template, render_template
-            template = await asyncio.to_thread(load_template, self._owner_user_id, template_reference, kind)
-            project = (await self.get_project(project_id)).model_dump(mode="json")
-            published = await self.list_published_results(project_id)
-            sources = {"project": project,
-                       "result": {item.published_result_id: item.model_dump(mode="json") for item in published}}
+    async def resolve_deliverable_template(self, project_id: str, kind: Literal["plan", "report"], template_reference: LibraryReference | None = None,
+                                           *, purpose: Literal["display", "external_model"] = "external_model") -> dict:
+        await self.get_project(project_id)
+        from app.ndt.kb.templates import resolve_template
+        return await asyncio.to_thread(resolve_template, self._owner_user_id, kind, template_reference, purpose=purpose)
+
+    async def create_candidate(self, project_id: str, kind: Literal["plan", "report"], *, idempotency_key: str, template_reference: LibraryReference | None = None,
+                               published_result_id: str | None = None, require_template: bool = False) -> NdtDeliverableResponse:
+        from app.ndt.kb.templates import render_template, resolve_template
+
+        project = await self.get_project(project_id)
+        resolution = await asyncio.to_thread(resolve_template, self._owner_user_id, kind, template_reference, purpose="display")
+        if resolution["status"] == "missing" and require_template:
+            raise NdtConflictError("没有可用的知识库模板，请通过智能体编制。")
+
+        template = resolution.get("template")
+        if published_result_id is not None:
+            result = await self._repository.get_published_analysis_result(self._owner_user_id, project_id, published_result_id)
+            if result is None:
+                raise NdtNotFoundError("Published NDT result not found in this project.")
+            published = [published_result_response(result)]
+        else:
+            published = await self.list_published_results(project_id) if template else []
+
+        published_ids = [published_result_id] if published_result_id else []
+        evidence_ids = []
+        if template:
+            results = {item.published_result_id: item.model_dump(mode="json") for item in published}
             # Only explicitly published business facts can populate result/equipment fields.
-            sources["equipment"] = {item.published_result_id: item.metrics.get("equipment", {}) for item in published}
-            sources["evidence"] = {}
+            equipment = {item.published_result_id: item.metrics.get("equipment", {}) for item in published}
+            if published_result_id:
+                results["current"] = results[published_result_id]
+                equipment["current"] = equipment[published_result_id]
+            sources = {"project": project.model_dump(mode="json"), "result": results, "equipment": equipment, "evidence": {}}
             for field in template["contract"]["fields"]:
                 source_id = field["source_key"].split(".")[0]
-                if field["source"] in {"result", "equipment"} and source_id in sources["result"]:
+                if field["source"] in {"result", "equipment"} and source_id != "current" and source_id in results:
                     published_ids.append(source_id)
                 if field["source"] == "evidence":
                     from app.ndt.kb.retrieval import read_evidence
@@ -315,7 +337,10 @@ class NdtProjectService:
                         sources["evidence"][source_id] = {"content": evidence["content"], "metadata": evidence["metadata"]}
                         evidence_ids.append(source_id)
             content = render_template(template, sources)
-        body = NdtDeliverableCreateRequest(kind=kind, title="无损检测方案候选稿" if kind == "plan" else "无损检测报告候选稿", content=content, template_reference=template_reference,
+        else:
+            content = candidate_markdown(kind)
+        body = NdtDeliverableCreateRequest(kind=kind, title="无损检测方案候选稿" if kind == "plan" else "无损检测报告候选稿", content=content,
+                                          template_reference=LibraryReference.model_validate(template["reference"]) if template else None,
                                           published_result_ids=sorted(set(published_ids)), evidence_ref_ids=sorted(set(evidence_ids)))
         return await self.create_deliverable(project_id, body, idempotency_key=idempotency_key)
 
@@ -364,6 +389,7 @@ class NdtProjectService:
         enforce_report_policy: bool = False,
         preview_scope: tuple[str, str] | None = None,
         expected_registered_specimens: tuple[str, ...] | None = None,
+        creation_receipt: dict | None = None,
     ) -> NdtDeliverableResponse:
         await self.get_project(project_id)
         request_hash = _request_hash({"project_id": project_id, **body.model_dump(mode="json"),
@@ -389,7 +415,10 @@ class NdtProjectService:
             expected_registered_specimens=expected_registered_specimens,
             response_json_factory=lambda row, version: self._deliverable_response_from_version(row, version).model_dump(mode="json"),
         )
-        return NdtDeliverableResponse.model_validate(self._success_json(result.response_json))
+        response = NdtDeliverableResponse.model_validate(self._success_json(result.response_json))
+        if creation_receipt is not None:
+            creation_receipt["outcome"] = result.outcome
+        return response
 
     async def get_deliverable(self, deliverable_id: str) -> NdtDeliverableResponse:
         if await self._deleted("deliverable", deliverable_id):
@@ -481,12 +510,21 @@ class NdtProjectService:
         fields = {"title": body.title, "content": body.content, "source_plan_version_id": refs["source_plan_version_id"],
                   "evidence_ref_ids": refs["evidence_ref_ids"], "published_result_ids": refs["published_result_ids"]}
         if body.operation == "create":
-            await self.create_deliverable(project_id, NdtDeliverableCreateRequest(kind="report", **fields),
+            await self.create_deliverable(project_id, NdtDeliverableCreateRequest(kind="report", template_reference=refs.get("template_reference"), **fields),
                                           idempotency_key=idempotency_key, preview_scope=scope)
         else:
             base = refs.get("base_report")
             if not base:
                 raise NdtConflictError("This preview has no verified original report to update.")
+            if row.saved_json is None and (reference := refs.get("template_reference")):
+                selected = LibraryReference.model_validate(reference)
+                version = await self.get_deliverable_version(base["deliverable_id"], base["version_id"])
+                if selected != version.template_reference:
+                    raise NdtConflictError("预览使用了不同的模板，请将预览另存为新报告。")
+                try:
+                    await self.resolve_deliverable_template(project_id, "report", selected)
+                except (PermissionError, ValueError, KeyError) as exc:
+                    raise NdtConflictError("报告预览所用模板已不可用，请重新生成预览。") from exc
             await self.update_deliverable(base["deliverable_id"], NdtDeliverablePatchRequest(expected_version=base["version"],
                 analysis_result_ids=[], **fields), idempotency_key=idempotency_key, preview_scope=scope)
         saved = await self._document_preview(project_id, body.thread_id, preview_id)
@@ -559,7 +597,6 @@ class NdtProjectService:
             reasons.extend(await asyncio.to_thread(self._evidence_revalidation_reasons, evidence))
         if template := version.project_facts_snapshot_json.get("template"):
             from app.ndt.kb.library import LibraryService
-            from app.ndt.kb.schemas import LibraryReference
             try:
                 reference = LibraryReference.model_validate(template["reference"])
                 await asyncio.to_thread(LibraryService(owner, reference.scope).read, reference, purpose="display")

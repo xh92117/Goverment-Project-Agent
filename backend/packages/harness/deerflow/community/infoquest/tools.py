@@ -1,5 +1,6 @@
 from langchain.tools import tool
 
+from deerflow.community.response_limits import truncate_response_text
 from deerflow.config import get_app_config
 from deerflow.utils.readability import ReadabilityExtractor
 
@@ -70,8 +71,11 @@ def web_fetch_tool(url: str) -> str:
     result = client.fetch(url)
     if result.startswith("Error: "):
         return result
-    article = readability_extractor.extract_article(result)
-    return article.to_markdown()[:4096]
+    article = readability_extractor.extract_article(result, url=url)
+    content, truncated = truncate_response_text(article.to_markdown(), 4096)
+    if truncated:
+        return content + "\n\n[Reader notice: content truncated to 4096 characters.]"
+    return content
 
 
 @tool("image_search", parse_docstring=True)

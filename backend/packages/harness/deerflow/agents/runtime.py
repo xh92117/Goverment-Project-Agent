@@ -1,7 +1,9 @@
 """Shared agent configuration and summarization; no application prompt imports."""
 
 import logging
+from collections.abc import Callable
 
+from langchain_core.messages import AnyMessage
 from langchain_core.runnables import RunnableConfig
 
 from deerflow.agents.context_budget import available_input, count_input
@@ -45,6 +47,7 @@ def _create_summarization_middleware(
     preserve_current_turn: bool = False,
     archive_before_summarization=None,
     async_model_call=None,
+    message_projection: Callable[[list[AnyMessage]], list[AnyMessage]] | None = None,
 ) -> AgentBaseSummarizationMiddleware | None:
     """Create and configure the summarization middleware from config."""
     resolved_app_config = app_config or get_app_config()
@@ -116,6 +119,7 @@ def _create_summarization_middleware(
         async_model_call=async_model_call,
         summary_input_bytes_limit=summary_input_bytes_limit,
         summary_input_counter=lambda text: count_input(text, model)[0],
+        message_projection=message_projection,
         preserve_current_turn=preserve_current_turn,
         preserve_recent_skill_count=config.preserve_recent_skill_count,
         preserve_recent_skill_tokens=config.preserve_recent_skill_tokens,

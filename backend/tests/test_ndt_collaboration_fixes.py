@@ -78,6 +78,19 @@ def test_clarification_owns_this_turn_and_next_reply_retains_assignment():
     assert research_question([*messages, HumanMessage(content="换个问题，48 加 27 是多少？")]).startswith("换个问题")
 
 
+def test_explicit_single_field_clarification_keeps_authored_scope():
+    model = CaptureModel(responses=[AIMessage(content="不应直接起草")])
+    graph = create_agent(model, tools=[TOOL, ask_clarification_tool],
+                         middleware=[FormalDraftDelegationMiddleware(), ClarificationMiddleware()])
+    original = "起草一份场地使用申请。我还没告诉你楼层，请先只问我楼层，等我回复后再写申请。不要保存。"
+    messages = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=original)]}))["messages"]
+    assert not model.captured
+    ask, = messages[-3].tool_calls
+    assert ask["args"] == {"question": "请告诉我楼层。", "clarification_type": "missing_info"}
+    assert messages[-2].tool_call_id == ask["id"] and messages[-1].text == "需要补充信息：请告诉我楼层。"
+    assert research_question([*messages, HumanMessage(content="三层")]) == original + "\n用户补充：三层"
+
+
 @pytest.mark.parametrize("prompt", ["上海市今天会下雨吗？", "查一下上海最新新闻", "过去24小时有什么交通新闻？"])
 def test_closed_web_facts_cannot_be_delivered_as_general(prompt):
     model = CaptureModel(responses=[declaration("general", "无依据的实时事实"), intake_decision(prompt, "public_source")])

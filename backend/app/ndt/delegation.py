@@ -10,7 +10,8 @@ from contextlib import contextmanager, nullcontext
 from typing import Any
 
 from app.ndt.json_utils import canonical_json_hash
-from app.ndt.roles import READ_ONLY_OPERATIONS
+from app.ndt.kb.access_sop import STANDARD_SEARCH_OPERATIONS
+from app.ndt.roles import PUBLIC_STANDARDS_LOOKUP, READ_ONLY_OPERATIONS
 from deerflow.tools.builtins.task_tool import _summarize_usage
 
 
@@ -81,16 +82,49 @@ def executable_plan_call(action):
             and not action.get("list_saved") and bool(action.get("nodes") or action.get("resume_plan_id")))
 
 
-def project_handoff_messages(messages):
+def project_handoff_messages(messages, *, result_refs=None):
     """Model-only receipt view; never mutate persisted messages or business data."""
-    from langchain_core.messages import ToolMessage
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-    def project(packet):
+    # Only the current tool batch exposes requested plan pages. Named server
+    # review instructions may follow it; they do not turn those pages into history.
+    boundary = max((i for i, message in enumerate(messages)
+                    if isinstance(message, AIMessage) or isinstance(message, HumanMessage) and not message.name), default=-1)
+
+    def project(packet, *, current_plan_page=False):
         if not isinstance(packet, dict):
-            return
+            return False
+        changed = False
+        if isinstance(packet.get("delivery_ref"), dict) and not current_plan_page:
+            handoff = packet.get("expert_handoff")
+            summary = str((handoff or {}).get("summary") or packet.get("result_summary") or
+                          "完整成果已保存；请按交付引用读取并复核正文。")[:1000]
+            packet.update(answer=summary, answer_truncated=True, body_access="inspect_plan")
+            packet.pop("document_body", None)
+            packet.pop("result_body", None)
+            if isinstance(handoff, dict):
+                handoff.update(summary=summary, summary_truncated=True)
+            changed = True
+        if packet.get("result_ref") is not None:
+            try:
+                if result_refs is None:
+                    raise PermissionError("Current execution has not validated this reference")
+                view = result_refs.projection(packet["result_ref"])
+            except (PermissionError, ValueError, KeyError):
+                view = {"summary": "此成果引用当前不可读取，需要重新核对原成果。", "review": {"decision": "unavailable"}}
+            packet["answer"] = view["summary"]
+            packet["result_review"] = view["review"]
+            packet.pop("document_body", None)
+            packet.pop("result_body", None)
+            handoff = packet.get("expert_handoff")
+            if isinstance(handoff, dict):
+                handoff["summary"] = view["summary"]
+                handoff["summary_access"] = "via_reviewed_answer" if view["review"].get("decision") == "accepted" else "available"
+            changed = True
         evidence = packet.get("knowledge_evidence")
-        if isinstance(evidence, dict) and evidence.get("schema_version") == "ndt-knowledge-handoff-v2":
-            evidence.pop("_review_snapshot", None)
+        if isinstance(evidence, dict) and evidence.get("schema_version") == "ndt-knowledge-handoff-v2" and "_review_snapshot" in evidence:
+            evidence.pop("_review_snapshot")
+            changed = True
         receipt = packet.get("delegation_receipt")
         if isinstance(receipt, dict) and receipt.get("schema_version") == "ndt-delegation-receipt-v1":
             for key in ("timing_ms", "usage", "task_fingerprint", "tool_calls", "tool_results"):
@@ -101,30 +135,52 @@ def project_handoff_messages(messages):
                 # The evidence pack retains live status; detailed observations
                 # remain in the original receipt for authorization and audit.
                 refs.pop("evidence_statuses", None)
+                if action.get("operation") in STANDARD_SEARCH_OPERATIONS | {PUBLIC_STANDARDS_LOOKUP, "search"}:
+                    refs.pop("evidence", None)
             receipt["model_view"] = "execution_and_references; full audit retained"
-        project(packet.get("data"))
+            changed = True
+        changed = project(packet.get("data"), current_plan_page=current_plan_page) or changed
         for node in packet.get("nodes", []):
-            project(node)
+            changed = project(node) or changed
+        selected = packet.get("selected_node")
+        if isinstance(selected, dict):
+            page = selected.get("delivery_page") or {}
+            changed = project(selected.get("result"), current_plan_page=current_plan_page and page.get("available") is True) or changed
+        return changed
 
     result = []
-    for message in messages:
+    for index, message in enumerate(messages):
+        if isinstance(message, ToolMessage) and message.name == "read_result" and isinstance(message.content, str):
+            try:
+                if result_refs is None:
+                    raise PermissionError("Current execution has not validated this reference")
+                page = json.loads(message.content)
+                view = result_refs.projection(page["reference"], read_id=page.get("read_id"))
+                if view["review"] and not view["current_unreviewed_page"]:
+                    message = message.model_copy(update={"content": json.dumps({
+                        "reference": page["reference"], "offset": page.get("offset"), "next_offset": page.get("next_offset"),
+                        "review": view["review"], "summary": view["summary"], "body_access": "read_result"}, ensure_ascii=False)})
+            except (PermissionError, ValueError, KeyError, TypeError):
+                message = message.model_copy(update={"content": json.dumps({"status": "unavailable", "content": ""})})
         if isinstance(message, ToolMessage) and message.name == "ndt_action" and isinstance(message.content, str):
             try:
                 packet = json.loads(message.content)
-                project(packet)
-                content = json.dumps(packet, ensure_ascii=False, separators=(",", ":"))
-                if len(content) < len(message.content):
-                    message = message.model_copy(update={"content": content})
+                if project(packet, current_plan_page=index > boundary):
+                    content = json.dumps(packet, ensure_ascii=False, separators=(",", ":"))
+                    if content != message.content:
+                        message = message.model_copy(update={"content": content})
             except (ValueError, TypeError):
                 pass
         result.append(message)
     return result
 
 _OUTPUT_REFERENCE_KEYS = {
+    "standard_candidate_page",
     "document_rejection",
     "recoverable_draft_validation",
     "registered_method",
     "registered_method_origin",
+    "analysis_available",
     "analysis_id",
     "attempt_id",
     "content_hash",

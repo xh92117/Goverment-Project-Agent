@@ -12,6 +12,8 @@ from typing import Any
 
 from langchain.tools import ToolRuntime, tool
 
+from deerflow.filesystem import io_path
+
 READ_TOOL_OUTPUT = "read_tool_output"
 MAX_OUTPUT_PAGE_CHARS = 4_000
 _OUTPUT_ID = re.compile(r"[a-f0-9]{32}")
@@ -49,7 +51,7 @@ class ScopedToolOutputs:
         self.scope = dict(scope)
         scope_hash = hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
         self.scope_hash = scope_hash
-        self.directory = storage_root.absolute() / scope_hash
+        self.directory = io_path(storage_root.absolute() / scope_hash)
 
     def check_scope(self, runtime: Any) -> None:
         context = getattr(runtime, "context", None)

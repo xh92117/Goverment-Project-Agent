@@ -12,6 +12,9 @@ from deerflow.runtime.events.store.base import RunEventStore
 
 
 class MemoryRunEventStore(RunEventStore):
+    # Visible during this process only; never advertise a restart-safe receipt.
+    durable = False
+
     def __init__(self) -> None:
         self._events: dict[str, list[dict]] = {}  # thread_id -> sorted event list
         self._seq_counters: dict[str, int] = {}  # thread_id -> last assigned seq

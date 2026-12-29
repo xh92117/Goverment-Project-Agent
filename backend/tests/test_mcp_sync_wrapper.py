@@ -7,6 +7,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
+from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
 from deerflow.mcp.tools import get_mcp_tools
 from deerflow.tools.sync import make_sync_tool_wrapper
 
@@ -22,7 +23,7 @@ def test_mcp_tool_sync_wrapper_generation():
         return f"result: {x}"
 
     mock_tool = StructuredTool(
-        name="test_tool",
+        name="test-server_tool",
         description="test description",
         args_schema=MockArgs,
         func=None,  # Sync func is missing
@@ -35,8 +36,9 @@ def test_mcp_tool_sync_wrapper_generation():
 
     with (
         patch("langchain_mcp_adapters.client.MultiServerMCPClient", return_value=mock_client_instance),
-        patch("deerflow.config.extensions_config.ExtensionsConfig.from_file"),
-        patch("deerflow.mcp.tools.build_servers_config", return_value={"test-server": {}}),
+        patch("deerflow.config.extensions_config.ExtensionsConfig.from_file", return_value=ExtensionsConfig(
+            mcp_servers={"test-server": McpServerConfig(type="http", url="https://example.test/mcp")},
+        )),
         patch("deerflow.mcp.tools.get_initial_oauth_headers", new_callable=AsyncMock, return_value={}),
     ):
         # Run the async function manually with asyncio.run

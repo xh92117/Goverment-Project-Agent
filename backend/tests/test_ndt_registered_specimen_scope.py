@@ -99,7 +99,7 @@ def test_project_intake_uses_and_rechecks_server_registration(gateway, ndt):
     task = "请为本项目登记的全部试件起草检测方案"
     user = HumanMessage(content=task, id="registered-scope-turn")
     proposed = AIMessage(content="", tool_calls=[{"id": "route", "name": "ndt_delivery", "args": {
-        "kind": "route", "routes": [{"task": task, "need": "project", "output": "plan", "operation": "preview"}],
+        "kind": "route", "routes": [{"role": "outcome", "outcome_basis": "需要回答本项问题或制作请求的成果", "task": task, "need": "project", "output": "plan", "operation": "preview"}],
     }}])
     middleware = FormalDraftDelegationMiddleware(operations=ndt, project_intake=True)
 

@@ -8,7 +8,8 @@ import time
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from sqlalchemy import and_, select, update
+from sqlalchemy import Text, and_, case, cast, func, literal, select, update
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -79,6 +80,26 @@ class ApprovalStore:
     async def stop_decision(self):
         async with self.sf() as session:
             return await self._stop_decision(session)
+
+    async def request_stop(self):
+        """Persist stop before awaiting worker cleanup, preserving concurrent progress."""
+        async with self.sf() as session:
+            await self._lock_run(session)
+            row = await session.scalar(select(NdtExecutionSnapshotRow).where(*self.scope(NdtExecutionSnapshotRow)))
+            row.runtime_json = {**row.runtime_json, "stopped": True}
+            row.state = "interrupted"
+            row.revision += 1
+            row.updated_at = datetime.now(UTC)
+            await self._cancel_pending(session)
+            await session.commit()
+
+    async def execution_stopped(self):
+        async with self.sf() as session:
+            row = (await session.execute(select(NdtExecutionSnapshotRow.state, NdtExecutionSnapshotRow.runtime_json["stopped"])
+                .where(*self.scope(NdtExecutionSnapshotRow)))).first()
+            if row is None:
+                raise KeyError("Execution approval is unavailable in this conversation")
+            return row.state == "interrupted" or bool(row[1]) or await self._stop_decision(session) is not None
 
     async def _cancel_pending(self, session):
         await session.execute(update(NdtApprovalRow).where(*self.scope(NdtApprovalRow),
@@ -222,6 +243,32 @@ class ApprovalStore:
                 research["version"] = 1  # Hydrated logical ledger; storage version 2 is never passed to ResearchRun.
             return {"state": row.state, "config": copy.deepcopy(row.config_json), "runtime": runtime, "revision": row.revision}
 
+    async def read_origin_contract(self, contract_ref, origin_thread_id):
+        """Read one exact original contract in this owner's project, never its grants."""
+        from app.ndt.task_authorization import validate_task_policy
+        from app.ndt.task_contract import contract_reference, validate_task_contract
+
+        if not isinstance(contract_ref, dict) or not isinstance(origin_thread_id, str) or not origin_thread_id:
+            raise ApprovalConflict("原计划合同引用不可用。")
+        async with self.sf() as session:
+            rows = (await session.execute(select(NdtExecutionSnapshotRow.run_id,
+                NdtExecutionSnapshotRow.runtime_json["task_policy"].label("policy"),
+                NdtExecutionSnapshotRow.runtime_json["task_contract"].label("contract")).where(
+                NdtExecutionSnapshotRow.owner_user_id == self.owner,
+                NdtExecutionSnapshotRow.project_id == self.project_id,
+                NdtExecutionSnapshotRow.thread_id == origin_thread_id,
+                NdtExecutionSnapshotRow.runtime_json["task_contract"]["contract_id"].as_string() == contract_ref.get("contract_id")
+            ).limit(2))).all()
+            if len(rows) != 1:
+                raise ApprovalConflict("无法唯一核对原计划的任务合同。")
+            row = rows[0]
+            policy = validate_task_policy(row.policy, owner=self.owner,
+                thread_id=origin_thread_id, project_id=self.project_id, run_id=row.run_id)
+            contract = validate_task_contract(row.contract, policy)
+            if contract_reference(contract) != contract_ref or contract["state"] != "ready":
+                raise ApprovalConflict("原计划合同修订或内容已变化。")
+            return contract
+
     @staticmethod
     def _research_sources(runtime):
         return [source for task in (runtime.get("research") or {}).get("tasks", {}).values()
@@ -231,6 +278,8 @@ class ApprovalStore:
     async def save(self, *, config, runtime, state="running"):
         started = time.perf_counter()
         saved = copy.deepcopy(runtime)
+        if saved.get("stopped"):
+            state = "interrupted"
         research = saved.get("research")
         bodies = {}
         if research is not None and (type(research.get("version")) is not int or research["version"] != 1):
@@ -257,10 +306,19 @@ class ApprovalStore:
                 state=state, revision=1, updated_at=datetime.now(UTC))
             # The update can reuse the proposed row without serializing both JSON values again.
             incoming = statement.excluded
+            # The row lock of this UPSERT makes stop monotonic across controllers.
+            # Merge only the stop bit; never restore another writer's old budget.
+            stopped = NdtExecutionSnapshotRow.runtime_json["stopped"].as_boolean().is_(True)
+            if session.bind.dialect.name == "sqlite":
+                stopped_runtime = func.json_set(incoming.runtime_json, "$.stopped", func.json("true"))
+            else:
+                stopped_runtime = cast(func.jsonb_set(cast(incoming.runtime_json, JSONB),
+                    literal(["stopped"], type_=ARRAY(Text)), literal(True, type_=JSONB)), NdtExecutionSnapshotRow.runtime_json.type)
             recorded = await session.scalar(statement.on_conflict_do_update(
                     index_elements=["run_id"], where=and_(*self.scope(NdtExecutionSnapshotRow)),
-                    set_={"config_json": incoming.config_json, "runtime_json": incoming.runtime_json,
-                        "state": incoming.state, "revision": NdtExecutionSnapshotRow.revision + 1,
+                    set_={"config_json": incoming.config_json,
+                        "runtime_json": case((stopped, stopped_runtime), else_=incoming.runtime_json),
+                        "state": case((stopped, "interrupted"), else_=incoming.state), "revision": NdtExecutionSnapshotRow.revision + 1,
                         "updated_at": incoming.updated_at})
                 .returning(NdtExecutionSnapshotRow.run_id))
             if recorded is None:
@@ -355,7 +413,30 @@ class ApprovalStore:
             row = await session.scalar(select(NdtToolExecutionRow).where(
                 NdtToolExecutionRow.call_id == call_id, *self.scope(NdtToolExecutionRow)))
             return None if row is None else {"state": row.state, "arguments_hash": row.arguments_hash,
-                                            "response": copy.deepcopy(row.response_json)}
+                                            "response": copy.deepcopy(row.response_json), "call_id": row.call_id,
+                                            "phase_id": row.phase_id, "tool_name": row.tool_name}
+
+    async def effect_receipts(self):
+        """Read this run's complete effect history, including native action truth."""
+        from app.ndt.json_utils import canonical_json_hash
+        from app.ndt.models import NdtActionRow
+
+        async with self.sf() as session:
+            rows = (await session.scalars(select(NdtToolExecutionRow).where(*self.scope(NdtToolExecutionRow))
+                .order_by(NdtToolExecutionRow.updated_at, NdtToolExecutionRow.call_id))).all()
+            action_ids = [canonical_json_hash([row.call_id, "ndt_action"]) for row in rows if row.tool_name == "ndt_action"]
+            actions = {}
+            # Keep complete chains while respecting SQLite's bound-parameter limit.
+            for offset in range(0, len(action_ids), 400):
+                native = (await session.scalars(select(NdtActionRow).where(
+                    NdtActionRow.action_id.in_(action_ids[offset:offset + 400]), NdtActionRow.owner_user_id == self.owner,
+                    NdtActionRow.thread_id == self.thread_id, NdtActionRow.project_id == self.project_id))).all()
+                actions.update({row.action_id: {"action_id": row.action_id, "operation": row.operation,
+                    "state": row.state, "references": copy.deepcopy(row.references), "error_code": row.error_code} for row in native})
+            return [{"call_id": row.call_id, "phase_id": row.phase_id, "tool_name": row.tool_name,
+                     "arguments_hash": row.arguments_hash, "state": row.state, "response": copy.deepcopy(row.response_json),
+                     "native_action": actions.get(canonical_json_hash([row.call_id, "ndt_action"])) if row.tool_name == "ndt_action" else None}
+                    for row in rows]
 
     async def record_call(self, call_id, *, phase_id, tool_name, arguments_hash, state, response=None):
         async with self.sf() as session:

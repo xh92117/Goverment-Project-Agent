@@ -151,7 +151,8 @@ async def test_sql_usage_updates_read_only_counters_and_aggregation_crosses_batc
         engine = store._sf.kw["bind"]
 
         def capture_statement(connection, cursor, statement, parameters, context, executemany):
-            if statement.lstrip().upper().startswith("SELECT"):
+            sql = statement.lstrip().upper()
+            if sql.startswith("SELECT") or " RETURNING " in sql:
                 captured.append(statement)
 
         event.listen(engine.sync_engine, "before_cursor_execute", capture_statement)
@@ -164,6 +165,9 @@ async def test_sql_usage_updates_read_only_counters_and_aggregation_crosses_batc
                                               token_usage_by_model={"child": tokens(10, 5)})
             assert len(captured) == 2
             assert all("kwargs_json" not in statement and "last_ai_message" not in statement for statement in captured)
+            row = await store.get("large")
+            assert row["status"] == "success" and row["total_tokens"] == 15
+            assert row["metadata"][TOKEN_USAGE_BY_MODEL_KEY] == {"child": tokens(10, 5)}
             for index in range(102):
                 await store.put(f"legacy-{index}", thread_id="thread", model_name="parent")
                 await store.update_run_completion(f"legacy-{index}", status="success", total_input_tokens=1, total_output_tokens=1, total_tokens=2)

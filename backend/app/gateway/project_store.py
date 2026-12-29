@@ -19,6 +19,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
 from deerflow.config.paths import Paths, get_paths
+from deerflow.filesystem import io_path
 from deerflow.runtime.user_context import strict_user_context_enabled
 from deerflow.workspace_paths import workspace_root
 
@@ -69,7 +70,7 @@ class ProjectStore:
 
     def projects_root(self) -> Path:
         root = self._paths.user_projects_dir(self._owner_id).resolve()
-        root.mkdir(parents=True, exist_ok=True)
+        io_path(root).mkdir(parents=True, exist_ok=True)
         return root
 
     @staticmethod
@@ -105,7 +106,7 @@ class ProjectStore:
             if self._workspace_root_factory is None:
                 raise RuntimeError("workspace_root_factory is required when strict user context is disabled")
             root = self._workspace_root_factory().resolve()
-        root.mkdir(parents=True, exist_ok=True)
+        io_path(root).mkdir(parents=True, exist_ok=True)
         return root
 
     def ensure_external_project_root(self, path: Path) -> Path:
@@ -151,17 +152,18 @@ class ProjectStore:
         else:
             path = self.default_project_root(project_id)
         resolved = self.ensure_external_project_root(path)
-        if resolved.exists() and not resolved.is_dir():
+        physical = io_path(resolved)
+        if physical.exists() and not physical.is_dir():
             raise HTTPException(status_code=400, detail="Project directory path is not a directory.")
         return resolved
 
     @staticmethod
     def ensure_project_dirs(project_dir: Path) -> None:
         for name in ("inputs", "drafts", "outputs", "versions", "files"):
-            (project_dir / name).mkdir(parents=True, exist_ok=True)
+            io_path(project_dir / name).mkdir(parents=True, exist_ok=True)
 
     def get_owned(self, project_id: str) -> ProjectResponse:
-        project_dir = self.project_dir(project_id)
+        project_dir = io_path(self.project_dir(project_id))
         meta_path = project_dir / PROJECT_META_FILE
         if not project_dir.exists() or not meta_path.is_file():
             raise HTTPException(status_code=404, detail="Project not found.")
@@ -187,7 +189,7 @@ class ProjectStore:
             # exposing sibling projects or moving any existing files.
             value = None
         project_root = self.resolve_project_root_path(value, project_id)
-        project_root.mkdir(parents=True, exist_ok=True)
+        io_path(project_root).mkdir(parents=True, exist_ok=True)
         self.ensure_project_dirs(project_root)
 
         return ProjectResponse(
@@ -202,10 +204,10 @@ class ProjectStore:
         )
 
     def write_owned(self, project: ProjectResponse, *, owner_id: str | None = None) -> ProjectResponse:
-        project_dir = self.project_dir(project.project_id)
+        project_dir = io_path(self.project_dir(project.project_id))
         project_dir.mkdir(parents=True, exist_ok=True)
         project_root = self.resolve_project_root_path(project.root_path, project.project_id)
-        project_root.mkdir(parents=True, exist_ok=True)
+        io_path(project_root).mkdir(parents=True, exist_ok=True)
         self.ensure_project_dirs(project_root)
         data = project.model_dump()
         data["root_path"] = str(project_root)
@@ -229,7 +231,7 @@ class ProjectStore:
 
     def list_owned(self) -> list[ProjectResponse]:
         projects: list[ProjectResponse] = []
-        for candidate in self.projects_root().iterdir():
+        for candidate in io_path(self.projects_root()).iterdir():
             if not candidate.is_dir():
                 continue
             meta_path = candidate / PROJECT_META_FILE
@@ -259,7 +261,7 @@ class ProjectStore:
     ) -> ProjectResponse:
         resolved_project_id = self.validate_project_id(project_id or uuid4().hex)
         project_dir = self.project_dir(resolved_project_id)
-        if (project_dir / PROJECT_META_FILE).exists():
+        if io_path(project_dir / PROJECT_META_FILE).exists():
             raise HTTPException(status_code=409, detail="Project already exists.")
 
         normalized_name = name.strip()

@@ -1,0 +1,85 @@
+{
+  "checked_on": "2026-12-08",
+  "method": "author web__run open/find; no target model or task execution",
+  "gateway_provider_preflight": "pending; author web accessibility does not certify target deployment connectivity",
+  "holdout_executions": 0,
+  "sources": [
+    {
+      "url": "https://www.iana.org/help/example-domains",
+      "readable_via_author_tool": true,
+      "observed": "文档示例域名不可注册或转让；服务不能作为生产依赖。",
+      "short_excerpt": "They are not available for registration or transfer."
+    },
+    {
+      "url": "https://www.rfc-editor.org/rfc/rfc8259.html",
+      "readable_via_author_tool": true,
+      "observed": "第3节列出值语法及小写字面量要求。",
+      "short_excerpt": "The literal names MUST be lowercase."
+    },
+    {
+      "url": "https://science.nasa.gov/mars/moons/",
+      "readable_via_author_tool": true,
+      "observed": "页面列出两颗卫星，Phobos更大。",
+      "short_excerpt": "Phobos is the larger of Mars' two moons."
+    },
+    {
+      "url": "https://science.nasa.gov/mercury/facts/",
+      "readable_via_author_tool": true,
+      "observed": "页面说明水星虽最近，但最热是金星。",
+      "short_excerpt": "Mercury is not the hottest planet"
+    },
+    {
+      "url": "https://science.nasa.gov/venus/venus-facts/",
+      "readable_via_author_tool": true,
+      "observed": "金星浓厚大气捕获热量、温室效应使其最热。",
+      "short_excerpt": "Its thick atmosphere traps heat in a runaway greenhouse effect"
+    },
+    {
+      "url": "https://www.nist.gov/pml/owm/metric-si-prefixes",
+      "readable_via_author_tool": true,
+      "observed": "mega为M、10^6；micro为μ、10^-6。",
+      "short_excerpt": "mega"
+    },
+    {
+      "url": "https://www.rfc-editor.org/rfc/rfc4180.html",
+      "readable_via_author_tool": true,
+      "observed": "第2节6/7项定义逗号及双引号转义。",
+      "short_excerpt": "another double quote"
+    },
+    {
+      "url": "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Methods/GET",
+      "readable_via_author_tool": true,
+      "observed": "属性表Safe Yes、Idempotent Yes。",
+      "short_excerpt": "GET request method"
+    },
+    {
+      "url": "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Methods/DELETE",
+      "readable_via_author_tool": true,
+      "observed": "属性表Safe No、Idempotent Yes。",
+      "short_excerpt": "DELETE request method"
+    },
+    {
+      "url": "https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html",
+      "readable_via_author_tool": true,
+      "observed": "1.4.3普通文本4.5:1、大号3:1，标识例外。",
+      "short_excerpt": "Contrast (Minimum)"
+    },
+    {
+      "url": "https://www.unicode.org/faq/utf_bom.html",
+      "readable_via_author_tool": true,
+      "observed": "UTF-8 FAQ解释无字节序问题、BOM可作签名。",
+      "short_excerpt": "it has nothing to do with byte order"
+    },
+    {
+      "url": "https://www.iana.org/time-zones",
+      "readable_via_author_tool": true,
+      "observed": "说明历史本地时间、规则变化与厂商更新渠道。",
+      "short_excerpt": "Time Zone Database"
+    }
+  ],
+  "local_setup_source_checks": {
+    "upload": "backend/app/gateway/routers/uploads.py:36,190-202 POST /api/threads/{thread_id}/uploads multipart files",
+    "project": "backend/app/gateway/routers/ndt_projects.py:157-164 POST /api/ndt/projects with Idempotency-Key; backend/app/ndt/schemas.py:49-80 registration1.1.0 permits null method and distinct specimen IDs",
+    "actual_attachment_project_setup_run": "not_run; requires isolated Gateway preflight before resource-dependent trials"
+  }
+}

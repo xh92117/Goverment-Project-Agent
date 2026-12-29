@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ChatMessage, RunApprovals, RunRecord, streamRun } from "@/features/chat/api";
@@ -65,6 +67,51 @@ beforeEach(() => {
 afterEach(() => { session.dispose(); vi.useRealTimers(); });
 
 describe("report generation recovery", () => {
+  it.each(["success", "error", "timeout", "interrupted"])(
+    "keeps checking a %s run after a 15-second delay without resubmitting the report",
+    async (status) => {
+      const answer = "本次报告已保存，仍需核对缺失资料。";
+      const hash = createHash("sha256").update(answer).digest("hex");
+      runs[0] = { ...runs[0]!, status, ndt_delivery: { protocol_version: 1, revision: 1, state: "pending" } };
+      let finalMessage: ChatMessage | null = null;
+      const normal = mocks.apiJson.getMockImplementation()!;
+      mocks.apiJson.mockImplementation((path, ...args) => String(path).endsWith("/delivery")
+        ? Promise.resolve({ run_id: "run-1", ndt_delivery: runs[0]!.ndt_delivery, message: finalMessage }) : normal(path, ...args));
+      session.restore(task);
+      await settle();
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(session.state.status).toBe("unknown");
+      expect(session.state.canStart).toBe(false);
+      expect(session.state.answer).toBeUndefined();
+      expect(session.state.message).toContain("正文版本 3");
+      runs[0] = { ...runs[0], ndt_delivery: { protocol_version: 1, revision: 1, state: "persisted",
+        final_message_id: "answer", final_message_seq: 8, content_hash: hash } };
+      finalMessage = { run_id: "run-1", seq: 8, content: { id: "answer", type: "ai", content: answer } };
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(session.state.answer).toBe(answer);
+      expect(session.state.canStart).toBe(true);
+      expect(streamOptions).toHaveLength(0);
+      expect(mocks.apiJson.mock.calls.some(([, options]) => options?.method === "POST")).toBe(false);
+    },
+  );
+
+  it("does not restart or lose a saved report when final-reply storage is unknown", async () => {
+    runs[0] = { ...runs[0]!, status: "error", ndt_delivery: { protocol_version: 1, revision: 1,
+      state: "unknown", reason: "storage_unavailable" } };
+    const normal = mocks.apiJson.getMockImplementation()!;
+    mocks.apiJson.mockImplementation((path, ...args) => String(path).endsWith("/delivery")
+      ? Promise.resolve({ run_id: "run-1", ndt_delivery: runs[0]!.ndt_delivery, message: null }) : normal(path, ...args));
+    session.restore(task);
+    await settle();
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(session.state.status).toBe("unknown");
+    expect(session.state.message).toContain("尚未确认保存");
+    expect(session.state.message).toContain("正文版本 3");
+    expect(session.state.canStart).toBe(false);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    expect(streamOptions).toHaveLength(0);
+  });
+
   it.each(["blocked", "partial", "waiting_input"] as const)(
     "keeps the written report visible while its business outcome is %s",
     async (status) => {
@@ -318,7 +365,9 @@ describe("report generation recovery", () => {
     messages = [savedTrace()];
     session.restore(task);
     await settle();
-    expect(session.state.status).toBe("updated");
+    expect(session.state.status).toBe("unknown");
+    expect(session.state.canStart).toBe(false);
+    expect(session.state.message).toContain("正文版本 3");
     messages = [{ run_id: "run-1", type: "ai", content: "持久化完成的说明" }];
     await vi.advanceTimersByTimeAsync(3000);
     expect(session.state.answer).toBe("持久化完成的说明");
@@ -350,8 +399,8 @@ describe("report generation recovery", () => {
       ? Promise.reject(new Error("disconnected")) : normal(path, ...args));
     session.restore(task);
     await settle();
-    expect(session.state.status).toBe("needs_attention");
-    expect(session.state.canStart).toBe(true);
+    expect(session.state.status).toBe("unknown");
+    expect(session.state.canStart).toBe(false);
     mocks.apiJson.mockImplementation(normal);
     await session.refresh();
     expect(session.state.answer).toBe("报告正文已更新。");
@@ -456,7 +505,7 @@ describe("report generation recovery", () => {
     messages = [{ ...savedTrace(), run_id: "other" }];
     session.restore(task);
     await settle();
-    expect(session.state.status).toBe("interrupted");
+    expect(session.state.status).toBe("unknown");
     expect(session.state.message).toContain("尚未确认本次运行写入");
     expect(session.state.message).not.toContain("正文版本 3");
   });

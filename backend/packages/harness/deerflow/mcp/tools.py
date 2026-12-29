@@ -14,6 +14,7 @@ from deerflow.mcp.client import build_servers_config
 from deerflow.mcp.oauth import build_oauth_tool_interceptor, get_initial_oauth_headers
 from deerflow.mcp.session_pool import get_session_pool
 from deerflow.reflection import resolve_variable
+from deerflow.tools.mcp_metadata import bind_mcp_tool, copy_mcp_identity
 from deerflow.tools.sync import make_sync_tool_wrapper
 from deerflow.tools.types import Runtime
 
@@ -194,14 +195,14 @@ def _make_session_pool_tool(
 
         return _convert_call_tool_result(call_tool_result)
 
-    return StructuredTool(
+    return copy_mcp_identity(tool, StructuredTool(
         name=tool.name,
         description=tool.description,
         args_schema=tool.args_schema,
         coroutine=call_with_persistent_session,
         response_format="content_and_artifact",
         metadata=tool.metadata,
-    )
+    ))
 
 
 async def get_mcp_tools() -> list[BaseTool]:
@@ -281,31 +282,26 @@ async def get_mcp_tools() -> list[BaseTool]:
             tool_name_prefix=True,
         )
 
-        # Get all tools from all servers (discovers tool definitions via
-        # temporary sessions – the persistent-session wrapping is applied below).
-        tools = await client.get_tools()
-        logger.info(f"Successfully loaded {len(tools)} tool(s) from MCP servers")
-
+        # Discover each configured server explicitly: overlapping prefixes cannot
+        # establish provenance. The adapter adds this known server's prefix.
         # Wrap each tool with persistent-session logic.
         # Only pool stdio sessions. HTTP/SSE transports use anyio TaskGroups
         # internally which cannot be closed from a different async task, so
         # pooling them causes RuntimeError on cleanup (see #3203).
         wrapped_tools: list[BaseTool] = []
-        for tool in tools:
-            tool_server: str | None = None
-            for name in servers_config:
-                if tool.name.startswith(f"{name}_"):
-                    tool_server = name
-                    break
-
-            if tool_server is not None:
-                transport = servers_config[tool_server].get("transport", "stdio")
+        seen: set[str] = set()
+        for server_name, connection in servers_config.items():
+            for tool in await client.get_tools(server_name=server_name):
+                if tool.name in seen:
+                    raise PermissionError("MCP servers expose an ambiguous tool name")
+                seen.add(tool.name)
+                bind_mcp_tool(tool, server_name=server_name, config=extensions_config)
+                transport = connection.get("transport", "stdio")
                 if transport == "stdio":
-                    wrapped_tools.append(_make_session_pool_tool(tool, tool_server, servers_config[tool_server], tool_interceptors))
+                    wrapped_tools.append(_make_session_pool_tool(tool, server_name, connection, tool_interceptors))
                 else:
                     wrapped_tools.append(tool)
-            else:
-                wrapped_tools.append(tool)
+        logger.info(f"Successfully loaded {len(wrapped_tools)} tool(s) from MCP servers")
 
         # Patch tools to support sync invocation, as deerflow client streams synchronously
         for tool in wrapped_tools:

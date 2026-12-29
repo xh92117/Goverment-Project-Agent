@@ -22,6 +22,8 @@ from deerflow.utils.time import coerce_iso
 
 
 class RunRepository(RunStore):
+    durable = True
+
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._sf = session_factory
 
@@ -163,7 +165,7 @@ class RunRepository(RunStore):
 
     async def update_status(self, run_id, status, *, error=None, metadata_updates=None) -> bool:
         values: dict[str, Any] = {"status": status, "updated_at": datetime.now(UTC)}
-        if error is not None:
+        if error is not None or (metadata_updates and "ndt_delivery" in metadata_updates):
             values["error"] = error
         target = update(RunRow).where(RunRow.run_id == run_id)
         async with self._sf() as session:
@@ -277,12 +279,18 @@ class RunRepository(RunStore):
         if error is not None:
             values["error"] = error
         async with self._sf() as session:
-            row = (await session.execute(select(RunRow.metadata_json).where(RunRow.run_id == run_id))).first()
+            # Serialize metadata merges with settlement and resume. Telemetry
+            # must not overwrite a newer delivery revision or lifecycle status.
+            row = (await session.execute(update(RunRow).where(RunRow.run_id == run_id)
+                   .values(updated_at=RunRow.updated_at).returning(RunRow.metadata_json))).first()
             if row is None:
                 return False
             values["metadata_json"] = usage_metadata(row.metadata_json, token_usage_by_model,
                 {"input_tokens": total_input_tokens, "output_tokens": total_output_tokens, "total_tokens": total_tokens})
-            if ndt_business_outcome is not None:
+            if "ndt_delivery" in (row.metadata_json or {}):
+                values.pop("status", None)
+                values.pop("error", None)
+            elif ndt_business_outcome is not None:
                 values["metadata_json"][NDT_BUSINESS_OUTCOME_KEY] = ndt_business_outcome
             result = await session.execute(update(RunRow).where(RunRow.run_id == run_id).values(**values))
             await session.commit()
@@ -324,8 +332,9 @@ class RunRepository(RunStore):
         if first_human_message is not None:
             values["first_human_message"] = first_human_message[:2000]
         async with self._sf() as session:
-            row = (await session.execute(select(RunRow.metadata_json, RunRow.status, RunRow.total_input_tokens,
-                RunRow.total_output_tokens, RunRow.total_tokens).where(RunRow.run_id == run_id))).first()
+            row = (await session.execute(update(RunRow).where(RunRow.run_id == run_id, RunRow.status == "running")
+                .values(updated_at=RunRow.updated_at).returning(RunRow.metadata_json, RunRow.status, RunRow.total_input_tokens,
+                RunRow.total_output_tokens, RunRow.total_tokens))).first()
             if row is None or row.status != "running":
                 return
             values["metadata_json"] = usage_metadata(row.metadata_json, token_usage_by_model,

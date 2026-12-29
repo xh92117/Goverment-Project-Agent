@@ -135,12 +135,51 @@ def test_legacy_evidence_without_status_snapshot_requires_one_reset(ndt, service
     asyncio.run(exercise())
 
 
+def test_same_window_observations_preserve_continuation_permission(ndt, gateway, monkeypatch):
+    from test_ndt_library import activate, build, request
+
+    from app.ndt.kb.library import LibraryService
+    from app.ndt.kb.library_schemas import LibraryReference, Permissions, PolicyPatch
+    from app.ndt.tools import _evidence_key
+
+    monkeypatch.setattr("app.ndt.kb.library.get_paths", lambda: gateway.paths)
+    library = LibraryService(ndt.owner, "private")
+    generation = build(library, request(library, "# 检测\n" + "合成资料。" * 35,
+        permissions={"authorization_source": "test", "external_model": True, "snippet_chars": 30}))
+    activate(library, generation)
+    tools = {tool.name: tool for tool in ndt.knowledge_tools()}
+    candidates = asyncio.run(tools["search_private_knowledge"].ainvoke({"search": {"query": "检测"}}))
+    root_ref = candidates["data"]["results"][0]["reference"]
+    read = tools["read_private_evidence"].ainvoke
+    first = asyncio.run(read({"reference": root_ref}))
+    continuation = first["data"]["pagination"]["next_reference"]
+    ordinary = {key: value for key, value in continuation.items() if key != "continuation"}
+    # A regular selected excerpt can have the same offsets as an issued continuation.
+    library.grant(LibraryReference.model_validate(ordinary))
+    fields = ("scope", "owner", "generation", "document_id", "anchor", "context_start", "context_end")
+    prior_key = ":".join(str(ordinary[key]) for key in fields)
+    assert _evidence_key(ordinary) == prior_key
+    assert _evidence_key(continuation) != prior_key
+    paged = asyncio.run(read({"reference": continuation}))
+    selected = asyncio.run(read({"reference": ordinary}))
+    assert paged["state"] == selected["state"] == "succeeded"
+    assert paged["data"]["content"] == selected["data"]["content"]
+    asyncio.run(ndt.revalidate_evidence())
+
+    library.policy(root_ref["document_id"], PolicyPatch(expected_version=library.store.state()["revision"],
+        permissions=Permissions(authorization_source="updated", external_model=True, display=False, snippet_chars=30)), "revoke-display")
+    assert library.read(LibraryReference.model_validate(ordinary), purpose="external_model")["content"] == selected["data"]["content"]
+    with pytest.raises(EvidenceContextInvalid) as error:
+        asyncio.run(ndt.revalidate_evidence())
+    assert paged["action_id"] in error.value.action_ids
+
+
 def test_public_model_context_requires_the_current_excerpt_snapshot(ndt, service):
     public = StandardsService(owner=service.owner, scope="public", public_write=True)
     publish(public, current(external_model=True, snippet_chars=8))
     action = call(ndt, operation="search", search={"standard_number": "SYNTHETIC-IE", "scope": "public"})
     results = action["data"]["results"]
-    assert results and all(0 < len(hit["content"]) <= 8 for hit in results)
+    assert results and all(0 < len(hit["preview"]) <= 8 for hit in results)
 
     async def exercise():
         await ndt.revalidate_evidence()

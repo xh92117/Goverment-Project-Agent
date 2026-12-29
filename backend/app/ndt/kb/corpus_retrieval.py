@@ -15,6 +15,7 @@ from pathlib import Path
 from app.ndt.json_utils import canonical_json_hash
 from app.ndt.kb.corpus_import import CLAUSES, DATABASE_NAME, MANIFEST_NAME, REQUIRES_ACTIVATION, SHA256, _clause_location, _filesystem_path, open_database
 from app.ndt.kb.corpus_query import balanced_terms, broad_order, text_support
+from app.ndt.kb.retrieval import normalize_standard_edition, standard_number_aliases
 from app.ndt.kb.schemas import LibraryReference, StandardsLookup
 
 Authorize = Callable[[dict, str], dict | None]
@@ -246,7 +247,7 @@ def _evidence(reference: LibraryReference, document: dict, location: dict, acces
 
 
 def _numbers(document: dict) -> set[str]:
-    return {_normalize(document[key]) for key in ("standard_id", "standard_number")}
+    return standard_number_aliases(document["standard_id"], document["edition"]) | {_normalize(document["standard_number"])}
 
 
 def search_corpus(
@@ -298,7 +299,7 @@ def search_corpus(
         documents = {
             standard_id: document for standard_id, document in documents.items()
             if required_numbers <= _numbers(document)
-            and (not request.edition or _normalize(request.edition) == _normalize(document["edition"]))
+            and (not request.edition or normalize_standard_edition(request.edition) == normalize_standard_edition(document["edition"]))
         }
         if not documents:
             return generation, []

@@ -7,6 +7,8 @@ import stat
 from contextvars import ContextVar
 from pathlib import Path
 
+from deerflow.filesystem import io_path
+
 approved_file_versions = ContextVar("approved_file_versions", default=None)
 
 
@@ -19,6 +21,7 @@ def file_version_error() -> str:
 
 
 def local_file_version(path: str | Path) -> str:
+    path = io_path(path)
     try:
         before = os.lstat(path)
     except FileNotFoundError:

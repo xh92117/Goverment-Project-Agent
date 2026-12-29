@@ -3,7 +3,7 @@
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class RunStatus(StrEnum):
@@ -40,6 +40,21 @@ class NdtBusinessOutcome(BaseModel):
 
 
 NDT_BUSINESS_OUTCOME_KEY = "ndt_business_outcome"
+NDT_DELIVERY_KEY = "ndt_delivery"
+
+
+class NdtDelivery(BaseModel):
+    """Server-owned receipt; saving feedback does not imply business success."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    protocol_version: Literal[1] = 1
+    revision: int = Field(ge=1)
+    state: Literal["pending", "persisted", "unknown"]
+    final_message_id: str | None = None
+    final_message_seq: int | None = Field(default=None, ge=1)
+    content_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    reason: str | None = None
 
 
 def ndt_business_outcome(delivery: dict) -> dict | None:

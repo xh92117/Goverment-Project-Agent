@@ -307,6 +307,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             from app.gateway.approval_service import recover_decided_approvals
             await recover_decided_approvals(app)
 
+        from app.gateway.approval_service import recover_orphaned_deliveries
+        await recover_orphaned_deliveries(app)
+
         # Start IM channel service if any channels are configured
         try:
             from app.channels.service import start_channel_service

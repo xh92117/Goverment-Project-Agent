@@ -1,0 +1,12 @@
+{
+  "name": "自主验收开发项目",
+  "metadata": {
+    "schema_version": "1.1.0",
+    "method": null,
+    "specimen_ids": [
+      "PD-11",
+      "PD-12",
+      "PD-13"
+    ]
+  }
+}

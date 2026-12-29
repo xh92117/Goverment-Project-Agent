@@ -63,31 +63,41 @@ def test_preview_defaults_false_and_rejects_untyped_values():
             services.apply_execution_mode_budget({"context": {"ndt_document_preview": value}}, None)
 
 
-def test_start_run_persists_authoritative_preview_metadata(monkeypatch):
+@pytest.mark.parametrize(("options", "expected"), [
+    ({}, (True, True, False)),
+    ({"ndt_document_preview": True}, (False, True, True)),
+    ({"ndt_web_search_enabled": False, "ndt_auto_approve_tools": False}, (False, False, False)),
+])
+def test_start_run_persists_effective_ndt_options(monkeypatch, options, expected):
+    from deerflow.runtime.runs.manager import RunManager
+
     async def exercise():
-        record = SimpleNamespace(run_id="preview-run")
-        manager = SimpleNamespace(create_or_reject=AsyncMock(return_value=record))
-        context = SimpleNamespace(thread_store=SimpleNamespace(get=AsyncMock(return_value={}), update_status=AsyncMock()),
-                                  app_config=SimpleNamespace(subagents=SimpleNamespace(approvals=SimpleNamespace(enabled=False))))
+        manager = RunManager()
+        manager.create_or_reject = AsyncMock(wraps=manager.create_or_reject)
+        context = SimpleNamespace(thread_store=SimpleNamespace(get=AsyncMock(return_value=None), create=AsyncMock()),
+                                  app_config=config())
         monkeypatch.setattr(services, "get_stream_bridge", lambda _: None)
         monkeypatch.setattr(services, "get_run_manager", lambda _: manager)
         monkeypatch.setattr(services, "get_run_context", lambda _: context)
-        monkeypatch.setattr(services, "validate_ndt_run", AsyncMock())
+        monkeypatch.setattr(services, "ndt_bound_project", AsyncMock(return_value=None))
         monkeypatch.setattr(services, "resolve_agent_factory", lambda *a, **k: None)
         monkeypatch.setattr(services, "run_agent", AsyncMock())
-        # Exercise actual context normalization without a global execution budget fixture.
-        normalize = services.apply_execution_mode_budget
-        monkeypatch.setattr(services, "apply_execution_mode_budget", lambda cfg, _: normalize(cfg, None))
-        request = SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(id="owner-a")))
+        prepare = AsyncMock(return_value=context)
+        monkeypatch.setattr(approval_service, "prepare_controller", prepare)
+        request = SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(id="owner-a", token_version=0)))
         body = SimpleNamespace(config=None, metadata={"ndt_document_preview": False}, assistant_id="ndt", context={
-            "project_id": "project", "ndt_mode": "report", "ndt_document_preview": True},
+            "project_id": "project", "ndt_mode": "report", **options},
             input={"messages": [{"role": "user", "content": "生成报告预览"}]},
             on_disconnect="continue", multitask_strategy="reject", stream_mode=["messages"], stream_subgraphs=True,
             interrupt_before=None, interrupt_after=None)
-        await services.start_run(body, "thread", request)
+        record = await services.start_run(body, "thread", request)
         await record.task
-        assert manager.create_or_reject.call_args.kwargs["metadata"]["ndt_document_preview"] is True
-        assert manager.create_or_reject.call_args.kwargs["metadata"]["ndt_web_search_enabled"] is False
+        keys = ("ndt_web_search_enabled", "ndt_auto_approve_tools", "ndt_document_preview")
+        metadata = manager.create_or_reject.call_args.kwargs["metadata"]
+        run_config = services.run_agent.call_args.kwargs["config"]
+        assert tuple(metadata[key] for key in keys) == expected
+        assert all(tuple(run_config[container][key] for key in keys) == expected for container in ("context", "configurable"))
+        assert prepare.call_args.args[1] is run_config
     asyncio.run(exercise())
 
 
@@ -170,7 +180,7 @@ def test_analysis_conversation_can_draft_a_report_without_publishing_iae_result(
     writer_answer = PREVIEW if writer_supplies_body else "我已生成报告，请查看。"
     lead = CaptureModel(responses=[
         AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "classify-report", "args": {
-            "kind": "route", "routes": [{"task": question, "need": "project", "output": "report", "operation": "preview"}],
+            "kind": "route", "routes": [{"role": "outcome", "outcome_basis": "需要回答本项问题或制作请求的成果", "task": question, "need": "project", "output": "report", "operation": "preview"}],
         }}]),
         AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": "draft-report", "args": {"action": {
             "operation": "delegate", "expert": "ndt-report-writer", "task": question, "user_goal_ids": ["g1"],
@@ -286,7 +296,7 @@ async def test_iae_report_uses_one_confirmed_publication_and_resumes_same_run(
     writer = Writer(responses=[tool_call("ndt_action", "read-bound-result", {"action": {"operation": "published_results"}}),
                                AIMessage(content="waiting for validated result")])
     lead = Lead(responses=[tool_call("ndt_delivery", "route-report", {"kind": "route", "routes": [{
-        "task": question, "need": "project", "output": "report", "operation": "preview", "analysis_from_conversation": True,
+        "role": "outcome", "outcome_basis": "需要回答本项问题或制作请求的成果", "task": question, "need": "project", "output": "report", "operation": "preview", "analysis_from_conversation": True,
     }]}), AIMessage(content="waiting for validated plan")])
     cfg = config()
     cfg.database.backend = "sqlite"
@@ -309,7 +319,7 @@ async def test_iae_report_uses_one_confirmed_publication_and_resumes_same_run(
         result = await graph.ainvoke({"messages": [HumanMessage(content=question)]}, run_config)
         if publication_forbidden:
             assert not result.get("__interrupt__") and not writer.captured and not await store.list()
-            assert "已发布 IAE" in result["messages"][-1].text
+            assert "已发布分析结果" in result["messages"][-1].text
             assert [row.published_result_id for row in await ndt.datasets.projects.list_published_results(ndt.project_id)] == [unrelated_id]
             return
         if not already_published:
@@ -332,8 +342,14 @@ async def test_iae_report_uses_one_confirmed_publication_and_resumes_same_run(
             with pytest.raises(ApprovalConflict, match="参数超出"):
                 await review_child_request(control, control.state["children"][approval["phase_id"]], out_of_scope,
                                            expected_scope=expected_scope)
-            await approval_service.validate_pending_proposal(SimpleNamespace(thread_id=ndt.thread_id), store,
+            # This fixture resumes a legacy run, with a current authenticated
+            # owner but no newly issued task-policy metadata.
+            identity_reader = AsyncMock(return_value=SimpleNamespace(id=ndt.owner, token_version=0))
+            monkeypatch.setattr("app.gateway.deps.get_local_provider", lambda: SimpleNamespace(get_user=identity_reader))
+            record = SimpleNamespace(thread_id=ndt.thread_id, run_id=store.run_id, user_id=store.owner, metadata={})
+            await approval_service.validate_pending_proposal(record, store,
                 approval["approval_id"], SimpleNamespace(app_config=cfg))
+            identity_reader.assert_awaited_once_with(ndt.owner)
             decided = await store.decide(approval["approval_id"], revision=approval["revision"], option_id="once",
                                          idempotency_key="confirm-result")
             assert decided["decision"]["option_id"] == "once" and decided["grant"]["invocation_id"] == proposal["invocation_id"]

@@ -141,6 +141,90 @@ def test_lazy_fetch_scope_isolated_and_renewal_keeps_request_budget():
     asyncio.run(run())
 
 
+@pytest.mark.asyncio
+async def test_automatic_web_approval_restart_preserves_renewed_batch_and_evidence(tmp_path):
+    from test_ndt_phase_approvals import setup
+
+    from app.ndt.approvals import ApprovalRuntime
+
+    urls = [URL + "first", URL + "second"]
+    assignment = "Read these public sources: " + " ".join(urls)
+    calls = []
+
+    def fetch(url: str):
+        calls.append(url)
+        return {"status": "ok", "content": "Example public source body for " + url}
+
+    tool = StructuredTool.from_function(fetch, name="web_fetch", description="Read a public source")
+    engine, store, control = await setup(tmp_path)
+
+    async def attach(runtime):
+        child = await runtime.child(key="automatic-restart", assignment=assignment, tools=["web_fetch"])
+        access = LeadWebAccess([tool], runtime.research, owner=store.owner, thread_id=store.thread_id, project_id="",
+            approval_runtime=runtime, actor="expert:" + child.phase_id, state=child.info, assignment=assignment, worker=True,
+            on_batch=lambda batch: setattr(child, "batch", batch))
+        child.automatic_web = access
+        if child.restoring:
+            access.restore_saved_batch()
+        return child, access
+
+    async def restart():
+        saved = await store.snapshot()
+        runtime = ApprovalRuntime(store, config=saved["config"], app_config=control.app_config, saved=saved["runtime"])
+        runtime.research = ResearchRun.restore(control.research.config, saved["runtime"]["research"])
+        await runtime.initialize()
+        return runtime
+
+    try:
+        control.research = ResearchRun(control.app_config.subagents.research)
+        child, access = await attach(control)
+        first = json.loads(await access.call("web_fetch", {"url": urls[0]}))
+        assert first["status"] == "ok"
+        access.progress_requested = True
+        child.batch.prepare_handoff(phase_ending=True)
+        await child.hit_execution_limit("graph_checkpoint")
+        row = control.pending()[0]
+        child.batch.close()
+        await access._persist()
+        await store.decide(row["approval_id"], revision=row["revision"], option_id="phase", idempotency_key="resume-auto")
+
+        resumed = await restart()
+        child, access = await attach(resumed)
+        assert child.batch.closed and child.batch.handoff_only and access.progress_requested
+        approved = await store.get(row["approval_id"])
+        assert await resumed.apply_stage(approved, "phase", child)
+        assert await resumed.apply_stage(approved, "phase", child)
+        assert child.info["stage"] == child.batch.task.batches == 2
+        saved = (await store.snapshot())["runtime"]["children"][child.phase_id]
+        assert "batch" not in saved
+        assert not any(saved["auto_web_batch"][key] for key in ("closed", "handoff_only", "progress_requested"))
+
+        resumed_again = await restart()
+        child, access = await attach(resumed_again)
+        assert child.info["stage"] == child.batch.task.batches == 2
+        second = json.loads(await access.call("web_fetch", {"url": urls[1]}))
+        assert second["status"] == "ok" and first["evidence_id"] in child.batch.task.evidence
+        assert calls == urls and resumed_again.research.used["web_fetch"] == 2
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_execution_limit_with_a_confirmed_blocker_creates_no_resume_marker(tmp_path):
+    from test_ndt_phase_approvals import setup
+
+    engine, store, control = await setup(tmp_path)
+    try:
+        child = await control.child(key="hard-blocker", assignment="Read current standard", tools=["read_public_standard"])
+        child.info["permission_denials"] = {"old": {"operation": "read_public_standard", "error_code": "permission_denied"}}
+        await child.hit_execution_limit("phase_time")
+        saved = (await store.snapshot())["runtime"]["children"][child.phase_id]
+        assert not control.pending() and saved["status"] == "failed"
+        assert saved["returned_to_lead"] and "resume_approval_id" not in saved and "resume_mode" not in saved
+    finally:
+        await engine.dispose()
+
+
 def test_specialist_skill_instructions_match_their_effective_permissions():
     skills = Path(__file__).resolve().parents[2] / "skills" / "public"
     report = (skills / "ndt-report-writing/SKILL.md").read_text(encoding="utf-8")

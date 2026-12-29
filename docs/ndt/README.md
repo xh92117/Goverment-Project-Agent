@@ -1,5 +1,7 @@
 # NDT 阶段文档
 
+系统自主执行按 [NDT 智能体自主执行改造计划](agent-autonomy-refactor-plan.md) 分阶段实施，保留主智能体低权限和上下文隔离。阶段 0 基线、契约及验收集已冻结，验证结果见[阶段 0 总记录](agent-autonomy-phase0-report.md)；[阶段 1](agent-autonomy-phase1-report.md)、[阶段 2](agent-autonomy-phase2-report.md)的相应机制已验收。阶段 2 真实开发首试仅 2/4 完成，整体自主性尚未通过；阶段 3 开始实施，阶段 4 待实施。此处阶段编号独立于下列历史记录。
+
 当前主智能体采用严格编排：六类固定专家处理专业任务，职责之外的任务由主智能体按用户需求定义临时子智能体。项目及独立对话均不回退为主智能体亲自执行。提示词、工具权限和调用过程见 [智能体架构说明](agent-architecture.html) 与 [当前编排契约](../../contracts/ndt/orchestration.md)。下列阶段文档保留历史记录。
 
 当前配置与技能迁移状态见 [迁移修复记录](stages/config-skills-migration-fixes-2026-09-16.md) 和 [配置说明](configuration.md)。以下各阶段段落保留各自验收时的历史边界；四模式工作台目前已经接通，原生分析软件和正式审签仍未验收。

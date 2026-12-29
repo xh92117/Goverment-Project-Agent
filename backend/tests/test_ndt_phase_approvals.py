@@ -18,7 +18,9 @@ from test_ndt_stage7 import ndt as ndt
 from app.ndt.approval_store import ApprovalConflict, ApprovalStore
 from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime, checkpoint_resume_input
 from app.ndt.migrations import ensure_schema
-from app.ndt.research import ResearchRun
+from app.ndt.research import ResearchMiddleware, ResearchRun
+from app.ndt.web_access import LeadWebAccess
+from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
 from deerflow.config.app_config import get_app_config
 from deerflow.runtime.user_context import require_current_user
 
@@ -189,6 +191,7 @@ def test_parallel_run_snapshots_keep_revisions_and_scope(tmp_path):
 ])
 @pytest.mark.parametrize("mcp_sourced", [False, True])
 def test_knowledge_reads_do_not_pause_but_same_named_mcp_still_requires_approval(tmp_path, name, mcp_sourced):
+    """Native reads proceed; an MCP tag without loader identity is denied outright."""
     from deerflow.tools.mcp_metadata import tag_mcp_tool
     async def run():
         engine, store, control = await setup(tmp_path)
@@ -206,9 +209,12 @@ def test_knowledge_reads_do_not_pause_but_same_named_mcp_still_requires_approval
         async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "graphs.db")) as saver:
             graph = create_agent(model=model, tools=[tool], middleware=[ApprovalMiddleware(control, child=child)], checkpointer=saver)
             result = await graph.ainvoke({"messages": [HumanMessage(content="Read")]}, {"configurable": child.checkpoint_config()})
-            assert bool(result.get("__interrupt__")) is mcp_sourced
+            assert not result.get("__interrupt__")
             assert effects == ([] if mcp_sourced else ["evidence"])
-            assert bool(await store.list()) is mcp_sourced
+            assert await store.list() == []
+            if mcp_sourced:
+                rejected = next(message for message in result["messages"] if isinstance(message, ToolMessage))
+                assert json.loads(rejected.content)["reason"] == "mcp_identity_unavailable"
         await engine.dispose()
     asyncio.run(run())
 
@@ -234,6 +240,40 @@ def test_blocked_stage_returns_gaps_without_asking_to_continue_or_claiming_compl
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("plan", [False, True], ids=["direct", "plan_node"])
+def test_only_blocked_plan_nodes_can_record_structured_missing_inputs(tmp_path, plan):
+    from app.ndt.approvals import StageProgress
+    from pydantic import ValidationError
+
+    missing = {"field": "sample_label", "kind": "user_input", "question": "请提供受检件标记。"}
+    args = {"outcome": "blocked", "summary": "缺少识别信息。", "missing_inputs": [missing]}
+    with pytest.raises(ValidationError, match="仅受阻阶段"):
+        StageProgress.model_validate({**args, "outcome": "complete"})
+    with pytest.raises(ValidationError, match="唯一"):
+        StageProgress.model_validate({**args, "missing_inputs": [missing, missing]})
+
+    async def run():
+        engine, store, control = await setup(tmp_path)
+        try:
+            assignment = "核对受检件标记"
+            scope = {"task": assignment, **({"node_id": "sample"} if plan else {})}
+            child = await control.child(key="worker", assignment=assignment, tools=[], review_scope=scope)
+            child.info["require_stage_report"] = True
+            middleware = ApprovalMiddleware(control, child=child)
+            report = json.loads(await middleware.tools[0].ainvoke(args))
+            if plan:
+                assert report["status"] == "recorded" and report["missing_inputs"] == [missing]
+                assert report["remaining"] == [missing["question"]]
+                persisted = (await store.snapshot())["runtime"]["children"][child.phase_id]["stage_report"]
+                assert persisted["missing_inputs"] == [missing]
+            else:
+                assert report["status"] == "rejected" and report["reason"] == "invalid_stage_report"
+                assert "stage_report" not in child.info
+        finally:
+            await engine.dispose()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("automatic", [False, True])
 def test_blocked_pure_web_handoff_does_not_request_more_execution(tmp_path, automatic):
     async def run():
@@ -253,6 +293,167 @@ def test_blocked_pure_web_handoff_does_not_request_more_execution(tmp_path, auto
         assert await store.list() == [] and not child.info.get("report_requested")
         await engine.dispose()
 
+    asyncio.run(run())
+
+
+def test_rejected_read_only_review_ends_after_restore_without_stage_approval(tmp_path):
+    async def run():
+        engine, store, control = await setup(tmp_path)
+        try:
+            config = control.app_config.subagents.research
+            ledger = ResearchRun(config)
+            batch = ledger.begin(research_id=None, binding=("owner", "thread", "", "policy"),
+                                 assignment="核对原文", goals=("核对原文",), limits={"web_fetch": 1})
+            source = batch.source("https://example.org/source", "这是尚未通过主审的测试原文。")
+            report = await batch.progress_tool().ainvoke({"outcome": "complete", "summary": "已取得来源",
+                "claims": [{"goal_id": "g1", "evidence_id": source, "quote": "这是尚未通过主审的测试原文。", "statement": "仅有原文"}]})
+            assert report["status"] == "recorded"
+            batch.close()
+            args = {"reviews": [{"research_id": batch.task.research_id, "batch": batch.task.batches, "decisions": []}]}
+            first = await ledger.review_tool().ainvoke(args)
+            assert first["status"] == "rejected" and not ledger.review_stalled()
+            control.research = ledger
+            await control.persist()
+            saved = await store.snapshot()
+            ledger = ResearchRun.restore(config, saved["runtime"]["research"])
+            ledger.resume_clock()
+            control = ApprovalRuntime(store, config=saved["config"], app_config=control.app_config, saved=saved["runtime"])
+            control.research = ledger
+            middleware = ResearchMiddleware(ledger, lead=True)
+            loop_guard = LoopDetectionMiddleware(warn_threshold=1, hard_limit=2)
+            loop_guard.execution_controller = control
+            model = CaptureModel(responses=[AIMessage(content="", tool_calls=[
+                {"name": "research_review", "id": "retry", "args": args}
+            ])])
+            graph = create_agent(model=model, tools=middleware.tools, middleware=[ApprovalMiddleware(control), middleware, loop_guard])
+            result = await graph.ainvoke({"messages": [HumanMessage(content="核对原文")]})
+            final = result["messages"][-1]
+            assert "复核连续未取得进展" in final.text and "核对原文" in final.text
+            assert final.additional_kwargs["research_delivery_gated"]
+            assert ledger.review_stalled() and len(model.captured) == 1
+            assert not result.get("__interrupt__") and await store.list() == []
+        finally:
+            await engine.dispose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("implicit_web", [False, True])
+def test_read_only_worker_uses_existing_time_for_handoff(tmp_path, implicit_web):
+    async def run():
+        engine, store, control = await setup(tmp_path)
+        try:
+            worker = await control.child(key="time-handoff", assignment="查找公开资料", tools=["web_fetch", "research_progress"])
+            ledger = ResearchRun(control.app_config.subagents.research)
+            control.research = ledger
+            if implicit_web:
+                fetch = StructuredTool.from_function(lambda url: "不应读取网页", name="web_fetch", description="Offline fixture")
+                access = LeadWebAccess([fetch], ledger, owner=store.owner, thread_id=store.thread_id,
+                                       project_id=store.project_id, assignment="查找公开资料", worker=True)
+                worker.batch = access._ensure_batch()
+                tools, web_middleware = access.tools, access
+            else:
+                worker.batch = ledger.begin(research_id=None, binding=("owner", "thread", "", "policy"),
+                                            assignment="查找公开资料", goals=("查找公开资料",), limits={"web_fetch": 1})
+                tools, web_middleware = [worker.batch.progress_tool()], ResearchMiddleware(ledger, batch=worker.batch)
+            worker.deadline = 0  # The soft checkpoint has elapsed, but the request can still submit its handoff.
+            model = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": "research_progress", "id": "handoff",
+                "args": {"outcome": "blocked", "summary": "未取得可核验正文。", "gaps": ["查找公开资料"]}}])])
+            graph = create_agent(model=model, tools=tools, middleware=[ApprovalMiddleware(control, child=worker), web_middleware])
+            result = await graph.ainvoke({"messages": [HumanMessage(content="查找公开资料")]})
+            assert worker.batch.handoff_only and worker.batch.report["outcome"] == "blocked"
+            assert model.bound_names == ["research_progress"]
+            assert worker.info["stage"] == 1 and worker.info["stage_tool_calls"] == 0
+            assert not result.get("__interrupt__") and await store.list() == []
+        finally:
+            await engine.dispose()
+    asyncio.run(run())
+
+
+def test_empty_standard_search_loop_hands_off_without_approval(tmp_path):
+    async def run():
+        engine, store, control = await setup(tmp_path)
+        try:
+            operation = "search_public_standards"
+            worker = await control.child(key="native-standard", assignment="核对标准条款", tools=[operation])
+            searches = []
+
+            async def search(search_request: dict):
+                searches.append(search_request)
+                return {"results": [], "count": 0, "status": "insufficient_evidence"}
+
+            tool = StructuredTool.from_function(coroutine=search, name=operation, description="Offline standards search")
+            model = CaptureModel(responses=[AIMessage(content="", tool_calls=[{
+                "name": operation, "id": f"search-{index}", "args": {"search_request": {"query": "目标标准"}}
+            }]) for index in range(2)])
+            guard = LoopDetectionMiddleware(warn_threshold=1, hard_limit=2)
+            guard.execution_controller = worker
+            graph = create_agent(model=model, tools=[tool], middleware=[ApprovalMiddleware(control, child=worker), guard])
+            result = await graph.ainvoke({"messages": [HumanMessage(content="核对标准条款")]})
+            assert len(searches) == 1 and worker.info["stage_report"]["outcome"] == "blocked"
+            assert result["messages"][-1].additional_kwargs["stage_blocked"]
+            assert not result.get("__interrupt__") and await store.list() == []
+        finally:
+            await engine.dispose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("plan", [False, True], ids=["standalone_draft", "plan_node_gap"])
+def test_temporary_worker_returns_actual_stage_delivery(tmp_path, monkeypatch, plan):
+    import sys
+    from importlib import import_module
+
+    from app.ndt import agent, experts
+    from app.ndt.approvals import CompleteDocumentStageProgress, plan_node_acceptance
+    from deerflow.config.runtime_paths import project_root
+    from pydantic import ValidationError
+    from test_lead_agent_model_resolution import _make_model
+
+    body = "内部通知\n\n| 事项 | 说明 |\n| --- | --- |\n| 时间 | 待确认 |"
+    summary = "已完成内部通知正文。"
+    fields = {"outcome": "complete", "summary": summary, "remaining": []}
+    with pytest.raises(ValidationError, match="实际正文"):
+        CompleteDocumentStageProgress.model_validate({**fields, "document_body": ""})
+    missing = {"field": "contact_name", "question": "请提供本次通知的联系人。", "kind": "user_input"}
+    if plan:
+        fields = {"outcome": "blocked", "summary": "缺少必要的联系人信息。", "missing_inputs": [missing]}
+        task = "核对本次内部通知的联系人。"
+    else:
+        fields["document_body"] = body
+        task = "请起草内部通知，时间待确认。仅给正文。"
+
+    async def run():
+        engine, store, control = await setup(tmp_path)
+        try:
+            model = CaptureModel(responses=[AIMessage(content="", tool_calls=[{
+                "id": "worker-stage", "name": "stage_progress", "args": fields}])])
+            monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
+            executor = import_module("deerflow.subagents.executor")
+            for name in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "get_background_task_result", "request_cancel_background_task"):
+                monkeypatch.setattr(experts, name, getattr(executor, name))
+            monkeypatch.setattr(executor, "create_chat_model", lambda **_: model)
+            control.app_config.models = [_make_model("test", supports_thinking=False)]
+            delegate = experts.make_delegate(None, prompts=experts.load_expert_prompts(project_root() / "configs/ndt.experts.yaml"),
+                app_config=control.app_config, model_name="test", middleware=agent.NdtScopeMiddleware,
+                owner=store.owner, thread_id=store.thread_id, approval_runtime=control)
+            contract = {"required_tools": [], "required_operations": [],
+                "review_scope": {"task": task, "node_id": "notice", "user_goal_ids": ["g1"]}} if plan else None
+            token = plan_node_acceptance.set(contract)
+            try:
+                result = await delegate("temporary", task, role="内部文稿起草员")
+            finally:
+                plan_node_acceptance.reset(token)
+            assert result["execution_status"] == "completed"
+            if plan:
+                assert result["stage_outcome"] == "blocked"
+                assert result["plan_missing_inputs"] == [missing]
+                assert result["stage_remaining"] == [missing["question"]]
+            else:
+                assert result["answer"] == result["document_body"] == body
+                assert "plan_missing_inputs" not in result
+            assert next(iter(control.state["children"].values()))["stage_report"]["summary"] == fields["summary"]
+            assert await store.list() == []
+        finally:
+            await engine.dispose()
     asyncio.run(run())
 
 
@@ -351,7 +552,7 @@ def test_write_pause_restart_and_exact_once(tmp_path):
     asyncio.run(run())
 
 
-def test_real_parent_child_empty_search_pauses_and_resumes(ndt, tmp_path, monkeypatch):
+def test_real_parent_child_empty_search_hands_back_without_approval(ndt, tmp_path, monkeypatch):
     from app.ndt import agent
     from test_ndt_orchestration import config as app_config
     from test_ndt_review_20260917 import real_delegate
@@ -371,7 +572,7 @@ def test_real_parent_child_empty_search_pauses_and_resumes(ndt, tmp_path, monkey
         store = ApprovalStore(ndt.sf, owner=ndt.owner, thread_id="search-parent", project_id="", run_id="search-run")
         control = ApprovalRuntime(store, config={"context": {"thread_id": "search-parent", "project_id": "", "ndt_web_search_enabled": True}}, app_config=cfg)
         await control.initialize()
-        parent = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "researcher", "task": "查询000831", "tools": ["web_search"]}}, "id": "delegate"}]), approval_review(), AIMessage(content="Finished")])
+        parent = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "researcher", "task": "查询000831", "tools": ["web_search"]}}, "id": "delegate"}]), AIMessage(content="未取得可核验来源。")])
         monkeypatch.setattr(agent, "get_session_factory", lambda: ndt.sf)
         monkeypatch.setattr(agent, "create_chat_model", lambda **kwargs: parent)
         monkeypatch.setattr("deerflow.agents.runtime.create_chat_model", lambda **kwargs: CaptureModel(responses=[AIMessage(content="offline summary")]))
@@ -383,17 +584,12 @@ def test_real_parent_child_empty_search_pauses_and_resumes(ndt, tmp_path, monkey
             graph.checkpointer = saver
             run_config = {"configurable": {"thread_id": "search-parent"}, "recursion_limit": 512}
             result = await graph.ainvoke({"messages": [HumanMessage(content="查询000831")]}, run_config)
-            assert result["__interrupt__"] and searches == ["000831"]
-            assert control.pending()
-            child = next(iter(control.state["children"].values()))
-            assert child["status"] == "waiting_approval"
-            assert not executor.get_background_task_result(child["phase_id"])
-            assert control.research.reserved == {"web_search": 0, "web_fetch": 0}
-            row = control.pending()[0]
-            await store.decide(row["approval_id"], revision=row["revision"], option_id="stop", idempotency_key="stop-no-result-query")
-            await control.refresh()
-            result = await graph.ainvoke(await checkpoint_resume_input(graph, run_config), run_config)
             assert not result.get("__interrupt__") and searches == ["000831"]
+            assert not control.approvals
+            child = next(iter(control.state["children"].values()))
+            assert child["returned_to_lead"]
+            assert "no_results" in control.state["lead_feedback"][child["returned_to_lead"]]["feedback"]
+            assert control.research.reserved == {"web_search": 0, "web_fetch": 0}
     asyncio.run(run())
 
 
@@ -647,7 +843,9 @@ def test_startup_only_resumes_persisted_decisions(tmp_path, monkeypatch):
         record = RunRecord(store.run_id, store.thread_id, "ndt", RunStatus.error, DisconnectMode.continue_, user_id=store.owner)
         manager._runs[record.run_id] = record
         app = SimpleNamespace(state=SimpleNamespace(run_manager=manager))
+        thread_store = SimpleNamespace(update_status=AsyncMock())
         monkeypatch.setattr(approval_service, "get_session_factory", lambda: store.sf)
+        monkeypatch.setattr(approval_service, "get_run_context", lambda _: SimpleNamespace(thread_store=thread_store))
         monkeypatch.setattr("app.gateway.deps.get_local_provider", lambda: SimpleNamespace(get_user=AsyncMock(return_value=require_current_user())))
         continuation = AsyncMock()
         monkeypatch.setattr(approval_service, "resume_authorized", continuation)
@@ -655,7 +853,11 @@ def test_startup_only_resumes_persisted_decisions(tmp_path, monkeypatch):
         assert record.status == RunStatus.waiting_approval and continuation.await_count == 0
         await store.decide(row["approval_id"], revision=1, option_id="stop", idempotency_key="decision-before-restart")
         await approval_service.recover_decided_approvals(app)
-        assert continuation.await_count == 1
+        assert continuation.await_count == 0
+        assert record.status == RunStatus.interrupted and record.abort_event.is_set()
+        snapshot = await store.snapshot()
+        assert snapshot["state"] == "interrupted" and snapshot["runtime"]["stopped"] is True
+        thread_store.update_status.assert_awaited_once_with(store.thread_id, "interrupted", user_id=store.owner)
         await engine.dispose()
     asyncio.run(run())
 
@@ -710,7 +912,10 @@ def test_prior_verified_evidence_survives_stage_renewal():
 
 
 def test_concurrent_decisions_and_expired_resource_replacement(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
     from app.gateway.approval_service import validate_pending_proposal
+    from deerflow.runtime.runs.manager import RunRecord
+    from deerflow.runtime.runs.schemas import DisconnectMode, RunStatus
     async def run():
         engine, store, control = await setup(tmp_path)
         child = await control.child(key="resource", assignment="Modify", tools=["remote_save"])
@@ -724,7 +929,8 @@ def test_concurrent_decisions_and_expired_resource_replacement(tmp_path, monkeyp
             arguments={"path": "another-object"}, binding=await child.binding(call))
         cfg = control.app_config.model_copy(deep=True)
         cfg.subagents.approvals.max_tool_calls_per_phase += 1
-        record = SimpleNamespace(run_id=store.run_id, thread_id=store.thread_id, user_id=store.owner)
+        monkeypatch.setattr("app.gateway.deps.get_local_provider", lambda: SimpleNamespace(get_user=AsyncMock(return_value=require_current_user())))
+        record = RunRecord(store.run_id, store.thread_id, "ndt", RunStatus.waiting_approval, DisconnectMode.continue_, user_id=store.owner)
         results = await asyncio.gather(*[validate_pending_proposal(record, store, fresh["approval_id"], SimpleNamespace(app_config=cfg)) for _ in range(2)], return_exceptions=True)
         assert all(isinstance(item, ApprovalConflict) for item in results)
         rows = await store.list()

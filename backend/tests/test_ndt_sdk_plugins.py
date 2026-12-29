@@ -73,13 +73,13 @@ sys.stdout.write(json.dumps({'protocol': protocol, **result}))
 """
 
 
-def install_plugin(software_id, *, descriptor="plugin.json"):
+def install_plugin(software_id, *, descriptor="plugin.json", source=FIXTURE):
     path = SoftwareCatalog().root / software_id / descriptor
     package_hash = digest(path)
     registration = binding_path(software_id, package_hash)
     registration.parent.mkdir(parents=True, exist_ok=True)
     program = registration.with_suffix(".py")
-    program.write_text(FIXTURE, encoding="utf-8")
+    program.write_text(source, encoding="utf-8")
     registration.write_text(json.dumps({"program": program.name, "sha256": digest(program)}), encoding="utf-8")
     return registration, program
 
@@ -191,6 +191,51 @@ def test_plugin_runs_through_workbench_and_conversation(software_gateway, ndt, t
         else:
             assert result["vendor_result"]["software"] == "telegraphpole"
             assert result["record_results"] == [{"record": 1}]
+
+
+@pytest.mark.parametrize("mismatch", [None, "aggregate", "records", "defects"])
+def test_linux_pole_receipt_checks_projections_and_preserves_raw_json(software_gateway, ndt, tmp_path, monkeypatch, mismatch):
+    g = software_gateway
+    monkeypatch.setenv("NDT_SOFTWARE_PLUGIN_DEPLOYMENTS_DIR", str(tmp_path))
+    aggregate = {
+        "schemaVersion": "0.3", "roundCount": 1, "channelCount": 2, "scanPoints": 8192,
+        "Fcu": 96.61, "fB": 1.85, "fL": 10, "finclination": 0.35,
+    }
+    measurements = {"fBottom": 8, "fH": 10, "fTeB": 1, "fTeT": 2, "fTs": 3, "fV": 4}
+    raw = {
+        **aggregate,
+        "Results": [{**measurements, "index": 1, "bAbnormality": False}],
+        "sDetectDefects": {"defects": [], "solvems": 10},
+    }
+    if mismatch == "defects":
+        raw["sDetectDefects"]["defects"] = ["unexpected"]
+    vendor_json = json.dumps(raw, indent=2)
+    records = [{"record_index": 0, "measurements": {**measurements, "bAbnormality": "false"}}]
+    reply = {"vendor_result": dict(aggregate), "vendor_json": vendor_json, "record_results": records}
+    if mismatch == "aggregate":
+        reply["vendor_result"]["Fcu"] = 1
+    elif mismatch == "records":
+        records[0]["measurements"]["fH"] = 1
+    fixture = FIXTURE.replace(
+        "sys.stdout.write(",
+        f"if verb == 'run':\n    result.update({reply!r})\nsys.stdout.write(",
+    )
+    install_plugin("telegraphpole", source=fixture)
+    dataset = upload_pair(g).json()
+    package = next(item for item in g.client.get(SOFTWARE).json() if item["software_id"] == "telegraphpole")
+    task = analyze(g, ndt, dataset, package, conversation=False)
+    worker = NativeAnalysisWorker(g.session_factory, g.paths, lambda _owner: ndt_datasets.get_dataset_service())
+    assert asyncio.run(worker.run_once())
+    url = f"{PROJECT}/analyses/{task['analysis_id']}/result"
+    result = g.client.get(url).json()
+    download = g.client.get(url + "/raw")
+    if mismatch is None:
+        assert result["state"] == "succeeded", result
+        assert result["vendor_result"] == aggregate and result["record_results"] == records
+        assert download.content == vendor_json.encode("utf-8")
+    else:
+        assert result["state"] == "failed" and result["error_code"] == "invalid_plugin_reply"
+        assert download.status_code == 409
 
 
 def test_iae_data_operation_rejects_a_success_reply_without_sdk_data(software_gateway, ndt, tmp_path, monkeypatch):

@@ -11,7 +11,7 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.persistence.models.run_event import RunEventRow
@@ -23,9 +23,57 @@ logger = logging.getLogger(__name__)
 
 
 class DbRunEventStore(RunEventStore):
+    durable = True
+
     def __init__(self, session_factory: async_sessionmaker[AsyncSession], *, max_trace_content: int = 10240):
         self._sf = session_factory
         self._max_trace_content = max_trace_content
+
+    async def commit_delivery(self, *, thread_id, run_id, revision, message, status, reason, business_outcome, user_id=None):
+        from deerflow.persistence.run.model import RunRow
+        from deerflow.runtime.runs.delivery import DELIVERY_EVENT, DeliveryUnavailableError, get_delivery, prepare_delivery_events
+
+        async with self._sf() as session:
+            async with session.begin():
+                # Lock the owning run before deduplication. SQLite also needs a
+                # write statement before reading; SELECT FOR UPDATE is a no-op.
+                owner = [RunRow.run_id == run_id, RunRow.thread_id == thread_id, RunRow.user_id == user_id]
+                row = (await session.execute(update(RunRow).where(*owner)
+                       .values(updated_at=RunRow.updated_at).returning(RunRow.metadata_json))).first()
+                delivery = get_delivery(row.metadata_json) if row else None
+                if delivery is None or delivery["revision"] != revision:
+                    raise DeliveryUnavailableError("Delivery owner or revision changed")
+                max_seq = await self._max_seq_for_thread(session, thread_id)
+                stmt = select(RunEventRow).where(RunEventRow.thread_id == thread_id,
+                    RunEventRow.run_id == run_id, RunEventRow.user_id == user_id,
+                    RunEventRow.event_type.in_((DELIVERY_EVENT, "llm.ai.response"))).order_by(RunEventRow.seq)
+                existing = [self._row_to_dict(r) for r in (await session.execute(stmt)).scalars()]
+                marker, events = prepare_delivery_events(thread_id=thread_id, run_id=run_id, revision=revision,
+                    message=message, status=status, reason=reason, business_outcome=business_outcome,
+                    existing=existing, next_seq=(max_seq or 0) + 1)
+                for event in events:
+                    content, metadata = self._content_to_db(event["content"], event["metadata"])
+                    session.add(RunEventRow(thread_id=thread_id, run_id=run_id, user_id=user_id,
+                        event_type=event["event_type"], category=event["category"], content=content,
+                        event_metadata=metadata, seq=event["seq"], created_at=datetime.now(UTC)))
+            return marker
+
+    async def get_delivery(self, thread_id, run_id, revision, *, user_id=None):
+        from deerflow.runtime.runs.delivery import DELIVERY_EVENT
+
+        async with self._sf() as session:
+            scope = (RunEventRow.thread_id == thread_id, RunEventRow.run_id == run_id, RunEventRow.user_id == user_id)
+            stmt = select(RunEventRow).where(*scope, RunEventRow.event_type == DELIVERY_EVENT).order_by(RunEventRow.seq.desc())
+            # Filter markers, never a capped page of a potentially long tool run.
+            for row in (await session.execute(stmt)).scalars():
+                marker = self._row_to_dict(row)
+                proof = marker["metadata"].get("ndt_delivery", {})
+                if proof.get("revision") != revision:
+                    continue
+                message_row = (await session.execute(select(RunEventRow).where(*scope,
+                    RunEventRow.seq == proof.get("final_message_seq")))).scalar_one_or_none()
+                return marker, self._row_to_dict(message_row) if message_row else {}
+            return None
 
     @staticmethod
     def _row_to_dict(row: RunEventRow) -> dict:

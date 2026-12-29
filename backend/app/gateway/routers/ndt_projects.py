@@ -107,9 +107,9 @@ async def update_ndt_expert_skills(expert_name: str, body: ExpertSkillsUpdate, r
 
 
 @router.get("/projects/{project_id}/deliverable-templates")
-async def list_ndt_deliverable_templates(project_id: str, kind: Literal["plan", "report"]):
+async def list_ndt_deliverable_templates(project_id: str, kind: Literal["plan", "report"], purpose: Literal["display", "external_model"] = "display"):
     try:
-        return await get_ndt_service().list_deliverable_templates(project_id, kind)
+        return await get_ndt_service().list_deliverable_templates(project_id, kind, purpose=purpose)
     except (NdtNotFoundError, NdtConflictError, NdtRepositoryError) as exc:
         _raise_domain_error(exc)
     except PermissionError as exc:
@@ -121,7 +121,9 @@ async def list_ndt_deliverable_templates(project_id: str, kind: Literal["plan", 
 @router.post("/projects/{project_id}/deliverables/candidate")
 async def create_ndt_candidate(project_id: str, body: CandidateRequest, idempotency_key: IdempotencyKey):
     try:
-        return await get_ndt_service().create_candidate(project_id, body.kind, idempotency_key=idempotency_key, template_reference=body.template_reference)
+        return await get_ndt_service().create_candidate(project_id, body.kind, idempotency_key=idempotency_key,
+                                                        template_reference=body.template_reference, published_result_id=body.published_result_id,
+                                                        require_template=body.require_template)
     except (NdtNotFoundError, NdtConflictError, NdtRepositoryError) as exc:
         _raise_domain_error(exc)
     except PermissionError as exc:

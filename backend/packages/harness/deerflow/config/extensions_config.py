@@ -73,6 +73,24 @@ class SkillStateConfig(BaseModel):
     enabled: bool = Field(default=True, description="Whether this skill is enabled")
 
 
+class McpToolPolicy(BaseModel):
+    """Locally reviewed effect declaration; it does not grant task access."""
+
+    effect: str
+    input_schema_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    arguments_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$", description="Exact full argument hash reviewed locally; a hash alone does not authorize execution or data export")
+    resource_scope: str | None = Field(default=None, description=(
+        "Only 'public' permits an exact-argument match: the administrator has reviewed all targets and outbound arguments as public, "
+        "without restricted material. Missing/other scopes need a real decision"))
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class McpServerToolPolicy(BaseModel):
+    server_identity_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    tools: dict[str, McpToolPolicy] = Field(default_factory=dict)
+    model_config = ConfigDict(extra="forbid")
+
+
 class ExtensionsConfig(BaseModel):
     """Unified configuration for MCP servers and skills."""
 
@@ -81,6 +99,7 @@ class ExtensionsConfig(BaseModel):
         description="Map of MCP server name to configuration",
         alias="mcpServers",
     )
+    mcp_tool_policies: dict[str, McpServerToolPolicy] = Field(default_factory=dict, alias="mcpToolPolicies")
     skills: dict[str, SkillStateConfig] = Field(
         default_factory=dict,
         description="Map of skill name to state configuration",

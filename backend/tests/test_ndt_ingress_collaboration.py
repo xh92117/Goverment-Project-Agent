@@ -8,6 +8,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from langchain_core.messages import HumanMessage
+from test_ndt_gateway_task_authorization import environment
 from test_threads_router import _build_thread_app
 
 from app.gateway import services
@@ -17,29 +18,38 @@ USER = {"type": "human", "content": "查询当前项目的进度"}
 
 
 @pytest.fixture
-def run_entry(monkeypatch):
-    thread_store = SimpleNamespace(get=AsyncMock(return_value={"assistant_id": "ndt", "metadata": {"project_id": ""}}), update_status=AsyncMock())
-    manager = SimpleNamespace(create_or_reject=AsyncMock(side_effect=lambda *args, **kwargs: SimpleNamespace(run_id="run")))
-    context = SimpleNamespace(thread_store=thread_store,
-        app_config=SimpleNamespace(subagents=SimpleNamespace(approvals=SimpleNamespace(enabled=False))))
+def run_entry(tmp_path, monkeypatch):
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+    validate = services.validate_ndt_run
+    env = asyncio.run(environment(tmp_path, monkeypatch))
+    monkeypatch.setattr(services, "validate_ndt_run", validate)
+    env.thread_store.get.return_value = {"assistant_id": "ndt", "metadata": {"project_id": ""}}
+    manager = env.manager
+    manager.create_or_reject = AsyncMock(wraps=manager.create_or_reject)
     worker = AsyncMock()
-    monkeypatch.setattr(services, "get_stream_bridge", lambda _: None)
-    monkeypatch.setattr(services, "get_run_manager", lambda _: manager)
-    monkeypatch.setattr(services, "get_run_context", lambda _: context)
     monkeypatch.setattr(services, "ndt_bound_project", AsyncMock(return_value=None))
     monkeypatch.setattr(services, "resolve_agent_factory", lambda *args, **kwargs: None)
     monkeypatch.setattr(services, "apply_execution_mode_budget", lambda *args: None)
     monkeypatch.setattr(services, "run_agent", worker)
-    request = SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(id="owner")))
+    request = SimpleNamespace(state=SimpleNamespace(user=env.user, ndt_auth_kind="local"))
 
     def start(body):
         async def invoke():
-            record = await services.start_run(RunCreateRequest(**body), "thread", request)
-            await record.task
+            token = set_current_user(env.user)
+            try:
+                record = await services.start_run(RunCreateRequest(**body), "thread", request)
+                await record.task
+                env.provider.get_user.assert_awaited_with(str(env.user.id))
+            finally:
+                reset_current_user(token)
 
         asyncio.run(invoke())
 
-    return start, manager, worker
+    try:
+        yield start, manager, worker
+    finally:
+        asyncio.run(env.engine.dispose())
 
 
 @pytest.mark.parametrize("payload", [

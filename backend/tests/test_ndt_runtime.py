@@ -14,6 +14,7 @@ from test_ndt_stage4 import gateway as gateway
 from test_ndt_stage7 import ndt as ndt
 
 from app.ndt import agent
+from app.ndt.analysis_requirements import analysis_input_requirements, asks_for_analysis_inputs
 from app.ndt.experts import make_delegate
 from app.ndt.research import ResearchMiddleware
 from deerflow.agents import runtime as shared_runtime
@@ -31,6 +32,30 @@ class ExpertModel(FakeMessagesListChatModel):
             "read_public_standard", "read_private_standard",
         }
         return self
+
+
+@pytest.mark.parametrize(("task", "checklist"), [
+    ("请先指出继续分析所需的最少资料；不要启动分析。\n用户补充：记录尚未收到。", True),
+    ("列出开始计算所需的必要输入。", True),
+    ("我计划在项目计算厚度。目前缺少原件。请列出开始计算所需的必要输入；不要启动分析。", True),
+    ("请先查本项目的数据版本。请列出开始计算所需的必要输入。", False),
+    ("列出开始计算所需的必要输入；核查已登记的数据版本。", False),
+    ("读取已选软件的说明并报告所需输入。", False),
+])
+def test_analysis_checklist_scope_does_not_replace_other_requested_work(task, checklist):
+    assert asks_for_analysis_inputs(task) is checklist
+
+
+def test_reflection_depth_input_requirements_separate_calibration_and_comparison():
+    task = "请列出继续核算的最低资料。\n用户补充：我想计算冲击回波记录中反射界面的深度。"
+    requirements = analysis_input_requirements(task)
+    assert requirements is not None
+    assert any("波速" in item for item in requirements.required)
+    assert all("厚度" not in item for item in requirements.required)
+    assert [condition for condition, _ in requirements.conditional] == ["缺少适用波速且选择已知厚度法校准时", "需要与设计值比对时"]
+    assert analysis_input_requirements("请列出核算冲击回波反射层深度所需的资料。") == requirements
+    assert analysis_input_requirements(task.replace("冲击回波", "脉冲超声")) is None
+    assert analysis_input_requirements(task.replace("最低资料。", "最低资料；同时读取项目数据。")) is None
 
 
 def test_real_expert_scheduler_scope_and_trace(ndt, monkeypatch):
@@ -75,8 +100,8 @@ def test_real_expert_scheduler_scope_and_trace(ndt, monkeypatch):
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-@pytest.mark.parametrize("mode,label", [("qa", "标准与专业问答"), ("plan", "检测方案编写"), ("analysis", "数据校验与结果解释"), ("report", "报告草稿编写与复核")])
-def test_modes_and_server_delegation_switch(ndt, monkeypatch, enabled, mode, label):
+@pytest.mark.parametrize("mode", ["qa", "plan", "analysis", "report"])
+def test_modes_and_server_delegation_switch(ndt, monkeypatch, enabled, mode):
     from deerflow.config.agents_config import AgentConfig
 
     monkeypatch.setattr(agent, "get_session_factory", lambda: ndt.sf)
@@ -89,7 +114,12 @@ def test_modes_and_server_delegation_switch(ndt, monkeypatch, enabled, mode, lab
     app_config = _make_app_config([_make_model("test", supports_thinking=False)])
     app_config.subagents.enabled = enabled
     graph = agent.make_ndt_agent({"context": {"project_id": "ndt-project", "thread_id": "thread-a", "ndt_mode": mode, "subagent_enabled": True}}, app_config=app_config)
-    assert label in graph["system_prompt"]
+    assert "按本轮用户请求和会话中可核验的材料选择处理路径" in graph["system_prompt"]
+    assert "当前为项目对话" in graph["system_prompt"]
+    routing = next(item for item in graph["middleware"] if isinstance(item, agent.FormalDraftDelegationMiddleware))
+    # Project intake follows the request, not the legacy display-mode selector.
+    assert routing.mode == "general" and routing.operations is not None
+    assert routing.project_intake is enabled and routing.delegation_enabled is enabled
     assert ("ndt-plan-engineer" in graph["system_prompt"]) is enabled
     assert {tool.name for tool in graph["tools"]} == {"ndt_action", "ask_clarification", "read_knowledge_handoff"}
     summary = next(item for item in graph["middleware"] if isinstance(item, AgentBaseSummarizationMiddleware))

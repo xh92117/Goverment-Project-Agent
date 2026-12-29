@@ -340,8 +340,10 @@ def test_real_lead_renews_batch_switches_engine_and_verifies_evidence(ndt, tmp_p
             assert (row["decision"].get("actor") == "lead") is approval_mode
             return result
     result = asyncio.run(run())
-    assert result["messages"][-1].content.startswith("依据所引原文，已确认适用范围。")
+    assert result["messages"][-1].content.startswith("该办法适用于本地区公开检测业务。")
     assert URL in result["messages"][-1].content
+    goal, = result["messages"][-1].additional_kwargs["ndt_delivery"]["goals"]
+    assert goal["status"] == "completed" and goal["source_call_ids"]
     records = [json.loads(m.content)["data"]["research"] for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "ndt_action"]
     assert [r["outcome"] for r in records] == ["needs_more", "ready_for_review"]
     assert records[0]["research_id"] == records[1]["research_id"]

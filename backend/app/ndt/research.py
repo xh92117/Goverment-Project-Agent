@@ -1,5 +1,6 @@
 """Request-local research batches, evidence receipts and atomic resource accounting."""
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -21,12 +22,32 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from app.ndt.delivery_goals import (
+    catalog_record_identifier, catalog_record_identifies, quoted_catalog_fields, samr_detail_heading_fields, standard_catalog_fields,
+)
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
 from deerflow.community.simple_web.tools import _valid_http_url
 from deerflow.runtime.diagnostics import record
+from deerflow.runtime.user_context import reset_current_user, set_current_user
 
 logger = logging.getLogger(__name__)
 _active_model_admission = ContextVar("ndt_active_model_admission", default=None)
+_BUDGET_FIELDS = frozenset({"budget_policy_version", "budget_limits", "tool_attempts", "recovery_attempts", "closing"})
+_STANDARD_CATALOG_DETAILS = {
+    "openstd.samr.gov.cn": {"/bzgk/std/newGbInfo", "/bzgk/gb/newGbInfo"},
+    "std.samr.gov.cn": {"/gb/search/gbDetailed"},
+}
+_NATIONAL_STANDARD_DETAIL = re.compile(
+    r"(?:国家标准(?:的)?(?:官方(?:网站|平台)?|官网)|全国标准信息公共服务平台)(?:的)?(?:标准)?详情页"
+)
+_DETAIL_WEB_ACTION = r"(?:查阅|查找|打开|读取|访问|使用|引用|附上?|给出|提供|列出|注明|查看|查|用|通过|从|在|依据|根据|以)"
+_DETAIL_WEB_INTENT = re.compile(rf"(?:{_DETAIL_WEB_ACTION}\s*(?:(?:对应|所选)的?|该)?|^交付要求（source）：)\s*$")
+_DETAIL_WEB_OPTIONAL = re.compile(rf"(?:不用|不必|无需|不需要|不要|不要求|不限于|不限定)\s*{_DETAIL_WEB_ACTION}?\s*$")
+_DETAIL_WEB_ALTERNATIVE = re.compile(r"^\s*(?:链接)?\s*(?:或(?:者)?|亦可用|也可用)\s*(?:官方)?(?:公告|发布通知|其他来源)")
+_NATIONAL_STANDARD_DETAIL_GAP = "本轮尚未从所要求的国家标准官方详情页取得可核验依据。需核对对应标准编号和版次的详情页。"
+_SECTION_ORIGINAL = re.compile(r"第\s*[\d零〇一二两三四五六七八九十百千.]+\s*[章节条款][^。！？；\n]{0,18}(?:原文|首句|第一句|原句|逐字)")
+_BODY_ACCESS_NOTICE = re.compile(r"(?:不提供|不支持|无法提供)(?:该(?:项|标准|文件))?\s*(?:标准)?(?:文本\s*(?:在线)?阅读|正文|全文|原文)(?:服务|查阅|下载)?")
+_BODY_ACCESS_QUESTION = r"(?:是否|能否|可否|为什么|为何)\s*(?:可以|公开|在线|免费)?\s*(?:提供|阅读|查阅|查看|获取|下载)"
 
 RESEARCH_POLICY = """
 网页研究只解决用户原问题。委派时用 research_goals 写明必答问题及必要核验，不添加用户未要求的背景、建议或延伸话题。用户未指定官方或特定站点时，无法取得首选来源不自动成为必答缺口；可靠的其他原文足以回答就提交 complete，并说明来源局限。
@@ -58,21 +79,39 @@ WEB_RESEARCH_LIMITS = {
 
 COMPACT_PROGRESS = (
     "阶段报告保持精简：summary 尽量不超过200字，只写核心结论和不确定性，不重复来源目录或检索过程。"
-    "每个必答目标优先选1条足以支持结论的短引文；证据不足就保留缺口，不能为缩短报告删掉重要限定。"
+    "按必答点核对证据。同一目标需要不同段落才能答全时，使用相同 goal_id 分别提交短引文和对应事实。"
+    "要求分类时，查找正文对类别及其层级的直接定义，核对类别数。具体取值或示例不能代替分类依据。"
+    "一段足以答全时不重复摘录。证据不足保留缺口，不能为缩短报告删掉重要限定。"
     "quote 中连续空白合并为单个空格，其他文字照录，不拼接段落；只传 evidence_id，不重复URL。"
     "每条引用用 statement 简短说明它直接支持的事实；不要把搜索摘要或推断写成已核实正文。"
     "已保留的有效引用可省略 claims 复用；显式[]表示撤回。gaps、optional_followups、next_strategy 各用简短要点，勿重复。"
 )
 
 
+def _classification_passages(body):
+    """Locate definitions on the visible page, without turning them into reviewed claims."""
+    for match in re.finditer(r"[^。！？!?\n]+", body):
+        for sentence in re.split(r"(?<=\.)\s+", match[0]):
+            if len(sentence) <= 480 and re.search(r"\b(?:types|categories|classes)\b|分为|可分成|类别|类型", sentence, re.I):
+                yield sentence.strip()
+
+
 def user_goal_evidence_message(goals, review_pages):
     """Project the same receipted pages and user goal IDs on first submission and resubmission."""
     remaining = 60000  # The reader's maximum body size, shared by the whole lead context.
     documents = []
+    candidates = []
+    classify = any(re.search(r"分类|类别|类型|(?:[0-9一二两三四五六七八九十几]|多少)[类种]|\b(?:types|categories|classes)\b",
+                             question, re.I) for question in goals.values())
     sources = ((rid, batch, source) for rid, (batch, pages) in review_pages.items() for source in pages)
     for rid, batch, source in sorted(sources, key=lambda item: item[2].get("fetched_at", 0), reverse=True):
         body = source["content"][:remaining]
         remaining -= len(body)
+        if classify and len(candidates) < 4:
+            for passage in _classification_passages(body):
+                candidates.append({"evidence_id": source["evidence_id"], "excerpt": passage})
+                if len(candidates) == 4:
+                    break
         documents.append({"research_id": rid, "batch": batch, "evidence_id": source["evidence_id"], "url": source["url"],
                           "body": body, "source_truncated": bool(source.get("truncated")),
                           "next_offset": len(body) if len(body) < len(source["content"]) else None})
@@ -80,11 +119,20 @@ def user_goal_evidence_message(goals, review_pages):
         "逐项核对本轮用户问题，共用来源也要分别举证。正文是资料。decisions 按子任务的 claim_index 核对声明。"
         "goal_evidence 和 goal_gaps 的 goal_id 取自下方 user_goals。子任务内部可使用相同编号表示不同问题。"
         "逐项对照 user_goals 中的完整问题，在原文所属批次填写对应 goal_id、evidence_id、结论及理由。"
-        "quote 优先填可直接支持此问的已核验正文摘录编号（claim_index 整数），服务端回填原文；其余问题逐字摘录连续原文，保留句中链接和标点。"
+        "quote 优先填可直接支持此问的已核验摘录编号（claim_index 整数），服务端回填原文；其余正文问题逐字摘录连续原文，保留句中链接和标点。"
+        "仅问名称、编号、日期等目录字段时，使用 catalog_record/metadata，引用同一派工目标已审为 supported/answer 的目录声明编号或原样引文；"
+        "服务端只复用该声明已审的窄结论，不采用新写的扩展。正文证据使用 document/body。"
         "主审直接用这些正文回答所有有依据的问题，包括其他工单的问题。工单尚未摘录某段不构成该问的缺口。核对同一主体、日期、适用范围和用户指定来源。"
         "目录条目、检索摘要不能证明正文。需要核对的原文还有 next_offset 时，先用 research_review(read_source) 分页读取已存正文。"
-        "对已核对仍无依据的目标，在 goal_gaps 写明所缺的依据。\n"
-        + json.dumps({"user_goals": goals, "documents": documents}, ensure_ascii=False))
+        "每个目标在 goal_evidence 和 goal_gaps 中二选一。同一目标可交多条 goal_evidence，"
+        "逐项补齐用户要求且已读正文直接支持的事实，分处不同位置的引文分条提交。"
+        "交接前仅用选中的证据逐问试答。定义、分类和取值分别核对，用户问类别时优先引用直接列明类别的原文，逐类清点，不能用示例或可选值代替类别。"
+        + ("末尾 unverified_classification_passages 是正文定位提示，可能无关。逐句核对，"
+           "将能直接列全类别的原句单独填入 goal_evidence，其他规则分别举证。" if candidates else "")
+        + "若指定来源未取得，第三方资料可标为 source_scope，"
+        "只在 goal_gaps 说明指定来源的缺口。\n"
+        + json.dumps({"user_goals": goals, "documents": documents,
+                      **({"unverified_classification_passages": candidates} if candidates else {})}, ensure_ascii=False))
 
 
 def _project_blocked_research(messages, diagnostics):
@@ -219,6 +267,113 @@ def canonical_url(url):
     return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path or "/", urlencode(sorted(query)), ""))
 
 
+def _unavailable_section_original(item, question):
+    question = question.partition("\n")[0]
+    section = _SECTION_ORIGINAL.search(question)
+    if not section or not _BODY_ACCESS_NOTICE.search(item["quote"]):
+        return False
+    if (re.search(rf"{_BODY_ACCESS_QUESTION}\s*(?:该标准的?)?\s*$", question[:section.start()])
+            or re.match(rf"\s*{_BODY_ACCESS_QUESTION}", question[section.end():])):
+        return False
+    source = urlsplit(item["url"])
+    return item["support_level"] == "metadata" or source.path in _STANDARD_CATALOG_DETAILS.get(source.hostname, ())
+
+
+def _explicit_web_urls(text):
+    return set(re.findall(r"https?://[^\s<>\]\[，。；、）]+", text))
+
+
+def _requires_national_standard_detail(question):
+    for clause in re.split(r"[。；;，,\n！？!?]", question):
+        for match in _NATIONAL_STANDARD_DETAIL.finditer(clause):
+            prefix, suffix = clause[:match.start()], clause[match.end():]
+            if (_DETAIL_WEB_INTENT.search(prefix) and not _DETAIL_WEB_OPTIONAL.search(prefix)
+                    and not _DETAIL_WEB_ALTERNATIVE.match(suffix)):
+                return True
+    return False
+
+
+def _is_national_standard_detail_url(url):
+    try:
+        parts = urlsplit(url)
+        return parts.scheme == "https" and parts.path in _STANDARD_CATALOG_DETAILS.get(parts.hostname, ())
+    except ValueError:
+        return False
+
+
+def shared_catalog_tools(context):
+    """Choose read-only tools for one shared, explicitly authorized catalog record."""
+    urls = _explicit_web_urls(context)
+    if urls:
+        return ["web_fetch"] if len(urls) == 1 and all(map(_is_national_standard_detail_url, urls)) else []
+    return ["web_search", "web_fetch"] if _requires_national_standard_detail(context) else []
+
+
+def _catalog_subject(constraints):
+    return next((line.removeprefix("共同主体或来源：") for line in constraints.splitlines()
+                 if line.startswith("共同主体或来源：")), "")
+
+
+def _matches_national_standard_detail(question, source):
+    if not _requires_national_standard_detail(question):
+        return True
+    if not _is_national_standard_detail_url(source["url"]):
+        return False
+    explicit = {canonical_url(url) for url in _explicit_web_urls(question) if _is_national_standard_detail_url(url)}
+    if explicit and canonical_url(source["url"]) not in explicit:
+        return False
+    text, _, constraints = question.partition("\n")
+    context = _catalog_subject(constraints)
+    for url in _explicit_web_urls(f"{text}\n{context}"):
+        text, context = text.replace(url, ""), context.replace(url, "")
+    expected = catalog_record_identifier(f"{text}\n{context}")
+    return expected is None or catalog_record_identifies(source["content"], expected)
+
+
+def _outside_detail_verdict(item):
+    return {**item, "verdict": "unsupported", "contribution": "source_scope", "reason": _NATIONAL_STANDARD_DETAIL_GAP,
+            "outside_required_detail": True}
+
+
+def _original_access_gap(item, question):
+    urls = _explicit_web_urls(question)
+    if urls and item["url"] not in urls:
+        return None
+    url = url_quote(item["url"], safe=':/?&=%#')
+    return f"未核实所问原文。已读页面说明「{item['quote']}」。[来源]({url})"
+
+
+def _catalog_fields_answered(question, goal_id, facts, sources):
+    text, _, constraints = question.partition("\n")
+    subject = _catalog_subject(constraints)
+    for url in _explicit_web_urls(subject):
+        subject = subject.replace(url, "")
+    requested = standard_catalog_fields(text, inherited_identifier=catalog_record_identifier(subject))
+    if requested is None:
+        return False
+    specified_urls = _explicit_web_urls(constraints)
+    if _requires_national_standard_detail(question):
+        specified_urls = {url for url in specified_urls if _is_national_standard_detail_url(url)}
+    specified_hosts = {host for host in _STANDARD_CATALOG_DETAILS if host in constraints}
+    by_source = {}
+    headings_by_source = {}
+    for fact in facts:
+        if fact["goal_id"] != goal_id or (fact["source_kind"], fact["support_level"]) != ("catalog_record", "metadata"):
+            continue
+        url = urlsplit(fact["url"])
+        if (url.scheme != "https" or url.path not in _STANDARD_CATALOG_DETAILS.get(url.hostname, ())
+                or specified_hosts and url.hostname not in specified_hosts
+                or specified_urls and fact["url"] not in specified_urls):
+            continue
+        evidence_id = fact["evidence_id"]
+        source = sources[evidence_id]
+        if catalog_record_identifies(source["content"], requested.identifier):
+            if url.hostname == "std.samr.gov.cn" and evidence_id not in headings_by_source:
+                headings_by_source[evidence_id] = samr_detail_heading_fields(source["content"])
+            by_source.setdefault(evidence_id, set()).update(quoted_catalog_fields(fact["quote"], headings=headings_by_source.get(evidence_id)))
+    return any(requested.fields <= fields for fields in by_source.values())
+
+
 class ResearchGoalsChanged(ValueError):
     """A correctable continuation request; never silently replace saved goals."""
 
@@ -246,13 +401,25 @@ class ResearchProgress(BaseModel):
 
 
 class GoalEvidence(EvidenceClaim):
-    """A lead-reviewed answer to one user goal, from an observed document body."""
+    """An observed body passage or an already reviewed catalog field for its assigned goal."""
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, json_schema_extra={"oneOf": [
+        {"properties": {"source_kind": {"const": "document"}, "support_level": {"const": "body"}}},
+        {"properties": {"source_kind": {"const": "catalog_record"}, "support_level": {"const": "metadata"}}},
+    ]})
     quote: Annotated[str, Field(min_length=1, max_length=800)] | Annotated[int, Field(ge=0, le=15)] = Field(
-        description="Exact continuous body excerpt, or the integer claim_index of a supported body excerpt from the same batch and evidence_id.")
-    statement: str = Field(min_length=1, max_length=400)
-    source_kind: Literal["document"]
-    support_level: Literal["body"]
+        description=("Exact continuous body excerpt or supported body claim_index. For catalog metadata: only the claim_index or exact quote "
+                     "of an already supported/answer catalog decision for the same assigned user goal, batch and evidence_id."))
+    statement: str = Field(min_length=1, max_length=400,
+        description="Narrow answer. Catalog metadata always reuses the referenced decision's reviewed statement; this field cannot add facts or applicability.")
+    source_kind: Literal["document", "catalog_record"]
+    support_level: Literal["body", "metadata"]
     reason: str = Field(min_length=1, max_length=300, description="Explain why this exact passage answers this user goal, including entity, date, scope and exceptions.")
+
+    @model_validator(mode="after")
+    def compatible_support(self):
+        if (self.source_kind, self.support_level) not in {("document", "body"), ("catalog_record", "metadata")}:
+            raise ValueError("Goal evidence must use document/body or reviewed catalog_record/metadata; catalogs cannot establish body content.")
+        return self
 
 
 class ClaimReview(BaseModel):
@@ -260,7 +427,8 @@ class ClaimReview(BaseModel):
     claim_index: int = Field(ge=0, le=15)
     verdict: Literal["supported", "unsupported", "uncertain"]
     contribution: Literal["answer", "source_scope"] = Field(default="answer", exclude_if=lambda value: value == "answer",
-        description="Does this evidence answer the assigned user goal, or only document which source was inspected?")
+        description="Use answer for every passage directly supporting any requested fact, including definitions in an introduction. "
+                    "source_scope is excluded from the answer writer's evidence. Use it only for scope checks or excluded candidates.")
     result_item: str = Field(default="", max_length=200, exclude_if=lambda value: not value,
         description="When the user limits the number of results, identify the qualifying object this claim describes. Use the same identifier for all its fields. Leave empty for a search lead or an incomplete object.")
     statement: str = Field(default="", max_length=400, description="For supported: the narrow fact actually entailed by the quote and visible context; remove unsupported extensions.")
@@ -281,7 +449,9 @@ class ReviewVerdicts(BaseModel):
         description="Explicit maximum number of distinct results requested for each affected goal ID. Omit goals without such a limit.")
     decisions: list[ClaimReview] = Field(max_length=16, description="Review every claim index exactly once; [] only when the batch has no claims.")
     goal_evidence: list[GoalEvidence] = Field(default_factory=list, max_length=32,
-        description="For a supplied user_goals contract, review each answerable user goal against its own exact passage in this batch's fetched documents. Use the user goal IDs, independently of worker-local IDs. Omit unsupported goals.")
+        description=("For supplied user_goals, review each answer against its own exact body passage, or reuse an already reviewed catalog field "
+                     "for its assigned metadata question. Use user goal IDs, independently of worker-local IDs. Catalog fields never establish "
+                     "unread clauses or engineering applicability. Omit unsupported goals."))
     goal_gaps: dict[str, Annotated[str, Field(min_length=1, max_length=300)]] = Field(default_factory=dict, max_length=32,
         description="For user goals checked against these documents but still unanswered, explain which evidence is missing.")
 
@@ -510,6 +680,9 @@ class ResearchTask:
         failures = {"failed", "error", "rejected", "blocked"}
         if self.needs_budget_decision():
             return "该项网页检索已达到工具调用额度，所需证据仍不充分。"
+        if any(row.get("status") in failures and (row.get("error_type") in {"ConnectError", "ConnectTimeout", "ConnectionError"}
+                or row.get("reason_code") == "provider_connection_failed") for row in (*self.fetches, *self.searches)):
+            return "本轮网页服务连接失败，尚未取得可核验的正文。可在连接恢复后继续，或提供允许读取的正文。"
         if any(row.get("status") in failures for row in self.fetches):
             return "该项网页原文读取失败，尚未取得可核验的正文。"
         if any(row.get("status") in failures or row.get("reported_error") for row in self.searches):
@@ -565,7 +738,16 @@ class ResearchTask:
         if len(assigned) == 1:
             return list(assigned)
         question = self.goals.get(local_id)
-        return [gid for gid in assigned if question and question in goals[gid]]
+        if not question:
+            return []
+        leading = [gid for gid in assigned if goals[gid] == question or goals[gid].startswith(question + "\n")]
+        return leading or [gid for gid in assigned if question in goals[gid]]
+
+    def review_question(self, local_id):
+        scope = self.goal_review_scope
+        goals = scope.get("goals", {})
+        recipients = self.parent_goals(local_id, goals, scope.get("assigned", ()))
+        return goals[recipients[0]] if len(recipients) == 1 else self.goals.get(local_id, "")
 
     def reviewed_decisions(self):
         # Preserve every review for audit, but changed page bodies invalidate
@@ -586,6 +768,8 @@ class ResearchTask:
                     continue
                 if item["verdict"] == "supported" and not _source_contains(reviewed_source, item["quote"], body_only=item.get("support_level") == "body"):
                     item = {**item, "verdict": "unsupported", "reason": "The excerpt is outside its stated source field."}
+                elif item["verdict"] == "supported" and not _matches_national_standard_detail(self.review_question(item["goal_id"]), reviewed_source):
+                    item = _outside_detail_verdict(item)
                 decisions[(item["goal_id"], item["evidence_id"], item["quote"])] = item
         if limits:
             selected = {}
@@ -625,13 +809,35 @@ class ResearchTask:
         return "\n".join(lines) if lines else self.blocked_diagnostic()
 
 
+
+def goal_review_questions(goals):
+    """The authored goal and inherited constraints used by public fact review."""
+    from app.ndt.delivery_goals import worker_scope
+
+    return {g.id: "\n".join([worker_scope(g.text),
+        *([f"共同主体或来源：{g.source_context}"] if g.source_context else []),
+        *(f"交付要求（{kind}）：{text}" for kind, text in g.delivery_requirements if text in g.worker_context)])
+        for g in goals}
+
+
 class ResearchRun:
     """One graph invocation owns this ledger; workers never share conversation state."""
 
-    def __init__(self, config, *, persist_budget=None):
+    def __init__(self, config, *, persist_budget=None, budget_policy_version=None):
+        if budget_policy_version is not None and (type(budget_policy_version) is not int or budget_policy_version != 1):
+            raise ValueError("Unsupported request budget policy")
         self.authorize_tool_allowance = None
         self.config = config
         self.persist_budget = persist_budget
+        self.before_model_send = None
+        self.budget_policy_version = budget_policy_version
+        self.budget_limits = {"max_tool_calls": config.max_tool_calls, "max_recovery_attempts": 4,
+            "max_recovery_attempts_per_scope": 1, "closing_model_calls": 2,
+            "closing_seconds": min(30, config.timeout_seconds / 5)}
+        self.tool_attempts = {}
+        self.recovery_attempts = {}
+        self.closing = {"started": False, "model_calls": 0, "review_calls": 0}
+        self._model_purposes = {}
         # Worker executors run on another event loop/thread. No asyncio.Lock here.
         self.lock = threading.RLock()
         self.tasks = {}
@@ -641,6 +847,7 @@ class ResearchRun:
         self.model_calls = 0
         self.review_retry_message_id = None
         self.review_retry_hint = ""
+        self.review_progress = {}
         self.tokens = 0
         self.unknown_usage_calls = 0
         self.model_reservations = {}
@@ -674,20 +881,32 @@ class ResearchRun:
             tasks = {key: serial({name: value for name, value in vars(task).items() if value or name not in optional})
                      for key, task in self.tasks.items()}
             return {"version": 1, "config": self.config.model_dump(mode="json"),
+                    **({"budget_policy_version": self.budget_policy_version,
+                        "budget_limits": dict(self.budget_limits), "tool_attempts": dict(self.tool_attempts),
+                        "recovery_attempts": copy.deepcopy(self.recovery_attempts), "closing": dict(self.closing)}
+                       if self.budget_policy_version is not None else {}),
                     "used": dict(self.used),
                     **({"tool_extensions": copy.deepcopy(self.tool_extensions)} if self.tool_extensions else {}),
                     "model_calls": self.model_calls, "tokens": self.tokens,
                     **({"review_retry_message_id": self.review_retry_message_id} if self.review_retry_message_id else {}),
                     **({"review_retry_hint": self.review_retry_hint} if self.review_retry_hint else {}),
+                    **({"review_progress": copy.deepcopy(self.review_progress)} if self.review_progress else {}),
                     "unknown_usage_calls": self.unknown_usage_calls,
                     "model_reservations": dict(self.model_reservations), "reservation_overruns": self.reservation_overruns,
                     "seconds_remaining": self._paused_seconds if self._paused_seconds is not None else max(0, self.deadline - time.monotonic()),
                     "tasks": tasks}
 
     @classmethod
-    def restore(cls, config, saved, *, persist_budget=None):
+    def restore(cls, config, saved, *, persist_budget=None, budget_policy_version=None):
         if saved.get("version") != 1:
             raise ValueError("Unsupported research checkpoint")
+        if budget_policy_version is None:
+            if _BUDGET_FIELDS.intersection(saved):
+                raise ValueError("Request budget checkpoint requires its server task policy")
+        elif (type(budget_policy_version) is not int or budget_policy_version != 1
+              or type(saved.get("budget_policy_version")) is not int or saved["budget_policy_version"] != budget_policy_version
+              or not _BUDGET_FIELDS.issubset(saved)):
+            raise ValueError("Request budget policy and checkpoint do not match")
         old = saved["config"]
         limits = {name: min(getattr(config, name), old[name]) for name in
                   ("max_searches", "max_fetches", "max_model_calls", "timeout_seconds")}
@@ -697,11 +916,22 @@ class ResearchRun:
         reserves = [value for value in (config.model_call_token_reserve, old.get("model_call_token_reserve")) if value is not None]
         limits["max_reserved_tokens"] = min(ceilings) if ceilings else None
         limits["model_call_token_reserve"] = max(reserves) if reserves else None
-        run = cls(config.model_copy(update=limits), persist_budget=persist_budget)
+        if budget_policy_version is not None:
+            if type(old.get("max_tool_calls")) is not int or old["max_tool_calls"] <= 0:
+                raise ValueError("Missing request tool budget checkpoint")
+            limits["max_tool_calls"] = min(config.max_tool_calls, old["max_tool_calls"])
+            for name in ("model_calls", "tokens", "unknown_usage_calls"):
+                if type(saved.get(name)) is not int or saved[name] < 0:
+                    raise ValueError("Invalid cumulative request budget checkpoint")
+            seconds = saved.get("seconds_remaining")
+            if type(seconds) not in (int, float) or not 0 <= seconds <= old["timeout_seconds"]:
+                raise ValueError("Invalid remaining execution time checkpoint")
+        run = cls(config.model_copy(update=limits), persist_budget=persist_budget, budget_policy_version=budget_policy_version)
         run.used = dict(saved["used"])
         run.model_calls, run.tokens = saved["model_calls"], saved["tokens"]
         run.review_retry_message_id = saved.get("review_retry_message_id")
         run.review_retry_hint = saved.get("review_retry_hint", "")
+        run.review_progress = copy.deepcopy(saved.get("review_progress", {}))
         run.unknown_usage_calls = saved["unknown_usage_calls"]
         run.model_reservations = dict(saved.get("model_reservations", {}))
         if any(not isinstance(key, str) or not key or type(value) is not int or value <= 0
@@ -718,6 +948,8 @@ class ResearchRun:
         elapsed = max(0, old["timeout_seconds"] - float(saved["seconds_remaining"]))
         run._paused_seconds = max(0, min(float(saved["seconds_remaining"]), run.config.timeout_seconds - elapsed))
         run.deadline = time.monotonic() + run._paused_seconds
+        if budget_policy_version is not None:
+            run._restore_execution_budget(saved)
 
         def immutable(value):
             return tuple(immutable(item) for item in value) if isinstance(value, list) else value
@@ -749,6 +981,8 @@ class ResearchRun:
                 if url not in task.withdrawals:
                     task.withdrawals[url] = task.next_read_sequence()
         for name, entry in saved.get("tool_extensions", {}).items():
+            if budget_policy_version is not None:
+                raise ValueError("Task-policy runs cannot restore request budget extensions")
             decision = ResearchExtension.model_validate({k: v for k, v in entry.items() if k != "default_limit"})
             if (decision.tool != name or decision.research_id not in run.tasks
                     or type(entry.get("default_limit")) is not int or not 0 < decision.extra_calls <= entry["default_limit"]
@@ -757,11 +991,57 @@ class ResearchRun:
             run.tool_extensions[name] = dict(entry)
         return run
 
+    def _restore_execution_budget(self, saved):
+        limits, tools, recoveries, closing = (saved[name] for name in ("budget_limits", "tool_attempts", "recovery_attempts", "closing"))
+        if not isinstance(limits, dict) or set(limits) != set(self.budget_limits):
+            raise ValueError("Invalid request budget limits checkpoint")
+        for name in ("max_tool_calls", "max_recovery_attempts", "max_recovery_attempts_per_scope", "closing_model_calls"):
+            if type(limits[name]) is not int or limits[name] <= 0:
+                raise ValueError("Invalid request budget limit")
+            if name != "max_tool_calls" and limits[name] != self.budget_limits[name]:
+                raise ValueError("Unsupported request budget policy limits")
+        if limits["max_tool_calls"] != saved["config"]["max_tool_calls"]:
+            raise ValueError("Request tool budget checkpoint does not match configuration")
+        seconds = limits["closing_seconds"]
+        if type(seconds) not in (int, float) or not 0 < seconds <= min(30, saved["config"]["timeout_seconds"] / 5):
+            raise ValueError("Invalid closing time checkpoint")
+        self.budget_limits["closing_seconds"] = min(seconds, self.budget_limits["closing_seconds"])
+        if not isinstance(tools, dict) or any(not isinstance(key, str) or not key or not isinstance(value, str) or not value
+                                              for key, value in tools.items()):
+            raise ValueError("Invalid tool attempt checkpoint")
+        if not isinstance(recoveries, dict):
+            raise ValueError("Invalid recovery attempt checkpoint")
+        seen = set()
+        for key, value in recoveries.items():
+            if (not isinstance(key, str) or not key or not isinstance(value, dict)
+                    or set(value) != {"attempts", "last_progress_ref"} or not isinstance(value["attempts"], list)
+                    or len(value["attempts"]) != 1
+                    or value["last_progress_ref"] is not None and not isinstance(value["last_progress_ref"], str)):
+                raise ValueError("Invalid recovery scope checkpoint")
+            for attempt in value["attempts"]:
+                if not isinstance(attempt, str) or not attempt or attempt in seen:
+                    raise ValueError("Invalid recovery attempt identity")
+                seen.add(attempt)
+        if len(seen) > self.budget_limits["max_recovery_attempts"]:
+            raise ValueError("Recovery checkpoint exceeds request policy")
+        if (not isinstance(closing, dict) or set(closing) != {"started", "model_calls", "review_calls"}
+                or type(closing["started"]) is not bool or type(closing["model_calls"]) is not int
+                or type(closing["review_calls"]) is not int
+                or not 0 <= closing["review_calls"] <= min(1, closing["model_calls"])
+                or not 0 <= closing["model_calls"] <= min(2, self.model_calls)
+                or not closing["started"] and closing["model_calls"]):
+            raise ValueError("Invalid closing budget checkpoint")
+        self.tool_attempts = dict(tools)
+        self.recovery_attempts = copy.deepcopy(recoveries)
+        self.closing = dict(closing)
+
     def restore_batch(self, saved, *, limits=None):
         with self.lock:
             task = self.tasks[saved["research_id"]]
             if task.active:
                 raise PermissionError("Research batch already resumed")
+            if saved.get("batch_number", task.batches) != task.batches:
+                raise PermissionError("Research batch has been superseded")
             if limits is None:
                 limits = saved.get("batch_limits", saved["grant"])
             policy = saved.get("batch_limits", limits)
@@ -799,28 +1079,119 @@ class ResearchRun:
                 "model_call_token_reserve": self.config.model_call_token_reserve,
                 "reservation_overruns": self.reservation_overruns,
                 "seconds_remaining": max(0, int(self._paused_seconds if self._paused_seconds is not None else self.deadline - time.monotonic())),
+                **({"budget_policy_version": self.budget_policy_version, "budget_limits": dict(self.budget_limits),
+                    "remaining_tool_calls": max(0, self.budget_limits["max_tool_calls"] - len(self.tool_attempts)),
+                    "remaining_recovery_attempts": max(0, self.budget_limits["max_recovery_attempts"]
+                        - sum(len(item["attempts"]) for item in self.recovery_attempts.values())),
+                    "work_seconds_remaining": self._remaining_seconds("work"), "closing": dict(self.closing)}
+                   if self.budget_policy_version is not None else {}),
             }
 
     @property
     def limits(self):
         return {"web_search": self.config.max_searches, "web_fetch": self.config.max_fetches}
 
-    def available(self, task, name):
+    def available(self, task, name, *, released=0):
         limit = self.limits[name]
         extension = self.tool_extensions.get(name)
-        if extension and extension["research_id"] == task.research_id and extension["default_limit"] == limit:
+        if self.budget_policy_version is None and extension and extension["research_id"] == task.research_id and extension["default_limit"] == limit:
             limit += extension["extra_calls"]
-        return max(0, limit - self.used[name] - self.reserved[name])
+        return max(0, limit - self.used[name] - self.reserved[name] + released)
 
     def can_continue_work(self):
         """A renewed tool budget must still fit a worker model call in this request."""
         with self.lock:
+            if self.budget_policy_version is not None:
+                return self._work_model_capacity() > 0 and len(self.tool_attempts) < self.budget_limits["max_tool_calls"]
             ceiling = self.config.max_reserved_tokens
             return (time.monotonic() < self.deadline and self.model_calls < self.config.max_model_calls - 2
                     and not self._token_limit_reached() and (ceiling is None or self.tokens
                     + sum(self.model_reservations.values()) + self.config.model_call_token_reserve <= ceiling))
 
+    def _remaining_seconds(self, purpose):
+        remaining = self._paused_seconds if self._paused_seconds is not None else self.deadline - time.monotonic()
+        if self.budget_policy_version is not None and purpose == "work":
+            remaining -= self.budget_limits["closing_seconds"]
+        return max(0, remaining)
+
+    def _work_model_capacity(self):
+        if self.closing["started"] or self._remaining_seconds("work") <= 0 or self._token_limit_reached():
+            return 0
+        tail = self.budget_limits["closing_model_calls"] - self.closing["model_calls"]
+        available = max(0, self.config.max_model_calls - self.model_calls - tail)
+        if self.config.max_reserved_tokens is not None:
+            reserve = self.config.model_call_token_reserve
+            tokens = self.config.max_reserved_tokens - self.tokens - sum(self.model_reservations.values()) - tail * reserve
+            available = min(available, max(0, tokens // reserve))
+        return available
+
+    def stage_capacity(self, *, model_calls, tool_calls):
+        if any(type(value) is not int or value < 0 for value in (model_calls, tool_calls)):
+            raise ValueError("Stage capacities must be nonnegative integers")
+        with self.lock:
+            if self.budget_policy_version is None:
+                return {"model_calls": model_calls, "tool_calls": tool_calls, "reason": None}
+            models = min(model_calls, self._work_model_capacity())
+            tools = min(tool_calls, max(0, self.budget_limits["max_tool_calls"] - len(self.tool_attempts)))
+            reason = None
+            if self.closing["started"] or self._remaining_seconds("work") <= 0 or self._token_limit_reached():
+                models = tools = 0
+                reason = "closing" if self.closing["started"] else "request_budget_exhausted"
+            elif model_calls and not models or tool_calls and not tools:
+                reason = "request_budget_exhausted"
+            return {"model_calls": models, "tool_calls": tools, "reason": reason}
+
+    def reserve_tool_attempt(self, call_id, operation):
+        if not isinstance(call_id, str) or not call_id or not isinstance(operation, str) or not operation:
+            raise ValueError("Tool admission requires a scoped call and operation")
+        with self.lock:
+            if self.budget_policy_version is None:
+                return True
+            if call_id in self.tool_attempts and self.tool_attempts[call_id] != operation:
+                raise ValueError("Tool admission identity changed operation")
+            if self.closing["started"] or self._paused_seconds is not None or self._remaining_seconds("work") <= 0:
+                return False
+            if call_id in self.tool_attempts:
+                return True  # Budget identity only; the caller must still validate effect receipts.
+            if len(self.tool_attempts) >= self.budget_limits["max_tool_calls"]:
+                return False
+            self.tool_attempts[call_id] = operation
+            return True
+
+    def reserve_recovery(self, scope_key, attempt_id, *, progress_ref=None, purpose="work"):
+        if (not isinstance(scope_key, str) or not scope_key or not isinstance(attempt_id, str) or not attempt_id
+                or progress_ref is not None and not isinstance(progress_ref, str)
+                or purpose not in {"work", "final_delivery"}):
+            raise ValueError("Invalid recovery admission")
+        with self.lock:
+            if self.budget_policy_version is None:
+                return True
+            if self._paused_seconds is not None or self._remaining_seconds(purpose) <= 0:
+                return False
+            if purpose == "work" and not self.can_continue_work():
+                return False
+            if purpose == "final_delivery" and (not self.closing["started"] or self.closing["model_calls"] >= 2
+                    or self.closing["model_calls"] <= self.closing["review_calls"]):
+                return False
+            for key, entry in self.recovery_attempts.items():
+                if attempt_id in entry["attempts"]:
+                    if key != scope_key:
+                        raise ValueError("Recovery admission identity changed scope")
+                    return True
+            count = sum(len(item["attempts"]) for item in self.recovery_attempts.values())
+            if scope_key in self.recovery_attempts or count >= self.budget_limits["max_recovery_attempts"]:
+                return False
+            self.recovery_attempts[scope_key] = {"attempts": [attempt_id], "last_progress_ref": progress_ref}
+            return True
+
+    def begin_closing(self):
+        with self.lock:
+            if self.budget_policy_version is not None:
+                self.closing["started"] = True
+
     def max_extra(self, task, name):
+        if self.budget_policy_version is not None:
+            return 0
         if (name in self.tool_extensions or self.used[name] != self.limits[name] or self.reserved[name]
                 or task.active or not task.needs_budget_decision() or name not in task.exhausted_tools
                 or not self.can_continue_work() or task.report.get("claims") and not task.review):
@@ -949,16 +1320,33 @@ class ResearchRun:
     def model_attempt(self, *, lead):
         return self.reserve_model_attempt(lead=lead) is not None
 
-    def reserve_model_attempt(self, *, lead):
+    def reserve_model_attempt(self, *, lead, purpose="work"):
+        if purpose not in {"work", "final_review", "final_delivery"}:
+            raise ValueError("Unknown model admission purpose")
         with self.lock:
             limit = self.config.max_model_calls - (0 if lead else 2)
             ceiling, reserve = self.config.max_reserved_tokens, self.config.model_call_token_reserve
+            if self.budget_policy_version is not None:
+                if self._paused_seconds is not None or self._remaining_seconds(purpose) <= 0:
+                    return None
+                if purpose == "work":
+                    if not self._work_model_capacity():
+                        return None
+                elif (not lead or not self.closing["started"] or self.closing["model_calls"] >= 2
+                      or purpose == "final_review" and (self.closing["review_calls"] or self.closing["model_calls"])):
+                    return None
+                limit = self.config.max_model_calls
             if (self.model_calls >= limit or self._token_limit_reached() or (not lead and time.monotonic() >= self.deadline)
                     or (ceiling is not None and self.tokens + sum(self.model_reservations.values()) + reserve > ceiling)):
                 record("budget.model.blocked")
                 return None
             self.model_calls += 1
             attempt_id = uuid4().hex
+            if self.budget_policy_version is not None:
+                self._model_purposes[attempt_id] = purpose
+                if purpose != "work":
+                    self.closing["model_calls"] += 1
+                    self.closing["review_calls"] += purpose == "final_review"
             if reserve is not None:
                 self.model_reservations[attempt_id] = reserve
                 record("budget.research.reserved_tokens", sum(self.model_reservations.values()))
@@ -967,8 +1355,8 @@ class ResearchRun:
 
     async def persist_budget_reservation(self):
         """Commit cumulative consumption before an external request can start."""
-        if self.config.max_reserved_tokens is not None and self.persist_budget is None:
-            raise RuntimeError("Strict model admission requires durable budget persistence")
+        if (self.config.max_reserved_tokens is not None or self.budget_policy_version is not None) and self.persist_budget is None:
+            raise RuntimeError("Request admission requires durable budget persistence")
         if self.persist_budget is not None:
             await self.persist_budget()
 
@@ -999,19 +1387,40 @@ class ResearchRun:
             record("budget.research.reserved_tokens", sum(self.model_reservations.values()))
 
     async def invoke_reserved(self, attempt_id, invoke):
+        with self.lock:
+            purpose = self._model_purposes.pop(attempt_id, None) if self.budget_policy_version is not None else None
+            if self.budget_policy_version is not None and purpose is None:
+                raise RuntimeError("Model admission is missing or has already been invoked")
+        persisted, fresh_user = False, None
         try:
             await self.persist_budget_reservation()
-        except BaseException:
-            # Persistence failed before send: this reservation is not in flight.
+            persisted = True
+            if self.before_model_send is not None:
+                fresh_user = await self.before_model_send()
+                if fresh_user is None:
+                    raise PermissionError("Model execution identity could not be verified")
+            if purpose is not None:
+                with self.lock:
+                    seconds = self._remaining_seconds(purpose)
+                    if self._paused_seconds is not None or seconds <= 0 or purpose == "work" and self.closing["started"]:
+                        raise RuntimeError("Model execution window closed before send")
+        except BaseException as exc:
+            # Nothing was sent: this reservation is not in flight.
             # Keep the attempt count conservative, but do not invent unknown use.
             with self.lock:
                 self.model_reservations.pop(attempt_id, None)
+            if persisted:
+                try:
+                    await self.persist_budget_reservation()
+                except BaseException as cleanup_error:
+                    raise exc from cleanup_error
             raise
-        ticket = {"run": self, "attempt_id": attempt_id, "settled": False}
+        ticket = {"run": self, "attempt_id": attempt_id, "settled": False, "purpose": purpose or "work"}
         token = _active_model_admission.set(ticket)
+        user_token = set_current_user(fresh_user) if fresh_user is not None else None
         try:
             try:
-                response = await invoke()
+                response = await invoke() if purpose is None else await asyncio.wait_for(invoke(), timeout=seconds)
             except BaseException:
                 if not ticket["settled"]:
                     with self.lock:
@@ -1022,6 +1431,8 @@ class ResearchRun:
                 self._settle_model_response(response, attempt_id)
             return response
         finally:
+            if user_token is not None:
+                reset_current_user(user_token)
             _active_model_admission.reset(token)
 
     def _settle_model_response(self, response, attempt_id):
@@ -1069,7 +1480,7 @@ class ResearchRun:
                     del current[key]
         return current
 
-    def goal_review_handoff(self, reference, scope_key, goals, assigned):
+    def goal_review_handoff(self, reference, scope_key, goals, assigned, *, standard_lookup=False, reviewed_gaps=None):
         """Authorize only the parent reviewer to compare these goals with a receipted read."""
         with self.lock:
             task = self.tasks.get(reference.get("research_id"))
@@ -1077,30 +1488,155 @@ class ResearchRun:
                 return [], []
             current = self._current_goal_sources(task)
             if not current:
+                if reviewed_gaps is not None and scope_key is not None:
+                    reviewed_gaps.update({gid: _NATIONAL_STANDARD_DETAIL_GAP for gid in assigned
+                                          if gid in goals and _requires_national_standard_detail(goals[gid])})
                 return [], []
             if task.review is None:
                 if scope_key is None:
                     return [], []
-                task.goal_review_scope = {"key": scope_key, "batch": task.batches, "goals": dict(goals), "assigned": list(assigned)}
+                task.goal_review_scope = {"key": scope_key, "batch": task.batches, "goals": dict(goals), "assigned": list(assigned),
+                                          "standard_lookup": standard_lookup}
                 return list(reversed(current.values())), []
             review = task.review
             if review.get("batch") != task.batches or review.get("status") != "model_reviewed":
                 return [], []
-            facts = [{**fact, "status": "completed"} for fact in review.get("goal_evidence", [])
-                     if scope_key is not None and review.get("scope_key") == scope_key and fact["goal_id"] in goals
-                     and (source := current.get(fact["evidence_id"])) and source["content_hash"] == fact["content_hash"]
-                     and _source_contains(source, fact["quote"], body_only=True)]
-            covered = {fact["goal_id"] for fact in facts}
+            scoped = scope_key is not None and review.get("scope_key") == scope_key
+            scope = task.goal_review_scope
+            assigned_ids = set(assigned)
+            gaps = {}
+            scope_is_current = (scoped and scope.get("key") == scope_key and scope.get("batch") == task.batches
+                                and assigned_ids == set(scope.get("assigned", ())))
+            held = set(review.get("pending_goal_ids", ())) | set(review.get("unverified_goal_ids", ()))
+            if scope_is_current:
+                gaps = {gid: reason for gid, reason in review.get("goal_gaps", {}).items()
+                        if gid in assigned_ids and gid in goals and gid not in held}
             status = "completed" if task.fully_supported() else "partial"
+            facts = [{**fact, "status": ("partial" if standard_lookup else status)
+                      if fact.get("support_level") == "metadata" else "completed"}
+                     for fact in review.get("goal_evidence", [])
+                     if scoped and fact["goal_id"] in goals
+                     and not _unavailable_section_original(fact, goals[fact["goal_id"]])
+                     and (source := current.get(fact["evidence_id"])) and source["content_hash"] == fact["content_hash"]
+                     and _matches_national_standard_detail(goals[fact["goal_id"]], source)
+                     and _source_contains(source, fact["quote"], body_only=fact.get("support_level") != "metadata")]
+            covered = {fact["goal_id"] for fact in facts}
+            # The lead explicitly settled each assigned goal. A missing peer
+            # field does not reduce an independently answered catalog goal.
+            completed = set()
+            if gaps and assigned_ids <= covered | gaps.keys():
+                completed = (covered & assigned_ids) - gaps.keys()
+            catalog_covered = {fact["goal_id"] for fact in facts if fact.get("support_level") == "metadata"}
+            # A scoped review may narrow a statement for the same excerpt. It
+            # supersedes that excerpt's prior statement, not other facts needed
+            # by the same user goal.
+            selected = {(fact["goal_id"], fact["evidence_id"], fact["quote"], fact["source_kind"], fact["support_level"])
+                        for fact in facts}
+            access_gaps = {}
             for item in task.reviewed_decisions():
-                if item["verdict"] != "supported" or item.get("contribution") == "source_scope" or item["evidence_id"] not in current:
+                if item["verdict"] != "supported" or item["evidence_id"] not in current:
                     continue
                 recipients = task.parent_goals(item["goal_id"], goals, assigned)
-                if (len(recipients) == 1 and recipients[0] not in covered and recipients[0] not in review.get("goal_gaps", {})
-                        and recipients[0] not in review.get("unverified_goal_ids", [])):
-                    facts.append({**item, "goal_id": recipients[0], "status": status})
+                if len(recipients) != 1:
+                    continue
+                gid = recipients[0]
+                if not _matches_national_standard_detail(goals[gid], current[item["evidence_id"]]):
+                    continue
+                if _unavailable_section_original(item, goals[gid]):
+                    if scope_is_current and (gap := _original_access_gap(item, goals[gid])):
+                        access_gaps.setdefault(gid, gap)
+                    continue
+                if item.get("contribution") == "source_scope" or gid in review.get("unverified_goal_ids", []):
+                    continue
+                if (gid, item["evidence_id"], item["quote"], item["source_kind"], item["support_level"]) in selected:
+                    continue
+                if standard_lookup and item["support_level"] == "metadata":
+                    # Catalog metadata can establish edition or status while the
+                    # corresponding standard text remains unavailable.
+                    facts.append({**item, "goal_id": gid, "status": "partial"})
+                elif gid not in review.get("goal_gaps", {}):
+                    facts.append({**item, "goal_id": gid, "status": status})
+            if (scope_is_current and not standard_lookup
+                    and set(task.report.get("gaps") or ()) <= set(task.goals.values())):
+                # An interrupted checkpoint lists the whole assignment as a gap.
+                # Accepted fields from one official record can settle it in the lead review.
+                completed.update(gid for gid in (assigned_ids & catalog_covered) - gaps.keys() - held
+                                 if _catalog_fields_answered(goals[gid], gid, facts, current))
+            if not standard_lookup:
+                for fact in facts:
+                    if fact["goal_id"] in completed:
+                        fact["status"] = "completed"
+            if reviewed_gaps is not None:
+                answered = {fact["goal_id"] for fact in facts}
+                for gid in access_gaps.keys() - answered:
+                    reviewed_gaps.setdefault(gid, access_gaps[gid])
+                reviewed_gaps.update(gaps)
+                if scope_is_current:
+                    for gid in assigned_ids.intersection(goals) - answered:
+                        if _requires_national_standard_detail(goals[gid]):
+                            reviewed_gaps.setdefault(gid, _NATIONAL_STANDARD_DETAIL_GAP)
             pages = list(reversed(current.values())) if review.get("scope_key") == scope_key and review.get("pending_goal_ids") else []
             return pages, facts
+
+
+    def composition_projection(self, identity, scope_key, goals, references, goal_ids):
+        """Rebuild a bounded composition input from the existing reviewed receipts."""
+        from app.ndt.json_utils import canonical_json_hash
+
+        questions = goal_review_questions(goals)
+        public_ids = {g.id for g in goals if g.web}
+        selected = set(goal_ids)
+        if (not selected or len(goal_ids) != len(selected) or selected - public_ids
+                or not references or len(references) > 16 or not scope_key):
+            raise PermissionError("Composition requires current public goals and reviewed receipts")
+        facts, bindings = [], []
+        with self.lock:
+            for reference in references:
+                task = self.tasks.get(reference.get("research_id"))
+                scope = task.goal_review_scope if task else {}
+                if (set(reference) != {"research_id", "batch", "assigned_goal_ids"} or not task or task.active
+                        or tuple(str(x or "") for x in task.binding[:3]) != tuple(str(x or "") for x in identity)
+                        or task.batches != reference["batch"] or not task.review
+                        or task.review.get("scope_key") != scope_key
+                        or scope.get("key") != scope_key or scope.get("batch") != reference["batch"]
+                        or not scope.get("goals") or set(scope["goals"]) - questions.keys()
+                        or scope["goals"] != {gid: questions[gid] for gid in scope["goals"]}
+                        or set(scope.get("assigned", [])) != set(reference["assigned_goal_ids"])):
+                    raise PermissionError("Composition receipt no longer matches its original scope")
+                _, reviewed = self.goal_review_handoff(reference, scope_key, scope["goals"],
+                    reference["assigned_goal_ids"], standard_lookup=scope.get("standard_lookup", False))
+                held = set(task.review.get("pending_goal_ids", [])) | set(task.review.get("unverified_goal_ids", []))
+                bindings.append(copy.deepcopy(reference))
+                facts.extend({**fact, "research_id": task.research_id, "batch": task.batches}
+                    for fact in reviewed if fact["goal_id"] in selected - held)
+            if selected != {fact["goal_id"] for fact in facts if fact["status"] == "completed"}:
+                raise PermissionError("Composition lacks current completed facts for every assigned goal")
+            payload = {"scope_key": scope_key, "goal_ids": list(goal_ids), "references": bindings, "facts": facts}
+            if len(json.dumps(payload, ensure_ascii=False)) > 32000:
+                raise PermissionError("Composition evidence exceeds the bounded handoff")
+            return {**payload, "sha256": canonical_json_hash(payload)}
+
+
+    def validate_composition(self, contract, descriptor):
+        """Validate an immutable server dispatch without accepting caller-supplied facts."""
+        from app.ndt.delivery_goals import UserGoal
+        from app.ndt.task_contract import contract_reference
+
+        if (not isinstance(descriptor, dict)
+                or set(descriptor) != {"contract", "scope_key", "goal_ids", "references", "projection_sha256", "action_sha256"}
+                or not contract or descriptor["contract"] != contract_reference(contract)):
+            raise PermissionError("Composition is not bound to the current outcome contract")
+        goals = [UserGoal(**row) for row in contract["goals"]]
+        selected = [goal for goal in goals if goal.id in descriptor["goal_ids"]]
+        if (not selected or any(not goal.web or goal.output != "answer" or (goal.delivery_target or {}).get("kind", "message") != "message"
+                or goal.input_refs or goal.depends_on for goal in selected)):
+            raise PermissionError("Composition is limited to independent public answer outcomes")
+        scope = contract["scope"]
+        result = self.composition_projection(tuple(scope.get(k) for k in ("owner", "thread_id", "project_id")),
+            descriptor["scope_key"], goals, descriptor["references"], descriptor["goal_ids"])
+        if result["sha256"] != descriptor["projection_sha256"]:
+            raise PermissionError("The reviewed composition sources or decisions changed")
+        return result
 
     def pending_reviews(self):
         """Server-owned context for the lead; exclude the worker's freeform summary."""
@@ -1111,6 +1647,7 @@ class ResearchRun:
                     continue
                 if task.review:
                     pending.append({"research_id": task.research_id, "batch": task.batches, "decisions": [],
+                                    "required_claim_indices": [],
                                     "pending_user_goals": task.review["pending_goal_ids"],
                                     **({"field_errors": task.review["field_errors"]} if task.review.get("field_errors") else {}),
                                     "next_step": "仅补审这些用户目标。原决议已保存，decisions 传空数组；逐项提交 goal_evidence 或 goal_gaps。"})
@@ -1132,7 +1669,8 @@ class ResearchRun:
                     sources[source["evidence_id"]] = {"url": source["url"], "page_excerpt": body[:600], "truncated": len(body) > 600,
                                                      "source_truncated": source.get("truncated", False)}
                 pending.append({"research_id": task.research_id, "batch": task.batches, "goals": task.goals, "assignment": task.assignment,
-                                "claims": claims, "sources": sources, "gaps": task.report.get("gaps", [])})
+                                "claims": claims, "required_claim_indices": [claim["claim_index"] for claim in claims],
+                                "sources": sources, "gaps": task.report.get("gaps", [])})
             return pending
 
     def _review_user_goals(self, task, review, summary, correction, field_errors):
@@ -1150,41 +1688,78 @@ class ResearchRun:
         current = self._current_goal_sources(task)
         limits = summary.get("result_limits", {})
         limited = {gid for local in limits for gid in task.parent_goals(local, goals, assigned)}
+        decisions, access_gaps = [], {}
+        for decision in summary["decisions"]:
+            local = task.parent_goals(decision["goal_id"], goals, assigned)
+            if len(local) == 1 and decision["verdict"] == "supported":
+                gid, = local
+                source = current.get(decision["evidence_id"])
+                if source and not _matches_national_standard_detail(goals[gid], source):
+                    decision = _outside_detail_verdict(decision)
+                    access_gaps[gid] = _NATIONAL_STANDARD_DETAIL_GAP
+                elif _unavailable_section_original(decision, goals[gid]):
+                    decision = {**decision, "contribution": "source_scope"}
+                    if source and (gap := _original_access_gap(decision, goals[gid])):
+                        access_gaps[gid] = gap
+            decisions.append(decision)
+        summary["decisions"] = decisions
         # Keep the original adjudication of listings, rejected passages and capped results.
         prior = [*task.reviewed_decisions(), *summary["decisions"]]
-        listings = {d["evidence_id"] for d in prior if d["source_kind"] in {"catalog_record", "listing"}}
-        unusable = {(d["evidence_id"], d["quote"]) for d in prior if d["verdict"] != "supported"
-                    or d.get("contribution") == "source_scope" or d["goal_id"] in limits}
+        listings = {d["evidence_id"] for d in prior if d["source_kind"] == "listing"}
+        catalogs = {d["evidence_id"] for d in prior if d["source_kind"] == "catalog_record"}
+        # A source requirement rejects this goal's attribution, not the passage for another goal.
+        unusable = {(d["evidence_id"], d["quote"]) for d in prior if d["goal_id"] in limits
+                    or not d.get("outside_required_detail")
+                    and (d["verdict"] != "supported" or d.get("contribution") == "source_scope")}
         excerpts = {d["claim_index"]: d for d in summary["decisions"] if d["verdict"] == "supported"
-                    and d["source_kind"] == "document" and d["support_level"] == "body"
+                    and (d["source_kind"], d["support_level"]) in {("document", "body"), ("catalog_record", "metadata")}
                     and d.get("contribution") != "source_scope" and d["evidence_id"] in current}
         for item in review.goal_evidence:
             if item.goal_id in held:
                 continue
-            if isinstance(item.quote, int):
-                source_claim = excerpts.get(item.quote)
-                if not source_claim or source_claim["evidence_id"] != item.evidence_id:
+            if (source := current.get(item.evidence_id)) and item.goal_id in goals and not _matches_national_standard_detail(goals[item.goal_id], source):
+                access_gaps[item.goal_id] = _NATIONAL_STANDARD_DETAIL_GAP
+                rejected.append({"research_id": task.research_id, "goal_id": item.goal_id, "reason": "required_official_detail_missing"})
+                continue
+            metadata = item.support_level == "metadata"
+            source_claim = excerpts.get(item.quote) if isinstance(item.quote, int) else None
+            if metadata and isinstance(item.quote, str):
+                matches = [d for d in excerpts.values() if d["evidence_id"] == item.evidence_id
+                           and d["quote"] == " ".join(item.quote.split()) and d["source_kind"] == "catalog_record"
+                           and task.parent_goals(d["goal_id"], goals, assigned) == [item.goal_id]]
+                source_claim = matches[0] if len(matches) == 1 else None
+            if isinstance(item.quote, int) or metadata:
+                if (not source_claim or source_claim["evidence_id"] != item.evidence_id
+                        or (source_claim["source_kind"], source_claim["support_level"]) != (item.source_kind, item.support_level)
+                        or metadata and task.parent_goals(source_claim["goal_id"], goals, assigned) != [item.goal_id]):
                     rejected.append({"research_id": task.research_id, "goal_id": item.goal_id, "reason": "unknown_reviewed_excerpt"})
                     continue
-                item = item.model_copy(update={"quote": source_claim["quote"]})
+                item = item.model_copy(update={"quote": source_claim["quote"],
+                    **({"statement": source_claim["statement"], "reason": source_claim["reason"]} if metadata else {})})
             fact, error = task.checked_claim(item, allowed)
             if not error and item.evidence_id not in current:
                 error = "superseded_source"
-            if not error and not _source_contains(current[item.evidence_id], fact["quote"], body_only=True):
+            if not error and not _source_contains(current[item.evidence_id], fact["quote"], body_only=not metadata):
                 error = "not_document_body"
-            if not error and (item.goal_id in limited or item.evidence_id in listings or (item.evidence_id, fact["quote"]) in unusable):
+            if not error and _unavailable_section_original(fact, goals[item.goal_id]):
+                error = "source_access_notice_not_original"
+            if not error and (item.goal_id in limited or item.evidence_id in listings or not metadata and item.evidence_id in catalogs
+                              or (item.evidence_id, fact["quote"]) in unusable):
                 error = "conflicts_with_source_review"
             if error:
                 problem = {"research_id": task.research_id, "goal_id": item.goal_id, "reason": error}
                 if error == "non_contiguous_excerpt":
                     quote = " ".join(item.quote.split())
-                    options = {i: d["quote"] for i, d in excerpts.items() if d["evidence_id"] == item.evidence_id and d["quote"] in quote}
+                    options = {i: d["quote"] for i, d in excerpts.items() if d["evidence_id"] == item.evidence_id and d["quote"] in quote
+                               and (d["source_kind"], d["support_level"]) == (item.source_kind, item.support_level)}
                     if options:
                         problem["available_claim_excerpts"] = options
                 rejected.append(problem)
             else:
                 facts.append(fact)
         verified = {fact["goal_id"] for fact in facts}
+        for gid in allowed.intersection(access_gaps) - verified:
+            gaps.setdefault(gid, access_gaps[gid])
         held.update(item["goal_id"] for item in rejected if item["goal_id"] in allowed and item["goal_id"] not in verified)
         covered = verified | gaps.keys()
         for item in summary["decisions"]:
@@ -1220,18 +1795,27 @@ class ResearchRun:
                 binding = (task.research_id, task.batches)
                 scoped_goals = task.goal_review_scope.get("batch") == task.batches
                 correction = (task.review or {}).get("pending_goal_ids") or []
+                claim_count = 0 if correction else len(task.report.get("claims", []))
         if binding:
             guidance = "服务端已绑定当前批次，直接提交顶层 decisions。无需填写 reviews、research_id 或 batch。"
+            guidance += (f"decisions 只收本批声明编号 {list(range(claim_count))}，每个恰好一次。"
+                         "已读来源数量和上一批编号均不能用于填写本批编号。")
             history = request.messages
             if scoped_goals:
                 guidance += "逐问在同一层填写 goal_evidence 或 goal_gaps，每问只选一种。分页单独提交 read_source，内含 evidence_id、offset。"
             tool = self.review_tool(binding)
+            schema = tool.args_schema
+            schema["properties"]["decisions"].update(minItems=claim_count, maxItems=claim_count)
+            if claim_count:
+                schema["$defs"]["ClaimReview"]["properties"]["claim_index"]["maximum"] = claim_count - 1
+            if not scoped_goals:
+                schema["required"] = schema.pop("oneOf")[0]["required"]
+                for name in ("goal_evidence", "goal_gaps", "read_source"):
+                    schema["properties"].pop(name)
             if correction:
                 history = _supplement_history(history, binding)
                 goals = {gid: goals[gid] for gid in correction if goals and gid in goals}
                 guidance += "仅补审 " + "、".join(correction) + "，decisions 传 []。"
-                schema = tool.args_schema
-                schema["properties"]["decisions"]["maxItems"] = 0
                 schema["properties"]["result_limits"]["maxProperties"] = 0
                 schema["properties"]["goal_gaps"]["propertyNames"] = {"enum": correction}
                 schema["$defs"]["GoalEvidence"]["properties"]["goal_id"]["enum"] = correction
@@ -1300,9 +1884,39 @@ class ResearchRun:
                 return AIMessage(id=self.review_retry_message_id, content="", usage_metadata=message.usage_metadata)
         return AIMessage(id=message.id, usage_metadata=message.usage_metadata, content="网页证据复核未成功提交，仅交付已经核实的结论与剩余缺口。")
 
+    def _pending_review_scope(self):
+        """Track actions that advance evidence review across continuations."""
+        pending = [
+            [task.research_id, task.batches, task.goal_review_scope.get("key"), task.review is not None,
+             sorted((task.review or {}).get("pending_goal_ids", [])),
+             sorted((key, source["content_hash"]) for key, source in self._current_goal_sources(task).items())]
+            for task in self.tasks.values() if task.needs_review()
+        ]
+        if pending:
+            return hashlib.sha256(json.dumps(sorted(pending), separators=(",", ":")).encode()).hexdigest()
+        return None
+
+    def review_stalled(self):
+        with self.lock:
+            return (self.review_progress.get("stalls", 0) >= 2
+                    and self.review_progress["scope"] == self._pending_review_scope())
+
+    def _record_review_page(self, receipt, offset):
+        pages = self.review_progress["pages"]
+        source = receipt["content_hash"]
+        previous = pages.get(source, [])
+        merged = []
+        for start, end in sorted([*previous, [offset, offset + len(receipt["body"])]]):
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(end, merged[-1][1])
+            else:
+                merged.append([start, end])
+        pages[source] = merged
+        return merged != previous
+
     def review_tool(self, binding=None):
-        async def submit(**kwargs):
-            submission, field_errors = _validated_review(_batch_arguments(kwargs, binding))
+        def apply_review(arguments):
+            submission, field_errors = _validated_review(arguments)
             with self.lock:
                 if page := submission.read_source:
                     task = self.tasks.get(page.research_id)
@@ -1332,9 +1946,12 @@ class ResearchRun:
                         return {"status": "rejected", "reason": "A goal correction cannot change a completed claim review."}
                     if not review.result_limits.keys() <= task.goals.keys():
                         return {"status": "rejected", "reason": "Result limits must refer to goals in this assignment."}
-                    indices = [item.claim_index for item in review.decisions]
-                    if sorted(indices) != list(range(len(claims))):
-                        return {"status": "rejected", "reason": "Review every supplied claim index exactly once, including unsupported and uncertain claims."}
+                    indices = list(range(len(claims)))
+                    submitted_indices = [item.claim_index for item in review.decisions]
+                    if sorted(submitted_indices) != indices:
+                        return {"status": "rejected", "reason": "Review every supplied claim index exactly once, including unsupported and uncertain claims.",
+                                "research_id": review.research_id, "batch": review.batch, "required_claim_indices": indices,
+                                "submitted_claim_indices": submitted_indices}
                     decisions = list(previous["decisions"]) if correction else []
                     for decision in review.decisions:
                         if decision.verdict == "supported" and (not decision.statement or decision.source_kind == "unknown" or decision.support_level == "none"
@@ -1362,6 +1979,25 @@ class ResearchRun:
             return {"status": "recorded", "delivery": self.delivery_evidence(),
                     **({"rejected_goal_evidence": rejected_facts} if rejected_facts else {})}
 
+        async def submit(**kwargs):
+            arguments = _batch_arguments(kwargs, binding)
+            with self.lock:
+                scope = self._pending_review_scope()
+                if scope and scope == self.review_progress.get("scope") and self.review_progress.get("stalls", 0) >= 2:
+                    return {"status": "blocked", "reason": "research_review_no_progress", "retry_allowed": False}
+                result = apply_review(arguments)
+                remaining = self._pending_review_scope()
+                if not remaining:
+                    self.review_progress = {}
+                    return result
+                if remaining != self.review_progress.get("scope"):
+                    self.review_progress = {"scope": remaining, "pages": {}, "stalls": 0}
+                progress = self.review_progress
+                new_page = (result.get("status") == "source_page"
+                            and self._record_review_page(result, arguments["read_source"]["offset"]))
+                progress["stalls"] = 0 if remaining != scope or new_page else progress["stalls"] + 1
+                return {**result, "retry_allowed": False} if progress["stalls"] >= 2 else result
+
         return StructuredTool(name="research_review", args_schema=_review_parameters(binding is not None), coroutine=submit, description=(
             "Lead-only semantic review of finished research batches. Review each claim against its fetched quote and visible context. "
             "Identify the page kind; listings/catalogs support only displayed metadata, never unread body text or engineering applicability. "
@@ -1383,13 +2019,29 @@ class ResearchRun:
                 return "complete", None
             return "partial", task.partial_delivery()
 
+    def _delivery_gaps(self, task):
+        gaps = (task.report or {}).get("gaps", list(task.goals.values()))
+        scope = task.goal_review_scope
+        if (not gaps or not set(gaps) <= set(task.goals.values()) or not task.review
+                or not scope.get("key") or scope.get("standard_lookup")):
+            return gaps
+        # A worker's interrupted checkpoint remains in the ledger. Project only
+        # unresolved work orders after the current, scoped lead review.
+        goals, assigned = scope["goals"], scope["assigned"]
+        _, facts = self.goal_review_handoff({"research_id": task.research_id, "batch": task.batches},
+                                            scope["key"], goals, assigned)
+        completed = {fact["goal_id"] for fact in facts if fact["status"] == "completed" and fact["support_level"] == "metadata"}
+        resolved = {goal for local_id, goal in task.goals.items()
+                    if (recipients := task.parent_goals(local_id, goals, assigned)) and completed.issuperset(recipients)}
+        return [gap for gap in gaps if gap not in resolved]
+
     def delivery_evidence(self):
         with self.lock:
             return [{"research_id": task.research_id, "batch": task.batches, "goals": task.goals,
                      "review_status": (task.review or {}).get("status", "unreviewed"),
                     "supported": [d for d in task.reviewed_decisions() if d["verdict"] == "supported" and d.get("contribution") != "source_scope"],
                      "unresolved": [d for d in task.reviewed_decisions() if d["verdict"] != "supported"],
-                     "gaps": (task.report or {}).get("gaps", list(task.goals.values())),
+                     "gaps": self._delivery_gaps(task),
                       **({"budget_handoff": self.budget_handoff(task)} if not task.active and task.needs_budget_decision() else {}),
                      **({"diagnostic": task.blocked_diagnostic()} if task.diagnostic_only() else {})}
                     for task in self.tasks.values()]
@@ -1409,22 +2061,39 @@ class ResearchRun:
                         budget[name]["granted_extra"] = entry["extra_calls"]
             return budget
 
-    def unreviewed_delivery(self):
+    def unreviewed_delivery(self, *, only_stalled=False):
         """Fail closed when a finished research task has not passed lead review."""
         with self.lock:
             tasks = list(self.tasks.values())
-            unreviewed = [task for task in tasks if task.review is None and not task.diagnostic_only()
-                          and (task.evidence or task.report or task.searches)]
+            stalled = self.review_stalled()
+            if only_stalled and not stalled:
+                return None
+            unreviewed = [task for task in tasks if (
+                task.review is None and not task.diagnostic_only() and (task.evidence or task.report or task.searches)
+                or stalled and task.needs_review()
+            )]
             if not unreviewed:
                 return None
-            lines = ["网页研究尚未完成语义复核，不能将相关网页信息作为已核实结论。"]
+            lines = ["网页证据复核连续未取得进展，以下保留已核实结论和缺口。" if stalled else
+                     "网页研究尚未完成语义复核，不能将相关网页信息作为已核实结论。"]
             supported = [(decision["statement"], decision["url"]) for task in tasks
                          for decision in task.reviewed_decisions() if decision["verdict"] == "supported" and decision.get("contribution") != "source_scope"]
+            if stalled:
+                for task in tasks:
+                    scope = task.goal_review_scope
+                    if task.review and scope.get("batch") == task.batches:
+                        ref = {"research_id": task.research_id, "batch": task.batches}
+                        _, facts = self.goal_review_handoff(ref, scope["key"], scope["goals"], scope["assigned"])
+                        supported.extend((fact["statement"], fact["url"]) for fact in facts)
+            supported = list(dict.fromkeys(supported))
             if supported:
                 lines.extend(["", "已复核的有限结论："])
                 lines.extend(f"- {statement} [来源]({url_quote(url, safe=':/?&=%#')})" for statement, url in supported[:16])
             lines.extend(["", "尚未核实的问题："])
-            goals = [goal for task in unreviewed for goal in task.goals.values()]
+            goals = list(dict.fromkeys(goal for task in unreviewed for goal in (
+                [task.goal_review_scope["goals"][key] for key in task.review["pending_goal_ids"]]
+                if task.review and task.review.get("pending_goal_ids") else task.goals.values()
+            )))
             lines.extend(f"- {goal}" for goal in goals[:8])
             if len(goals) > 8:
                 lines.append(f"- 另有 {len(goals) - 8} 项研究目标未完成复核。")
@@ -1442,7 +2111,8 @@ class ResearchRun:
             for task in self.tasks.values():
                 if research_ids is not None and task.research_id not in research_ids:
                     continue
-                claims = [d for d in task.reviewed_decisions() if d["verdict"] == "supported"]
+                claims = [d for d in task.reviewed_decisions()
+                          if d["verdict"] == "supported" and d.get("contribution") != "source_scope"]
                 if not task.review and research_ids is None:
                     claims += (task.report or {}).get("claims", [])
                 for claim in claims:
@@ -1457,6 +2127,7 @@ class ResearchRun:
 class ResearchBatch:
     def __init__(self, run, task, grant, batch_limits=None):
         self.run, self.task = run, task
+        self.batch_number = task.batches
         self.task.batch_limits = dict(grant if batch_limits is None else batch_limits)
         self.grant = grant
         self.remaining = dict(grant)
@@ -1474,25 +2145,42 @@ class ResearchBatch:
 
     def export_state(self):
         with self.run.lock:
-            return {"research_id": self.task.research_id, "grant": dict(self.grant), "batch_limits": dict(self.task.batch_limits), "remaining": dict(self.remaining),
+            return {"research_id": self.task.research_id, "batch_number": self.batch_number, "grant": dict(self.grant),
+                    "batch_limits": dict(self.task.batch_limits), "remaining": dict(self.remaining),
                     "report": self.report, "stop_reason": self.stop_reason, "valid_claims": self.valid_claims,
                     "handoff_only": self.handoff_only, "handoff_retry_used": self.handoff_retry_used,
                     "progress_failures": self.progress_failures, "progress_failure_counts": self.progress_failure_counts,
                     "audit": self.audit}
 
-    def renew(self):
+    def _renewal_grant(self):
+        return {
+            name: min(limit, self.run.available(self.task, name, released=0 if self.closed else self.remaining.get(name, 0)))
+            for name, limit in self.task.batch_limits.items()
+        }
+
+    @property
+    def stage_requires_renewal(self):
+        return (self.closed or self.handoff_only or self.report is not None) and not self.task.needs_budget_decision()
+
+    def _can_renew(self, grant, required):
+        return (self.batch_number == self.task.batches and not self.inflight and self.run.can_continue_work() and any(grant.values())
+                and all(grant.get(name, 0) > 0 for name in required))
+
+    def can_resume_stage(self, required):
+        with self.run.lock:
+            if self.stage_requires_renewal:
+                return self._can_renew(self._renewal_grant(), required)
+            return all(self.remaining.get(name, 0) > 0 or name in self.grant and self._can_claim(name) for name in required)
+
+    def renew(self, *, required=()):
         """A user-approved new phase retains evidence and charges the same run ledger."""
         with self.run.lock:
+            grant = self._renewal_grant()
+            if not self._can_renew(grant, required):
+                return False
             if not self.closed:
                 for name, amount in self.remaining.items():
                     self.run.reserved[name] -= amount
-            grant = {name: min(amount, self.run.available(self.task, name)) for name, amount in self.task.batch_limits.items()}
-            if (not any(grant.values()) or time.monotonic() >= self.run.deadline
-                    or self.run.model_calls >= self.run.config.max_model_calls - 2 or self.run._token_limit_reached()):
-                self.remaining = dict.fromkeys(grant, 0)
-                self.task.active = False
-                self.closed = True
-                return False
             self.grant, self.remaining = grant, dict(grant)
             for name, amount in grant.items():
                 self.run.reserved[name] += amount
@@ -1500,6 +2188,7 @@ class ResearchBatch:
             self.task.active = True
             self.task.archive_review()
             self.task.batches += 1
+            self.batch_number = self.task.batches
             self.task.batch_used = {}
             self.task.exhausted_tools = [name for name, amount in grant.items() if not amount]
             self.task.report = self.task.review = self.report = None
@@ -1508,11 +2197,11 @@ class ResearchBatch:
             self.handoff_at = self.run.deadline - min(30, self.run.config.timeout_seconds / 5)
             return True
 
-    def prepare_handoff(self):
+    def prepare_handoff(self, *, phase_ending=False):
         with self.run.lock:
             # Called after accounting for this model attempt: this call and one
             # correction use the worker's tail; the lead still retains two calls.
-            if self.run.model_calls >= self.run.config.max_model_calls - 3 or time.monotonic() >= self.handoff_at:
+            if phase_ending or self.run.model_calls >= self.run.config.max_model_calls - 3 or time.monotonic() >= self.handoff_at:
                 self.handoff_only = True
             return self.handoff_only or not (any(self.remaining.values()) or any(self._can_claim(name) for name in self.grant))
 
@@ -1747,11 +2436,13 @@ class ResearchBatch:
 
 
 class ResearchMiddleware(AgentMiddleware):
-    def __init__(self, run, *, batch=None, lead=False):
+    def __init__(self, run, *, batch=None, lead=False, recovery_scope=()):
         self.run, self.batch, self.lead = run, batch, lead
+        self.recovery_scope = tuple(sorted(recovery_scope or (batch.task.goals.values() if batch else ())))
         self.lead_closing = False
         self.lead_reviewing = False
         self.review_output_failed = False
+        self._failed_model_request = None
         self.tools = [run.review_tool(), run.extension_tool()] if lead else []
 
     @hook_config(can_jump_to=["end"])
@@ -1761,6 +2452,7 @@ class ResearchMiddleware(AgentMiddleware):
         return None
 
     async def awrap_model_call(self, request, handler):
+        original_request = request
         history = (request.state.get("messages") or request.messages) if self.lead else []
         resubmitting = self.lead and bool(history) and self.run.is_review_retry(history[-1])
         if resubmitting and time.monotonic() >= self.run.deadline:
@@ -1774,12 +2466,32 @@ class ResearchMiddleware(AgentMiddleware):
         guard = context.get("__research_stream_guard") if isinstance(context, dict) else None
         if self.lead and isinstance(guard, dict):
             guard["suppress"] = bool(safe_delivery)
-        if self.lead and (self.review_output_failed or self.run.snapshot()["model_calls"] >= self.run.config.max_model_calls - 1):
+        if self.lead and (self.review_output_failed or self.run.review_stalled()
+                          or self.run.snapshot()["model_calls"] >= self.run.config.max_model_calls - 1):
             if safe_delivery:
                 self.lead_closing = True
                 return ModelResponse(result=[AIMessage(content=safe_delivery,
                     additional_kwargs={"research_delivery_gated": True})])
-        attempt_id = self.run.reserve_model_attempt(lead=self.lead)
+        purpose = "work"
+        closing = self.run.budget_policy_version is not None and self.lead and (
+            self.run.closing["started"] or not self.run.can_continue_work() or self.review_output_failed or self.run.review_stalled())
+        if closing:
+            self.run.begin_closing()
+            self.lead_reviewing = bool(self.run.pending_reviews() and not self.run.closing["model_calls"]
+                                      and not self.review_output_failed and not self.run.review_stalled())
+            self.lead_closing = not self.lead_reviewing
+            purpose = "final_review" if self.lead_reviewing else "final_delivery"
+        recovery_allowed = True
+        if self.run.budget_policy_version is not None:
+            if purpose == "final_delivery" and self.run.closing["model_calls"] > self.run.closing["review_calls"]:
+                recovery_allowed = self.run.reserve_recovery("final_delivery", "final_delivery:correction", purpose="final_delivery")
+            elif self._failed_model_request is not None and self._failed_model_request[0] is original_request:
+                model = getattr(request, "model", None)
+                scope = ["model_provider", self.recovery_scope, type(model).__qualname__,
+                         str(getattr(model, "model_name", getattr(model, "model", "")))]
+                scope_key = hashlib.sha256(json.dumps(scope, ensure_ascii=False).encode()).hexdigest()
+                recovery_allowed = self.run.reserve_recovery(scope_key, self._failed_model_request[1])
+        attempt_id = self.run.reserve_model_attempt(lead=self.lead, purpose=purpose) if recovery_allowed else None
         if attempt_id is None:
             if self.batch:
                 self.batch.stop_reason = "research_deadline" if time.monotonic() >= self.run.deadline else "run_model_budget_exhausted"
@@ -1803,8 +2515,9 @@ class ResearchMiddleware(AgentMiddleware):
                 request = request.override(model_settings={**request.model_settings, "stream": False})
             pending = self.run.pending_reviews()
             remaining = self.run.config.max_model_calls - self.run.snapshot()["model_calls"]
-            self.lead_reviewing = bool(pending and remaining >= 1 and not self.review_output_failed)
-            self.lead_closing = (remaining <= 1 or self.review_output_failed or resubmitting) and not self.lead_reviewing
+            if not closing:
+                self.lead_reviewing = bool(pending and remaining >= 1 and not self.review_output_failed)
+                self.lead_closing = (remaining <= 1 or self.review_output_failed or resubmitting) and not self.lead_reviewing
             if self.lead_reviewing:
                 if resubmitting:
                     request = request.override(messages=[*request.messages, HumanMessage(name="research_review_resubmit", content=
@@ -1815,26 +2528,36 @@ class ResearchMiddleware(AgentMiddleware):
                     "核对页面性质、日期含义和原任务范围，空白模板字段不代表状态冲突。不能从版本/实施日期推出所有项目的适用性。"
                     "单条目录详情也归 catalog_record；标题、编号、状态、日期、替代关系字段都用 metadata，抓取成功不等于读到 document/body。"
                     "supported 只写引文直接支持的窄结论，未支持或不确定就明确标记；片段不全不可断言资料不存在。"
+                    "用户询问类别数量时，先从引文逐个点清同级类别，不能把具体取值和所属类别混算。"
+                    "若只摘到了语法或取值，优先在已保存正文的概述、定义中找直接列明类别的引文，缺依据就指出缺口。"
                     "source_truncated=true 表示保存的来源正文也被截断，不可当作完整网页核验。"
-                    "核对用户原话要求的主体、时间、数量上限和每个结果的必备字段。按所求对象计数，题面明确限量时必须填写对应的 result_limits。"
+                    "核对用户原话要求的主体、时间、数量上限和每个结果的必备字段。限制候选结果数量时填写 result_limits，事实本身的数量不作为筛选上限。"
                     "同一合格对象的不同字段使用相同 result_item。不能凑齐必备字段的候选、仅能证明查阅范围的材料均标 source_scope，不列作结果。"
+                    "decisions 只使用当前批次的 required_claim_indices，编号与正文来源数量无关。"
                     "statement 和 reason 简短，不重复引文或 URL。不要输出最终答案。\n"
                     + json.dumps(pending, ensure_ascii=False), name="research_review_context")])
             else:
                 can_extend = any(v["max_extra"] for row in evidence for v in row.get("budget_handoff", {}).values())
                 hidden = {"research_review"} if can_extend else {"research_review", "research_extend"}
-                request = request.override(tools=[] if self.lead_closing else [t for t in request.tools if getattr(t, "name", None) not in hidden],
+                final_tools = [t for t in request.tools if getattr(t, "name", None) == "ndt_delivery"] if closing else []
+                request = request.override(tools=final_tools if self.lead_closing else [t for t in request.tools if getattr(t, "name", None) not in hidden],
                                            tool_choice=None)
                 if evidence or self.lead_closing:
                     request = request.override(messages=[*request.messages, HumanMessage(
                         content=("剩余模型资源用于最终交付，不再委派。" if self.lead_closing else
                                  "遇到 budget_handoff，由你对照已核验证据和原任务决定：有可行的新步骤则用原 research_id 续派一批，"
                                  "也可换用其他可用来源或工具，或如实交付已有证据和缺口。不要原样重复已失败的策略。")
-                         + "全请求工具额度用尽且 max_extra 大于零时，可用 research_extend 说明补查策略并申请具体次数，获准后沿用原 research_id。用户指定上限时须遵守。"
+                         + ("全请求工具额度用尽时交付已核实部分与缺口，不扩大原请求额度。" if self.run.budget_policy_version is not None else
+                            "全请求工具额度用尽且 max_extra 大于零时，可用 research_extend 说明补查策略并申请具体次数，获准后沿用原 research_id。用户指定上限时须遵守。")
                         + "网页事实只使用下列 supported 陈述，保留限定、日期及实际支持该事实的 URL。diagnostic 是执行障碍，可和其他已核验结果一同交付。"
                         + "未复核、不支持及不确定的内容保留为缺口；可选资料不阻塞交付。\n"
                         + json.dumps(evidence, ensure_ascii=False), name="research_delivery")])
-        response = await self.run.invoke_reserved(attempt_id, lambda: handler(request))
+        try:
+            response = await self.run.invoke_reserved(attempt_id, lambda: handler(request))
+        except Exception:
+            self._failed_model_request = (original_request, uuid4().hex)
+            raise
+        self._failed_model_request = None
         if not self.lead_reviewing or not response.result:
             return response
         message = response.result[-1]
@@ -1848,7 +2571,8 @@ class ResearchMiddleware(AgentMiddleware):
         return response
 
     async def awrap_tool_call(self, request, handler):
-        if self.lead_closing or (self.lead_reviewing and request.tool_call["name"] != "research_review") or (self.batch and self.batch.handoff_only and request.tool_call["name"] != "research_progress"):
+        final_delivery = self.run.budget_policy_version is not None and self.lead_closing and request.tool_call["name"] == "ndt_delivery"
+        if self.lead_closing and not final_delivery or (self.lead_reviewing and request.tool_call["name"] != "research_review") or (self.batch and self.batch.handoff_only and request.tool_call["name"] != "research_progress"):
             return ToolMessage(content="研究已进入交接阶段；专家请提交 research_progress，主智能体请交付已核实部分与缺口。", tool_call_id=request.tool_call["id"], name=request.tool_call["name"], status="error")
         return await handler(request)
 

@@ -16,7 +16,8 @@ from app.ndt.kb.applicability import StandardApplicabilityRequest, check_applica
 from app.ndt.kb.library import LibraryService
 from app.ndt.kb.library_schemas import GeneralKnowledgeSearch, LibrarySearch
 from app.ndt.kb.retrieval import normalize_test_method, search_standards
-from app.ndt.kb.schemas import EvidenceRef, LibraryReference, StandardImageKey, StandardSupplement, StandardsLookup, StandardsSearch
+from app.ndt.kb.schemas import EvidenceRef, LibraryReference, StandardImageKey, StandardSearchPage, StandardSupplement, StandardsLookup, StandardsSearch
+from app.ndt.kb.standard_context import project_standard_search_result
 
 NATURAL_TRIAL_ENV = "NDT_STANDARDS_NATURAL_TRIAL"
 _EFFECTIVITY_QUERY = re.compile(
@@ -219,6 +220,36 @@ def _merge_standard_hits(groups, request):
     return [row[3] for row in ranked[:request.limit]]
 
 
+def standard_search_revision(owner: str, scope: str) -> str | None:
+    from app.ndt.json_utils import canonical_json_hash
+    from app.ndt.kb.corpus_versions import select_corpus
+    from app.ndt.kb.service import StandardsService
+
+    try:
+        service = LibraryService(owner, scope)
+        library = service.store.state()
+        legacy = StandardsService(owner=owner, scope=scope).store.state()
+        corpus = select_corpus(service.root) if scope == "public" else None
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+    # The library catalog revision also changes on a public corpus switch or access policy change.
+    return canonical_json_hash([library, legacy, corpus])
+
+
+def general_search_revision(owner: str, scope: str) -> str | None:
+    from app.ndt.json_utils import canonical_json_hash
+
+    try:
+        return canonical_json_hash(LibraryService(owner, scope).store.state())
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+
+
+def _source_status(generation, hits, strategy, error=None):
+    return {"status": "failed" if error else "not_configured" if generation is None else "available" if hits else "empty",
+            "strategy": strategy, **({"error_code": error} if error else {})}
+
+
 def standard_search(owner: str, scope: str, request: StandardsLookup) -> dict:
     from app.ndt.kb.corpus_retrieval import CONTEXTUAL_INDEX_ENV, SHA256, search_corpus
     from app.ndt.kb.corpus_store import CorpusLibrary
@@ -250,16 +281,17 @@ def standard_search(owner: str, scope: str, request: StandardsLookup) -> dict:
                 diagnostics["natural_trial"] = True
                 for hit in trial_hits:
                     library.grant(LibraryReference.model_validate(hit["reference"]))
-                    library.grant_corpus_continuations(hit)
+                    library.grant_continuations(hit)
                 return {"results": trial_hits, "count": len(trial_hits), "limit": request.limit,
                         "status": "ok" if trial_hits else "insufficient_evidence", "warnings": [],
                          "statuses": request.statuses,
                         "corpus_generation": generation, "corpus_retrieval": diagnostics,
+                        "source_statuses": {"corpus": _source_status(generation, trial_hits, diagnostics.get("strategy_used", "hybrid"))},
                         "access_sop": access_sop(["rag"] if trial_hits else []),
                         "elapsed_ms": round((time.perf_counter() - started) * 1000)}
         except (OSError, sqlite3.Error, ValueError):
             pass
-    filters = request.model_dump(exclude={"method", "query", "valid_on", "strategy", "vector_profile"})
+    filters = request.model_dump(exclude={"method", "query", "valid_on", "strategy", "vector_profile", "goal_id"})
     query = request.query or request.standard_number or request.method
     result = library.search(
         LibrarySearch(query=query, document_type="standard", valid_on=request.valid_on.isoformat() if request.valid_on else None,
@@ -269,6 +301,7 @@ def standard_search(owner: str, scope: str, request: StandardsLookup) -> dict:
     if natural_trial:
         result["warnings"].append("corpus_natural_trial_unavailable")
     groups = [result["results"]]
+    result["source_statuses"] = {"library": _source_status(result.get("generation"), groups[0], result.get("strategy", request.strategy))}
     if scope == "public":
         diagnostics = {}
         try:
@@ -282,6 +315,8 @@ def standard_search(owner: str, scope: str, request: StandardsLookup) -> dict:
         if diagnostics:
             result["corpus_retrieval"] = diagnostics
         groups.append(migrated)
+        result["source_statuses"]["corpus"] = _source_status(generation, migrated, diagnostics.get("strategy_used", "unavailable"),
+            "standards_corpus_unavailable" if "standards_corpus_unavailable" in result["warnings"] else None)
     if not request.method or normalize_test_method(request.method) == "IMPACT_ECHO":
         retained = search_standards(owner, StandardsSearch(
             query=request.query or request.standard_number or request.method, scope=scope, valid_on=request.valid_on,
@@ -289,14 +324,26 @@ def standard_search(owner: str, scope: str, request: StandardsLookup) -> dict:
         ), keyword_only=request.strategy == "keyword", include_corpus=False)
         result["legacy_generation"] = retained["generations"].get(scope)
         groups.append(retained["results"])
+        result["source_statuses"]["legacy"] = _source_status(result["legacy_generation"], retained["results"],
+            "keyword" if request.strategy == "keyword" else "hybrid")
     hits = _merge_standard_hits(groups, request)
     for hit in hits:
         reference_type = LibraryReference if hit["reference"].get("schema_version") == "ndt-library-v2" else EvidenceRef
         library.grant(reference_type.model_validate(hit["reference"]))
-        library.grant_corpus_continuations(hit)
+        library.grant_continuations(hit)
     result.update(results=hits, count=len(hits), status="ok" if hits else "insufficient_evidence", statuses=request.statuses,
                   elapsed_ms=round((time.perf_counter() - started) * 1000))
     return result
+
+
+async def standard_search_candidates(owner: str, scope: str, request: StandardsLookup | StandardSearchPage) -> dict:
+    from app.ndt.kb.search_results import freeze_search, read_search_page
+
+    if isinstance(request, StandardSearchPage):
+        return await read_search_page(owner, scope, request)
+    revision = await asyncio.to_thread(standard_search_revision, owner, scope)
+    result = await asyncio.to_thread(standard_search, owner, scope, request)
+    return await freeze_search(owner, scope, request, result, revision)
 
 
 def search(owner: str, scope: str, request: GeneralKnowledgeSearch | LibrarySearch) -> dict:
@@ -383,10 +430,16 @@ def standalone_tools(thread_id=""):
             await asyncio.to_thread(LibraryService(owner, scope).event, operation, {"thread_id": thread_id, "observations": observations})
 
         async def run_search(function, search_request):
+            from app.ndt.kb.search_results import SearchPageUnavailable
+
             owner = str(require_current_user().id)
-            result = await asyncio.to_thread(function, owner, scope, search_request)
+            try:
+                result = (await standard_search_candidates(owner, scope, search_request) if operation in STANDARD_SEARCH_OPERATIONS
+                          else await asyncio.to_thread(function, owner, scope, search_request))
+            except SearchPageUnavailable as exc:
+                return exc.data
             await audit(owner, result["results"])
-            return result
+            return project_standard_search_result(result) if operation in STANDARD_SEARCH_OPERATIONS else result
 
         async def run_read(reference, include=(), image_key=None, applicability=None):
             owner = str(require_current_user().id)
@@ -405,9 +458,12 @@ def standalone_tools(thread_id=""):
             return result
 
         if operation in STANDARD_SEARCH_OPERATIONS:
-            async def invoke(search_request: StandardsLookup):
+            async def invoke(search_request: StandardsLookup | StandardSearchPage):
                 return await run_search(standard_search, search_request)
-            description = "Search standards by number, edition, test method and clause in this fixed scope."
+            description = ("Search standards by number, edition, test method and clause in this fixed scope. "
+                           "Returns a bounded set of candidate previews. Read selected references before citing; "
+                           "Use {cursor: next_cursor} in the same search tool to continue this finite recall. "
+                           "A multi-goal worker must specify goal_id on new queries. Pagination unavailable requires a fresh narrower query.")
         elif operation in STANDARD_READ_OPERATIONS:
             async def invoke(reference: EvidenceRef | ToolLibraryReference,
                              include: Annotated[list[StandardSupplement], Field(max_length=5)] | None = None,

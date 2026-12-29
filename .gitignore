@@ -160,6 +160,13 @@ htmlcov/
 !/backend/tests/evals/ndt_planning_cases.yaml
 !/backend/tests/evals/ndt_retrieval_cases.yaml
 !/backend/tests/evals/ndt_web_research_cases.yaml
+!/backend/tests/evals/ndt_acceptance_cases.example.json
+!/backend/tests/evals/data/ndt_autonomy_phase0.json
+!/backend/tests/evals/data/ndt_autonomy_phase0.schema.json
+!/backend/tests/evals/data/ndt_autonomy_phase0.manifest.json
+!/backend/tests/evals/data/README.md
+!/backend/tests/evals/data/author-preflight.json
+!/backend/tests/evals/data/fixtures/**
 !/backend/tests/evals/search_cases.yaml
 /backend/tests/**/__pycache__/
 /backend/tests/test_client_live.py
@@ -183,6 +190,7 @@ htmlcov/
 !/scripts/ci_backend_light.py
 !/scripts/ci_frontend.py
 !/scripts/ndt_baseline.py
+!/scripts/validate_ndt_autonomy_cases.py
 !/scripts/sandbox_memory_profile.py
 !/scripts/evaluate_search_quality.py
 !/scripts/ndt_stage3_smoke.py
@@ -202,6 +210,13 @@ htmlcov/
 !/docs/ndt/iae-sdk-integration-plan.md
 !/docs/ndt/sdk-cli-plugins.md
 !/docs/ndt/memory-tool-contract-v1.schema.json
+!/docs/ndt/agent-autonomy-refactor-plan.md
+!/docs/ndt/agent-autonomy-phase0-contracts.md
+!/docs/ndt/agent-autonomy-phase0-report.md
+!/docs/ndt/agent-autonomy-phase1-report.md
+!/docs/ndt/agent-autonomy-phase2-report.md
+!/docs/ndt/agent-autonomy-phase3-report.md
+!/docs/ndt/agent-autonomy-phase4-report.md
 !/docs/reference/
 !/docs/reference/harness/
 !/docs/reference/harness/configs/

@@ -38,6 +38,7 @@ from deerflow.tracing import inject_langfuse_metadata, resolve_trace_environment
 from .manager import RunManager, RunRecord
 from .naming import resolve_root_run_name
 from .schemas import RunStatus, ndt_business_outcome
+from .delivery import get_delivery, safe_feedback
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +228,7 @@ async def run_agent(
     checkpoint_message_ids: set[str] = set()
     published_answer_ids: set[str | None] = set()
     settled_execution_status = None
+    delivery_protocol = get_delivery(record.metadata) is not None
 
     def observe_delivery(mode: str, chunk: Any) -> None:
         nonlocal last_delivery_message, graph_interrupted, initial_root_state_seen
@@ -252,12 +254,39 @@ async def run_agent(
             await ctx.execution_controller.settle(status.value)
             settled_execution_status = status
 
-    async def settle_ndt(status: RunStatus, outcome: dict | None = None) -> None:
-        await settle_execution(status)
-        # A fresh page loads the answer from persisted history, not the live SSE.
-        if journal is not None:
-            await journal.flush()
-        await run_manager.set_status(run_id, status, ndt_business_outcome=outcome)
+    async def settle_ndt(status: RunStatus, outcome: dict | None = None, *, reason: str = "completed") -> None:
+        message = last_delivery_message if status == RunStatus.success and isinstance(last_delivery_message, AIMessage) else None
+        if not delivery_protocol:
+            await settle_execution(status)
+            if journal is not None:
+                await journal.flush()
+            await run_manager.set_status(run_id, status, ndt_business_outcome=outcome)
+            return
+        try:
+            await settle_execution(status)
+            if journal is not None:
+                await journal.flush()
+        except Exception:
+            logger.exception("Could not settle execution evidence for %s", run_id)
+            status, message, outcome, reason = RunStatus.error, None, None, "storage_unavailable"
+        result = await run_manager.finalize_delivery(record, event_store, status=status,
+            message=message, reason=reason, business_outcome=outcome)
+        if result is not None:
+            final = AIMessage.model_validate(result["message"]["content"])
+        else:
+            # This is explicitly ephemeral: neither an end frame nor readable
+            # text is evidence that a durable answer exists.
+            final = AIMessage(content=safe_feedback("storage_unavailable"),
+                id=f"{run_id}:unsaved-delivery", additional_kwargs={"ndt_delivery_unknown": True})
+        if execution_trace is not None:
+            execution_trace.observe_main("updates", {"delivery": {"messages": [final]}})
+        await bridge.publish(run_id, "messages", serialize((final, {}), mode="messages"))
+
+    async def transition(status: RunStatus, *, error: str | None = None, reason: str = "execution_error") -> None:
+        if delivery_protocol and status not in (RunStatus.pending, RunStatus.running):
+            await settle_ndt(status, reason=reason)
+        else:
+            await run_manager.set_status(run_id, status, error=error)
 
     # Track whether "events" was requested but skipped
     if "events" in requested_modes:
@@ -510,7 +539,7 @@ async def run_agent(
                 and (last_delivery_message.name == "ask_clarification" or any(
                     last_delivery_message.additional_kwargs.get(key) for key in _VALIDATED_DELIVERY_KEYS))
                 and last_delivery_message.text.strip()):
-            if journal is not None and not last_delivery_message.additional_kwargs.get("ndt_report_recovery_recorded"):
+            if not delivery_protocol and journal is not None and not last_delivery_message.additional_kwargs.get("ndt_report_recovery_recorded"):
                 try:
                     journal.record_assistant_message(last_delivery_message.text, caller="middleware:validated_delivery")
                 except Exception:
@@ -522,7 +551,8 @@ async def run_agent(
         if record.abort_event.is_set():
             action = record.abort_action
             if action == "rollback":
-                await run_manager.set_status(run_id, RunStatus.error, error="Rolled back by user")
+                if not delivery_protocol:
+                    await transition(RunStatus.error, error="Rolled back by user", reason="rollback")
                 try:
                     await _rollback_to_pre_run_checkpoint(
                         checkpointer=checkpointer,
@@ -535,25 +565,27 @@ async def run_agent(
                     logger.info("Run %s rolled back to pre-run checkpoint %s", run_id, pre_run_checkpoint_id)
                 except Exception:
                     logger.warning("Failed to rollback checkpoint for run %s", run_id, exc_info=True)
+                if delivery_protocol:
+                    await transition(RunStatus.error, reason="rollback")
             else:
-                await run_manager.set_status(run_id, RunStatus.interrupted)
+                await transition(RunStatus.interrupted, reason="cancelled")
         elif waiting_approval:
             if record.assistant_id == "ndt":
-                await settle_ndt(RunStatus.waiting_approval)
+                await settle_ndt(RunStatus.waiting_approval, reason="waiting_approval")
             else:
                 await run_manager.set_status(run_id, RunStatus.waiting_approval)
             await ctx.execution_controller.notify()
         elif graph_interrupted:
-            await run_manager.set_status(run_id, RunStatus.interrupted)
+            await transition(RunStatus.interrupted, reason="cancelled")
         elif llm_error_fallback_message or (journal is not None and journal.had_llm_error_fallback):
             error_msg = llm_error_fallback_message
             if error_msg is None and journal is not None:
                 error_msg = journal.llm_error_fallback_message
             error_msg = error_msg or "LLM provider failed after retries"
-            await run_manager.set_status(run_id, RunStatus.error, error=error_msg)
+            await transition(RunStatus.error, error=error_msg, reason="provider_error")
         elif (record.assistant_id == "ndt" and isinstance(last_delivery_message, AIMessage)
               and last_delivery_message.additional_kwargs.get("ndt_delivery_failed")):
-            await run_manager.set_status(run_id, RunStatus.error, error=last_delivery_message.text)
+            await transition(RunStatus.error, error=last_delivery_message.text, reason="invalid_delivery")
         elif record.assistant_id == "ndt" and not (
             isinstance(last_delivery_message, AIMessage)
             and not last_delivery_message.tool_calls
@@ -562,15 +594,16 @@ async def run_agent(
         ):
             text = "本轮未生成最终答复，任务尚未完成。已执行的操作不会自动重试；请先查看执行记录及成果区，再继续原任务。"
             fallback = AIMessage(content=text, id=f"{run_id}:missing-delivery", additional_kwargs={"deerflow_error_fallback": True})
-            if journal is not None:
+            if journal is not None and not delivery_protocol:
                 try:
                     journal.record_assistant_message(text, caller="middleware:missing_delivery")
                 except Exception:
                     logger.exception("Failed to journal missing-delivery notice for %s", run_id)
-            if execution_trace is not None:
+            if execution_trace is not None and not delivery_protocol:
                 execution_trace.observe_main("updates", {"delivery": {"messages": [fallback]}})
-            await bridge.publish(run_id, "messages", serialize((fallback, {}), mode="messages"))
-            await run_manager.set_status(run_id, RunStatus.error, error="Final answer was not generated")
+            if not delivery_protocol:
+                await bridge.publish(run_id, "messages", serialize((fallback, {}), mode="messages"))
+            await transition(RunStatus.error, error="Final answer was not generated", reason="missing_delivery")
         else:
             if record.assistant_id == "ndt":
                 assert isinstance(last_delivery_message, AIMessage)
@@ -581,7 +614,8 @@ async def run_agent(
     except asyncio.CancelledError:
         action = record.abort_action
         if action == "rollback":
-            await run_manager.set_status(run_id, RunStatus.error, error="Rolled back by user")
+            if not delivery_protocol:
+                await transition(RunStatus.error, error="Rolled back by user", reason="rollback")
             try:
                 await _rollback_to_pre_run_checkpoint(
                     checkpointer=checkpointer,
@@ -594,37 +628,41 @@ async def run_agent(
                 logger.info("Run %s was cancelled and rolled back", run_id)
             except Exception:
                 logger.warning("Run %s cancellation rollback failed", run_id, exc_info=True)
+            if delivery_protocol:
+                await transition(RunStatus.error, reason="rollback")
         else:
-            await run_manager.set_status(run_id, RunStatus.interrupted)
+            await transition(RunStatus.interrupted, reason="cancelled")
             logger.info("Run %s was cancelled", run_id)
 
     except FinalResponseError as exc:
-        await run_manager.set_status(run_id, RunStatus.error, error="Final response validation failed")
-        notice = AIMessage(content=str(exc), id=f"{run_id}:invalid-delivery",
+        await transition(RunStatus.error, error="Final response validation failed", reason="invalid_delivery")
+        notice = AIMessage(content=safe_feedback("invalid_delivery") if delivery_protocol else str(exc), id=f"{run_id}:invalid-delivery",
                            additional_kwargs={"deerflow_error_fallback": True, "ndt_delivery_failed": True})
-        if journal is not None:
+        if journal is not None and not delivery_protocol:
             try:
                 journal.record_assistant_message(notice.text, caller="middleware:invalid_delivery")
             except Exception:
                 logger.exception("Failed to journal invalid-delivery notice for %s", run_id)
-        if execution_trace is not None:
+        if execution_trace is not None and not delivery_protocol:
             execution_trace.observe_main("updates", {"delivery": {"messages": [notice]}})
-        await bridge.publish(run_id, "messages", serialize((notice, {}), mode="messages"))
+        if not delivery_protocol:
+            await bridge.publish(run_id, "messages", serialize((notice, {}), mode="messages"))
     except Exception as exc:
         error_msg = f"{exc}"
         logger.exception("Run %s failed: %s", run_id, error_msg)
-        await run_manager.set_status(run_id, RunStatus.error, error=error_msg)
+        reason = "budget_exhausted" if type(exc).__name__ == "GraphRecursionError" else "execution_error"
+        await transition(RunStatus.error, error=error_msg, reason=reason)
         await bridge.publish(
             run_id,
             "error",
             {
-                "message": error_msg,
-                "name": type(exc).__name__,
+                "message": safe_feedback(reason) if delivery_protocol else error_msg,
+                "name": "RunError" if delivery_protocol else type(exc).__name__,
             },
         )
 
     finally:
-        if ctx.execution_controller is not None and settled_execution_status != record.status:
+        if ctx.execution_controller is not None and settled_execution_status != record.status and not delivery_protocol:
             try:
                 await settle_execution(record.status)
             except Exception:

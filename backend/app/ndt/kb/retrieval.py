@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import unicodedata
 from typing import Literal
@@ -15,6 +16,8 @@ from deerflow.config import get_app_config
 from deerflow.knowledge.schemas import KnowledgeIndexSearchRequest
 from deerflow.knowledge.sqlite_index import KnowledgeIndexCandidate, search_sqlite_knowledge_index_candidates
 from deerflow.knowledge.storage import _score_index_entry, _score_index_entry_semantic
+
+_STANDARD_DASHES = str.maketrans("‐‑‒–—−", "------")
 
 
 class RetrievalConfig(StrictModel):
@@ -37,17 +40,28 @@ def normalize_test_method(value: str) -> str:
     return "IMPACT_ECHO" if method in {"冲击回波", "冲击回波法"} else method
 
 
+def normalize_standard_edition(value: str) -> str:
+    normalized = normalize_number(value)
+    match = re.fullmatch(r"([0-9]{4})(?:年)?版", normalized)
+    return match[1] if match else normalized
+
+
 def standard_number_aliases(number: str, edition: str) -> set[str]:
-    normalized = normalize_number(number)
-    year = normalize_number(edition)
-    if not (len(year) == 4 and year.isascii() and year.isdecimal()):
-        return {normalized}
-    suffix = "-" + year
-    if normalized.endswith((suffix, ":" + year)):
-        return {normalized, normalized[:-5], normalized[:-5] + suffix}
-    if len(normalized) >= 5 and normalized[-5] in "-:" and normalized[-4:].isdigit():
-        return {normalized}
-    return {normalized, normalized + suffix}
+    normalized = normalize_number(number).translate(_STANDARD_DASHES)
+    year = normalize_standard_edition(edition)
+    aliases = {normalized}
+    if re.fullmatch(r"[0-9]{4}", year):
+        suffix = re.search(r"[-:]([0-9]{4})$", normalized)
+        if suffix is None or suffix[1] == year:
+            base = normalized[:suffix.start()] if suffix else normalized
+            aliases.update((base, f"{base}-{year}", f"{base}:{year}"))
+    # Only collapse the documented slash shorthand for the GB/T family.
+    for alias in tuple(aliases):
+        if re.match(r"GB/T[0-9]", alias):
+            aliases.add(alias.replace("GB/T", "GBT", 1))
+        elif re.match(r"GBT[0-9]", alias):
+            aliases.add(alias.replace("GBT", "GB/T", 1))
+    return aliases
 
 
 def evidence_reference(service: StandardsService, generation: str, entry) -> EvidenceRef:
@@ -101,9 +115,10 @@ def read_evidence_batch(owner: str, requests: list[EvidenceRead]) -> list[dict]:
 def _matches(metadata: dict, status: dict, request: StandardsSearch, exact_number: str | None) -> bool:
     if exact_number is not None and normalize_number(exact_number) not in standard_number_aliases(metadata["standard_number"], metadata["edition"]):
         return False
-    for actual, expected in ((metadata["edition"], request.edition), (metadata.get("number") or "", request.clause_number)):
-        if expected is not None and normalize_number(actual) != normalize_number(expected):
-            return False
+    if request.edition is not None and normalize_standard_edition(metadata["edition"]) != normalize_standard_edition(request.edition):
+        return False
+    if request.clause_number is not None and normalize_number(metadata.get("number") or "") != normalize_number(request.clause_number):
+        return False
     if metadata["method"] != request.method or status["status"] not in request.statuses:
         return False
     for field in ("structures", "regions"):

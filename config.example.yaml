@@ -4,6 +4,11 @@
 config_version: 19
 log_level: info
 
+# Server-only choice for NEW NDT runs; saved runs keep their original protocols.
+# coordination-v1: delivery + task authorization + shared task contract (default).
+# authorization-v1: delivery + task authorization, without a new shared contract.
+ndt_new_run_bundle: coordination-v1
+
 # Configure a tool-calling model in Settings, or replace models: [] with:
 # models:
 #   - name: ndt-default
@@ -27,14 +32,16 @@ tools:
     # DDGS manages provider selection and result ranking.
     backend: auto
     region: cn-zh
-    max_results: 5
+    default_max_results: 5  # Used when the search call omits max_results.
+    max_results: 20          # Server cap for an explicit request.
     timeout: 30
   - name: web_fetch
     group: web
     use: deerflow.community.jina_ai.tools:web_fetch_tool
-    # Jina HTML -> Readability; failures use validated public direct fallback.
+    # Validated public origin -> Readability; recoverable failures use Jina.
     # Optional JINA_API_KEY. Connect timeout <=5s; connection errors cool down 60s.
-    max_chars: 12000
+    default_max_chars: 12000  # Used when the fetch call omits max_chars.
+    max_chars: 60000          # Server cap for an explicit request. Larger reads use more context.
     timeout: 30
     trust_env: true
 tool_groups:
@@ -115,9 +122,14 @@ memory:
     active_capacity: 100
     dormant_after_tasks: 20
     promote_after_tasks: 3
-    # 272k working window, with 5% safety headroom and a separate output reserve.
-    # A smaller model profile still caps the usable input.
+    # Fallback context window for models without an override.
     max_input_tokens: 272000
+    # Total provider context window by API model ID. The output reserve and
+    # safety margin below are subtracted, and a smaller model profile still applies.
+    model_context_windows:
+      deepseek-flash: 1048576
+      deepseek-v4-flash: 1048576
+      deepseek-v4-pro: 1048576
     reserve_output_tokens: 8192
     safety_margin_tokens: 13600
     background_calls_per_day: 20

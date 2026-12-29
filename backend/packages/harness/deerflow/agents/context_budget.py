@@ -12,9 +12,12 @@ NDT_COMPRESSION_THRESHOLD_PERCENT = 85
 
 
 def available_input(model, config):
+    model_name = getattr(model, "model_name", None) or getattr(model, "model", None)
+    model_windows = getattr(config, "model_context_windows", {})
+    configured_window = model_windows.get(model_name, config.max_input_tokens)
     profile = getattr(model, "profile", None) or {}
-    capacity = profile.get("max_input_tokens")
-    capacity = min(config.max_input_tokens, capacity) if isinstance(capacity, int) and capacity > 0 else config.max_input_tokens
+    provider_limit = profile.get("max_input_tokens")
+    capacity = min(configured_window, provider_limit) if isinstance(provider_limit, int) and provider_limit > 0 else configured_window
     output = getattr(model, "max_tokens", None) or getattr(model, "max_output_tokens", None)
     reserve = max(config.reserve_output_tokens, output) if isinstance(output, int) and output > 0 else config.reserve_output_tokens
     return max(0, capacity - reserve - config.safety_margin_tokens)
@@ -67,7 +70,10 @@ def bind_input_budget(summarization, model, config, prompt, tools, *, injection_
     if summarization is None:
         return
     system = SystemMessage(prompt)
+    project_messages = getattr(summarization, "message_projection", None)
     def under_input_pressure(messages):
+        if project_messages is not None:
+            messages = project_messages(messages)
         budget = context_budget(model, config, messages, system, tools)
         # Use the same pressure boundary as the frontend, including rules,
         # tools and any memory that may be injected after the summary hook.

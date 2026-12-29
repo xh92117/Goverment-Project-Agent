@@ -8,7 +8,7 @@ import time
 import pytest
 from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine
 from deerflow.persistence.run import RunRepository
@@ -242,32 +242,63 @@ async def test_cancellation_during_sqlite_driver_wait_does_not_retry_or_commit(d
 
 
 @pytest.mark.anyio
-async def test_sql_running_condition_protects_stale_progress_read(database):
-    _path, engine, repository = database
+@pytest.mark.parametrize("first_write", ["progress", "completion"])
+async def test_sql_running_condition_protects_stale_progress_read(database, first_write):
+    path, engine, repository = database
     _manager, run_id = await running_manager(repository)
-    read = asyncio.Event()
+    locked = asyncio.Event()
+    competing_write = asyncio.Event()
+    competing_acquired = asyncio.Event()
     resume = asyncio.Event()
 
-    class PausedProgressSession(AsyncSession):
+    class PausedFirstSession(AsyncSession):
         async def execute(self, statement, *args, **kwargs):
             result = await super().execute(statement, *args, **kwargs)
-            if statement.is_select:
-                read.set()
+            if not locked.is_set():
+                locked.set()
                 await resume.wait()
             return result
 
-    progress = RunRepository(async_sessionmaker(engine, class_=PausedProgressSession, expire_on_commit=False))
-    task = asyncio.create_task(progress.update_run_progress(run_id, **usage(100)))
+    first = RunRepository(async_sessionmaker(engine, class_=PausedFirstSession, expire_on_commit=False))
+    # Use an independent connection so the database lock, not the production
+    # connection pool, serializes the two metadata merges in either order.
+    competing_engine = create_async_engine(f"sqlite+aiosqlite:///{path}", connect_args={"timeout": 2})
+    competing = RunRepository(async_sessionmaker(competing_engine, expire_on_commit=False))
+
+    @event.listens_for(competing_engine.sync_engine, "before_cursor_execute")
+    def started(_connection, _cursor, statement, _parameters, _context, _many):
+        if statement.startswith("UPDATE runs"):
+            competing_write.set()
+
+    @event.listens_for(competing_engine.sync_engine, "after_cursor_execute")
+    def acquired(_connection, _cursor, statement, _parameters, _context, _many):
+        if statement.startswith("UPDATE runs"):
+            competing_acquired.set()
+
+    async def write(store, kind):
+        if kind == "completion":
+            return await store.update_run_completion(run_id, status="success", **usage(150))
+        return await store.update_run_progress(run_id, **usage(100))
+
+    task = asyncio.create_task(write(first, first_write))
+    other = None
     try:
-        await asyncio.wait_for(read.wait(), 2)
-        await repository.update_run_completion(run_id, status="success", **usage(150))
+        await asyncio.wait_for(locked.wait(), 2)
+        other = asyncio.create_task(write(competing, "completion" if first_write == "progress" else "progress"))
+        await asyncio.wait_for(competing_write.wait(), 2)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(competing_acquired.wait(), 0.05)
+        assert not other.done(), "The first metadata read must hold the database write lock"
         resume.set()
-        await asyncio.wait_for(task, 2)
+        await asyncio.wait_for(asyncio.gather(task, other), 2)
+        assert competing_acquired.is_set()
     finally:
         resume.set()
-        if not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        pending = [item for item in (task, other) if item is not None and not item.done()]
+        for item in pending:
+            item.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await competing_engine.dispose()
     row = await repository.get(run_id)
     assert row["status"] == "success"
     assert row["total_tokens"] == 150

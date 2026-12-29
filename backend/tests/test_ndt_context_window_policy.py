@@ -1,8 +1,9 @@
-"""Offline checks for the 272k window and full-request 85% compaction boundary."""
+"""Offline checks for model windows and the full-request 85% compaction boundary."""
 from types import SimpleNamespace
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
+from pydantic import ValidationError
 
 from deerflow.agents.context_budget import available_input, bind_input_budget, context_budget
 from deerflow.agents.middlewares.summarization_middleware import AgentBaseSummarizationMiddleware
@@ -16,6 +17,20 @@ def test_default_window_reserves_and_smaller_provider_profile():
     assert available_input(SimpleNamespace(), limits) == 250208
     assert available_input(SimpleNamespace(profile={"max_input_tokens": 128000}), limits) == 106208
     assert available_input(SimpleNamespace(max_tokens=16384), limits) == 242016
+
+
+def test_model_window_override_preserves_reserves_and_provider_cap():
+    limits = MemoryEngineeringConfig(model_context_windows={"deepseek-v4-flash": 1048576, "deepseek-v4-pro": 1048576})
+    assert available_input(SimpleNamespace(model_name="deepseek-v4-flash"), limits) == 1026784
+    assert available_input(SimpleNamespace(model="deepseek-v4-pro"), limits) == 1026784
+    assert available_input(SimpleNamespace(model_name="qwen-plus"), limits) == 250208
+    smaller_profile = SimpleNamespace(model_name="deepseek-v4-pro", profile={"max_input_tokens": 512000}, max_tokens=16384)
+    assert available_input(smaller_profile, limits) == 482016
+
+
+def test_model_window_must_accommodate_reserves():
+    with pytest.raises(ValidationError, match="Context window for deepseek-v4-pro"):
+        MemoryEngineeringConfig(model_context_windows={"deepseek-v4-pro": 8192})
 
 
 def test_ndt_factory_does_not_resolve_legacy_fraction_on_unknown_summary_model(monkeypatch):

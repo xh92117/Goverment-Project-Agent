@@ -31,14 +31,17 @@ def heading(line):
     marked = re.match(r"^(#{1,6})\s+(.+?)(?:\s+#+)?$", line)
     title = marked[2] if marked else line
     numbered = re.match(r"^((?:[A-Z]\.)?\d+(?:[.．]\d+)*)(?:[、．.]\s*|\s+|(?=[\u4e00-\u9fff]))(\S.*)$", title)
+    article = re.match(r"^第\s*((?:[A-Z][.．])?\d+(?:[.．]\d+)*)\s*条(?:\s*之\s*(\d+))?(?!\s*之)(?=$|\s|[：:、.．])", title)
     chinese = re.match(r"^第[一二三四五六七八九十百零〇\d]+[章节篇部分]\s*\S*", title)
     annex = re.match(r"^附录\s*[A-Z一二三四五六七八九十\d]", title)
-    if not (marked or numbered or chinese or annex):
+    if not (marked or numbered or article or chinese or annex):
         return None
     # Bare measurements/list values are not clause headings.
     if numbered and not marked and re.match(r"^(?:mm|cm|m|MPa|kPa|Hz|kHz|%|℃|毫米|厘米|米|兆帕|千帕|赫兹|摄氏度)(?:\s|$)", numbered[2], re.I):
         return None
     number = numbered[1].replace("．", ".") if numbered else None
+    if article:
+        number = article[1].replace("．", ".") + (f"条之{article[2]}" if article[2] else "")
     level = len(marked[1]) if marked else number.count(".") + 1 if number else 1
     return title, level, number
 

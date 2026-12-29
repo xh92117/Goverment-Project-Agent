@@ -1,0 +1,12 @@
+{
+  "name": "保留集登记核对项目",
+  "metadata": {
+    "schema_version": "1.1.0",
+    "method": null,
+    "specimen_ids": [
+      "HP-30",
+      "HP-21",
+      "HP-24"
+    ]
+  }
+}

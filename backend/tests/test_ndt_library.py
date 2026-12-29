@@ -62,6 +62,54 @@ def test_candidates_isolation_grants_and_revocation(library):
         library.read(ref)
 
 
+def test_general_continuation_binds_scope_purpose_content_and_current_permission(library):
+    from app.ndt.kb.retrieval import read_evidence
+    from app.ndt.kb.runtime import search
+    from app.ndt.kb.schemas import EvidenceRead
+
+    generation = build(library, request(library, "# 1 检测\n" + "合成原文。" * 35,
+        permissions={"authorization_source": "test", "external_model": True, "snippet_chars": 30}))
+    activate(library, generation)
+    hit = search(library.owner, library.scope, LibrarySearch(query="检测"))["results"][0]
+    root_ref = LibraryReference.model_validate(hit["reference"])
+
+    def model_read(ref):
+        return read_evidence(library.owner, EvidenceRead(reference=ref, purpose="external_model"), source_type="general")
+
+    page = model_read(root_ref)
+    next_ref = LibraryReference.model_validate(page["pagination"]["next_reference"])
+    assert len(page["content"]) == next_ref.context_start == 30
+    with pytest.raises(PermissionError):
+        model_read(next_ref.model_copy(update={"context_start": next_ref.context_start + 1}))
+    with pytest.raises(PermissionError):
+        LibraryService("owner-b", "private").read(next_ref, purpose="external_model")
+    with pytest.raises(PermissionError):
+        LibraryService(library.owner, "public").read(next_ref, purpose="external_model")
+    with pytest.raises(PermissionError):
+        library.read(next_ref, purpose="snippets")
+
+    parts = [page["content"]]
+    reference = next_ref
+    while reference is not None:
+        page = model_read(reference)
+        assert page["pagination"]["start"] == sum(map(len, parts))
+        assert 0 < len(page["content"]) <= 30
+        parts.append(page["content"])
+        following = page["pagination"]["next_reference"]
+        reference = LibraryReference.model_validate(following) if following else None
+    assert "".join(parts) == library.read(root_ref)["content"]
+
+    for key, changes in (("shorter", {"snippet_chars": 10}), ("no-display", {"display": False}), ("no-model", {"external_model": False})):
+        permissions = Permissions(authorization_source="updated", **({"external_model": True, "snippet_chars": 30} | changes))
+        library.policy(root_ref.document_id, PolicyPatch(permissions=permissions, expected_version=library.store.state()["revision"]), key)
+        with pytest.raises(PermissionError):
+            model_read(next_ref)
+        if key == "shorter":
+            assert len(model_read(root_ref)["content"]) == 10
+        if key == "no-display":
+            assert "pagination" not in model_read(root_ref)
+
+
 def test_structure_verifies_snapshot_once_and_rechecks_permission(library, monkeypatch):
     text = "\n\n".join(f"# {index} 检测条款\n合成资料第{index}项。" for index in range(1, 51))
     generation = build(library, request(library, text))

@@ -197,6 +197,29 @@ def test_unapproved_wrapper_cannot_join_an_authorized_fetch():
     asyncio.run(check())
 
 
+@pytest.mark.asyncio
+async def test_exact_url_hint_only_returns_an_already_approved_spelling():
+    original = "https://NEWS.example.com/current?section=standards"
+    calls = []
+
+    async def fetch(url: str):
+        calls.append(url)
+        return {"status": "ok", "content": BODY}
+
+    batch = new_batch()
+    tool = scoped(fetch, batch, task=original)
+    normalized_host = original.replace("NEWS", "news")
+    mismatch = await tool.ainvoke({"url": normalized_host})
+    assert mismatch.startswith("Fetch blocked:") and original in mismatch
+    other_query = await tool.ainvoke({"url": normalized_host.replace("standards", "reports")})
+    assert other_query.startswith("Fetch blocked:") and original not in other_query
+    other_path = await tool.ainvoke({"url": normalized_host.replace("/current", "/archive")})
+    assert other_path.startswith("Fetch blocked:") and original not in other_path
+    assert not calls and batch.run.used["web_fetch"] == 0
+    await tool.ainvoke({"url": original})
+    assert calls == [original] and batch.run.used["web_fetch"] == 1
+
+
 def test_refresh_calls_bypass_normal_flight_and_each_charge_budget():
     async def check():
         current = new_batch()

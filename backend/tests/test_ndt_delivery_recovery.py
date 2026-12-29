@@ -12,6 +12,19 @@ from test_ndt_auto_delegation import declaration
 from test_ndt_phase_approvals import setup
 from test_ndt_review_20260917 import CaptureModel
 
+
+@pytest.fixture(autouse=True)
+def current_identity_provider(monkeypatch):
+    """Recovery fixtures expose their authenticated user through the live reader."""
+    from app.gateway import deps
+    from deerflow.runtime.user_context import require_current_user
+
+    async def get_user(owner):
+        user = require_current_user()
+        return user if str(user.id) == owner else None
+
+    monkeypatch.setattr(deps, "get_local_provider", lambda: SimpleNamespace(get_user=get_user))
+
 from app.ndt.agent import FormalDraftDelegationMiddleware, HandoffContextMiddleware
 from app.ndt.approval_store import ApprovalConflict
 from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime, DeliveryOnlyMiddleware
@@ -411,4 +424,144 @@ def test_delivery_recovery_requires_completed_owned_plans(tmp_path):
             assert await store.delivery_calls_settled(["plan"])
             assert not await store.delivery_calls_settled(["missing"])
         await engine.dispose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("continuation", ["approval", "delivery"])
+@pytest.mark.parametrize("bridge_failure", [False, True])
+def test_cancel_during_continuation_setup_never_revives_stopped_run(tmp_path, monkeypatch, continuation, bridge_failure):
+    from unittest.mock import AsyncMock
+
+    from app.gateway import approval_service, services
+    from app.ndt.approvals import policy_digest
+    from deerflow.runtime.runs.manager import RunRecord
+    from deerflow.runtime.runs.schemas import DisconnectMode
+    from deerflow.runtime.runs.worker import RunContext
+    from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
+
+    async def run():
+        engine, store, control = await setup(tmp_path)
+        try:
+            status = RunStatus.waiting_approval if continuation == "approval" else RunStatus.error
+            control.state.update(delivery_checkpoint="same-checkpoint", delivery_policy=policy_digest(control.app_config))
+            control.state["children"]["child"] = {"status": "completed", "response": {"answer": "settled"}}
+            await control._persist(status.value)
+            manager = RunManager()
+            record = RunRecord(store.run_id, store.thread_id, "ndt", status, DisconnectMode.continue_, user_id=store.owner)
+            manager._runs[record.run_id] = record
+            saver = SimpleNamespace(aget_tuple=AsyncMock(return_value=SimpleNamespace(
+                config={"configurable": {"checkpoint_id": "same-checkpoint"}})))
+            ctx = RunContext(checkpointer=saver, thread_store=SimpleNamespace(get=AsyncMock(return_value={})),
+                             app_config=control.app_config)
+            entered, release = asyncio.Event(), asyncio.Event()
+            bridge = MemoryStreamBridge()
+            await bridge.publish(record.run_id, "values", {"previous": "segment"})
+            await bridge.publish_end(record.run_id)
+            reopen = bridge.begin_segment
+
+            async def begin_segment(_run_id):
+                entered.set()
+                await release.wait()
+                if bridge_failure:
+                    raise RuntimeError("synthetic segment initialization failure")
+                return await reopen(_run_id)
+
+            monkeypatch.setattr(bridge, "begin_segment", begin_segment)
+            worker = AsyncMock()
+            monkeypatch.setattr(approval_service, "get_run_context", lambda _: ctx)
+            monkeypatch.setattr(approval_service, "get_run_manager", lambda _: manager)
+            monkeypatch.setattr(approval_service, "get_stream_bridge", lambda _: bridge)
+            monkeypatch.setattr(approval_service, "run_agent", worker)
+            monkeypatch.setattr(services, "validate_ndt_run", AsyncMock())
+            monkeypatch.setattr(services, "resolve_agent_factory", lambda *a, **k: object())
+            resume = approval_service.resume_authorized if continuation == "approval" else approval_service.resume_delivery
+            pending = asyncio.create_task(resume(record, object(), store))
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            assert record.status == RunStatus.pending
+            assert await manager.cancel(record.run_id)
+            assert record.status == RunStatus.interrupted
+            release.set()
+            try:
+                await pending
+            except (ApprovalConflict, RuntimeError):
+                pass
+            if record.task is not None:
+                await record.task
+            assert record.status == RunStatus.interrupted
+            assert record.abort_event.is_set()
+            assert worker.await_count == 0
+            request = SimpleNamespace(headers={}, is_disconnected=AsyncMock(return_value=False))
+            assert await asyncio.wait_for(services.wait_for_run_completion(bridge, record, request, manager), timeout=1)
+
+            async def consume():
+                return [frame async for frame in services.sse_consumer(bridge, record, request, manager)]
+            frames = await asyncio.wait_for(consume(), timeout=1)
+            assert frames[-1].startswith("event: end")
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("controller_failure", [False, True])
+def test_cancel_during_initial_controller_setup_never_starts_or_overwrites_stop(monkeypatch, controller_failure):
+    from unittest.mock import AsyncMock
+
+    from app.gateway import approval_service, services
+    from app.gateway.routers.thread_runs import RunCreateRequest
+    from deerflow.runtime.events.store.memory import MemoryRunEventStore
+    from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
+
+    async def run():
+        manager = RunManager()
+        ctx = SimpleNamespace(
+            event_store=MemoryRunEventStore(),
+            thread_store=SimpleNamespace(get=AsyncMock(return_value=None), create=AsyncMock()),
+            app_config=SimpleNamespace(ndt_new_run_bundle="coordination-v1", subagents=SimpleNamespace(approvals=SimpleNamespace(enabled=True))))
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def prepare(_record, _config, context, *, request_message, principal):
+            entered.set()
+            await release.wait()
+            if controller_failure:
+                raise RuntimeError("synthetic controller initialization failure")
+            return context
+
+        worker = AsyncMock()
+        bridge = MemoryStreamBridge()
+        monkeypatch.setattr(services, "get_stream_bridge", lambda _: bridge)
+        monkeypatch.setattr(services, "get_run_manager", lambda _: manager)
+        monkeypatch.setattr(services, "get_run_context", lambda _: ctx)
+        monkeypatch.setattr(services, "validate_ndt_run", AsyncMock())
+        monkeypatch.setattr(services, "apply_execution_mode_budget", lambda *a: None)
+        monkeypatch.setattr(services, "resolve_agent_factory", lambda *a, **k: object())
+        monkeypatch.setattr(services, "run_agent", worker)
+        monkeypatch.setattr(approval_service, "prepare_controller", prepare)
+        request = SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(id="owner", token_version=0)))
+        body = RunCreateRequest(assistant_id="ndt", context={"project_id": "", "ndt_mode": "general"},
+                                input={"messages": [{"role": "user", "content": "整理已提供的内容"}]})
+        pending = asyncio.create_task(services.start_run(body, "thread", request))
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        record = (await manager.list_by_thread("thread", user_id="owner"))[0]
+        assert await manager.cancel(record.run_id)
+        release.set()
+        try:
+            await pending
+        except RuntimeError:
+            assert controller_failure
+        if record.task is not None:
+            await record.task
+        assert record.status == RunStatus.interrupted
+        assert record.abort_event.is_set()
+        assert worker.await_count == 0
+        if not controller_failure:
+            request.headers = {}
+            request.is_disconnected = AsyncMock(return_value=False)
+            assert await asyncio.wait_for(services.wait_for_run_completion(bridge, record, request, manager), timeout=1)
+
+            async def consume():
+                return [frame async for frame in services.sse_consumer(bridge, record, request, manager)]
+            frames = await asyncio.wait_for(consume(), timeout=1)
+            assert frames[-1].startswith("event: end")
+
     asyncio.run(run())

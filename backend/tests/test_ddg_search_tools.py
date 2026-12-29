@@ -78,6 +78,23 @@ def test_web_search_tool_reads_ddgs_options_from_config() -> None:
     )
 
 
+@pytest.mark.parametrize(("settings", "requested", "expected"), [
+    ({}, None, 5), ({"max_results": 8}, None, 8), ({"max_results": 8}, 3, 3),
+    ({"default_max_results": 3, "max_results": 12}, None, 3),
+    ({"default_max_results": 3, "max_results": 12}, 10, 10),
+    ({"default_max_results": 30, "max_results": 12}, None, 12),
+])
+def test_web_search_distinguishes_requested_count_from_configured_default_and_cap(monkeypatch, settings, requested, expected):
+    config = SimpleNamespace(model_extra=settings)
+    monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: config))
+    with patch.object(tools, "_search_text", return_value=[]) as search:
+        arguments = {"query": "public example"}
+        if requested is not None:
+            arguments["max_results"] = requested
+        tools.web_search_tool.invoke(arguments)
+    assert search.call_args.kwargs["max_results"] == expected
+
+
 def test_search_text_bounds_requests_and_preserves_provider_order(monkeypatch) -> None:
     calls = {}
     provider_results = [{"title": str(i), "href": f"https://example.com/{i}", "body": "Snippet"} for i in range(25)]
@@ -119,3 +136,27 @@ def test_web_search_distinguishes_provider_failure_from_empty_results(monkeypatc
     assert empty["status"] == "no_results"
     assert empty["results"] == []
     assert "error" not in empty
+
+
+@pytest.mark.parametrize("backend", ["auto", "brave"])
+def test_unusable_ddgs_links_trigger_only_the_automatic_fallback(monkeypatch, backend):
+    options = {"backend": backend, "region": "us-en", "timeout": 20, "max_results": 5, "safesearch": "moderate"}
+    monkeypatch.setattr(tools, "web_search_options", lambda *_: options)
+    times = iter((100, 103))
+    monkeypatch.setattr(tools, "time", SimpleNamespace(monotonic=lambda: next(times)))
+    with patch.object(tools, "_search_text", side_effect=[
+        [{"title": "Opaque redirect", "href": "/go/unresolved"}],
+        [{"title": "Original source", "href": "https://example.org/article"}],
+    ]) as search:
+        result = json.loads(tools.web_search_tool.invoke({"query": "public article"}))
+
+    if backend == "auto":
+        assert result["status"] == "completed"
+        assert result["backend"] == "bing"
+        assert [row["url"] for row in result["results"]] == ["https://example.org/article"]
+        assert search.call_args_list[1].kwargs == {**options, "query": "public article", "backend": "bing", "timeout": 17}
+    else:
+        assert result["status"] == "error"
+        assert result["reason_code"] == "provider_unusable_results"
+        assert result["results"] == []
+        assert search.call_count == 1

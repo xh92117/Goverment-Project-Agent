@@ -128,6 +128,10 @@ class AnalysisService:
         from app.ndt.software import SoftwareCatalog
 
         catalog = await asyncio.to_thread(SoftwareCatalog().list)
+        return AnalysisService.capabilities_from_catalog(catalog)
+
+    @staticmethod
+    def capabilities_from_catalog(catalog: list[dict]) -> AnalysisCapabilities:
         recipes, blockers = [], []
         for package in catalog:
             blockers.extend(package["runtime"]["blockers"])
@@ -221,6 +225,8 @@ class AnalysisService:
             )
         except NdtNotFoundError as exc:
             raise AnalysisAdmissionError("analysis_unavailable", blockers=["所选配方没有可用执行器。"]) from exc
+        from app.ndt.analysis.authorization import capture_task_execution, verify_task_execution
+        task_execution = await capture_task_execution(self.datasets.owner, project_id, body, request_hash)
         preflight = await SoftwareService(self.datasets, catalog).preflight(
             project_id,
             SoftwarePreflightRequest(
@@ -263,6 +269,10 @@ class AnalysisService:
                 raise AnalysisAdmissionError("analysis_unavailable", blockers=["原任务固定的插件执行器或 SDK 版本已改变。"])
         if parameter_resolution := preflight["items"][0].get("parameter_resolution"):
             frozen["parameter_resolution"] = parameter_resolution
+        if task_execution is not None:
+            await verify_task_execution(self.repository._sf, task_execution, owner=self.datasets.owner,
+                                        project_id=project_id, request=body, request_hash=request_hash)
+            frozen["task_execution"] = task_execution
         try:
             response = await self.repository.enqueue(self.datasets.owner, project_id, key=key, request_hash=request_hash, request=request, frozen=frozen)
         except NdtNativeMethodConflict as exc:
@@ -293,6 +303,25 @@ class AnalysisService:
             expected_revision=expected_revision,
         )
 
+    async def report_evidence(self, project_id: str, analysis_id: str):
+        """Project an accepted receipt into the evidence used by report publication."""
+        status, artifact, value, accepted = await self._execution_evidence(project_id, analysis_id)
+        if status.state != "succeeded" or accepted is None or accepted.accepted_at is None:
+            raise NdtConflictError("Only a successful accepted analysis result can be published.")
+
+        # The receipt has already been checked against the persisted attempt and artifact.
+        metrics = value["vendor_result"]
+        if status.recipe_id == IAE_RECIPE_ID:
+            _, original = await self._read_image(status, value, "original")
+            metrics = _iae_report_facts(value.get("iae_result"), original)
+        elif not isinstance(metrics, dict):
+            raise NdtConflictError("The accepted result does not have publishable report data.")
+
+        execution = self._execution_response(status, artifact, value, accepted)
+        snapshot = {name: value for name, value in execution.items() if name not in {"vendor_json", "iae_result"}}
+        snapshot["vendor_result"] = metrics
+        return accepted, status.recipe_id, snapshot
+
     async def publish(
         self,
         project_id: str,
@@ -303,30 +332,11 @@ class AnalysisService:
         if not key.strip() or len(key) > 255:
             raise ValueError("Idempotency-Key must contain 1 to 255 nonblank characters.")
         await self.datasets.projects.get_project(project_id)
-        await self.datasets.projects.get_project(body.source_project_id)
-        execution = await self.execution(body.source_project_id, body.analysis_id)
-        if execution["state"] != "succeeded" or not execution["result_id"]:
-            raise NdtConflictError("Only a successful accepted analysis result can be published.")
-        accepted = await self.repository.get_accepted_result_by_id(self.datasets.owner, body.source_project_id, execution["result_id"])
-        if accepted is None:
-            raise NdtNotFoundError("Accepted analysis result not found.")
-        provenance = execution.get("provenance") if isinstance(execution.get("provenance"), dict) else {}
-        metrics = execution["vendor_result"]
-        source_request = provenance.get("request") or {}
-        recipe_id = source_request.get("recipe_id")
-        if not recipe_id:
-            source = await self.repository.get_analysis_request(self.datasets.owner, body.source_project_id, body.analysis_id)
-            recipe_id = source.recipe_id if source else None
-        if recipe_id == IAE_RECIPE_ID:
-            original = (await self.image(body.source_project_id, body.analysis_id, "original"))[1]
-            metrics = _iae_report_facts(execution.get("iae_result"), original)
-        elif not isinstance(metrics, dict):
-            raise NdtConflictError("Only a successful accepted analysis result can be published.")
+        accepted, recipe_id, snapshot = await self.report_evidence(body.source_project_id, body.analysis_id)
+        provenance = snapshot["provenance"] if isinstance(snapshot["provenance"], dict) else {}
         adapter = adapter_for_recipe(recipe_id, accepted.recipe_version) if recipe_id else None
-        identity = adapter.result_title(metrics) if adapter else ""
+        identity = adapter.result_title(snapshot["vendor_result"]) if adapter else ""
         title = (body.title or identity or f"{provenance.get('software_id') or 'SDK'} 检测结果").strip()[:255]
-        snapshot = {name: value for name, value in execution.items() if name not in {"vendor_json", "iae_result"}}
-        snapshot["vendor_result"] = metrics
         request_hash = _request_hash({"project_id": project_id, **body.model_dump(mode="json"), "source_result_hash": accepted.result_hash, "title": title})
         try:
             result = await self.repository.publish_analysis_result_idempotently(
@@ -349,10 +359,14 @@ class AnalysisService:
         return NdtPublishedAnalysisResultResponse.model_validate(result.response_json)
 
     async def execution(self, project_id: str, analysis_id: str) -> dict:
-        status, artifact, value, accepted = await self._execution_evidence(project_id, analysis_id)
+        evidence = await self._execution_evidence(project_id, analysis_id)
+        return self._execution_response(*evidence)
+
+    @staticmethod
+    def _execution_response(status, artifact, value, accepted) -> dict:
         successful = status.state == "succeeded" and accepted is not None
         response = {
-            "analysis_id": analysis_id,
+            "analysis_id": status.analysis_id,
             "state": status.state,
             "result_id": accepted.result_id if successful else None,
             "output_sha256": artifact.sha256,
@@ -390,13 +404,18 @@ class AnalysisService:
         if kind not in IMAGE_FILES:
             raise NdtNotFoundError("Analysis image not found.")
         status, _, value, accepted = await self._execution_evidence(project_id, analysis_id)
-        entry = value.get("images", {}).get(kind)
-        if status.state != "succeeded" or accepted is None or entry is None:
+        if status.state != "succeeded" or accepted is None:
             raise NdtNotFoundError("Analysis image not found.")
-        artifact = await self.repository.get_artifact(self.datasets.owner, project_id, entry["artifact_id"])
+        return await self._read_image(status, value, kind)
+
+    async def _read_image(self, status, value: dict, kind: str) -> tuple[bytes, dict]:
+        entry = value.get("images", {}).get(kind)
+        if entry is None:
+            raise NdtNotFoundError("Analysis image not found.")
+        artifact = await self.repository.get_artifact(self.datasets.owner, status.project_id, entry["artifact_id"])
         if artifact is None:
             raise DatasetIntegrityError("Analysis image artifact is unavailable.")
         content = await asyncio.to_thread(
-            load_analysis_image, self.datasets.paths, self.datasets.owner, analysis_id, status.attempt.attempt_id, kind, artifact, entry
+            load_analysis_image, self.datasets.paths, self.datasets.owner, status.analysis_id, status.attempt.attempt_id, kind, artifact, entry
         )
         return content, entry

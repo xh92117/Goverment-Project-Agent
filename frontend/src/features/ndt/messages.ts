@@ -13,6 +13,7 @@ import {
 } from "@/features/chat/message-utils";
 
 import { splitDocumentMessage } from "./document-message";
+import { isDeliveryMessage } from "./run-delivery";
 
 /** Reflect committed decisions even while another expert still holds the run paused. */
 export function withApprovalDecisions(messages: LocalMessage[], approvals: RunApprovals | null): LocalMessage[] {
@@ -68,11 +69,23 @@ export function normalizeNdtMessages(
   const raw = (Array.isArray(data) ? data : (data?.messages ?? [])).filter((message) => !isWorkerMessage(message.metadata));
   const result: LocalMessage[] = [];
   const executions = new Map<string, ExecutionTrace>();
+  const byRun = new Map(runs.map((run) => [run.run_id, run]));
+  const delivered = new Map<string, RunRecord>();
+  for (const item of raw) {
+    const run = item.run_id ? byRun.get(item.run_id) : undefined;
+    if (run && isDeliveryMessage(item, run)) delivered.set(run.run_id, run);
+  }
   for (const item of raw) {
     if (item.event_type !== "execution.trace") continue;
     const execution = parseExecutionTrace(item.content);
     if (execution && (!item.run_id || item.run_id === execution.run_id))
       executions.set(execution.run_id, mergeExecutionTrace(executions.get(execution.run_id), execution));
+  }
+  // A resumed run can still contain an older complete trace answer. The pinned
+  // durable AI message is authoritative; keep the trace's process, not its reply.
+  for (const [run, execution] of executions) {
+    if (delivered.has(run)) executions.set(run, { ...execution,
+      entries: execution.entries.filter((entry) => entry.kind !== "answer" || entry.actor_id !== "lead") });
   }
   const completeAnswers = new Set([...executions.values()].filter(hasCompleteExecutionAnswer).map((execution) => execution.run_id));
   const terminalRuns = new Set(
@@ -147,7 +160,8 @@ export function normalizeNdtMessages(
       }
       const id = item.id ?? `history-${item.seq ?? index}`;
       if (message?.role === "user") result.push({ ...message, id });
-      else if (message && !(run && completeAnswers.has(run))) {
+      else if (message && !(run && completeAnswers.has(run))
+        && (!run || !delivered.has(run) || isDeliveryMessage(item, delivered.get(run)!))) {
         result.push({ ...message, id, actions: group.pending.splice(0) });
       }
     }

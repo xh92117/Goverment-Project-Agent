@@ -224,6 +224,21 @@ class CliAdapter:
     def execution_defaults(self):
         return {"adapter_version": PROTOCOL, "platform": software_runtime.runtime_platform(), "binary_sha256": {}, "warnings": []}
 
+    def _matches_vendor_json(self, vendor_json: str, reply: RunReply, snapshot: dict) -> bool:
+        if json.loads(vendor_json) == reply.vendor_result:
+            return True
+        metadata = snapshot.get("software_metadata")
+        if self.recipe_id != software_runtime.RECIPE_ID or not isinstance(metadata, dict):
+            return False
+        # The pole parser requires the console markers, while the CLI carries
+        # only the JSON portion. Reuse it without changing the pinned SDK source.
+        console_output = ("File opened successfully.\n----- Process completed -----\n" + vendor_json).encode("utf-8")
+        try:
+            aggregate, _, records = software_runtime.parse_vendor_output(console_output, metadata)
+        except software_runtime.NativeExecutionError:
+            return False
+        return aggregate == reply.vendor_result and records == reply.record_results
+
     def execute(self, work, raw, companion, snapshot, stop, parameters, *, frozen):
         from app.ndt.analysis.artifacts import MAX_IMAGE_BYTES, _read_bounded
         from app.ndt.datasets import DatasetIntegrityError
@@ -258,7 +273,7 @@ class CliAdapter:
                             output.write(image)
                     elif reply.image_bmp or not isinstance(reply.vendor_result, dict) or not reply.vendor_json:
                         raise ValueError("Missing vendor JSON result")
-                    elif json.loads(reply.vendor_json) != reply.vendor_result:
+                    elif not self._matches_vendor_json(reply.vendor_json, reply, snapshot):
                         raise ValueError("Vendor JSON does not match structured result")
             result = reply.model_dump(mode="json", exclude={"protocol"})
             json.dumps(result, allow_nan=False)

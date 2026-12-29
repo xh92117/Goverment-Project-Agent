@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, Any
 from deerflow.runtime.runs.store.base import merge_run_metadata
 from deerflow.utils.time import now_iso as _now_iso
 
-from .schemas import NDT_BUSINESS_OUTCOME_KEY, DisconnectMode, RunStatus
+from .schemas import NDT_BUSINESS_OUTCOME_KEY, NDT_DELIVERY_KEY, DisconnectMode, NdtBusinessOutcome, RunStatus
+from .delivery import DeliveryProtocolError, DeliveryUnavailableError, delivery_message, get_delivery, read_delivery, saved_feedback, validate_delivery
 
 if TYPE_CHECKING:
     from deerflow.runtime.runs.store.base import RunStore
@@ -79,6 +80,7 @@ class RunRecord:
     created_at: str = ""
     updated_at: str = ""
     task: asyncio.Task | None = field(default=None, repr=False)
+    cancel_task: asyncio.Task | None = field(default=None, repr=False)
     resume_cursor: str | None = field(default=None, repr=False)
     abort_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     abort_action: str = "interrupt"
@@ -110,11 +112,139 @@ class RunManager:
         store: RunStore | None = None,
         *,
         persistence_retry_policy: PersistenceRetryPolicy | None = None,
+        delivery_protocol_version: int | None = None,
+        event_store: Any | None = None,
     ) -> None:
         self._runs: dict[str, RunRecord] = {}
         self._lock = asyncio.Lock()
         self._store = store
         self._persistence_retry_policy = persistence_retry_policy or PersistenceRetryPolicy()
+        if delivery_protocol_version not in (None, 1):
+            raise ValueError("Unsupported delivery protocol")
+        self._delivery_protocol_version = delivery_protocol_version
+        self._event_store = event_store
+
+    def _new_metadata(self, metadata, assistant_id):
+        cleaned = {key: value for key, value in (metadata or {}).items()
+                   if key not in (NDT_BUSINESS_OUTCOME_KEY, NDT_DELIVERY_KEY)}
+        if assistant_id == "ndt" and self._delivery_protocol_version == 1:
+            cleaned[NDT_DELIVERY_KEY] = {"protocol_version": 1, "revision": 1, "state": "pending"}
+        return cleaned
+
+    async def attach_continuation(self, record: RunRecord, task_factory: Callable[[], Awaitable[None]]) -> bool:
+        """Install the initial/resumed worker only while its reservation still owns the run."""
+        async with self._lock:
+            if (self._runs.get(record.run_id) is not record or record.status != RunStatus.pending
+                    or record.abort_event.is_set() or (record.task is not None and not record.task.done())):
+                return False
+            record.task = asyncio.create_task(task_factory())
+            return True
+
+    async def restore_continuation_claim(self, record: RunRecord, expected_status: RunStatus) -> bool:
+        async with self._lock:
+            if (self._runs.get(record.run_id) is not record or record.status != RunStatus.pending
+                    or record.abort_event.is_set() or (record.task is not None and not record.task.done())):
+                return False
+            if get_delivery(record.metadata):
+                await self._finalize_delivery_locked(record, self._event_store, status=expected_status,
+                    reason="waiting_approval" if expected_status == RunStatus.waiting_approval else "execution_error")
+            else:
+                snapshot = replace(record, status=expected_status, updated_at=_now_iso())
+                if not await self._persist_status(snapshot, expected_status):
+                    return False
+                record.status = expected_status
+                record.updated_at = snapshot.updated_at
+            return True
+
+    async def _delivery_unknown_locked(self, record: RunRecord) -> None:
+        previous = get_delivery(record.metadata)
+        assert previous is not None
+        updates = {NDT_DELIVERY_KEY: {"protocol_version": 1, "revision": previous["revision"],
+                   "state": "unknown", "reason": "storage_unavailable"},
+                   NDT_BUSINESS_OUTCOME_KEY: {"status": "blocked", "goals": []}}
+        status = RunStatus.interrupted if record.abort_event.is_set() or record.status == RunStatus.interrupted else RunStatus.error
+        snapshot = replace(record, status=status, updated_at=_now_iso(),
+            error="Delivery persistence could not be confirmed", metadata=merge_run_metadata(record.metadata, updates))
+        await self._persist_status(snapshot, status, error=snapshot.error, metadata_updates=updates)
+        record.status, record.updated_at, record.error, record.metadata = snapshot.status, snapshot.updated_at, snapshot.error, snapshot.metadata
+
+    async def _apply_delivery_locked(self, record: RunRecord, proof: dict, marker: dict) -> None:
+        status = RunStatus(marker["metadata"]["terminal_status"])
+        outcome = marker["metadata"]["business_outcome"]
+        updates = {NDT_DELIVERY_KEY: proof, NDT_BUSINESS_OUTCOME_KEY: outcome}
+        snapshot = replace(record, status=status, updated_at=_now_iso(), error=None,
+                           metadata=merge_run_metadata(record.metadata, updates))
+        if not await self._persist_status(snapshot, status, metadata_updates=updates):
+            raise DeliveryUnavailableError("Delivery status could not be persisted")
+        record.status, record.updated_at, record.error, record.metadata = snapshot.status, snapshot.updated_at, snapshot.error, snapshot.metadata
+
+    async def _finalize_delivery_locked(self, record: RunRecord, event_store, *, status: RunStatus,
+                                        message=None, reason="completed", business_outcome=None):
+        receipt = get_delivery(record.metadata)
+        if receipt is None:
+            return None
+        try:
+            if (event_store is None or not getattr(event_store, "durable", False)
+                    or not getattr(self._store, "durable", False)):
+                raise DeliveryUnavailableError("Durable delivery storage is unavailable")
+            # A successful commit can precede a failed status write. Always
+            # recover that proof before trying to append another answer.
+            pair = await event_store.get_delivery(record.thread_id, record.run_id, receipt["revision"], user_id=record.user_id)
+            if pair is None:
+                if record.abort_event.is_set() and reason != "rollback":
+                    status, message, reason, business_outcome = RunStatus.interrupted, None, "cancelled", None
+                if status == RunStatus.success and (message is None or not message.text.strip()):
+                    status, message, reason, business_outcome = RunStatus.error, None, "missing_delivery", None
+                if status != RunStatus.success:
+                    message = None
+                if message is None:
+                    from langchain_core.messages import AIMessage
+                    message = AIMessage(content=await saved_feedback(record, event_store, reason))
+                outcome = NdtBusinessOutcome.model_validate(business_outcome or {
+                    "status": "waiting_approval" if status == RunStatus.waiting_approval else "blocked", "goals": []}).model_dump()
+                await self._call_store_with_retry("commit_delivery", record.run_id,
+                    lambda: event_store.commit_delivery(thread_id=record.thread_id, run_id=record.run_id,
+                        revision=receipt["revision"], message=delivery_message(record, message, reason),
+                        status=status.value, reason=reason, business_outcome=outcome, user_id=record.user_id))
+                pair = await event_store.get_delivery(record.thread_id, record.run_id, receipt["revision"], user_id=record.user_id)
+            if pair is None:
+                raise DeliveryUnavailableError("Delivery commit could not be verified")
+            result = validate_delivery(record, *pair)
+            await self._apply_delivery_locked(record, result[NDT_DELIVERY_KEY], pair[0])
+            return result
+        except Exception:
+            logger.exception("Could not confirm final delivery for %s", record.run_id)
+            await self._delivery_unknown_locked(record)
+            return None
+
+    async def finalize_delivery(self, record: RunRecord, event_store, *, status: RunStatus,
+                                message=None, reason="completed", business_outcome=None):
+        async with self._lock:
+            current = self._runs.get(record.run_id, record)
+            if current is not record:
+                return None
+            return await self._finalize_delivery_locked(record, event_store, status=status,
+                message=message, reason=reason, business_outcome=business_outcome)
+
+    async def reconcile_delivery(self, record: RunRecord, event_store) -> RunRecord:
+        """Repair only saved feedback, without invoking graph, tools, or model."""
+        async with self._lock:
+            current = self._runs.get(record.run_id, record)
+            if current.task is not None and not current.task.done():
+                return current
+            receipt = get_delivery(current.metadata)
+            if receipt is None:
+                return current
+            try:
+                result = await read_delivery(current, event_store)
+                if result is not None:
+                    pair = await event_store.get_delivery(current.thread_id, current.run_id, receipt["revision"], user_id=current.user_id)
+                    if pair is None:
+                        raise DeliveryUnavailableError("Delivery receipt disappeared")
+                    await self._apply_delivery_locked(current, result[NDT_DELIVERY_KEY], pair[0])
+            except DeliveryUnavailableError:
+                await self._delivery_unknown_locked(current)
+            return current
 
     @staticmethod
     def _store_put_payload(record: RunRecord, *, error: str | None = None) -> dict[str, Any]:
@@ -265,6 +395,9 @@ class RunManager:
         async with self._lock:
             record = self._runs.get(run_id)
             if record is not None:
+                if get_delivery(record.metadata):
+                    kwargs.pop(NDT_BUSINESS_OUTCOME_KEY, None)
+                    kwargs.pop("error", None)
                 if outcome := kwargs.get(NDT_BUSINESS_OUTCOME_KEY):
                     record.metadata = {**record.metadata, NDT_BUSINESS_OUTCOME_KEY: outcome}
                 for key, value in kwargs.items():
@@ -334,6 +467,9 @@ class RunManager:
         """Create a new pending run and register it."""
         run_id = str(uuid.uuid4())
         now = _now_iso()
+        if assistant_id == "ndt" and self._delivery_protocol_version == 1 and user_id is None:
+            from deerflow.runtime.user_context import get_effective_user_id
+            user_id = get_effective_user_id()
         record = RunRecord(
             run_id=run_id,
             thread_id=thread_id,
@@ -342,7 +478,7 @@ class RunManager:
             on_disconnect=on_disconnect,
             user_id=user_id,
             multitask_strategy=multitask_strategy,
-            metadata={key: value for key, value in (metadata or {}).items() if key != NDT_BUSINESS_OUTCOME_KEY},
+            metadata=self._new_metadata(metadata, assistant_id),
             kwargs=kwargs or {},
             created_at=now,
             updated_at=now,
@@ -363,7 +499,7 @@ class RunManager:
         logger.info("Run created: run_id=%s thread_id=%s", run_id, thread_id)
         return record
 
-    async def get(self, run_id: str, *, user_id: str | None = None) -> RunRecord | None:
+    async def get(self, run_id: str, *, user_id: str | None = None, raise_on_store_error: bool = False) -> RunRecord | None:
         """Return a run record by ID, or ``None``.
 
         Args:
@@ -380,8 +516,10 @@ class RunManager:
             return None
         try:
             row = await self._store.get(run_id, user_id=user_id)
-        except Exception:
+        except Exception as exc:
             logger.warning("Failed to hydrate run %s from store", run_id, exc_info=True)
+            if raise_on_store_error:
+                raise DeliveryUnavailableError("Run storage could not be read") from exc
             return None
         # Re-check after store await: a concurrent create() may have inserted the
         # in-memory record while the store call was in flight.
@@ -395,8 +533,10 @@ class RunManager:
             return None
         try:
             return self._record_from_store(row)
-        except Exception:
+        except Exception as exc:
             logger.warning("Failed to map store row for run %s", run_id, exc_info=True)
+            if raise_on_store_error:
+                raise DeliveryUnavailableError("Run storage could not be decoded") from exc
             return None
 
     async def aget(self, run_id: str, *, user_id: str | None = None) -> RunRecord | None:
@@ -406,7 +546,8 @@ class RunManager:
         """
         return await self.get(run_id, user_id=user_id)
 
-    async def list_by_thread(self, thread_id: str, *, user_id: str | None = None, limit: int = 100) -> list[RunRecord]:
+    async def list_by_thread(self, thread_id: str, *, user_id: str | None = None, limit: int = 100,
+                             raise_on_store_error: bool = False) -> list[RunRecord]:
         """Return runs for a given thread, newest first, at most ``limit`` records.
 
         In-memory runs take precedence only when the same ``run_id`` exists in both
@@ -427,8 +568,10 @@ class RunManager:
         store_limit = max(0, limit - len(memory_records))
         try:
             rows = await self._store.list_by_thread(thread_id, user_id=user_id, limit=store_limit)
-        except Exception:
+        except Exception as exc:
             logger.warning("Failed to hydrate runs for thread %s from store", thread_id, exc_info=True)
+            if raise_on_store_error:
+                raise DeliveryUnavailableError("Run history could not be read") from exc
             return sorted(memory_records, key=lambda r: r.created_at, reverse=True)[:limit]
         for row in rows:
             run_id = row.get("run_id")
@@ -446,6 +589,13 @@ class RunManager:
             record = self._runs.get(run_id)
             if record is None:
                 logger.warning("set_status called for unknown run %s", run_id)
+                return
+            if get_delivery(record.metadata) and status not in (RunStatus.pending, RunStatus.running):
+                reason = {RunStatus.waiting_approval: "waiting_approval", RunStatus.interrupted: "cancelled",
+                          RunStatus.timeout: "budget_exhausted", RunStatus.success: "missing_delivery"}.get(status, "execution_error")
+                await self._finalize_delivery_locked(record, self._event_store,
+                    status=RunStatus.error if status == RunStatus.success else status, reason=reason,
+                    business_outcome=ndt_business_outcome)
                 return
             now = _now_iso()
             metadata_updates: dict[str, Any] = {}
@@ -473,7 +623,11 @@ class RunManager:
         """Claim one continuation of the same logical run, including after restart."""
         async with self._lock:
             current = self._runs.get(record.run_id, record)
-            if current.status != expected_status or (current.task is not None and not current.task.done()):
+            if (current.status != expected_status or current.abort_event.is_set()
+                    or (current.task is not None and not current.task.done())):
+                return False
+            delivery = get_delivery(current.metadata)
+            if delivery and delivery["state"] == "unknown":
                 return False
             if expected_status == RunStatus.error:
                 stored = await self._store.list_by_thread(current.thread_id, user_id=current.user_id, limit=1) if self._store else []
@@ -483,6 +637,8 @@ class RunManager:
                          or (other.task is not None and not other.task.done())) for other in self._runs.values()):
                     return False
             metadata_updates = {NDT_BUSINESS_OUTCOME_KEY: None} if NDT_BUSINESS_OUTCOME_KEY in current.metadata else {}
+            if delivery:
+                metadata_updates[NDT_DELIVERY_KEY] = {"protocol_version": 1, "revision": delivery["revision"] + 1, "state": "pending"}
             resumed = replace(current, status=RunStatus.pending, updated_at=_now_iso(), error=None,
                               metadata=merge_run_metadata(current.metadata, metadata_updates))
             if not await self._persist_status(resumed, RunStatus.pending, metadata_updates=metadata_updates):
@@ -549,15 +705,46 @@ class RunManager:
                 return True  # idempotent — already cancelled on this worker
             if record.status not in (RunStatus.pending, RunStatus.running, RunStatus.waiting_approval):
                 return False
-            record.abort_action = action
-            already_requested = record.abort_event.is_set()
-            record.abort_event.set()
-            if not already_requested and record.task is not None and not record.task.done():
-                record.task.cancel()
-        if record.task is not None and record.task is not asyncio.current_task():
-            await asyncio.shield(asyncio.gather(record.task, return_exceptions=True))
-        await self.set_status(run_id, RunStatus.interrupted)
-        logger.info("Run %s cancelled (action=%s)", run_id, action)
+            if record.cancel_task is None or record.cancel_task.done():
+                record.abort_action = action
+                already_requested = record.abort_event.is_set()
+                record.abort_event.set()
+                worker = record.task if record.task is not asyncio.current_task() else None
+                if not already_requested and worker is not None and not worker.done():
+                    worker.cancel()
+                # The run owns this cleanup, not the HTTP cancellation request.
+                # A disconnected caller must not strand an accepted stop only
+                # in memory or prevent its durable final feedback being saved.
+                record.cancel_task = asyncio.create_task(self._complete_cancel(record, worker))
+            completion = record.cancel_task
+        return await asyncio.shield(completion)
+
+    async def _complete_cancel(self, record: RunRecord, worker: asyncio.Task | None) -> bool:
+        if worker is not None:
+            await asyncio.gather(worker, return_exceptions=True)
+        async with self._lock:
+            if self._runs.get(record.run_id) is not record:
+                return False
+            if record.status == RunStatus.interrupted:
+                return True
+            if get_delivery(record.metadata):
+                if record.status not in (RunStatus.pending, RunStatus.running, RunStatus.waiting_approval):
+                    return True  # The worker already saved its authoritative result.
+                if record.status == RunStatus.waiting_approval:
+                    proof = get_delivery(record.metadata)
+                    updates = {NDT_DELIVERY_KEY: {"protocol_version": 1, "revision": proof["revision"] + 1, "state": "pending"}}
+                    pending = replace(record, metadata=merge_run_metadata(record.metadata, updates))
+                    if not await self._persist_status(pending, pending.status, metadata_updates=updates):
+                        record.metadata = pending.metadata  # Never reuse the old waiting receipt for this stop.
+                        await self._delivery_unknown_locked(record)
+                        return True
+                    record.metadata = pending.metadata
+                await self._finalize_delivery_locked(record, self._event_store,
+                    status=RunStatus.interrupted, reason="cancelled")
+            else:
+                record.status, record.updated_at = RunStatus.interrupted, _now_iso()
+                await self._persist_status(record, RunStatus.interrupted)
+        logger.info("Run %s cancelled (action=%s)", record.run_id, record.abort_action)
         return True
 
     async def create_or_reject(
@@ -583,6 +770,9 @@ class RunManager:
         """
         run_id = str(uuid.uuid4())
         now = _now_iso()
+        if assistant_id == "ndt" and self._delivery_protocol_version == 1 and user_id is None:
+            from deerflow.runtime.user_context import get_effective_user_id
+            user_id = get_effective_user_id()
 
         _supported_strategies = ("reject", "interrupt", "rollback")
         interrupted_records: list[RunRecord] = []
@@ -619,7 +809,7 @@ class RunManager:
                 on_disconnect=on_disconnect,
                 user_id=user_id,
                 multitask_strategy=multitask_strategy,
-                metadata={key: value for key, value in (metadata or {}).items() if key != NDT_BUSINESS_OUTCOME_KEY},
+                metadata=self._new_metadata(metadata, assistant_id),
                 kwargs=kwargs or {},
                 created_at=now,
                 updated_at=now,
@@ -702,6 +892,16 @@ class RunManager:
                 if live_record is not None and live_record.status in (RunStatus.pending, RunStatus.running):
                     continue
 
+            try:
+                delivery = get_delivery(record.metadata)
+            except DeliveryProtocolError:
+                logger.warning("Skipped orphaned run %s with unsupported delivery protocol", record.run_id)
+                continue
+            if delivery and self._event_store is not None:
+                await self.reconcile_delivery(record, self._event_store)
+                if (get_delivery(record.metadata) or {}).get("state") == "persisted":
+                    recovered.append(record)
+                    continue
             record.status = RunStatus.error
             record.error = error
             record.updated_at = now
@@ -759,24 +959,33 @@ class RunManager:
         deadline = loop.time() + timeout
 
         async with self._lock:
+            cancellations = [record.cancel_task for record in self._runs.values()
+                             if record.cancel_task is not None and not record.cancel_task.done()]
+            unstarted = [record for record in self._runs.values() if record.status == RunStatus.pending
+                         and record.task is None and get_delivery(record.metadata)]
             inflight = [record for record in self._runs.values() if record.status in (RunStatus.pending, RunStatus.running) and record.task is not None and not record.task.done()]
-            for record in inflight:
+            for record in unstarted:
                 record.abort_action = "interrupt"
                 record.abort_event.set()
-                record.task.cancel()  # type: ignore[union-attr]  # filtered above
+            for record in inflight:
+                record.abort_action = "interrupt"
+                already_requested = record.abort_event.is_set()
+                record.abort_event.set()
+                if not already_requested:
+                    record.task.cancel()  # type: ignore[union-attr]  # filtered above
                 # Status is decided AFTER the drain (below), not here: a run that
                 # completes on its own during the drain must keep its real status.
 
-        if not inflight:
+        if not inflight and not unstarted and not cancellations:
             return
 
-        tasks = [record.task for record in inflight]
-        _, pending = await asyncio.wait(tasks, timeout=timeout)
+        tasks = [record.task for record in inflight] + cancellations
+        pending = (await asyncio.wait(tasks, timeout=timeout))[1] if tasks else set()
 
         # Only mark/persist ``interrupted`` for runs that did not settle on their
         # own (still pending after the timeout, or ended cancelled). A run that
         # finished normally during the drain keeps the status it set for itself.
-        to_persist: list[RunRecord] = []
+        to_persist: list[RunRecord] = list(unstarted)
         async with self._lock:
             for record in inflight:
                 task = record.task
@@ -785,7 +994,7 @@ class RunManager:
                     # is not reported as "never retrieved", and keep its status.
                     task.exception()  # type: ignore[union-attr]  # done & not cancelled
                     continue
-                if record.status in (RunStatus.pending, RunStatus.running):
+                if record.status in (RunStatus.pending, RunStatus.running) and not get_delivery(record.metadata):
                     record.status = RunStatus.interrupted
                     record.updated_at = _now_iso()
                 to_persist.append(record)
@@ -796,11 +1005,21 @@ class RunManager:
         if to_persist:
             remaining = deadline - loop.time()
             if remaining <= 0:
+                # There is no budget to claim a durable result. Startup
+                # reconciliation can still recover a committed marker later.
+                for record in to_persist:
+                    if delivery := get_delivery(record.metadata):
+                        record.metadata = {**record.metadata, NDT_DELIVERY_KEY: {
+                            "protocol_version": 1, "revision": delivery["revision"],
+                            "state": "unknown", "reason": "storage_unavailable"}}
                 logger.warning("Run drain budget exhausted before persisting %d interrupted run(s) on shutdown", len(to_persist))
             else:
                 try:
                     results = await asyncio.wait_for(
-                        asyncio.gather(*(self._persist_status(record, RunStatus.interrupted) for record in to_persist), return_exceptions=True),
+                        asyncio.gather(*(
+                            self.finalize_delivery(record, self._event_store, status=RunStatus.interrupted, reason="cancelled")
+                            if get_delivery(record.metadata) else self._persist_status(record, RunStatus.interrupted)
+                            for record in to_persist), return_exceptions=True),
                         timeout=remaining,
                     )
                 except TimeoutError:

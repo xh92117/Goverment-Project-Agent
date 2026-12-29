@@ -230,7 +230,7 @@ def test_compiled_agent_executes_only_registered_tools(ndt, monkeypatch, unregis
     monkeypatch.setattr(agent, "load_agent_config", lambda *a, **k: AgentConfig(name="ndt"))
     monkeypatch.setattr(agent, "create_chat_model", lambda **kwargs: model)
     monkeypatch.setattr("deerflow.agents.runtime.create_chat_model", lambda **kwargs: model)
-    monkeypatch.setattr(agent, "NdtTools", lambda *a, **k: ndt)
+    monkeypatch.setattr(agent, "DatasetService", lambda **kwargs: ndt.datasets)
     config = _make_app_config([_make_model("test", supports_thinking=False)])
     config.memory.enabled = False
     graph = agent.make_ndt_agent({"context": {"project_id": "ndt-project", "thread_id": "thread-a"}}, app_config=config)

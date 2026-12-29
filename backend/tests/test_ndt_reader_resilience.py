@@ -25,10 +25,10 @@ def test_cancellation_waits_for_direct_worker_cleanup(monkeypatch):
     def direct(*args, **kwargs):
         entered.set()
         assert release.wait(5)
-        return "body"
-    monkeypatch.setattr(jina, "_fetch_direct_text", direct)
+        return "body", URL, "text/plain"
+    monkeypatch.setattr(jina, "_fetch_direct_page", direct)
     async def check():
-        pending = asyncio.create_task(jina._direct_fallback(URL, 12000, "Error: ConnectTimeout"))
+        pending = asyncio.create_task(jina.web_fetch_tool.coroutine(URL))
         async with asyncio.timeout(5):
             while not entered.is_set():
                 await asyncio.sleep(0.01)
@@ -83,15 +83,15 @@ def test_non_weather_fallback_becomes_research_evidence(monkeypatch):
     monkeypatch.setattr(jina_client.JinaClient, "crawl", crawl)
     def direct(url, **kwargs):
         assert kwargs["allowed_domains"] == ["news.example.com"] and kwargs["public"]
-        return "The current service status is available, updated today."
-    monkeypatch.setattr(jina, "_fetch_direct_text", direct)
+        return "The current service status is available, updated today.", url, "text/plain"
+    monkeypatch.setattr(jina, "_fetch_direct_page", direct)
     current = batch(ResearchRun(ResearchBudgetConfig()))
     async def check():
         tool = search_scoped_web_tools([jina.web_fetch_tool], task=URL, research=current)[0]
         result = json.loads(await tool.ainvoke({"url": URL}))
         assert result["evidence_id"] in current.task.evidence
         assert result["content"] == "The current service status is available, updated today."
-        assert any("source=public_direct" in note for note in result["reader_notes"])
+        assert any("source=public_origin" in note for note in result["reader_notes"])
         cached = json.loads(await tool.ainvoke({"url": URL}))
         assert (cached["content"], cached["reader_notes"]) == (result["content"], result["reader_notes"])
         assert current.run.used["web_fetch"] == 1

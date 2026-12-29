@@ -8,11 +8,6 @@ import pytest
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import StructuredTool
-
-from app.ndt.agent import FormalDraftDelegationMiddleware
-from app.ndt.integrations import _readable_web_content, search_scoped_web_tools
-from app.ndt.research import ResearchRun
-from deerflow.config.subagents_config import ResearchBudgetConfig
 from test_ndt_agent_review import local_web, tool_call
 from test_ndt_execution_plan import accepted_delivery
 from test_ndt_goal_contract import dispatch, review, route
@@ -20,6 +15,10 @@ from test_ndt_review_20260917 import CaptureModel, real_delegate
 from test_ndt_stage4 import gateway as gateway
 from test_ndt_stage7 import ndt as ndt
 
+from app.ndt.agent import FormalDraftDelegationMiddleware
+from app.ndt.integrations import _readable_web_content, search_scoped_web_tools
+from app.ndt.research import ResearchRun
+from deerflow.config.subagents_config import ResearchBudgetConfig
 
 URL = "https://example.org/bulletin"
 BODY = "The registration desk accepts submissions."
@@ -123,9 +122,9 @@ def test_native_reader_preserves_origin_withdrawal_after_provider_failure(monkey
     def origin(url, **kwargs):
         httpx.Response(410, request=httpx.Request("GET", url)).raise_for_status()
 
-    monkeypatch.setattr(reader, "_fetch_direct_text", origin)
-    result = asyncio.run(reader._direct_fallback(URL, 2000, "Error: Jina ConnectTimeout."))
-    assert result.startswith("Error: HTTP 410 Gone")
+    monkeypatch.setattr(reader, "_fetch_direct_page", origin)
+    result = asyncio.run(reader.web_fetch_tool.ainvoke({"url": URL, "max_chars": 2000}))
+    assert result.startswith("Error:") and "HTTP 410" in result
 
 
 def test_retired_reader_endpoint_does_not_withdraw_the_origin():

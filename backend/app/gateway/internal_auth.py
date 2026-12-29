@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import os
 import re
 import secrets
@@ -71,3 +72,24 @@ def get_internal_permissions(method: str, path: str, raw_path: bytes) -> list[st
 def get_internal_user():
     """Return the synthetic user used for trusted internal channel calls."""
     return SimpleNamespace(id=INTERNAL_USER_ID, system_role=INTERNAL_SYSTEM_ROLE, internal_caller=INTERNAL_CHANNELS_CALLER)
+
+
+def internal_credential_epoch() -> str:
+    """Identify this worker's deployment credential without persisting the secret."""
+    if _INTERNAL_AUTH_TOKEN is None:
+        raise PermissionError("Internal Gateway authentication is unavailable")
+    return hmac.digest(_INTERNAL_AUTH_TOKEN.encode(), b"ndt-task-principal-v1:channels", "sha256").hex()
+
+
+def check_internal_principal(principal: dict, *, owner: str, thread_id: str):
+    """Recheck the original channel capability; token rotation requires restart."""
+    ingress = principal.get("ingress")
+    if (owner != INTERNAL_USER_ID or principal.get("kind") != "internal_channels"
+            or principal.get("caller") != INTERNAL_CHANNELS_CALLER or ingress not in {"wait", "stream"}
+            or not isinstance(principal.get("token_epoch"), str)
+            or not secrets.compare_digest(principal["token_epoch"], internal_credential_epoch())):
+        raise PermissionError("Internal execution identity is no longer valid")
+    path = f"/api/threads/{thread_id}/runs/{ingress}"
+    if "runs:create" not in (get_internal_permissions("POST", path, path.encode("utf-8")) or []):
+        raise PermissionError("Internal execution capability is no longer available")
+    return get_internal_user()

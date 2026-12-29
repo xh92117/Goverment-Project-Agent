@@ -79,6 +79,10 @@ def test_all_conversation_modes_allow_explicit_standalone(ndt,monkeypatch,mode):
     monkeypatch.setattr(agent,'create_agent',lambda **k:k)
     cfg=_make_app_config([_make_model('test',supports_thinking=False)])
     result=agent.make_ndt_agent({'context':{'project_id':'','thread_id':'solo','ndt_mode':mode}},app_config=cfg)
-    label={'general':'通用对话','qa':'标准与专业问答','plan':'检测方案编写','analysis':'数据校验与结果解释','report':'报告草稿编写与复核'}[mode]
-    assert label in result['system_prompt']
-    assert {t.name for t in result['tools']}=={'ask_clarification'}
+    assert '按本轮用户请求和会话中可核验的材料选择处理路径' in result['system_prompt']
+    assert '当前为独立对话，没有项目绑定、固定项目专家或项目记忆' in result['system_prompt']
+    routing=next(item for item in result['middleware'] if isinstance(item,agent.FormalDraftDelegationMiddleware))
+    assert routing.mode==mode and routing.operations is None and routing.project_intake is False
+    assert routing.delegation_enabled is cfg.subagents.enabled
+    assert {t.name for t in result['tools']}==({'ndt_action','ask_clarification','read_knowledge_handoff'}
+        if cfg.subagents.enabled else {'ask_clarification','read_knowledge_handoff'})

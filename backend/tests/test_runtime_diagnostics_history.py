@@ -626,7 +626,7 @@ async def test_gateway_runtime_startup_failure_closes_diagnostic_history(tmp_pat
     monkeypatch.setattr(gateway_app, "get_gateway_config", lambda: SimpleNamespace(host="offline", port=0))
     monkeypatch.setattr(gateway_app, "apply_logging_level", lambda *_: None)
     monkeypatch.setattr(gateway_app, "validate_internal_auth_configuration", lambda *_: None)
-    monkeypatch.setattr("app.ndt.configuration.validate_ndt_assets", lambda *_: None)
+    monkeypatch.setattr("app.ndt.configuration.validate_ndt_assets", lambda *_, **__: None)
     monkeypatch.setattr("deerflow.agents.memory.prompt.warm_tiktoken_cache", lambda: True)
     monkeypatch.setattr(diagnostics_history, "RuntimeDiagnosticsHistory", History)
     monkeypatch.setattr(gateway_app, "langgraph_runtime", failed_runtime)

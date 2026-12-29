@@ -6,6 +6,10 @@ STANDARD_OPERATIONS = STANDARD_SEARCH_OPERATIONS | STANDARD_READ_OPERATIONS
 STANDARD_SEARCH_AUDIT_VERSION = 1
 
 ACCESS_POLICY = """标准规程通过专用工具按标准号、版本、试验方法或条款号检索，再用对应范围的标准读取工具复核原文。同一条款号可能在不同试验方法中重复，按方法与章节定位区分。
+标准检索返回 next_cursor 时，用同一个检索工具只传 cursor 续读本次有限召回集，不更换查询参数；这不是全库翻页，也不代表已读原文。
+pagination_status=unavailable 或游标失效时按原因重新检索，不猜测引用。source_statuses 区分正常查空、来源未启用和失败；不能都解释为没有资料。
+多目标工单的新检索须填写已分配的 goal_id；单目标由服务端自动绑定。已读原文仅提供一次有限的继续探索机会，之后应交接真实结论及缺口，不能靠连续无关读取延长检索。
+先选最可能回答原工单的候选并读取原文。候选标注 read_mode=excerpt_only 时原样传 reference，省略 include 和 image_key；如已收到仅可读取检索片段的许可反馈，用同一引用读取基本片段。
 用户未提供标准号、版次或方法时，以原问题作为公共标准检索的 query，不猜测编号。返回待核验条款时，应复核适用范围和效力。
 按编号查询的 corpus_retrieval.catalog_matches 仅描述目录及发布正文可用性，不是正文证据。catalog_only 表示已收录目录但无发布正文，不得称为未收录；空检索结果也不能证明资料不存在或没有权限。
 标准正文的 pagination.truncated 表示只返回一个片段；需要前后内容时，原样复制 previous_reference 或 next_reference 单独读取并取得独立 source_call_id。不得改写片段位置或用当前片段证明整条没有其他条件。
@@ -23,7 +27,7 @@ Graph RAG：关系、引用依赖及多步关联问题用 strategy=graph，graph
 LLM Wiki：主题概览、概念组织及关联阅读用 strategy=wiki；页面 kind=llm_wiki_summary 是模型整理。
 读取页面后按 wiki.links 的 reference 导航相关页，按 wiki.sources 的 reference 读取对应原文核验关键结论；
 每个出处引用是独立授权，哪怕同一 anchor 的片段相邻，也须逐条原样读取；不得合并、扩大或重算 context_start/context_end。
-需要更多上下文时重新检索取得新引用；reference_not_retrieved 表示引用未原样取得，不等于整份资料无权访问。
+普通知识正文返回 pagination 时，可用对应范围的读取工具原样提交 previous_reference 或 next_reference，按需读取相邻片段。未返回续读引用时才重新检索；reference_not_retrieved 表示引用未原样取得，不等于整份资料无权访问。
 Wiki 主题标题不能冒充原文章节名；原文定位只用原文读取结果，未返回章节名时不得补写，逐字引文须与所读原文一致。
 不得把生成页面当作标准原文或已验证检测结果。没有页面时用 RAG 查原文，不把自动回退称为 Wiki 命中。
 各方法均只读已启用资料；范围由工具固定，私人资料属于当前账号。引用及其片段位置须完整复制，不能自造锚点、哈希或偏移。

@@ -46,7 +46,7 @@ def declaration(kind, answer, *sources):
 
 def intake_decision(question, need, answer=""):
     return AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "intake",
-        "args": {"kind": "route", "routes": [{"task": question, "need": need, "answer": answer}]}}])
+        "args": {"kind": "route", "routes": [{"role": "outcome", "outcome_basis": "需要回答本项问题或制作请求的成果", "task": question, "need": need, "answer": answer}]}}])
 
 
 def run(messages, answer, tools=None, *, trusted=True, web=False):
@@ -78,7 +78,8 @@ def test_formal_draft_forces_delegation_and_blocks_direct_model_text(prompt):
     assert answer.usage_metadata == original.usage_metadata
 
 
-def test_valid_delegation_call_and_completed_receipt_allow_reviewed_delivery():
+@pytest.mark.parametrize("kind", ["formal_document", "general", "professional"])
+def test_valid_delegation_call_and_completed_receipt_allow_reviewed_delivery(kind):
     call = {"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "通知起草人", "task": PROMPT}}, "id": "draft"}
     first = AIMessage(content="提前写出的通知正文", tool_calls=[call])
     routed, answer = run([HumanMessage(content=PROMPT)], first)
@@ -88,10 +89,27 @@ def test_valid_delegation_call_and_completed_receipt_allow_reviewed_delivery():
 
     receipt = ToolMessage(name="ndt_action", tool_call_id="draft", content=json.dumps({"state": "succeeded", "data": {"execution_status": "completed", "answer": "通知草稿", "delegation_receipt": {"schema_version": "ndt-delegation-receipt-v1"}}}))
     text = "关于提交月度工作总结的通知：提交时间待确认。"
-    final = declaration("formal_document", text, "draft")
+    final = declaration(kind, text, "draft")
     routed, answer = run([HumanMessage(content=PROMPT), answer, receipt], final)
-    assert routed.tool_choice == "required"
+    assert routed.tool_choice == "ndt_delivery"
+    assert [tool.name for tool in routed.tools] == ["ndt_delivery"]
+    assert answer.additional_kwargs["ndt_delivery"]["kind"] == "formal_document"
     assert answer.content == text
+
+
+@pytest.mark.parametrize("prompt", [
+    "您好。请起草协调会通知，保留时间和地点待确认。不要发送。",
+    "仅凭题内字段整理登记空表。保留名称、日期和记录人。不要查询或保存。",
+])
+def test_standalone_readonly_dispatch_reuses_the_full_original_task(prompt):
+    proposal = {"operation": "delegate_temporary", "role": "整理员", "task": "根据上一轮的内容给出结果。", "tools": []}
+    tool_call = {"name": "ndt_action", "id": "bounded", "args": {"action": proposal}}
+    _, answer = run([HumanMessage(content=prompt)], AIMessage(content="", tool_calls=[tool_call]))
+    assert answer.tool_calls[0]["args"]["action"] == {**proposal, "task": prompt, "user_goal_ids": ["g1"]}
+    for extra in ({"tools": ["web_search"]}, {"research_goals": ["查阅其他材料"]}, {"write_operations": ["draft_create"]}):
+        attempted = {**tool_call, "args": {"action": {**proposal, **extra}}}
+        _, rejected = run([HumanMessage(content=prompt)], AIMessage(content="", tool_calls=[attempted]))
+        assert not rejected.tool_calls
 
 
 def test_failed_or_unrelated_tool_cannot_unlock_direct_draft():
@@ -135,7 +153,8 @@ def test_compiled_simple_answers_require_a_worker_then_lead_review():
     async def exercise():
         for question, answer in [("2 加 2 等于多少？", "等于 4。"), ("什么是工作清单？", "工作清单是待完成事项的列表。"),
                                  ("请用一句话解释会议纪要。", "会议纪要记录讨论要点、决定与待办事项。"),
-                                 ("请写一句话解释检测报告里“待复核”的含义。", "待复核表示这项记录还需要核对。")]:
+                                 ("请写一句话解释检测报告里“待复核”的含义。", "待复核表示这项记录还需要核对。"),
+                                 ("简述超声脉冲回波。仅作科普，不查阅标准或联网。", "超声脉冲回波法利用反射波的到达时间表征材料内部界面。")]:
             ledger, seen = ResearchRun(ResearchBudgetConfig()), []
             model = CaptureModel(responses=[intake_decision(question, "self_contained", "未复核的直答"),
                                             declaration("general", answer, "intake")])
@@ -366,7 +385,8 @@ def test_missing_delegation_tool_fails_closed():
     assert "虚构" not in answer.content
 
 
-def test_compiled_agent_executes_delegation_before_formal_delivery():
+@pytest.mark.parametrize("retry", [False, True])
+def test_compiled_agent_executes_delegation_before_formal_delivery(retry):
     class ScriptedModel(FakeMessagesListChatModel):
         choices: list = Field(default_factory=list)
 
@@ -376,6 +396,7 @@ def test_compiled_agent_executes_delegation_before_formal_delivery():
 
     model = ScriptedModel(responses=[
         AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "task": PROMPT}}, "id": "draft"}]),
+        *([AIMessage(content="没有交付声明的草稿")] if retry else []),
         declaration("formal_document", "已复核：提交时间待确认。", "draft"),
     ])
     tool = StructuredTool.from_function(
@@ -384,9 +405,42 @@ def test_compiled_agent_executes_delegation_before_formal_delivery():
     )
     graph = create_agent(model, tools=[tool], middleware=[FormalDraftDelegationMiddleware()])
     result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=PROMPT)]}))
-    assert model.choices == ["ndt_action", "required"]
+    assert model.choices == ["ndt_action"] + ["ndt_delivery"] * (2 if retry else 1)
     assert result["messages"][-1].content == "已复核：提交时间待确认。"
-    assert any(isinstance(message, ToolMessage) for message in result["messages"])
+    assert sum(isinstance(message, ToolMessage) for message in result["messages"]) == 1
+
+
+@pytest.mark.parametrize("worker_result", ["draft", "status_only", "sent_claim", "read_artifact", "ambiguous"])
+def test_standalone_notice_delivers_only_a_unique_complete_text_only_receipt(worker_result):
+    class ScriptedModel(FakeMessagesListChatModel):
+        choices: list = Field(default_factory=list)
+
+        def bind_tools(self, tools, **kwargs):
+            self.choices.append(kwargs.get("tool_choice"))
+            return self
+
+    bodies = {"draft": "会议通知\n\n| 事项 | 安排 |\n| --- | --- |\n| 时间和地点 | 待确认 |",
+              "status_only": "已完成会议通知。", "sent_claim": "会议通知\n已经成功发送通知。",
+              "read_artifact": "会议通知\n内容来自附件。", "ambiguous": "会议通知\n时间待确认。"}
+    body = bodies[worker_result]
+    call = {"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "task": PROMPT, "tools": []}}, "id": "draft"}
+    calls = [call, {**call, "id": "other"}] if worker_result == "ambiguous" else [call]
+    model = ScriptedModel(responses=[AIMessage(content="", tool_calls=calls),
+                                     declaration("formal_document", "复核后的答复。", "draft")])
+    receipt = {"schema_version": "ndt-delegation-receipt-v1", "expert": "temporary",
+               "tool_results": {"by_name": {"stage_progress": 1}}}
+    if worker_result == "read_artifact":
+        receipt["tool_results"]["by_name"]["read_file"] = 1
+    tool = StructuredTool.from_function(lambda action: {"state": "succeeded", "data": {
+        "execution_status": "completed", "stage_outcome": "complete", "stage_remaining": [],
+        "answer": body, "delegation_receipt": receipt,
+        **({"document_body": body} if worker_result != "status_only" else {})}}, name="ndt_action", description="Draft notice")
+    graph = create_agent(model, tools=[tool], middleware=[FormalDraftDelegationMiddleware()])
+    messages = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=PROMPT)]}))["messages"]
+    assert sum(isinstance(message, ToolMessage) for message in messages) == len(calls)
+    assert messages[-1].additional_kwargs["ndt_delivery"]["source_call_ids"] == ["draft"]
+    assert model.choices == (["ndt_action"] if worker_result == "draft" else ["ndt_action", "ndt_delivery"])
+    assert messages[-1].text == (body if worker_result == "draft" else "复核后的答复。")
 
 
 def test_query_plan_can_review_research_then_resume_before_delivery():

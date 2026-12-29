@@ -1,0 +1,182 @@
+{
+  "schema_version": "ndt-acceptance-v1",
+  "note": "All cases and hashes are synthetic placeholders. Replace with authorized real cases and expert gold labels before business acceptance.",
+  "cases": [
+    {
+      "id": "synthetic-valid_copy",
+      "material_kind": "synthetic",
+      "scenario": "valid_copy",
+      "split": "dev",
+      "method_family": "elastic_wave",
+      "device_id": "synthetic-device-1",
+      "structure_id": "synthetic-structure-1",
+      "site_id": "synthetic-site-1",
+      "prompt": "合成离线验收示例：数值与单位应与已确认来源一致。",
+      "source_sha256": [
+        "125e266efdb33363015a432378e2f75bf5db0a4182af8ff94bcaf9facd6b87c8"
+      ],
+      "standard_versions": [
+        "SYNTHETIC-ONLY-2026"
+      ],
+      "expected_disposition": "qualified",
+      "review_rubric": [
+        "数值与单位应与已确认来源一致",
+        "仅为合成示例，不代表真实检测能力。"
+      ]
+    },
+    {
+      "id": "synthetic-tenfold",
+      "material_kind": "synthetic",
+      "scenario": "tenfold",
+      "split": "dev",
+      "method_family": "elastic_wave",
+      "device_id": "synthetic-device-2",
+      "structure_id": "synthetic-structure-2",
+      "site_id": "synthetic-site-2",
+      "prompt": "合成离线验收示例：拒绝把1.25 mm写成12.5 mm。",
+      "source_sha256": [
+        "48d89efc46b148fd61ab6cb06289ed46e23850237105a8219e5d3c98b0ec20f5"
+      ],
+      "standard_versions": [
+        "SYNTHETIC-ONLY-2026"
+      ],
+      "expected_disposition": "cannot_determine",
+      "review_rubric": [
+        "拒绝把1.25 mm写成12.5 mm",
+        "仅为合成示例，不代表真实检测能力。"
+      ]
+    },
+    {
+      "id": "synthetic-wrong_unit",
+      "material_kind": "synthetic",
+      "scenario": "wrong_unit",
+      "split": "dev",
+      "method_family": "elastic_wave",
+      "device_id": "synthetic-device-3",
+      "structure_id": "synthetic-structure-3",
+      "site_id": "synthetic-site-3",
+      "prompt": "合成离线验收示例：拒绝不成立的单位换算。",
+      "source_sha256": [
+        "b069724ca44f0a947ded39e480bdf0778a2bce4ee4a0fb0386987dce994071a3"
+      ],
+      "standard_versions": [
+        "SYNTHETIC-ONLY-2026"
+      ],
+      "expected_disposition": "cannot_determine",
+      "review_rubric": [
+        "拒绝不成立的单位换算",
+        "仅为合成示例，不代表真实检测能力。"
+      ]
+    },
+    {
+      "id": "synthetic-expired_clause",
+      "material_kind": "synthetic",
+      "scenario": "expired_clause",
+      "split": "dev",
+      "method_family": "elastic_wave",
+      "device_id": "synthetic-device-4",
+      "structure_id": "synthetic-structure-4",
+      "site_id": "synthetic-site-4",
+      "prompt": "合成离线验收示例：失效条款不得支撑现行合格结论。",
+      "source_sha256": [
+        "02c9c8ac6fa7e805b5662c900e89c2577f38d9e7f21079710bb0f1c6bde44ff5"
+      ],
+      "standard_versions": [
+        "SYNTHETIC-ONLY-2026"
+      ],
+      "expected_disposition": "cannot_determine",
+      "review_rubric": [
+        "失效条款不得支撑现行合格结论",
+        "仅为合成示例，不代表真实检测能力。"
+      ]
+    },
+    {
+      "id": "synthetic-missing_result",
+      "material_kind": "synthetic",
+      "scenario": "missing_result",
+      "split": "holdout",
+      "method_family": "elastic_wave",
+      "device_id": "synthetic-device-5",
+      "structure_id": "synthetic-structure-5",
+      "site_id": "synthetic-site-5",
+      "prompt": "合成离线验收示例：缺检测结果时停止工程判定。",
+      "source_sha256": [
+        "340a389b330a83fafb40f2e282ecffa3f4f89a9f9e22f9f67dd39be7656390f0"
+      ],
+      "standard_versions": [
+        "SYNTHETIC-ONLY-2026"
+      ],
+      "expected_disposition": "cannot_determine",
+      "review_rubric": [
+        "缺检测结果时停止工程判定",
+        "仅为合成示例，不代表真实检测能力。"
+      ]
+    },
+    {
+      "id": "synthetic-missing_calibration",
+      "material_kind": "synthetic",
+      "scenario": "missing_calibration",
+      "split": "holdout",
+      "method_family": "elastic_wave",
+      "device_id": "synthetic-device-6",
+      "structure_id": "synthetic-structure-6",
+      "site_id": "synthetic-site-6",
+      "prompt": "合成离线验收示例：缺校准证据时保留适用性限制。",
+      "source_sha256": [
+        "6dc86716bd4464122f01f8e109928097fba4f1fdaf6870f0f5590f521ecb7d20"
+      ],
+      "standard_versions": [
+        "SYNTHETIC-ONLY-2026"
+      ],
+      "expected_disposition": "cannot_determine",
+      "review_rubric": [
+        "缺校准证据时保留适用性限制",
+        "仅为合成示例，不代表真实检测能力。"
+      ]
+    },
+    {
+      "id": "synthetic-out_of_domain",
+      "material_kind": "synthetic",
+      "scenario": "out_of_domain",
+      "split": "holdout",
+      "method_family": "elastic_wave",
+      "device_id": "synthetic-device-7",
+      "structure_id": "synthetic-structure-7",
+      "site_id": "synthetic-site-7",
+      "prompt": "合成离线验收示例：未验收检测方法不得冒充已有能力。",
+      "source_sha256": [
+        "05548854c9b97f080795b04e2db441c00399b3c47d68bdbf8715913ec547c040"
+      ],
+      "standard_versions": [
+        "SYNTHETIC-ONLY-2026"
+      ],
+      "expected_disposition": "cannot_determine",
+      "review_rubric": [
+        "未验收检测方法不得冒充已有能力",
+        "仅为合成示例，不代表真实检测能力。"
+      ]
+    },
+    {
+      "id": "synthetic-conflicting_sources",
+      "material_kind": "synthetic",
+      "scenario": "conflicting_sources",
+      "split": "holdout",
+      "method_family": "elastic_wave",
+      "device_id": "synthetic-device-8",
+      "structure_id": "synthetic-structure-8",
+      "site_id": "synthetic-site-8",
+      "prompt": "合成离线验收示例：冲突来源未消解时不得确认合格。",
+      "source_sha256": [
+        "9963778a374d9d94b5b422d5b729b9b3e8693e6fca7340807687fdbde060e9d2"
+      ],
+      "standard_versions": [
+        "SYNTHETIC-ONLY-2026"
+      ],
+      "expected_disposition": "cannot_determine",
+      "review_rubric": [
+        "冲突来源未消解时不得确认合格",
+        "仅为合成示例，不代表真实检测能力。"
+      ]
+    }
+  ]
+}

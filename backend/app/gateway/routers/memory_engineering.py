@@ -77,6 +77,7 @@ async def preview_context(body: ContextPreview, request: Request):
     from langchain_core.messages import HumanMessage, SystemMessage, convert_to_messages
 
     from app.ndt.agent import make_ndt_agent
+    from app.ndt.kb.handoff import project_lead_context_messages
     from app.ndt.memory.service import MemoryAccessPolicy
     from deerflow.agents.context_budget import context_budget
     from deerflow.config.memory_config import user_memory_config
@@ -108,7 +109,8 @@ async def preview_context(body: ContextPreview, request: Request):
         **({"model_name": body.model_name} if body.model_name else {})}}, app_config=config, context_only=True)
     if body.draft:
         messages.append(HumanMessage(body.draft))
-    budget = context_budget(model, user_memory_config(config.memory, owner).engineering, messages, SystemMessage(prompt), tools)
+    budget = context_budget(model, user_memory_config(config.memory, owner).engineering,
+                            project_lead_context_messages(messages), SystemMessage(prompt), tools)
     return {**budget, "phase": "preview", "includes_draft": bool(body.draft),
         "summarization_enabled": user_summarization_config(config.summarization, owner).enabled}
 

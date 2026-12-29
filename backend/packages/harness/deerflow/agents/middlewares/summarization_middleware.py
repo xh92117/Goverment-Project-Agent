@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any, Protocol, override, runtime_checkable
 
@@ -111,6 +111,7 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
         summary_input_bytes_limit: int | None = None,
         input_budget_check: Any | None = None,
         summary_input_counter: Any | None = None,
+        message_projection: Callable[[list[AnyMessage]], list[AnyMessage]] | None = None,
         preserve_current_turn: bool = False,
         preserve_recent_skill_count: int = 5,
         preserve_recent_skill_tokens: int = 25_000,
@@ -126,6 +127,7 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
         self._summary_input_bytes_limit = summary_input_bytes_limit
         self.input_budget_check = input_budget_check
         self._summary_input_counter = summary_input_counter
+        self.message_projection = message_projection
         self._preserve_current_turn = preserve_current_turn
         self._preserve_recent_skill_count = max(0, preserve_recent_skill_count)
         self._preserve_recent_skill_tokens = max(0, preserve_recent_skill_tokens)
@@ -198,6 +200,8 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
 
     def _build_summary_prompt(self, messages_to_summarize: list[AnyMessage]) -> str | None:
         """Build the summary prompt, returning ``None`` when trimming leaves nothing."""
+        if self.message_projection is not None:
+            messages_to_summarize = self.message_projection(messages_to_summarize)
         trimmed_messages = self._trim_messages_for_summary(messages_to_summarize)
         if not trimmed_messages:
             return None
@@ -280,11 +284,10 @@ class AgentBaseSummarizationMiddleware(SummarizationMiddleware):
         messages = state["messages"]
         self._ensure_message_ids(messages)
 
-        total_tokens = self.token_counter(messages)
         emergency = bool(self.input_budget_check and self.input_budget_check(messages))
         # A bound request budget replaces legacy message-only thresholds. NDT
         # must not compact at 32k/50 messages while the full input is below its budget threshold.
-        if not emergency and (self.input_budget_check or not self._should_summarize(messages, total_tokens)):
+        if not emergency and (self.input_budget_check or not self._should_summarize(messages, self.token_counter(messages))):
             return None
 
         cutoff_index = self._determine_cutoff_index(messages)

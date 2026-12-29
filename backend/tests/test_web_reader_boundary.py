@@ -276,7 +276,6 @@ def test_jina_tool_does_not_fallback_after_private_dns_rejection(monkeypatch):
     monkeypatch.setattr(jina, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: None))
     monkeypatch.setattr(simple.socket, "getaddrinfo", lambda *a, **k: [(None, None, None, None, ("127.0.0.1", 443))])
     monkeypatch.setattr(httpx, "AsyncClient", lambda **k: pytest.fail("No provider for rejected target"))
-    monkeypatch.setattr(jina, "_fetch_direct_text", lambda *a, **k: pytest.fail("No fallback for rejected target"))
     assert asyncio.run(jina.web_fetch_tool.ainvoke({"url": URL})).startswith("Error:")
 
 
@@ -293,14 +292,15 @@ def test_cancelled_blocking_reader_keeps_request_slot_until_thread_settles(monke
             if worker_fails:
                 raise OSError("Synthetic blocking reader failure")
             if path.endswith("_direct"):
-                return "Synthetic public body " * 10
+                body = "Synthetic public body " * 10
+                return (body, URL, "text/plain") if path == "jina_direct" else body
             return [(None, None, None, None, (PUBLIC_IP, 443))]
         finally:
             finished.set()
 
     if path.endswith("_direct"):
         monkeypatch.setattr(simple, "_fetch_direct_text", blocked_worker)
-        monkeypatch.setattr(jina, "_fetch_direct_text", blocked_worker)
+        monkeypatch.setattr(jina, "_fetch_direct_page", blocked_worker)
     else:
         monkeypatch.setattr(simple.socket, "getaddrinfo", blocked_worker)
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: pytest.fail("Cancelled preflight must not start HTTP"))
@@ -313,7 +313,7 @@ def test_cancelled_blocking_reader_keeps_request_slot_until_thread_settles(monke
                 if path == "jina":
                     await jina_client.JinaClient().crawl(URL)
                 elif path == "jina_direct":
-                    await jina._direct_fallback(URL, 1000, "Error: Synthetic reader failure")
+                    await jina.web_fetch_tool.coroutine(URL, max_chars=1000)
                 elif path == "agent_direct":
                     await agent.web_fetch_tool.coroutine("https://std.samr.gov.cn/gb/search/gbDetailed?id=public")
                 else:

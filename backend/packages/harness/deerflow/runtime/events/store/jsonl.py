@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -38,6 +39,8 @@ _SAFE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_\-]+$")
 
 
 class JsonlRunEventStore(RunEventStore):
+    durable = True
+
     def __init__(self, base_dir: str | Path | None = None):
         self._base_dir = Path(base_dir) if base_dir else runtime_home()
         self._seq_counters: dict[str, int] = {}  # thread_id -> current max seq
@@ -46,6 +49,38 @@ class JsonlRunEventStore(RunEventStore):
 
     def _get_write_lock(self, thread_id: str) -> asyncio.Lock:
         return self._write_locks.setdefault(thread_id, asyncio.Lock())
+
+    async def commit_delivery(self, *, thread_id, run_id, revision, message, status, reason, business_outcome, user_id=None):
+        from deerflow.runtime.runs.delivery import prepare_delivery_events
+
+        async with self._get_write_lock(thread_id):
+            await self._ensure_seq_loaded(thread_id)
+            existing = await asyncio.to_thread(self._read_run_events, thread_id, run_id)
+            # A write may reach disk and then raise before its local counter is
+            # updated. Re-read that run before allocating the receipt's seq.
+            self._seq_counters[thread_id] = max(self._seq_counters.get(thread_id, 0),
+                max((event.get("seq", 0) for event in existing), default=0))
+            scoped = [event for event in existing if event.get("user_id") == user_id]
+            marker, events = prepare_delivery_events(thread_id=thread_id, run_id=run_id, revision=revision,
+                message=message, status=status, reason=reason, business_outcome=business_outcome,
+                existing=scoped, next_seq=self._seq_counters.get(thread_id, 0) + 1)
+            for event in events:
+                event["user_id"] = user_id
+                event["created_at"] = datetime.now(UTC).isoformat()
+                await asyncio.to_thread(self._write_record, event)
+                self._seq_counters[thread_id] = event["seq"]
+            return marker
+
+    async def get_delivery(self, thread_id, run_id, revision, *, user_id=None):
+        from deerflow.runtime.runs.delivery import DELIVERY_EVENT
+
+        events = await asyncio.to_thread(self._read_run_events, thread_id, run_id)
+        events = [event for event in events if event.get("user_id") == user_id]
+        for marker in reversed(events):
+            proof = marker.get("metadata", {}).get("ndt_delivery", {})
+            if marker.get("event_type") == DELIVERY_EVENT and proof.get("revision") == revision:
+                return marker, next((event for event in events if event.get("seq") == proof.get("final_message_seq")), {})
+        return None
 
     @staticmethod
     def _validate_id(value: str, label: str) -> str:
@@ -92,6 +127,8 @@ class JsonlRunEventStore(RunEventStore):
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(record, default=str, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
 
     def _read_thread_events(self, thread_id: str) -> list[dict]:
         """Read all events for a thread, sorted by seq (blocking I/O)."""
@@ -182,9 +219,11 @@ class JsonlRunEventStore(RunEventStore):
             events = [e for e in events if e.get("event_type") in event_types]
         return events[:limit]
 
-    async def list_messages_by_run(self, thread_id, run_id, *, limit=50, before_seq=None, after_seq=None):
+    async def list_messages_by_run(self, thread_id, run_id, *, limit=50, before_seq=None, after_seq=None, user_id=None):
         events = await asyncio.to_thread(self._read_run_events, thread_id, run_id)
         filtered = [e for e in events if e.get("category") == "message"]
+        if user_id is not None:
+            filtered = [event for event in filtered if event.get("user_id") == user_id]
         if before_seq is not None:
             filtered = [e for e in filtered if e.get("seq", 0) < before_seq]
         if after_seq is not None:
