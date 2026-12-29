@@ -196,7 +196,7 @@ def test_factory_routing_and_fixed_tools(ndt, monkeypatch):
     assert {tool.name for tool in graph["tools"]} == {"ndt_action", "ask_clarification", "read_knowledge_handoff"}
     assert all(type(m).__name__ not in {"UploadsMiddleware", "ViewImageMiddleware"} for m in graph["middleware"])
     assert any(type(m).__name__ == "MemoryMiddleware" for m in graph["middleware"])
-    assert any(type(m).__name__ == "FormalDraftDelegationMiddleware" for m in graph["middleware"])
+    assert any(type(m).__name__ == "OrchestrationBridge" for m in graph["middleware"])
     assert "ndt-prompt-v4" in graph["system_prompt"]
 
 

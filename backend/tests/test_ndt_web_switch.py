@@ -247,6 +247,10 @@ def test_compiled_weather_lookup_delegates_web_and_keeps_lead_review(ndt, monkey
         def _generate(self, messages, *args, **kwargs):
             assert not {"web_search", "web_fetch", "research_progress"} & set(self.bound_names)
             self.captured.append(list(messages))
+            if self.bound_names == ["route_request"]:
+                from test_ndt_orchestrator_graph import route_request
+                route = route_request("查询成都2026年11月17日天气如何", "public_source")
+                return ChatResult(generations=[ChatGeneration(message=route)])
             if self.bound_names == ["research_review"]:
                 assert any(m.name == "research_review_format" for m in messages)
                 name, body = "research_review", {"decisions": [{"claim_index": 0, "verdict": "supported", "statement": weather,
@@ -256,7 +260,7 @@ def test_compiled_weather_lookup_delegates_web_and_keeps_lead_review(ndt, monkey
                     "task": "查询成都2026年11月17日天气如何", "tools": ["web_search", "web_fetch"], "research_goals": ["指定日期的成都天气"]}}
             elif enabled:
                 delegation = next(m for m in messages if isinstance(m, ToolMessage) and m.name == "ndt_action")
-                name, body = "ndt_delivery", {"kind": "professional", "answer": weather,
+                name, body = "submit_delivery", {"kind": "professional", "answer": weather,
                     "source_call_ids": [delegation.tool_call_id]}
             else:
                 return ChatResult(generations=[ChatGeneration(message=AIMessage(content="请先开启联网搜索，再发送问题。"))])
@@ -395,13 +399,16 @@ def test_standard_lookup_switches_source_only_when_local_read_evidence_is_insuff
     class Lead(CaptureModel):
         def _generate(self, messages, *args, **kwargs):
             assert not {"web_search", "web_fetch"} & set(self.bound_names)
+            if self.bound_names == ["route_request"]:
+                from test_ndt_orchestrator_graph import route_request
+                return ChatResult(generations=[ChatGeneration(message=route_request(question, "standard"))])
             if self.bound_names == ["research_review"]:
                 reply = tool_call("research_review", {"decisions": [{"claim_index": 0, "verdict": "supported",
                     "statement": excerpt, "source_kind": "catalog_record" if catalog_only else "document",
                     "support_level": "metadata" if catalog_only else "body", "reason": "对应版本的公开来源逐字支持。"}],
                     **({"goal_gaps": {"g1": "未取得技术指标条款原文"}} if catalog_only else {})}, "review")
             elif mode == "local_body" and any(isinstance(m, ToolMessage) and m.name == "ndt_action" for m in messages):
-                reply = tool_call("ndt_delivery", {"kind": "professional", "answer": synthetic_clause,
+                reply = tool_call("submit_delivery", {"kind": "professional", "answer": synthetic_clause,
                     "source_call_ids": ["lead-local"]}, "lead-delivery")
             else:
                 assert not any(isinstance(m, ToolMessage) and m.name == "ndt_action" for m in messages)

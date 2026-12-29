@@ -80,7 +80,7 @@ def test_compiled_ndt_reads_only_own_project_and_queues_scoped_memory(ndt, monke
 
     class Model(FakeMessagesListChatModel):
         def bind_tools(self, tools, **kwargs):
-            assert {tool.name for tool in tools} == {"ndt_action", "ask_clarification", "ndt_delivery"}
+            assert {tool.name for tool in tools} == {"route_request"}
             return self
 
     model = Model(responses=[AIMessage(content="", tool_calls=[{"name": "web_search", "args": {"query": "public policy"}, "id": "online"}]), AIMessage(content="assistant-only measurement 999")])

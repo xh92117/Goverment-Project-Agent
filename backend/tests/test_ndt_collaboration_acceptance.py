@@ -136,11 +136,14 @@ def test_rebuilt_lead_defers_extra_jobs_to_the_next_turn(ndt, monkeypatch, initi
     from deerflow.config.agents_config import AgentConfig
 
     first, second = "核对领料数量", "核对登记日期"
-    lead = CaptureModel(responses=[route(first, second), AIMessage(content="", tool_calls=[
+    lead = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": "route_request", "id": "route", "args": {
+        "mode": "delegate", "goals": [{"role": "outcome", "task": task, "need": "expert",
+            "outcome_basis": "核对所问事项", "output": "answer", "operation": "read"} for task in (first, second)]}}]), AIMessage(content="", tool_calls=[
         dispatch(first, "g1", "one"), dispatch(second, "g2", "excess")]),
         AIMessage(content="", tool_calls=[dispatch(second, "g2", "later")]),
-        review({"goal_id": "g1", "answer": "七件。", "source_call_ids": ["one"]},
-               {"goal_id": "g2", "answer": "周四。", "source_call_ids": ["later"]})])
+        AIMessage(content="", tool_calls=[{"name": "submit_delivery", "id": "review", "args": {"kind": "professional",
+            "goal_results": [{"goal_id": "g1", "answer": "七件。", "source_call_ids": ["one"]},
+                             {"goal_id": "g2", "answer": "周四。", "source_call_ids": ["later"]}]}}])])
     worker = CaptureModel(responses=[AIMessage(content="七件。"), AIMessage(content="周四。")])
     real_delegate(ndt, monkeypatch, worker)
     monkeypatch.setattr(agent, "get_session_factory", lambda: ndt.sf)

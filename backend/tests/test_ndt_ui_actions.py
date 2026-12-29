@@ -81,7 +81,7 @@ def test_all_conversation_modes_allow_explicit_standalone(ndt,monkeypatch,mode):
     result=agent.make_ndt_agent({'context':{'project_id':'','thread_id':'solo','ndt_mode':mode}},app_config=cfg)
     assert '按本轮用户请求和会话中可核验的材料选择处理路径' in result['system_prompt']
     assert '当前为独立对话，没有项目绑定、固定项目专家或项目记忆' in result['system_prompt']
-    routing=next(item for item in result['middleware'] if isinstance(item,agent.FormalDraftDelegationMiddleware))
+    routing=next(item for item in result['middleware'] if isinstance(item,agent.OrchestrationBridge))
     assert routing.mode==mode and routing.operations is None and routing.project_intake is False
     assert routing.delegation_enabled is cfg.subagents.enabled
     assert {t.name for t in result['tools']}==({'ndt_action','ask_clarification','read_knowledge_handoff'}

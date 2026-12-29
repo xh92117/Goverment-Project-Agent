@@ -735,7 +735,16 @@ def test_real_parent_child_empty_search_hands_back_without_approval(ndt, tmp_pat
         store = ApprovalStore(ndt.sf, owner=ndt.owner, thread_id="search-parent", project_id="", run_id="search-run")
         control = ApprovalRuntime(store, config={"context": {"thread_id": "search-parent", "project_id": "", "ndt_web_search_enabled": True}}, app_config=cfg)
         await control.initialize()
-        parent = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "researcher", "task": "查询000831", "tools": ["web_search"]}}, "id": "delegate"}]), AIMessage(content="未取得可核验来源。")])
+        from test_ndt_orchestrator_graph import route_request
+
+        parent = CaptureModel(responses=[
+            route_request("查询000831", "public_source"),
+            AIMessage(content="", tool_calls=[{
+                "name": "ndt_action", "id": "delegate",
+                "args": {"action": {"operation": "delegate_temporary", "role": "researcher", "task": "查询000831", "tools": ["web_search"]}},
+            }]),
+            AIMessage(content="未取得可核验来源。"),
+        ])
         monkeypatch.setattr(agent, "get_session_factory", lambda: ndt.sf)
         monkeypatch.setattr(agent, "create_chat_model", lambda **kwargs: parent)
         monkeypatch.setattr("deerflow.agents.runtime.create_chat_model", lambda **kwargs: CaptureModel(responses=[AIMessage(content="offline summary")]))

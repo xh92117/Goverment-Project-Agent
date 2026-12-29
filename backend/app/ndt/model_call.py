@@ -61,5 +61,5 @@ def lock_tool(request, name, tools, *, choice=None):
 
 def restrict_to_delivery(request):
     """The recovery permission boundary can only remove tools, even under a lock."""
-    tools = [tool for tool in request.tools if getattr(tool, "name", None) in {"ndt_delivery", "report_source_review"}]
+    tools = [tool for tool in request.tools if getattr(tool, "name", None) in {"submit_delivery", "ndt_delivery", "report_source_review"}]
     return request.override(tools=tools, tool_choice=request.tool_choice if tools else None)

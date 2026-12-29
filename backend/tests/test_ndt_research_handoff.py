@@ -234,13 +234,12 @@ def test_compiled_graph_hands_off_before_exhaustion_and_streams_citation_update(
     ]
     worker = HandoffWorker(responses=[], finish_early=finish_early)
     _, executor = real_delegate(ndt, monkeypatch, worker, integrations=selected)
+    from test_ndt_orchestrator_graph import route_request
+
     parent = ReviewingCaptureModel(
         responses=[
-            AIMessage(
-                content="",
-                tool_calls=[{"name": "ndt_action", "id": "delegate", "args": {"action": {"operation": "delegate_temporary", "role": "researcher", "task": "Check scope", "tools": ["web_search", "web_fetch"], "research_goals": ["scope"]}}}],
-            ),
-            AIMessage(content="", id="final-answer", tool_calls=[{"name": "ndt_delivery", "id": "delivery", "args": {
+            route_request("scope", "public_source", call_id="delegate"),
+            AIMessage(content="", id="final-answer", tool_calls=[{"name": "submit_delivery", "id": "delivery", "args": {
                 "kind": "professional", "answer": "已确认适用范围。", "source_call_ids": ["delegate"]}}]),
         ]
     )

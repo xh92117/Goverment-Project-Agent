@@ -273,11 +273,11 @@ def test_parent_gets_worker_delivery_but_not_source_or_worker_messages(ndt, monk
     monkeypatch.setattr(executor, "create_chat_model", lambda **kwargs: worker)
     main = CaptureModel(
         responses=[
-            AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "route", "args": {
-                "kind": "route", "routes": [{"role": "outcome", "task": user_request, "need": "expert",
+            AIMessage(content="", tool_calls=[{"name": "route_request", "id": "route", "args": {
+                "mode": "delegate", "goals": [{"role": "outcome", "task": user_request, "need": "expert",
                     "outcome_basis": "完成用户指定的信息整理任务。", "output": "answer", "operation": "read"}]}}]),
             AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "public-information organizer", "task": "TASK_INPUT", "tools": ["source_lookup"]}}, "id": "delegate"}]),
-            AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "delivery", "args": {
+            AIMessage(content="", tool_calls=[{"name": "submit_delivery", "id": "delivery", "args": {
                 "kind": "professional", "answer": "DELIVERED_RESULT", "source_call_ids": ["delegate"]}}]),
         ]
     )
@@ -293,7 +293,7 @@ def test_parent_gets_worker_delivery_but_not_source_or_worker_messages(ndt, monk
     result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=user_request)]}, context={"project_id": "spoofed"}))
     assert worker.captured, result["messages"]
     assert result["messages"][-1].content == "DELIVERED_RESULT"
-    assert main.bound_names == ["ndt_action", "ask_clarification", "ndt_delivery"]
+    assert main.bound_names == ["ndt_action", "ask_clarification", "submit_delivery"]
     assert worker.bound_names == ["source_lookup"]
     assert "RAW_SOURCE_ONLY_IN_WORKER" in str(worker.captured)
     assert "RAW_SOURCE_ONLY_IN_WORKER" not in str(main.captured)
@@ -320,8 +320,11 @@ def test_standalone_uses_same_orchestration_without_project_access(ndt, monkeypa
     monkeypatch.setattr(executor, "create_chat_model", lambda **kwargs: child)
     parent = CaptureModel(
         responses=[
-            AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "text editor", "task": "Edit this sentence", "tools": selected_tools}}, "id": "solo"}]),
-            AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "delivery", "args": {
+            AIMessage(content="", tool_calls=[{"name": "route_request", "id": "route", "args": {
+                "mode": "delegate", "goals": [{"role": "outcome", "task": "edit", "need": "expert",
+                    "outcome_basis": "委派编辑", "output": "answer", "operation": "read"}]}}]),
+            AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "text editor", "task": "edit", "tools": selected_tools}}, "id": "solo"}]),
+            AIMessage(content="", tool_calls=[{"name": "submit_delivery", "id": "delivery", "args": {
                 "kind": "professional", "answer": "standalone delivery", "source_call_ids": ["solo"]}}]),
         ]
     )
@@ -335,7 +338,7 @@ def test_standalone_uses_same_orchestration_without_project_access(ndt, monkeypa
     result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="edit")]}))
     assert child.captured, result["messages"]
     assert result["messages"][-1].content == "standalone delivery"
-    assert set(parent.bound_names) == {"ndt_action", "ask_clarification", "ndt_delivery"}
+    assert set(parent.bound_names) == {"ndt_action", "ask_clarification", "submit_delivery"}
     assert child.bound_names == selected_tools
     assert searches == ([(ndt.owner, knowledge_scope, "synthetic topic")] if knowledge_scope else [])
     if knowledge_scope:

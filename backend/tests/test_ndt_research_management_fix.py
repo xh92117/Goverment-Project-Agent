@@ -80,9 +80,10 @@ def test_real_parent_worker_reserves_budget_before_provider_entry(ndt, tmp_path,
                       "claims": [{"goal_id": "g1", "evidence_id": evidence_id, "quote": body}]}, "id": "progress"}]),
         ])
         _, executor = real_delegate(ndt, monkeypatch, worker, integrations=tools)
+        from test_ndt_orchestrator_graph import route_request
+
         parent = PersistedModel(observe=lambda: verify_saved("model"), responses=[
-            AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "researcher",
-                      "task": "Check current standard status", "tools": ["web_search", "web_fetch"]}}, "id": "delegate"}]),
+            route_request("Check current standard status", "public_source", call_id="delegate"),
             AIMessage(content="await review"),
         ])
         monkeypatch.setattr(agent, "get_session_factory", lambda: ndt.sf)

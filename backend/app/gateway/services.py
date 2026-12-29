@@ -118,7 +118,11 @@ def normalize_input(raw_input: dict[str, Any] | None) -> dict[str, Any]:
     """
     if raw_input is None:
         return {}
-    if any(key in raw_input for key in ("ndt_invalidated_actions", "ndt_context_budget", "ndt_memory_epoch", "ndt_memory_refs")):
+    if any(key in raw_input for key in (
+        "ndt_invalidated_actions", "ndt_context_budget", "ndt_memory_epoch", "ndt_memory_refs",
+        "ndt_turn_id", "ndt_stage", "ndt_contract_id", "ndt_goals", "ndt_branch_outcomes", "ndt_pending_reviews",
+        "ndt_retry_counts", "ndt_feedback", "ndt_continue", "ndt_progress", "ndt_intake_calls", "ndt_dispatches",
+    )):
         raise HTTPException(status_code=400, detail="NDT evidence context is server-controlled")
     messages = raw_input.get("messages")
     if messages and isinstance(messages, list):

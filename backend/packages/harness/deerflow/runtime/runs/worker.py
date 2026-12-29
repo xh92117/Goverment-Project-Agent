@@ -99,6 +99,22 @@ def _build_runtime_context(
     return runtime_ctx
 
 
+def _delivery_events(chunk, *, stream, size=256):
+    """Send validated text as deltas with one stable ID and one terminal receipt."""
+    message = chunk[0] if isinstance(chunk, (list, tuple)) and len(chunk) == 2 else None
+    if (not stream or not isinstance(message, AIMessage) or isinstance(message, AIMessageChunk)
+            or message.tool_calls or not isinstance(message.content, str) or len(message.content) <= size
+            or not isinstance(message.additional_kwargs.get("ndt_delivery"), dict)):
+        yield chunk
+        return
+    for start in range(0, len(message.content), size):
+        end = start + size
+        last = end >= len(message.content)
+        yield (AIMessageChunk(content=message.content[start:end], id=message.id,
+                              additional_kwargs=message.additional_kwargs if last else {},
+                              usage_metadata=message.usage_metadata if last else None), chunk[1])
+
+
 def _safe_research_message(message: Any) -> bool:
     return getattr(message, "name", None) == "ask_clarification" or any(message.additional_kwargs.get(key) for key in
                ("research_delivery_gated", "deerflow_error_fallback", "safety_termination", "refusal", "loop_termination",
@@ -123,6 +139,10 @@ def _guard_research_stream_chunk(mode: str, chunk: Any, guard: dict[str, Any]) -
             return [message for item in value for message in raw_ai(item)]
         return []
 
+    if (mode == "messages" and guard.get("redact_response") and isinstance(chunk, (list, tuple))
+            and chunk and isinstance(chunk[0], AIMessageChunk)):
+        # Provider deltas arrive before the server can verify the receipt.
+        return None
     if mode in {"messages", "updates"} and guard["suppress"]:
         provisional = raw_ai(chunk[0] if mode == "messages" and isinstance(chunk, tuple) else chunk)
         if provisional:
@@ -491,7 +511,8 @@ async def run_agent(
                     execution_trace.observe_main(single_mode, chunk, research_stream_guard)
                 if single_mode == "messages" and isinstance(chunk, (tuple, list)) and chunk and isinstance(chunk[0], AIMessage) and chunk[0].text.strip():
                     published_answer_ids.add(chunk[0].id)
-                await bridge.publish(run_id, sse_event, serialize(chunk, mode=single_mode))
+                for event in _delivery_events(chunk, stream=record.assistant_id == "ndt" and single_mode == "messages"):
+                    await bridge.publish(run_id, sse_event, serialize(event, mode=single_mode))
         else:
             # Multiple modes or subgraphs: astream yields tuples
             async for item in agent.astream(
@@ -527,7 +548,8 @@ async def run_agent(
                 if mode not in internal_modes:
                     if mode == "messages" and isinstance(chunk, (tuple, list)) and chunk and isinstance(chunk[0], AIMessage) and chunk[0].text.strip():
                         published_answer_ids.add(chunk[0].id)
-                    await bridge.publish(run_id, sse_event, serialize(chunk, mode=mode))
+                    for event in _delivery_events(chunk, stream=record.assistant_id == "ndt" and mode == "messages"):
+                        await bridge.publish(run_id, sse_event, serialize(event, mode=mode))
 
         waiting_approval = False
         if ctx.execution_controller is not None:
@@ -545,7 +567,8 @@ async def run_agent(
                 except Exception:
                     logger.exception("Failed to journal validated delivery for %s", run_id)
             if requested_modes & {"messages", "messages-tuple"} and last_delivery_message.id not in published_answer_ids:
-                await bridge.publish(run_id, "messages", serialize((last_delivery_message, {}), mode="messages"))
+                for event in _delivery_events((last_delivery_message, {}), stream=record.assistant_id == "ndt"):
+                    await bridge.publish(run_id, "messages", serialize(event, mode="messages"))
 
         # 8. Final status
         if record.abort_event.is_set():

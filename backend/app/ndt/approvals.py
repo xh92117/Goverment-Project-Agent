@@ -1391,7 +1391,7 @@ class ApprovalMiddleware(AgentMiddleware):
             return None if info.get("single_step_review_used") else "research_progress"
         if self.child is None and self.control.research and self.control.research.pending_reviews():
             return None if info.get("single_step_review_used") else "research_review"
-        return "stage_progress" if self.child else "ndt_delivery"
+        return "stage_progress" if self.child else getattr(self.delivery_tool, "name", "ndt_delivery")
 
     def _request_budget_handoff(self):
         report = self.phase_info().get("stage_report") or {}
@@ -1474,7 +1474,7 @@ class ApprovalMiddleware(AgentMiddleware):
             # Web evidence may need its structured review before the final handoff.
             marker = "single_step_review_used" if handoff in {"research_progress", "research_review"} else "single_step_summary_used"
             final_tools = [tool for tool in request.tools if getattr(tool, "name", None) == handoff]
-            if handoff == "ndt_delivery" and self.delivery_tool is not None:
+            if self.delivery_tool is not None and handoff == self.delivery_tool.name:
                 final_tools = [self.delivery_tool]
             request = lock_tool(request, handoff, final_tools)
         elif self.child and self.child.info.get("report_requested") and not self.child.info.get("stage_report"):
@@ -1895,7 +1895,7 @@ class ApprovalMiddleware(AgentMiddleware):
                              and receipt is not None and receipt["state"] == "waiting")
         closing_control = (self.control.task_policy is not None and self.child is None
                            and self.control.research.closing["started"]
-                           and call["name"] in {"ndt_delivery", "research_review", "report_source_review"})
+                           and call["name"] in {"ndt_delivery", "submit_delivery", "research_review", "report_source_review"})
         if operation not in _CONTROL_TOOLS and not closing_control:
             if self.child and self.child.deadline is not None and time.monotonic() >= self.child.deadline:
                 if message := await self._tool_stage_request(request, "phase_time"):

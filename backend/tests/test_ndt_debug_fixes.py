@@ -49,7 +49,10 @@ def test_expert_overrides_preserve_tool_boundary():
     config.subagents.agents["ndt-plan-engineer"] = SubagentOverrideConfig(model="specialist", max_turns=7, timeout_seconds=17, skills=["ndt-inspection-planning"])
     expert = expert_configs({"ndt-plan-engineer": "plan"}, config)["ndt-plan-engineer"]
     assert (expert.model, expert.max_turns, expert.timeout_seconds, expert.skills) == ("specialist", 7, 17, ["ndt-inspection-planning", "web-research"])
-    assert expert.tools == ["ndt_action"] and "子智能体" in expert.system_prompt and "mandatory policy" not in expert.system_prompt
+    from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS
+
+    assert expert.tools == ["ndt_action", *sorted(KNOWLEDGE_OPERATIONS)]
+    assert "子智能体" in expert.system_prompt and "mandatory policy" not in expert.system_prompt
 
 
 @pytest.mark.parametrize("assistant,context", [("government-project-declaration", {}), ("ndt", {"project_id": "other"}), ("ndt", {"ndt_mode": "report"}), (None, {"agent_name": "legacy"})])
@@ -227,6 +230,10 @@ def test_business_soul_and_summarization_are_effective(ndt, monkeypatch):
     assert len(summary._before_summarization_hooks) == 1
     assert "generation/clause_id/hash" in summary.summary_prompt
     history = [message for index in range(8) for message in (HumanMessage(content=f"project question {index}"), AIMessage(content=f"answer {index}"))]
+    # The bound input budget supersedes the legacy message-count trigger.
+    assert summary.input_budget_check is not None and not summary.input_budget_check(history)
+    assert asyncio.run(summary.abefore_model({"messages": history}, Runtime())) is None
+    monkeypatch.setattr(summary, "input_budget_check", lambda messages: len(messages) >= len(history))
     compressed = asyncio.run(summary.abefore_model({"messages": history}, Runtime(context={"thread_id": "thread-a", "agent_name": "ndt"})))
     assert len(compressed["messages"]) < len(history)
     assert "summary" in compressed["messages"][1].content

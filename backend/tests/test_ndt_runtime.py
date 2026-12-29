@@ -116,7 +116,7 @@ def test_modes_and_server_delegation_switch(ndt, monkeypatch, enabled, mode):
     graph = agent.make_ndt_agent({"context": {"project_id": "ndt-project", "thread_id": "thread-a", "ndt_mode": mode, "subagent_enabled": True}}, app_config=app_config)
     assert "按本轮用户请求和会话中可核验的材料选择处理路径" in graph["system_prompt"]
     assert "当前为项目对话" in graph["system_prompt"]
-    routing = next(item for item in graph["middleware"] if isinstance(item, agent.FormalDraftDelegationMiddleware))
+    routing = next(item for item in graph["middleware"] if isinstance(item, agent.OrchestrationBridge))
     # Project intake follows the request, not the legacy display-mode selector.
     assert routing.mode == "general" and routing.operations is not None
     assert routing.project_intake is enabled and routing.delegation_enabled is enabled

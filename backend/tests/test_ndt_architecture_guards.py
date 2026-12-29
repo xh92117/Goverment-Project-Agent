@@ -15,6 +15,7 @@ def parse(path):
 
 @pytest.mark.parametrize("module", [
     "approvals", "message_inspect", "model_call", "experts", "planning", "research", "delivery_goals", "report_review",
+    "goal_scope", "goal_dispatch", "goal_routes", "goal_tables", "goal_types", "goal_clauses",
 ])
 def test_support_modules_do_not_import_orchestration(module):
     tree = parse(NDT / f"{module}.py")
@@ -69,14 +70,16 @@ def test_locked_choice_is_preserved_but_recovery_can_remove_tools():
 
 
 def test_orchestration_complexity_cannot_grow():
-    # P0 freezes the three existing outliers. New orchestration code gets the P1 limit.
-    limits = {("agent", "_orchestrate"): 2352, ("agent", "make_ndt_agent"): 322, ("delivery_goals", "assess_request"): 329}
+    # Count the whole dependency boundary so moving a rule cannot evade the cap.
+    assert len((NDT / "agent.py").read_text(encoding="utf-8").splitlines()) < 400
+    assert len((NDT / "delivery_goals.py").read_text(encoding="utf-8").splitlines()) < 900
+    limits = {"agent": 200, "goal_dispatch": 218, "delivery_goals": 208, "dispatch": 205}
     paths = [NDT / f"{name}.py" for name in ("agent", "delivery_goals", "message_inspect", "model_call")]
     regexes = 0
-    for path in [*paths, *(NDT / "orchestrator").rglob("*.py")]:
+    for path in [*paths, *NDT.glob("goal_*.py"), *(NDT / "orchestrator").rglob("*.py")]:
         for node in ast.walk(parse(path)):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                assert node.end_lineno - node.lineno + 1 <= limits.get((path.stem, node.name), 250), (path, node.name)
+                assert node.end_lineno - node.lineno + 1 <= limits.get(path.stem, 200), (path, node.name)
             if isinstance(node, ast.Call) and ast.unparse(node.func) == "re.compile":
                 regexes += 1
     assert regexes <= 92
@@ -85,15 +88,27 @@ def test_orchestration_complexity_cannot_grow():
 def test_middleware_registration_budget():
     # Count all static sites, including mutually exclusive memory configurations.
     factory = next(node for node in parse(NDT / "agent.py").body if getattr(node, "name", None) == "make_ndt_agent")
-    for name, limit in (("middlewares", 19), ("standalone_middlewares", 18)):
-        slots = 0
-        for node in ast.walk(factory):
-            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
-                slots += len(node.value.elts)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
-                if node.func.value.id == name and node.func.attr in {"append", "insert", "extend"}:
-                    slots += len(node.args[0].elts) if node.func.attr == "extend" else 1
-        assert 0 < slots <= limit, (name, slots)
+    assert not any(isinstance(node, ast.ClassDef) and node.name == "FormalDraftDelegationMiddleware"
+                   for node in ast.walk(parse(NDT / "agent.py")))
+    assert any(isinstance(node, ast.Call) and ast.unparse(node.func) == "build_ndt_orchestrator" for node in ast.walk(factory))
+    name, limit = "middlewares", 19
+    slots = 0
+    for node in ast.walk(factory):
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            slots += len(node.value.elts)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+            if node.func.value.id == name and node.func.attr in {"append", "insert", "extend"}:
+                slots += len(node.args[0].elts) if node.func.attr == "extend" else 1
+    assert 0 < slots <= limit, (name, slots)
+
+
+def test_control_signals_are_checkpoint_fields_in_current_nodes():
+    for module in ("intake", "dispatch", "review", "delivery", "retries"):
+        tree = parse(NDT / "orchestrator" / f"{module}.py")
+        literals = {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+        assert not literals.intersection({"ndt_intake_retry", "ndt_route_retry", "ndt_review_retry", "ndt_goal_progress",
+                                         "ndt_dispatch_feedback", "stale_route"}), module
+        assert not any(getattr(node, "name", "") == "_orchestrate" for node in ast.walk(tree))
 
 
 def test_worker_contract_context_does_not_expand():

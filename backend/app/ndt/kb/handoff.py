@@ -744,47 +744,63 @@ def project_failed_branch(value, knowledge_reason=None):
         value.update(answer="此分支未完成，仅保留执行记录与缺口，不能作为已核实结论。", delivery_blocked=True)
 
 
+def _handoffs_in_turn(messages):
+    user_index = next((index for index in range(len(messages) - 1, -1, -1)
+        if isinstance(messages[index], HumanMessage) and not messages[index].name), -1)
+    turn = messages[user_index + 1:]
+    calls = {call["id"]: call for message in turn if isinstance(message, AIMessage) for call in message.tool_calls}
+    packets, pages, deliveries = [], {}, []
+    for message in turn:
+        if not isinstance(message, ToolMessage) or message.tool_call_id not in calls:
+            continue
+        try:
+            call = calls[message.tool_call_id]
+            operation = (call.get("args", {}).get("action") or {}).get("operation")
+            if message.status == "error" and not (message.name == call["name"] == "ndt_action" and operation == "plan"):
+                continue
+            payload = json.loads(message.content)
+            if message.name == "read_knowledge_handoff" and call["name"] == message.name:
+                pages.setdefault((payload["handoff_id"], payload["manifest_sha256"]), set()).add(payload["page"])
+            if message.name != "ndt_action" or call["name"] != "ndt_action":
+                continue
+            if operation not in {"delegate", "delegate_temporary", "plan"}:
+                continue
+            data = payload.get("data") or {}
+            values = [(None, data, payload.get("state"))] if operation != "plan" else [
+                (node, node.get("data") or {}, node.get("state")) for node in data.get("nodes", [])]
+            for node, value, state in values:
+                packet = value.get("knowledge_evidence") or {}
+                delivery = {"call_id": message.tool_call_id, "node_id": node.get("node_id") if node else None,
+                    "node": node, "value": value, "packet": packet,
+                    "state": state, "message": message, "payload": payload, "operation": operation}
+                deliveries.append(delivery)
+                if packet.get("schema_version") == "ndt-knowledge-handoff-v2":
+                    packets.append((delivery, packet))
+        except (ValueError, TypeError, KeyError):
+            continue
+
+    return packets, pages, deliveries
+
+
+def pending_knowledge_pages(messages):
+    """Schedule reads only. Permission, content and page checks still run at send time."""
+    packets, pages, _ = _handoffs_in_turn(messages)
+    return any(packet.get("status") == "paged" and type(packet.get("page_count")) is int
+               and len(pages.get((packet.get("handoff_id"), packet.get("manifest_sha256")), ())) < packet["page_count"]
+               for _, packet in packets)
+
+
 class KnowledgeReviewMiddleware(AgentMiddleware):
     """Review only this user turn's server-issued worker evidence, not new data."""
 
-    def __init__(self, store):
+    def __init__(self, store, *, project_handoffs=False, result_refs=None):
+        self.project_handoffs = project_handoffs
+        self.result_refs = result_refs
         self.store = store
 
     async def awrap_model_call(self, request, handler):
-        user_index = next((index for index in range(len(request.messages) - 1, -1, -1)
-            if isinstance(request.messages[index], HumanMessage) and not request.messages[index].name), -1)
-        turn = request.messages[user_index + 1:]
-        calls = {call["id"]: call for message in turn if isinstance(message, AIMessage) for call in message.tool_calls}
-        packets, pages, deliveries = [], {}, []
+        packets, pages, deliveries = _handoffs_in_turn(request.messages)
         projected = list(request.messages)
-        for message in turn:
-            if not isinstance(message, ToolMessage) or message.tool_call_id not in calls:
-                continue
-            try:
-                call = calls[message.tool_call_id]
-                operation = (call.get("args", {}).get("action") or {}).get("operation")
-                if message.status == "error" and not (message.name == call["name"] == "ndt_action" and operation == "plan"):
-                    continue
-                payload = json.loads(message.content)
-                if message.name == "read_knowledge_handoff" and call["name"] == message.name:
-                    pages.setdefault((payload["handoff_id"], payload["manifest_sha256"]), set()).add(payload["page"])
-                if message.name != "ndt_action" or call["name"] != "ndt_action":
-                    continue
-                if operation not in {"delegate", "delegate_temporary", "plan"}:
-                    continue
-                data = payload.get("data") or {}
-                values = [(None, data, payload.get("state"))] if operation != "plan" else [
-                    (node, node.get("data") or {}, node.get("state")) for node in data.get("nodes", [])]
-                for node, value, state in values:
-                    packet = value.get("knowledge_evidence") or {}
-                    delivery = {"call_id": message.tool_call_id, "node_id": node.get("node_id") if node else None,
-                        "node": node, "value": value, "packet": packet,
-                        "state": state, "message": message, "payload": payload, "operation": operation}
-                    deliveries.append(delivery)
-                    if packet.get("schema_version") == "ndt-knowledge-handoff-v2":
-                        packets.append((delivery, packet))
-            except (ValueError, TypeError, KeyError):
-                continue
 
         def stopped(text, *, sent=False):
             response = ModelResponse if sent else ServerResponse
@@ -922,6 +938,9 @@ class KnowledgeReviewMiddleware(AgentMiddleware):
                     content="知识证据交接尚未读齐。按返回的 handoff_id、manifest_sha256 和 next_page 分页读取原文，不能以摘要代替未读证据。")])
         else:
             request = select_tools(request, tools=[tool for tool in request.tools if getattr(tool, "name", None) != "read_knowledge_handoff"])
+        if self.project_handoffs:
+            from app.ndt.delegation import project_handoff_messages
+            request = request.override(messages=project_handoff_messages(request.messages, result_refs=self.result_refs))
         try:
             response = await handler(request)
             if pending:

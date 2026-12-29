@@ -66,7 +66,8 @@ def test_default_discovery_is_ndt_only_and_archives_require_opt_in(monkeypatch):
     monkeypatch.delenv("NDT_DEVELOPMENT_SKILLS_ENABLED", raising=False)
     storage = get_or_new_skill_storage(skills_path=ROOT / "skills")
     names = {skill.name for skill in storage.load_skills(enabled_only=True)}
-    assert names == {"ndt-workflow", "web-research", *EXPERT_SKILLS.values()}
+    # The IAE software skill is selected by the analyst for matching inputs.
+    assert names == {"ndt-workflow", "web-research", "ndt-iae-impact-echo", *EXPERT_SKILLS.values()}
     # Removed skills must disappear from discovery, not merely be disabled.
     assert {skill.name for skill in storage.load_skills(enabled_only=False)} == names
     assert not (ROOT / "skills/public/agent-reach").exists()

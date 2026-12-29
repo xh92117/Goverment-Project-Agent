@@ -6,7 +6,7 @@ from fastapi import HTTPException
 from langchain_core.messages import AIMessage, HumanMessage
 from test_ndt_stage7 import ndt
 from test_ndt_review_20260917 import CaptureModel, real_delegate
-from test_ndt_auto_delegation import declaration, intake_decision
+from test_ndt_orchestrator_graph import route_request, submit_delivery
 from test_lead_agent_model_resolution import _make_app_config, _make_model
 from app.gateway.services import validate_ndt_run
 from app.ndt import agent
@@ -27,9 +27,9 @@ def test_standalone_run_and_resume_have_no_project_tools_or_memory(ndt, monkeypa
     real_delegate(ndt, monkeypatch, worker)
     responses = []
     for index, (question, answer) in enumerate([("问题", "常识回答"), ("继续", "后续回答")]):
-        route = intake_decision(question, "self_contained")
+        route = route_request(question, "self_contained")
         route.tool_calls[0]["id"] = f"work-{index}"
-        responses.extend([route, declaration("general", answer, route.tool_calls[0]["id"])])
+        responses.extend([route, submit_delivery("general", answer, route.tool_calls[0]["id"])])
     model = CaptureModel(responses=responses)
     monkeypatch.setattr(agent, 'create_chat_model', lambda **kwargs: model)
     monkeypatch.setattr(agent, 'make_project_store', lambda *a: pytest.fail('standalone accessed project storage'))
@@ -41,7 +41,7 @@ def test_standalone_run_and_resume_have_no_project_tools_or_memory(ndt, monkeypa
     result = asyncio.run(graph.ainvoke({'messages': result['messages'] + [HumanMessage(content='继续')]}))
     assert result['messages'][-1].content == '后续回答'
     assert len(model.captured) == 4 and len(worker.captured) == 2
-    assert set(model.bound_names) == {'ndt_action', 'ask_clarification', 'ndt_delivery'}
+    assert model.bound_names == ['submit_delivery']
     assert '旧回答' not in str(worker.captured) and '旧问题' not in str(worker.captured)
     assert result['messages'][-1].additional_kwargs['ndt_delivery']['source_call_ids'] == ['work-1']
     current_date = date.today().isoformat()

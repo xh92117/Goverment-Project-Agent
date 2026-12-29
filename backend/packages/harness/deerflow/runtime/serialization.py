@@ -36,6 +36,15 @@ def public_trace_entry(entry: dict) -> dict:
     return result
 
 
+# These are durable server projections. A rejected proposal or in-progress
+# review may contain private excerpts, even when the tool message is redacted.
+_PRIVATE_NDT_STATE = frozenset({
+    "ndt_review_retry", "ndt_lookup_followup", "ndt_feedback", "ndt_progress", "ndt_intake_calls", "ndt_dispatches",
+    "ndt_goals", "ndt_pending_reviews", "ndt_branch_outcomes", "ndt_continue", "ndt_retry_counts",
+    "ndt_turn_id", "ndt_contract_id", "ndt_stage",
+})
+
+
 def serialize_lc_object(obj: Any) -> Any:
     """Recursively serialize a LangChain object to a JSON-serialisable dict."""
     if obj is None:
@@ -61,7 +70,7 @@ def serialize_lc_object(obj: Any) -> Any:
             state = {key: payload[key] for key in ("state", "error_code", "action_id") if isinstance(payload, dict) and key in payload}
             return {**{key: obj[key] for key in ("id", "name", "type", "tool_call_id", "status", "result_status") if key in obj},
                     "content": json.dumps(state, ensure_ascii=False)}
-        return {k: serialize_lc_object(v) for k, v in obj.items() if k not in {"ndt_review_retry", "ndt_lookup_followup"}}
+        return {k: serialize_lc_object(v) for k, v in obj.items() if k not in _PRIVATE_NDT_STATE}
     if isinstance(obj, (list, tuple)):
         return [serialize_lc_object(item) for item in obj]
     # Pydantic v2
@@ -91,7 +100,7 @@ def serialize_channel_values(channel_values: dict[str, Any]) -> dict[str, Any]:
     """
     result: dict[str, Any] = {}
     for key, value in channel_values.items():
-        if key.startswith("__pregel_") or key == "__interrupt__":
+        if key.startswith("__pregel_") or key == "__interrupt__" or key in _PRIVATE_NDT_STATE:
             continue
         result[key] = serialize_lc_object(value)
     return result

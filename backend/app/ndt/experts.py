@@ -67,18 +67,27 @@ def _selected_task_inputs(control, goal_ids, owner, thread_id):
 def _public_composition(runtime, control, research, *, expert, task, role, tool_names,
                         allow_web, research_id, research_goals, write_operations, output_refs):
     from app.ndt.json_utils import canonical_json_hash
-    for message in reversed((getattr(runtime, "state", None) or {}).get("messages", [])):
+    state = getattr(runtime, "state", None) or {}
+    for message in reversed(state.get("messages", [])):
         for call in getattr(message, "tool_calls", ()):
             if call["id"] != getattr(runtime, "tool_call_id", None):
                 continue
-            descriptor = message.additional_kwargs.get("ndt_public_composition", {}).get(call["id"])
+            if "ndt_dispatches" in state:
+                binding = state["ndt_dispatches"].get(call["id"], {})
+                descriptor = binding.get("composition")
+                scope, validated = binding.get("scope"), binding.get("validated")
+            else:
+                # A paused tool checkpoint may predate explicit dispatch records.
+                descriptor = message.additional_kwargs.get("ndt_public_composition", {}).get(call["id"])
+                scope = message.additional_kwargs.get("ndt_dispatch_scope")
+                validated = message.additional_kwargs.get("ndt_delivery_validated")
             if descriptor is None:
                 return None, None
             action = call.get("args", {}).get("action", {})
             if (control is None or expert != "temporary" or tool_names or allow_web or research_id
                     or research_goals or write_operations or output_refs
-                    or message.additional_kwargs.get("ndt_dispatch_scope") != descriptor.get("scope_key")
-                    or message.additional_kwargs.get("ndt_delivery_validated") is not True
+                    or scope != descriptor.get("scope_key")
+                    or validated is not True
                     or canonical_json_hash(action) != descriptor.get("action_sha256")
                     or action.get("operation") != "delegate_temporary" or action.get("task") != task
                     or action.get("role") != role or action.get("tools") != []

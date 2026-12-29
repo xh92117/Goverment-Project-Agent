@@ -9,6 +9,16 @@ from app.ndt.approval_store import ApprovalConflict
 from app.ndt.json_utils import canonical_json_hash
 
 
+def contract_goals(rows):
+    """Decode the immutable v1 goal rows after validate_task_contract has checked the snapshot."""
+    from app.ndt.delivery_goals import UserGoal
+
+    sequence_fields = ("input_refs", "clarification_inputs", "required_rows", "context",
+                       "depends_on", "worker_context", "execution_methods")
+    return tuple(UserGoal(**{**row, **{key: tuple(row[key]) for key in sequence_fields},
+        "delivery_requirements": tuple(tuple(item) for item in row["delivery_requirements"])}) for row in rows)
+
+
 def _seal(value):
     return {**value, "content_hash": canonical_json_hash(value)}
 

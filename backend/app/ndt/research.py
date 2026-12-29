@@ -2454,7 +2454,8 @@ class ResearchBatch:
 
 
 class ResearchMiddleware(AgentMiddleware):
-    def __init__(self, run, *, batch=None, lead=False, recovery_scope=(), stage_info=None):
+    def __init__(self, run, *, batch=None, lead=False, recovery_scope=(), stage_info=None, knowledge_first=False):
+        self.knowledge_first = knowledge_first
         self.run, self.batch, self.lead = run, batch, lead
         self.stage_info = stage_info
         self.recovery_scope = tuple(sorted(recovery_scope or (batch.task.goals.values() if batch else ())))
@@ -2535,10 +2536,17 @@ class ResearchMiddleware(AgentMiddleware):
                 request = request.override(model_settings={**request.model_settings, "stream": False})
             pending = self.run.pending_reviews()
             remaining = self.run.config.max_model_calls - self.run.snapshot()["model_calls"]
+            paging = False
+            if self.knowledge_first and not closing and not tool_lock and remaining > 1:
+                from app.ndt.kb.handoff import pending_knowledge_pages
+                paging = any(t.name == "read_knowledge_handoff" for t in request.tools) and pending_knowledge_pages(history)
             if not closing:
-                self.lead_reviewing = bool(tool_lock in {None, "research_review"} and pending and remaining >= 1 and not self.review_output_failed)
+                self.lead_reviewing = bool(not paging and tool_lock in {None, "research_review"} and pending and remaining >= 1 and not self.review_output_failed)
                 self.lead_closing = (remaining <= 1 or self.review_output_failed or resubmitting) and not self.lead_reviewing
-            if self.lead_reviewing:
+            if paging:
+                request = select_tools(request, tools=[t for t in request.tools if t.name == "read_knowledge_handoff"],
+                                       tool_choice="read_knowledge_handoff")
+            elif self.lead_reviewing:
                 if resubmitting:
                     request = request.override(messages=[*request.messages, HumanMessage(name="research_review_resubmit", content=
                         "上次未收到格式有效的 research_review。" + self.run.review_retry_hint
@@ -2560,7 +2568,7 @@ class ResearchMiddleware(AgentMiddleware):
             else:
                 can_extend = any(v["max_extra"] for row in evidence for v in row.get("budget_handoff", {}).values())
                 hidden = {"research_review"} if can_extend else {"research_review", "research_extend"}
-                final_tools = [t for t in request.tools if getattr(t, "name", None) == "ndt_delivery"] if closing else []
+                final_tools = [t for t in request.tools if getattr(t, "name", None) in {"submit_delivery", "ndt_delivery"}] if closing else []
                 tools = final_tools if self.lead_closing else [t for t in request.tools if getattr(t, "name", None) not in hidden]
                 request = select_tools(request, tools=tools, tool_choice=None)
                 if evidence or self.lead_closing:
@@ -2595,7 +2603,7 @@ class ResearchMiddleware(AgentMiddleware):
 
     async def awrap_tool_call(self, request, handler):
         name = request.tool_call["name"]
-        final_delivery = self.run.budget_policy_version is not None and self.lead_closing and name == "ndt_delivery"
+        final_delivery = self.run.budget_policy_version is not None and self.lead_closing and name in {"submit_delivery", "ndt_delivery"}
         # The tool node may resume in a fresh runtime. Check the durable phase,
         # not the previous model request's temporary tool lock.
         stage_report = (name == "stage_progress" and self.stage_info is not None

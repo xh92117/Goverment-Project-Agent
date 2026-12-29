@@ -263,10 +263,15 @@ class ResearchLead(CaptureModel):
                          "extra_calls": 1, "reason": "原索引仅返回目录，换发布机关的索引核实尚缺的适用范围。"}}])
             return ChatResult(generations=[ChatGeneration(message=reply)])
         topic = next(m.text for m in reversed(messages) if isinstance(m, HumanMessage) and not m.name)
+        if self.bound_names == ["route_request"]:
+            route = {"mode": "delegate", "goals": [{"role": "outcome", "task": topic, "need": "public_source",
+                     "outcome_basis": "核对用户所问公开适用范围", "output": "answer", "operation": "read"}]}
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=[
+                {"name": "route_request", "id": "route", "args": route}]))])
         action = {"operation": "delegate_temporary", "role": "public researcher", "task": topic, "tools": ["web_search", "web_fetch"], "research_goals": [topic]}
         if previous and previous["research"]["outcome"] == "ready_for_review":
             source_call = next(m.tool_call_id for m in reversed(messages) if isinstance(m, ToolMessage) and m.name == "ndt_action")
-            reply = AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "delivery", "args": {
+            reply = AIMessage(content="", tool_calls=[{"name": "submit_delivery", "id": "delivery", "args": {
                 "kind": "professional", "answer": "依据所引原文，已确认适用范围。", "source_call_ids": [source_call]}}])
         else:
             if previous:
