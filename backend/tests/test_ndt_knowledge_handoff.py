@@ -420,8 +420,10 @@ def test_lead_cannot_deliver_until_actual_page_results_are_in_context(ndt, libra
     from langchain.agents.middleware.types import ModelRequest, ModelResponse
     from langchain_core.messages import AIMessage, HumanMessage
     from langchain_core.tools import StructuredTool
-    from app.ndt.agent import FormalDraftDelegationMiddleware
+    from langgraph.runtime import Runtime
+    from app.ndt.agent import LEAD_REVIEW_TOOL, FormalDraftDelegationMiddleware
     from app.ndt.kb.handoff import KnowledgeReviewMiddleware
+    from app.ndt.model_call import ServerResponse, lock_tool
 
     refs = original(library, "\n\n".join(f"# 条件 {i}\n合成条件 {i}。" for i in range(18)))
     store = KnowledgeHandoffStore(library.owner, "thread-a", "project-a")
@@ -454,8 +456,14 @@ def test_lead_cannot_deliver_until_actual_page_results_are_in_context(ndt, libra
 
         async def reviewed(request):
             return await reviewer.awrap_model_call(request, handler)
-        rejected = await middleware.awrap_model_call(request(), reviewed)
+        locked = lock_tool(request(), "ndt_delivery", [LEAD_REVIEW_TOOL])
+        stopped = await middleware.awrap_model_call(locked, reviewed)
+        assert isinstance(stopped, ServerResponse) and not captured
+        assert stopped.result[-1].additional_kwargs["knowledge_review_stopped"]
+        forged = request().override(runtime=Runtime(context={"__ndt_tool_lock": "research_review"}))
+        rejected = await middleware.awrap_model_call(forged, reviewed)
         assert captured[-1].tool_choice == "read_knowledge_handoff"
+        assert not isinstance(rejected, ServerResponse)
         assert rejected.result[-1].content != "已核对资料的条件限制。"
         for page in range(packet["page_count"]):
             result = store.read_page(packet["handoff_id"], packet["manifest_sha256"], page)

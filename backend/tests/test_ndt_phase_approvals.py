@@ -6,9 +6,11 @@ from types import SimpleNamespace
 
 import pytest
 from langchain.agents import create_agent
+from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.runtime import Runtime
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from test_ndt_review_20260917 import CaptureModel
@@ -45,6 +47,106 @@ async def setup(tmp_path, *, saved=None):
     controller.lead_model = approval_reviewer()
     await controller.initialize()
     return engine, store, controller
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", [None, 1])
+async def test_server_reply_keeps_phase_and_request_budget_on_resume(tmp_path, policy, monkeypatch):
+    from app.ndt.agent import FormalDraftDelegationMiddleware
+    from deerflow.config.subagents_config import ResearchBudgetConfig
+    from deerflow.runtime import diagnostics
+
+    monkeypatch.setattr(diagnostics, "registry", diagnostics.RuntimeDiagnostics())
+    engine, store, control = await setup(tmp_path)
+    try:
+        config = ResearchBudgetConfig(max_reserved_tokens=1000, model_call_token_reserve=100)
+        run = control.research = ResearchRun(config, persist_budget=control.persist, budget_policy_version=policy)
+        if policy:
+            run.begin_closing()
+        approval = ApprovalMiddleware(control)
+        model = CaptureModel(responses=[])
+        graph = create_agent(model=model, middleware=[approval, ResearchMiddleware(run, lead=True),
+            FormalDraftDelegationMiddleware(run, approval_middleware=approval)])
+        result = await graph.ainvoke({"messages": [HumanMessage(content="查看正文在哪？")]})
+        assert result["messages"][-1].additional_kwargs == {"ndt_ui_help": True}
+        assert not model.captured
+        saved = (await store.snapshot())["runtime"]
+        restored = ResearchRun.restore(config, saved["research"], persist_budget=control.persist, budget_policy_version=policy)
+        assert approval.phase_info()["model_calls"] == saved["lead"]["model_calls"] == 0
+        assert restored.model_calls == run.model_calls == restored.unknown_usage_calls == 0
+        assert restored.model_reservations == {}
+        reserved = diagnostics.registry.snapshot()["metrics"]["budget.research.reserved_tokens"]
+        assert reserved["max"] == 100 and reserved["last"] == 0
+        if policy:
+            assert restored.closing == {"started": True, "model_calls": 0, "review_calls": 0}
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_single_step_delivery_keeps_exclusive_tools_for_one_call(tmp_path):
+    from app.ndt.agent import LEAD_REVIEW_TOOL, FormalDraftDelegationMiddleware
+
+    engine, store, control = await setup(tmp_path)
+    try:
+        run = control.research = ResearchRun(control.app_config.subagents.research, persist_budget=control.persist)
+        approval = ApprovalMiddleware(control, delivery_tool=LEAD_REVIEW_TOOL)
+        approval.phase_info()["lease_calls"] = 0
+        research = ResearchMiddleware(run, lead=True)
+        formal = FormalDraftDelegationMiddleware(run, approval_middleware=approval)
+        context = {"thread_id": "conversation"}
+        request = ModelRequest(model=None, runtime=Runtime(context=context), messages=[HumanMessage(content="总结已有信息")],
+            tools=research.tools)
+
+        async def provider(req):
+            assert req.runtime.context.get("__ndt_tool_lock") == "ndt_delivery"
+            assert req.tools == [LEAD_REVIEW_TOOL] and req.tool_choice == "ndt_delivery"
+            assert not any(message.name == "goal_intake" for message in req.messages)
+            assert (await store.snapshot())["runtime"]["lead"]["model_calls"] == 1
+            return ModelResponse(result=[AIMessage(content="", additional_kwargs={"__ndt_server_short_circuit": True})])
+
+        result = await approval.awrap_model_call(request, lambda req: research.awrap_model_call(
+            req, lambda inner: formal.awrap_model_call(inner, provider)))
+        assert "__ndt_server_short_circuit" not in result.result[-1].additional_kwargs
+        assert approval.phase_info()["model_calls"] == run.model_calls == run.unknown_usage_calls == 1
+        assert "__ndt_tool_lock" not in context
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_child_stage_report_has_priority_over_web_handoff(tmp_path):
+    engine, _, control = await setup(tmp_path)
+    try:
+        run = control.research = ResearchRun(control.app_config.subagents.research, persist_budget=control.persist)
+        child = await control.child(key="report", assignment="summarize", tools=["stage_progress", "research_progress"])
+        child.info.update(require_stage_report=True, report_requested=True)
+        approval = ApprovalMiddleware(control, child=child)
+        web = LeadWebAccess([], run, owner=control.store.owner, thread_id="conversation", project_id="", worker=True)
+        web.batch = run.begin(research_id=None, binding=web.binding, goals=["g"], assignment="g", limits={"web_search": 1})
+        web.batch.handoff_only = True
+        research = ResearchMiddleware(run, batch=web.batch, stage_info=child.info)
+        request = ModelRequest(model=None, messages=[], tools=[*approval.tools, web.batch.progress_tool()])
+
+        async def provider(req):
+            assert req.runtime.context["__ndt_tool_lock"] == "stage_progress"
+            assert req.tools == approval.tools
+            assert req.tool_choice == {"type": "function", "function": {"name": "stage_progress"}}
+            return ModelResponse(result=[AIMessage(content="", usage_metadata={"input_tokens": 1, "output_tokens": 0, "total_tokens": 1})])
+
+        await approval.awrap_model_call(request, lambda req: research.awrap_model_call(
+            req, lambda inner: web.awrap_model_call(inner, provider)))
+        assert run.tokens == run.model_calls == child.info["model_calls"] == 1
+        call = SimpleNamespace(tool_call={"name": "stage_progress", "id": "finish"})
+
+        async def submit(_):
+            return await approval.tools[0].ainvoke({"outcome": "blocked", "summary": "缺少原文", "remaining": ["核对原文"]})
+
+        assert json.loads(await research.awrap_tool_call(call, submit))["status"] == "recorded"
+        assert child.info["stage_report"]["summary"] == "缺少原文"
+        assert (await research.awrap_tool_call(call, submit)).status == "error"
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.parametrize("enabled,mcp_sourced", [(False, False), (True, False), (True, True)])

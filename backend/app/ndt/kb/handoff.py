@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.ndt.delegation import delegation_effect_unknown, delegation_rejection, project_handoff_messages
 from app.ndt.json_utils import canonical_json_hash
 from app.ndt.kb.access_sop import STANDARD_READ_OPERATIONS, STANDARD_SEARCH_OPERATIONS
+from app.ndt.model_call import ServerResponse, locked_tool, select_tools
 from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
 from deerflow.tools.results import tool_result_outcome
 
@@ -785,8 +786,9 @@ class KnowledgeReviewMiddleware(AgentMiddleware):
             except (ValueError, TypeError, KeyError):
                 continue
 
-        def stopped(text):
-            return ModelResponse(result=[AIMessage(content=text, additional_kwargs={"knowledge_review_stopped": True})])
+        def stopped(text, *, sent=False):
+            response = ModelResponse if sent else ServerResponse
+            return response(result=[AIMessage(content=text, additional_kwargs={"knowledge_review_stopped": True})])
 
         unresolved, verified, pending_packets, blocked_handoffs = [], [], [], set()
         for delivery, packet in packets:
@@ -908,23 +910,28 @@ class KnowledgeReviewMiddleware(AgentMiddleware):
         request = request.override(messages=projected)
         if packets or partial_calls:
             request = request.override(model_settings={**request.model_settings, "stream": False})
-        pending = bool(pending_packets)
+        lock = locked_tool(request)
+        # The web review submits its own evidence only. Defer knowledge paging
+        # to the next call, but never let a locked final delivery skip it.
+        pending = bool(pending_packets) and lock != "research_review"
+        if pending and lock:
+            return stopped("原文证据尚未读齐，本次收尾不能追加读取或交付已核验结论。")
         if pending:
-            request = request.override(tools=[tool for tool in request.tools if getattr(tool, "name", None) == "read_knowledge_handoff"],
+            request = select_tools(request, tools=[tool for tool in request.tools if getattr(tool, "name", None) == "read_knowledge_handoff"],
                 tool_choice="read_knowledge_handoff", messages=[*request.messages, HumanMessage(name="knowledge_review_paging",
                     content="知识证据交接尚未读齐。按返回的 handoff_id、manifest_sha256 和 next_page 分页读取原文，不能以摘要代替未读证据。")])
         else:
-            request = request.override(tools=[tool for tool in request.tools if getattr(tool, "name", None) != "read_knowledge_handoff"])
+            request = select_tools(request, tools=[tool for tool in request.tools if getattr(tool, "name", None) != "read_knowledge_handoff"])
         try:
             response = await handler(request)
             if pending:
                 message = response.result[-1] if response.result else None
                 if not isinstance(message, AIMessage) or not message.tool_calls or any(call["name"] != "read_knowledge_handoff" for call in message.tool_calls):
-                    return stopped("原文证据尚未读齐，不能交付已核验结论；请继续读取交接页。")
+                    return stopped("原文证据尚未读齐，不能交付已核验结论；请继续读取交接页。", sent=True)
             else:
                 for packet in verified:
                     if not await asyncio.to_thread(self.store.verify_complete, packet):
-                        return stopped("原文证据复核尚未完成，已保留执行记录。")
+                        return stopped("原文证据复核尚未完成，已保留执行记录。", sent=True)
             # These reserved fields are derived here, never accepted from a
             # provider response. The outer delivery gate consumes them.
             for message in response.result:
@@ -933,4 +940,4 @@ class KnowledgeReviewMiddleware(AgentMiddleware):
                         if key != "knowledge_review_stopped"}, **metadata}
             return response
         except PermissionError:
-            return stopped("原文证据的许可、内容或交接版本已变化，本轮已停止交付。请重新检索核验，不能沿用旧结论。")
+            return stopped("原文证据的许可、内容或交接版本已变化，本轮已停止交付。请重新检索核验，不能沿用旧结论。", sent=True)

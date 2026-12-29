@@ -14,6 +14,8 @@ Detection strategy:
      AIMessage(tool_calls).
   4. If it appears >= hard_limit times, strip all tool_calls from the
      response so the agent is forced to produce a final text answer.
+  5. Before executing a tool, reject an exact retry after three failures
+     in the current user turn. Different arguments remain available.
 
 Why the warning is injected at ``wrap_model_call`` instead of
 ``after_model``:
@@ -54,6 +56,8 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.runtime import Runtime
+
+from deerflow.tools.results import tool_result_outcome
 
 if TYPE_CHECKING:
     from deerflow.config.loop_detection_config import LoopDetectionConfig
@@ -210,7 +214,7 @@ def _message_text(content: object) -> str:
 
 
 def _is_failed_tool_message(message: ToolMessage) -> bool:
-    if getattr(message, "status", None) == "error":
+    if tool_result_outcome(message) == "failed":
         return True
     content = _message_text(message.content).lstrip().casefold()
     if content.startswith("error:") or content.startswith("error\n"):
@@ -222,6 +226,42 @@ def _is_failed_tool_message(message: ToolMessage) -> bool:
             return False
         return isinstance(result, dict) and result.get("state") in {"failed", "blocked", "interrupted"}
     return False
+
+
+def _repeated_tool_failure(request) -> ToolMessage | None:
+    """Block the next attempt after three failures of this exact call in one user turn."""
+    call = request.tool_call
+    name = call["name"]
+
+    # The loop warning intentionally groups similar arguments. A hard block
+    # must distinguish every argument, including pagination and nested inputs.
+    def fingerprint(item):
+        args, fallback = _normalize_tool_call_args(item.get("args"))
+        data = json.dumps([args, fallback], sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(data.encode()).digest()
+
+    target = fingerprint(call)
+    results = {}
+    failures = set()
+    for message in reversed(request.state.get("messages", [])):
+        if isinstance(message, HumanMessage) and not message.name:
+            break
+        if isinstance(message, ToolMessage) and message.name in {None, name}:
+            results.setdefault(message.tool_call_id, message)
+        elif isinstance(message, AIMessage):
+            for previous in reversed(message.tool_calls):
+                key = previous.get("id")
+                if not key or key == call["id"] or key not in results or previous["name"] != name or fingerprint(previous) != target:
+                    continue
+                if not _is_failed_tool_message(results[key]):
+                    return None
+                failures.add(key)
+                if len(failures) == 3:
+                    return ToolMessage(name=name, tool_call_id=call["id"], status="error", content=json.dumps({
+                        "state": "blocked", "reason": "repeated_tool_failure", "effect_status": "not_started",
+                        "message": "相同操作与参数已失败三次。请根据具体错误，改用可行的其他工具、参数或证据来源；没有可行替代时，交付已有结果与缺口，或询问用户所缺信息。",
+                    }, ensure_ascii=False))
+    return None
 
 
 def _count_consecutive_failed_tool_rounds(messages: list) -> int:
@@ -243,7 +283,19 @@ def _count_consecutive_failed_tool_rounds(messages: list) -> int:
     return failed_rounds
 
 
-class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
+class RepeatedToolFailureMiddleware(AgentMiddleware[AgentState]):
+    """Retain the exact retry limit even when optional loop warnings are off."""
+
+    @override
+    def wrap_tool_call(self, request, handler):
+        return _repeated_tool_failure(request) or handler(request)
+
+    @override
+    async def awrap_tool_call(self, request, handler):
+        return _repeated_tool_failure(request) or await handler(request)
+
+
+class LoopDetectionMiddleware(RepeatedToolFailureMiddleware):
     """Detects and breaks repetitive tool call loops.
 
     Threshold parameters are validated upstream by :class:`LoopDetectionConfig`;

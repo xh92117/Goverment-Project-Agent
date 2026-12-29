@@ -1,7 +1,9 @@
 """Tests for LoopDetectionMiddleware."""
 
 import copy
+import json
 from collections import OrderedDict
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -227,6 +229,42 @@ def test_ndt_business_failures_are_failed_tool_rounds():
         assert _is_failed_tool_message(message)
     waiting = ToolMessage(content='{"state":"waiting_parameters"}', tool_call_id="call-2", name="ndt_action")
     assert not _is_failed_tool_message(waiting)
+
+
+@pytest.mark.asyncio
+async def test_same_arguments_block_only_after_three_failures_in_current_turn():
+    guard = LoopDetectionMiddleware()
+    history = [HumanMessage(content="read")]
+    args = {"path": "document", "start_line": 1}
+    call = {"name": "read_file", "id": "next", "args": args}
+    request = SimpleNamespace(state={"messages": history}, tool_call=call)
+
+    def record(index, status="error"):
+        previous = {**call, "id": str(index), "args": dict(reversed(list(args.items())))}
+        history.extend([AIMessage(content="", tool_calls=[previous]),
+                        ToolMessage(content="result", status=status, name=call["name"], tool_call_id=previous["id"])])
+
+    async def execute(req):
+        return req.tool_call["id"]
+
+    record(1)
+    record(2)
+    assert await guard.awrap_tool_call(request, execute) == "next"
+    record(3)
+    history.append(HumanMessage(name="reminder", content="internal"))
+    blocked = await guard.awrap_tool_call(request, execute)
+    assert blocked.status == "error" and blocked.tool_call_id == "next"
+    assert json.loads(blocked.content)["reason"] == "repeated_tool_failure"
+    changed = SimpleNamespace(state=request.state, tool_call={**call, "args": {**args, "start_line": 2}})
+    assert await guard.awrap_tool_call(changed, execute) == "next"
+    record(4, "success")
+    record(5)
+    assert await guard.awrap_tool_call(request, execute) == "next"
+    record(6)
+    record(7)
+    assert guard.wrap_tool_call(request, lambda _: pytest.fail("unexpected execution")).status == "error"
+    history.append(HumanMessage(content="try again"))
+    assert await guard.awrap_tool_call(request, execute) == "next"
 
 
 def test_ndt_frequency_groups_by_operation():

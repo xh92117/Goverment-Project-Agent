@@ -27,6 +27,8 @@ from app.ndt.expert_handoff import Finding
 from app.ndt.json_utils import canonical_json_hash as digest
 from app.ndt.kb.access_sop import STANDARD_OPERATIONS, STANDARD_READ_OPERATIONS, STANDARD_SEARCH_OPERATIONS
 from app.ndt.kb.handoff import KnowledgeClaim, WikiNavigation, annotate_knowledge_result, record_knowledge_result, validate_claims
+from app.ndt.message_inspect import _public_standards_replies
+from app.ndt.model_call import ServerResponse, lock_tool, restrict_to_delivery
 from app.ndt.plan_handoff import PlanMissingInput
 from app.ndt.roles import PUBLIC_STANDARDS_LOOKUP, READ_ONLY_OPERATIONS
 from app.ndt.task_authorization import validate_task_policy
@@ -218,9 +220,9 @@ class DeliveryOnlyMiddleware(AgentMiddleware):
     """Resume a failed final model node without permitting another tool effect."""
 
     async def awrap_model_call(self, request, handler):
-        tools = [tool for tool in request.tools if getattr(tool, "name", None) in {"ndt_delivery", "report_source_review"}]
-        allowed = {tool.name for tool in tools}
-        response = await handler(request.override(tools=tools, tool_choice=request.tool_choice if tools else None, messages=[*request.messages,
+        request = restrict_to_delivery(request)
+        allowed = {tool.name for tool in request.tools}
+        response = await handler(request.override(messages=[*request.messages,
             HumanMessage(content="本次只接续最终回复。使用已完成委派及已保存成果，说明已核实内容与缺口；不得重新执行工具、创建成果或将候选成果称为已审核。", name="delivery_recovery")]))
         if any(isinstance(message, AIMessage) and (message.invalid_tool_calls
                 or any(call.get("name") not in allowed for call in message.tool_calls)) for message in response.result):
@@ -417,6 +419,25 @@ class ApprovalRuntime:
         if await self.check_stopped():
             raise ApprovalConflict("本次运行已停止，未发送新的模型请求。")
         return user
+
+    async def invoke_phase_model(self, info, invoke, *, marker=None):
+        # Persist before a possible send. Errors and cancellations remain charged.
+        with self.state_lock:
+            info["model_calls"] += 1
+            if marker:
+                info[marker] = True
+        await self.persist()
+        try:
+            response = await invoke()
+            if isinstance(response, ServerResponse):
+                with self.state_lock:
+                    info["model_calls"] -= 1
+                    if marker:
+                        info.pop(marker, None)
+                return ModelResponse(result=response.result, structured_response=response.structured_response)
+            return response
+        finally:
+            await self.persist()
 
     async def conversation_outputs(self, child=None, *, selected_refs=None):
         from app.ndt.task_outputs import task_conversation_outputs
@@ -1125,8 +1146,9 @@ class ChildExecution:
 class ApprovalMiddleware(AgentMiddleware):
     """Checks every operation, without asking a model to approve every step."""
 
-    def __init__(self, runtime, *, child=None):
+    def __init__(self, runtime, *, child=None, delivery_tool=None):
         self.control, self.child = runtime, child
+        self.delivery_tool = delivery_tool
         self.first_step = None
         child_operations = getattr(child, "operations", None)
         self.document_preview = bool(child and child.info.get("document_preview") is True
@@ -1332,8 +1354,6 @@ class ApprovalMiddleware(AgentMiddleware):
                     return {"messages": [self._request_budget_handoff()], "jump_to": "end"}
                 return None  # The request ledger reserves the lead's final delivery.
             if reason and pending is None and self.child is None and self.control.store.project_id:
-                from app.ndt.agent import _public_standards_replies
-
                 # Delivery from these receipts exposes no tools and needs no new stage.
                 if _public_standards_replies(state.get("messages", [])):
                     return None
@@ -1448,25 +1468,18 @@ class ApprovalMiddleware(AgentMiddleware):
         if self.child and (self.child.info.get("stage_report") or {}).get("knowledge_binding_status") == "failed":
             return ModelResponse(result=[AIMessage(content="关键结论与原文交接校验未通过，已停止重复登记并保留成功读取记录。",
                 additional_kwargs={"stage_blocked": True})])
+        marker = None
         if handoff := self._single_step_handoff():
             # Web evidence may need its structured review before the final handoff.
-            with self.control.state_lock:
-                marker = "single_step_review_used" if handoff in {"research_progress", "research_review"} else "single_step_summary_used"
-                self.phase_info()[marker] = True
+            marker = "single_step_review_used" if handoff in {"research_progress", "research_review"} else "single_step_summary_used"
             final_tools = [tool for tool in request.tools if getattr(tool, "name", None) == handoff]
-            request = request.override(tools=final_tools, tool_choice=handoff if final_tools else None)
+            if handoff == "ndt_delivery" and self.delivery_tool is not None:
+                final_tools = [self.delivery_tool]
+            request = lock_tool(request, handoff, final_tools)
         elif self.child and self.child.info.get("report_requested") and not self.child.info.get("stage_report"):
             report_tool = next(tool for tool in request.tools if getattr(tool, "name", None) == "stage_progress")
-            request = request.override(tools=[report_tool], tool_choice={"type": "function", "function": {"name": "stage_progress"}})
-        with self.control.state_lock:
-            self.phase_info()["model_calls"] += 1
-        # Reserve before calling the provider, so a process loss cannot reset
-        # the spent phase allowance.
-        await self.control.persist()
-        try:
-            return await handler(request)
-        finally:
-            await self.control.persist()
+            request = lock_tool(request, "stage_progress", [report_tool], choice={"type": "function", "function": {"name": "stage_progress"}})
+        return await self.control.invoke_phase_model(self.phase_info(), lambda: handler(request), marker=marker)
 
     def _partial_answer(self, opening="已按你的选择停止执行。"):
         evidence = self.control.research.delivery_evidence() if self.control.research is not None else []

@@ -4,12 +4,12 @@ import json
 import re
 
 from langchain.agents.middleware import AgentMiddleware, hook_config
-from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 
 from app.ndt.delivery_goals import USER_SUPPLEMENT
 from app.ndt.integrations import WEB_TOOL_NAMES, research_tool_schema, search_scoped_web_tools
+from app.ndt.model_call import ServerResponse, select_tools
 from app.ndt.research import WEB_RESEARCH_LIMITS, ResearchProgress
 from deerflow.agents.middlewares.clarification_middleware import clarification_options
 from deerflow.tools.mcp_metadata import is_mcp_tool
@@ -249,17 +249,17 @@ class LeadWebAccess(AgentMiddleware):
         if self.assignment is None and user is not None:
             self.question = research_question(request.messages)
         if self.worker and self.batch is not None and self.batch.closed and self.batch.task.needs_budget_decision():
-            return ModelResponse(result=[AIMessage(content="本批工具额度已用完，已向主智能体交接原任务缺口与执行记录。")])
+            return ServerResponse(result=[AIMessage(content="本批工具额度已用完，已向主智能体交接原任务缺口与执行记录。")])
         if self.batch is not None and self.batch.stop_reason == "invalid_progress":
             await self._persist()
             explanation = self.run.unreviewed_delivery() or "本次未取得可核验的原文结论，已停止重复提交。"
-            return ModelResponse(result=[AIMessage(content=self.batch.report["summary"] + "\n\n" + explanation,
+            return ServerResponse(result=[AIMessage(content=self.batch.report["summary"] + "\n\n" + explanation,
                 additional_kwargs={"research_delivery_gated": True})])
         if self.batch is not None and not self.batch.closed:
             request = request.override(messages=[*request.messages, HumanMessage(name="lead_web_scope", content=self.batch.prompt())])
             if self.worker and self.batch.handoff_only:
                 tools = [tool for tool in request.tools if getattr(tool, "name", None) == "research_progress"]
-                request = request.override(tools=tools, tool_choice="research_progress" if tools else None,
+                request = select_tools(request, tools=tools, tool_choice="research_progress" if tools else None,
                     messages=[*request.messages, HumanMessage(name="research_handoff",
                         content="本批执行窗口即将结束，请提交已读证据和缺口。")])
         return await handler(request)

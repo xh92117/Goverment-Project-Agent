@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from functools import partial
 from typing import Literal
 
 from langchain.agents.middleware.types import ModelResponse
@@ -11,6 +12,7 @@ from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.ndt.json_utils import canonical_json_hash
+from app.ndt.model_call import ServerResponse, select_tools
 from app.ndt.quantities import check_quantities
 from app.ndt.reports import report_body_issues, review_stored_report, unsupported_activity_claims, unsupported_table_rows
 from app.ndt.repositories import NdtRepository
@@ -354,7 +356,7 @@ def review_pages(material):
     return pages
 
 
-async def review_report_handoff(request, handler, operations, delivery, *, research_run=None, approval_middleware=None):
+async def review_report_handoff(request, handler, operations, delivery, *, research_run=None, approval_middleware=None, additional_call=False):
     """Return the version-bound report verdict and its display summary."""
     context = None
     paging = research_run is not None and research_run.has_active_model_admission()
@@ -371,8 +373,8 @@ async def review_report_handoff(request, handler, operations, delivery, *, resea
     except Exception:
         context = None  # No model call or optimistic verdict without a complete source bundle.
     result = {"status": "unreviewed", "reason": "source_context_unavailable", "engineering_approval": False, "contract_version": "ndt-report-review-v2"}
-    # No provider request was sent on this path. Keep the reserved admission
-    # slot conservative, but release its token reservation with known zero use.
+    # Keep the unreviewed verdict if no complete source bundle can be sent.
+    responses = []
     message = AIMessage(content="", usage_metadata={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
                         additional_kwargs={"report_review_model_skipped": True})
     if context is not None:
@@ -416,7 +418,7 @@ async def review_report_handoff(request, handler, operations, delivery, *, resea
         result = {**result, "context_hash": context["context_hash"], "reason": "invalid_model_review",
             "versions": [{k: r[k] for k in ("deliverable_id", "version_id", "content_hash")} for r in context["reports"]]}
         merged = [{"report_index": index, "checks": []} for index in range(len(context["reports"]))]
-        boundaries, responses = [], []
+        boundaries = []
         for page_number, (report_index, indices, page_material) in enumerate(pages):
             # Recheck permission and immutable versions before each additional
             # send as well as after every response. One changed source voids all.
@@ -430,23 +432,29 @@ async def review_report_handoff(request, handler, operations, delivery, *, resea
                     break
             payload = page_material if len(pages) == 1 else {**page_material,
                 "review_page": {"index": page_number + 1, "total": len(pages), "context_hash": context["context_hash"]}}
-            page_request = request.override(tools=[REVIEW_TOOL], tool_choice=TOOL_NAME,
+            page_request = select_tools(request, tools=[REVIEW_TOOL], tool_choice=TOOL_NAME,
                 system_message=SystemMessage(content=prompt + ("本次只复核提供的固定版本页面，不推断未见页面；服务端核对所有页覆盖后统一交付。" if len(pages) > 1 else "")),
                 messages=[HumanMessage(content=json.dumps(payload, ensure_ascii=False), name="report_source_context")],
                 model_settings={**request.model_settings, "stream": False})
-            if page_number:
-                if approval_middleware is not None and not approval_middleware.can_additional_model_call():
-                    result["reason"] = "review_phase_blocked"
-                    break
-                attempt = research_run.reserve_model_attempt(lead=False)
-                if attempt is None:
-                    result["reason"] = "review_budget_exhausted"
-                    break
+            if page_number or additional_call:
                 if approval_middleware is not None:
-                    response = await approval_middleware.awrap_model_call(page_request,
-                        lambda req: research_run.invoke_reserved(attempt, lambda: handler(req)))
+                    control = approval_middleware.control
+                    if research_run is None or research_run.before_model_send is None:
+                        await control.before_model_send()
+                    if not approval_middleware.can_additional_model_call():
+                        result["reason"] = "review_phase_blocked"
+                        break
+                send_page = partial(handler, page_request)
+                if research_run is not None:
+                    attempt = research_run.reserve_model_attempt(lead=page_number == 0)
+                    if attempt is None:
+                        result["reason"] = "review_budget_exhausted"
+                        break
+                    send_page = partial(research_run.invoke_reserved, attempt, send_page)
+                if approval_middleware is None:
+                    response = await send_page()
                 else:
-                    response = await research_run.invoke_reserved(attempt, lambda: handler(page_request))
+                    response = await control.invoke_phase_model(approval_middleware.phase_info(), send_page)
             else:
                 response = await handler(page_request)
                 if len(pages) > 1:
@@ -506,7 +514,7 @@ async def review_report_handoff(request, handler, operations, delivery, *, resea
     extra = {k: v for k, v in message.additional_kwargs.items() if k not in {"tool_calls", "function_call"}}
     safe = message.model_copy(update={"content": text, "tool_calls": [], "invalid_tool_calls": [],
         "additional_kwargs": {**extra, "report_delivery_gated": True, "report_source_review": result}})
-    return ModelResponse(result=[safe])
+    return ModelResponse(result=[safe]) if responses else ServerResponse(result=[safe])
 
 
 def report_review_deferred(delivery):

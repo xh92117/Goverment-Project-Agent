@@ -913,7 +913,8 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                 extra_middlewares.append(DynamicContextMiddleware(agent_name="ndt", app_config=worker_app_config, memory_scope=context))
                 recovery_scope = (child.info.get("budget_goal_ids") or
                                   (child.info.get("review_scope") or {}).get("user_goal_ids") or ()) if child else ()
-                extra_middlewares.append(ResearchMiddleware(research_run, batch=batch, recovery_scope=tuple(recovery_scope)))
+                extra_middlewares.append(ResearchMiddleware(research_run, batch=batch, recovery_scope=tuple(recovery_scope),
+                    stage_info=child.info if child else None))
                 if automatic_web is not None:
                     extra_middlewares.append(automatic_web)
                 if child is not None:

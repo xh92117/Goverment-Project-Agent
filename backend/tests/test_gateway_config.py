@@ -15,9 +15,10 @@ def test_authentication_is_enabled_without_environment_override(monkeypatch):
 
 
 def test_default_app_rejects_anonymous_protected_request(monkeypatch):
+    # The first import also constructs the ASGI app and caches the environment.
+    monkeypatch.delenv("GATEWAY_ENABLE_LOCAL_AUTH", raising=False)
     from app.gateway.app import create_app
 
-    monkeypatch.delenv("GATEWAY_ENABLE_LOCAL_AUTH", raising=False)
     response = TestClient(create_app()).get("/api/models")
     assert response.status_code == 401
     assert response.json()["detail"]["code"] == "not_authenticated"
@@ -26,13 +27,13 @@ def test_default_app_rejects_anonymous_protected_request(monkeypatch):
 def test_explicit_authentication_opt_out_warns_without_secrets(monkeypatch, caplog):
     from types import SimpleNamespace
 
-    from app.gateway.app import create_app
-    from app.gateway.auth_middleware import AuthMiddleware
-    from app.gateway.deps import get_config
-
     monkeypatch.setenv("GATEWAY_ENABLE_LOCAL_AUTH", "false")
     monkeypatch.setenv("ADMIN_BOOTSTRAP_TOKEN", "config-test-private-secret")
     with caplog.at_level(logging.WARNING):
+        from app.gateway.app import create_app
+        from app.gateway.auth_middleware import AuthMiddleware
+        from app.gateway.deps import get_config
+
         config = get_gateway_config()
     assert config.enable_local_auth is False
     assert "SECURITY: Local authentication is disabled" in caplog.text

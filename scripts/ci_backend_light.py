@@ -56,6 +56,8 @@ LIGHTWEIGHT_TESTS = [
     "tests/test_ndt_blocker_recovery.py",
     "tests/test_ndt_lookup_stop.py",
     # Request admission, compression, diagnostics and versioned configuration.
+    "tests/test_ndt_architecture_guards.py",
+    "tests/test_loop_detection_middleware.py",
     "tests/test_ndt_model_admission_budget.py",
     "tests/test_runtime_diagnostics.py",
     "tests/test_runtime_diagnostics_sqlite.py",

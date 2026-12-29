@@ -282,9 +282,9 @@ def test_review_uses_existing_model_budget_once_and_no_fake_unknown_usage(ndt, m
         async def review(req):
             return await review_report_handoff(req, provider, ndt, delivery)
         await middleware.awrap_model_call(request(), review)
-        assert ledger.model_calls == 1 and ledger.tokens == (15 if available else 0)
+        assert ledger.model_calls == provider.await_count == int(available)
+        assert ledger.tokens == (15 if available else 0)
         assert ledger.unknown_usage_calls == 0 and ledger.model_reservations == {}
-        assert provider.await_count == int(available)
     asyncio.run(run())
 
 

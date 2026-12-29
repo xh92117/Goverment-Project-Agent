@@ -228,8 +228,10 @@ def test_real_scheduler_partial_plan_survives_failed_nonknowledge_branch(failure
 
         async def execute_plan_action(action: dict, runtime: ToolRuntime):
             for assigned, proposed in zip(action["nodes"], plan.nodes, strict=True):
-                assert user.text in assigned["task"] and assigned["task"].endswith(proposed.task)
-                assert {**assigned, "task": proposed.task} == proposed.model_dump(mode="json")
+                assert assigned["task"].startswith(user.text) and assigned["task"].endswith(proposed.task)
+                assert {**assigned, "task": proposed.task} == {
+                    **proposed.model_dump(mode="json"), "worker_step_offset": len(user.text),
+                }
             return ToolMessage(name="ndt_action", tool_call_id=runtime.tool_call_id, content=payload, status="error")
 
         user = HumanMessage(content="Compare the local and remote evidence and identify gaps.", id="current-user")
