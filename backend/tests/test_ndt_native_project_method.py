@@ -79,8 +79,8 @@ def test_enqueue_rechecks_registration_after_preflight_without_losing_replay(nat
     assert queued.status_code == 202, queued.text
     original_preflight = SoftwareService.preflight
 
-    async def change_project_after_preflight(service, project_id, body):
-        preflight = await original_preflight(service, project_id, body)
+    async def change_project_after_preflight(service, project_id, body, *, execution=None):
+        preflight = await original_preflight(service, project_id, body, execution=execution)
         assert preflight["items"][0]["can_submit"]
         project = await service.datasets.projects.get_project(project_id)
         update = NdtProjectPatchRequest(expected_version=project.version, metadata=registration("low_strain"))

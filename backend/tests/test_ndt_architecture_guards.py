@@ -47,6 +47,8 @@ def test_tool_selection_has_one_request_boundary():
         if path == NDT / "model_call.py":
             continue
         for node in ast.walk(parse(path)):
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+                assert node.attr != "tool_choice", (path, node.lineno)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "override":
                 assert not {"tools", "tool_choice"}.intersection(k.arg for k in node.keywords), (path, node.lineno)
 

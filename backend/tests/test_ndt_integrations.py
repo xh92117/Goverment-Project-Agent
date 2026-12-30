@@ -78,10 +78,16 @@ def test_ndt_web_fetch_only_reads_current_worker_search_results():
 def test_compiled_ndt_reads_only_own_project_and_queues_scoped_memory(ndt, monkeypatch):
     import deerflow.agents.middlewares.memory_middleware as memory_middleware
 
+    requests = []
+
     class Model(FakeMessagesListChatModel):
         def bind_tools(self, tools, **kwargs):
             assert {tool.name for tool in tools} == {"route_request"}
             return self
+
+        async def ainvoke(self, input, **kwargs):
+            requests.append(" ".join(str(message.content) for message in input))
+            return await super().ainvoke(input, **kwargs)
 
     model = Model(responses=[AIMessage(content="", tool_calls=[{"name": "web_search", "args": {"query": "public policy"}, "id": "online"}]), AIMessage(content="assistant-only measurement 999")])
     search = StructuredTool.from_function(lambda query: "official public source", name="web_search", description="Search public policy")
@@ -105,7 +111,10 @@ def test_compiled_ndt_reads_only_own_project_and_queues_scoped_memory(ndt, monke
     graph = agent.make_ndt_agent({"context": {"project_id": "ndt-project", "thread_id": "thread-a"}}, app_config=config)
     result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="user site constraint")]}, context={"project_id": "other-project", "user_id": "owner-b"}))
     combined = " ".join(str(message.content) for message in result["messages"])
-    assert "own constraint" in combined and "official public source" not in combined
+    # Project reminders are visible to the model, never persisted in the transcript.
+    assert requests and all("own constraint" in request for request in requests)
+    assert all("other owner secret" not in request and "other project secret" not in request for request in requests)
+    assert "own constraint" not in combined and "official public source" not in combined
     assert any(getattr(message, "status", None) == "error" or
                message.additional_kwargs.get("delegation_delivery_gated") for message in result["messages"])
     assert "other owner secret" not in combined and "other project secret" not in combined
