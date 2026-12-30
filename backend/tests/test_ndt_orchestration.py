@@ -42,13 +42,13 @@ def schema_operations(tool):
 
 @pytest.mark.parametrize("legacy_compatibility", [False, True])
 def test_operation_schemas_match_real_permissions(ndt, legacy_compatibility):
-    from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS, LEGACY_KNOWLEDGE_OPERATIONS
+    from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS
 
     for allowed in (ORCHESTRATOR_OPERATIONS, EXPERT_OPERATIONS, READ_ONLY_OPERATIONS, frozenset({"plan"})):
         tool = ndt.tool(allowed_operations=allowed, legacy_compatibility=legacy_compatibility)
         expected = allowed - KNOWLEDGE_OPERATIONS
         if not legacy_compatibility:
-            expected -= LEGACY_KNOWLEDGE_OPERATIONS
+            expected -= {"search", "evidence", "materials_search", "materials_read"}
         assert schema_operations(tool) == expected
         advertised = tool.description.split(". ", 1)[0].removeprefix("Authorized NDT operations: ").removesuffix(".")
         assert set(advertised.split(", ")) == expected
@@ -175,16 +175,16 @@ def test_reused_delegation_still_revalidates_evidence(ndt, monkeypatch):
 def test_delegation_receipt_records_server_verified_actions(ndt, monkeypatch):
     worker = CaptureModel(
         responses=[
-            AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "project"}}, "id": "project"}]),
+            AIMessage(content="", tool_calls=[{"name": "get_project", "args": {}, "id": "project"}]),
             AIMessage(content="project inspected"),
         ]
     )
     delegate, _ = real_delegate(ndt, monkeypatch, worker)
 
-    result = asyncio.run(delegate("temporary", "Inspect the project", role="project reader", tool_names=("ndt_action",)))
+    result = asyncio.run(delegate("temporary", "Inspect the project", role="project reader", tool_names=("get_project",)))
     receipt = result["delegation_receipt"]
     assert receipt["execution_status"] == "completed"
-    assert receipt["tool_calls"] == {"total": 1, "by_name": {"ndt_action": 1}}
+    assert receipt["tool_calls"] == {"total": 1, "by_name": {"get_project": 1}}
     assert receipt["verification"]["status"] == "tool_verified"
     assert receipt["verification"]["business_complete"] is None
     assert len(receipt["actions"]) == 1
@@ -219,18 +219,19 @@ def test_generated_tools_are_intersected_with_server_capabilities(ndt, monkeypat
     worker = CaptureModel(responses=[AIMessage(content="never")])
     delegate, _ = real_delegate(ndt, monkeypatch, worker)
     ndt.delegate = delegate
-    schema = ndt.tool(allowed_operations=ORCHESTRATOR_OPERATIONS).args_schema
-    for operation in ("delegate_temporary", "plan"):
-        action = {"operation": "delegate_temporary", "role": "reader", "task": "read", "tools": ["project"]} if operation == "delegate_temporary" else {
-            "operation": "plan", "nodes": [{"node_id": "read", "worker": "temporary", "role": "reader", "task": "read", "tools": ["project"]}]}
+    schemas = {tool.name: tool.args_schema for tool in ndt.lead_tools()}
+    for name in ("project", "ndt_action", "create_draft", "not-installed"):
+        assignment = {"role": "reader", "task": "read", "tools": [name]}
         with pytest.raises(ValidationError):
-            schema.model_validate({"action": action})
-    accepted = schema.model_validate({"action": {"operation": "delegate_temporary", "role": "reader", "task": "read", "tools": ["ndt_action"]}})
-    assert accepted.action.tools == ["ndt_action"]
-    plan = schema.model_validate({"action": {"operation": "plan", "nodes": [
-        {"node_id": "read", "worker": "temporary", "role": "reader", "task": "read", "tools": ["ndt_action"],
-         "acceptance": "ndt_action_verified", "required_operations": ["materials_read"]}]}})
-    assert plan.action.nodes[0].tools == ["ndt_action"]
+            schemas["delegate_temporary"].model_validate(assignment)
+        with pytest.raises(ValidationError):
+            schemas["create_plan"].model_validate({"nodes": [{"node_id": "n", "worker": "temporary", **assignment}]})
+    accepted = schemas["delegate_temporary"].model_validate({"role": "reader", "task": "read", "tools": ["get_project"]})
+    assert accepted.tools == ["get_project"]
+    plan = schemas["create_plan"].model_validate({"nodes": [
+        {"node_id": "read", "worker": "temporary", "role": "reader", "task": "read", "tools": ["get_project"],
+         "acceptance": "ndt_action_verified", "required_operations": ["project"]}]})
+    assert plan.nodes[0].tools == ["get_project"]
 
     async def run():
         for name in ("bash", "task", "setup_agent", "not-installed"):
@@ -238,7 +239,7 @@ def test_generated_tools_are_intersected_with_server_capabilities(ndt, monkeypat
             assert result["error_code"] == "permission_denied"
             assert result["data"]["reason"] == "invalid_tool_selection"
             assert result["data"]["effect_status"] == "not_started"
-            assert "ndt_action" in result["data"]["available_tools"]
+            assert "get_project" in result["data"]["available_tools"]
         assert worker.captured == []
         token = set_current_user(SimpleNamespace(id="another-user"))
         try:
@@ -276,7 +277,7 @@ def test_parent_gets_worker_delivery_but_not_source_or_worker_messages(ndt, monk
             AIMessage(content="", tool_calls=[{"name": "route_request", "id": "route", "args": {
                 "mode": "delegate", "goals": [{"role": "outcome", "task": user_request, "need": "expert",
                     "outcome_basis": "完成用户指定的信息整理任务。", "output": "answer", "operation": "read"}]}}]),
-            AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "public-information organizer", "task": "TASK_INPUT", "tools": ["source_lookup"]}}, "id": "delegate"}]),
+            AIMessage(content="", tool_calls=[{"name": "delegate_temporary", "args": {"role": "public-information organizer", "task": "TASK_INPUT", "tools": ["source_lookup"]}, "id": "delegate"}]),
             AIMessage(content="", tool_calls=[{"name": "submit_delivery", "id": "delivery", "args": {
                 "kind": "professional", "answer": "DELIVERED_RESULT", "source_call_ids": ["delegate"]}}]),
         ]
@@ -323,7 +324,7 @@ def test_standalone_uses_same_orchestration_without_project_access(ndt, monkeypa
             AIMessage(content="", tool_calls=[{"name": "route_request", "id": "route", "args": {
                 "mode": "delegate", "goals": [{"role": "outcome", "task": "edit", "need": "expert",
                     "outcome_basis": "委派编辑", "output": "answer", "operation": "read"}]}}]),
-            AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "text editor", "task": "edit", "tools": selected_tools}}, "id": "solo"}]),
+            AIMessage(content="", tool_calls=[{"name": "delegate_temporary", "args": {"role": "text editor", "task": "edit", "tools": selected_tools}, "id": "solo"}]),
             AIMessage(content="", tool_calls=[{"name": "submit_delivery", "id": "delivery", "args": {
                 "kind": "professional", "answer": "standalone delivery", "source_call_ids": ["solo"]}}]),
         ]
@@ -343,11 +344,20 @@ def test_standalone_uses_same_orchestration_without_project_access(ndt, monkeypa
     assert searches == ([(ndt.owner, knowledge_scope, "synthetic topic")] if knowledge_scope else [])
     if knowledge_scope:
         assert "RAW_LIBRARY_CONTEXT" in str(child.captured)
+        receipt = next(m for m in result["messages"] if m.type == "tool" and m.name == "delegate_temporary")
+        action, = json.loads(receipt.content)["data"]["delegation_receipt"]["actions"]
+        assert action["operation"] == selected_tools[0] and action["state"] == "succeeded"
+        assert "RAW_LIBRARY_CONTEXT" not in str(action)
     assert "RAW_LIBRARY_CONTEXT" not in str(parent.captured)
     assert "<project_memory>" not in str(child.captured)
     delegate = experts.make_delegate(None, prompts={}, app_config=config(), model_name="test", middleware=agent.NdtScopeMiddleware, owner=ndt.owner, thread_id="standalone")
+    catalog = {tool.name: tool for tool in experts.standalone_lead_tools(delegate, plan_store=ndt.plan_store)}
+    assert "delegate_expert" not in catalog
     with pytest.raises(ValidationError):
-        asyncio.run(experts.standalone_delegate_tool(delegate).ainvoke({"action": {"operation": "delegate_temporary", "role": "reader", "task": "read", "tools": ["ndt_action"]}}))
+        asyncio.run(catalog["delegate_temporary"].ainvoke({"role": "reader", "task": "read", "tools": ["get_project"]}))
+    with pytest.raises(ValidationError):
+        catalog["create_plan"].args_schema.model_validate({"nodes": [
+            {"node_id": "n", "worker": "ndt-report-writer", "task": "read"}]})
 
 
 def test_prompts_and_tool_results_have_no_development_stage_instructions(ndt):

@@ -435,6 +435,7 @@ def test_mixed_worker_keeps_artifact_locator_as_unreviewed_other_work(ndt, monke
                 StructuredTool.from_function(lambda query: artifact, name="source_lookup", description="locate a task artifact")]
     worker = CaptureModel(responses=[
         AIMessage(content="", tool_calls=[{"name": "source_lookup", "id": "other-work", "args": {"query": "draft"}}]),
+        AIMessage(content="", tool_calls=[{"name": "web_search", "id": "search", "args": {"query": "public facts"}}]),
         AIMessage(content="", tool_calls=[{"name": "research_progress", "id": "checkpoint", "args": {
             "outcome": "blocked", "summary": f"草稿位置：{artifact}；网页事实未核实。", "gaps": ["公开依据尚未取得"]}}]),
     ])

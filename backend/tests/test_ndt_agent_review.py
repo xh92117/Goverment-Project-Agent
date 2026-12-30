@@ -89,11 +89,9 @@ def test_same_worker_can_continue_its_web_batch(ndt, monkeypatch, worker, explic
     model = CaptureModel(responses=[
         tool_call("web_search", {"query": "通知 实施"}, "search"),
         tool_call("research_progress", partial, "first_progress"),
-        AIMessage(content="第一批已交接。"),
         tool_call("web_fetch", {"url": URL}, "fetch"),
         tool_call("research_progress", {"outcome": "blocked", "summary": "已读合成材料，具体日期仍有缺口。",
                                         "gaps": ["具体日期"]}, "second_progress"),
-        AIMessage(content="第二批已交接。"),
     ])
     ndt.delegate, _ = real_delegate(ndt, monkeypatch, model, integrations=local_web())
     if worker == "temporary":
@@ -230,8 +228,8 @@ def test_data_plan_can_record_missing_parameters(ndt, gateway, monkeypatch):
     dataset = upload(gateway, filename="review-sample.dat").json()
     handle = {"dataset_id": dataset["dataset_id"], "expected_version": dataset["version"]}
     model = CaptureModel(responses=[
-        tool_call("ndt_action", {"action": {"operation": "dataset", **handle}}, "inspect"),
-        tool_call("ndt_action", {"action": {"operation": "wait_parameters", **handle}}, "wait"),
+        tool_call("get_dataset", handle, "inspect"),
+        tool_call("wait_parameters", handle, "wait"),
         AIMessage(content="缺少采样参数，请确认。"),
     ])
     ndt.delegate, _ = real_delegate(ndt, monkeypatch, model)
@@ -416,7 +414,7 @@ def test_data_plan_can_resume_its_versioned_wait(ndt, gateway, monkeypatch):
     action = {"operation": "plan", "nodes": [{"node_id": "data", "worker": "ndt-data-analyst", "task": "核验本次数据。",
               "acceptance": "ndt_action_verified", "required_operations": ["dataset"], "max_attempts": 1}]}
     model = CaptureModel(responses=[
-        tool_call("ndt_action", {"action": {"operation": "wait_parameters", **handle}}, "wait"),
+        tool_call("wait_parameters", handle, "wait"),
         AIMessage(content="需要确认参数。")])
     ndt.delegate, _ = real_delegate(ndt, monkeypatch, model)
 
@@ -425,8 +423,8 @@ def test_data_plan_can_resume_its_versioned_wait(ndt, gateway, monkeypatch):
         assert first["nodes"][0]["reason"] == "human_input_required"
         wait, = [row for row in await ndt.trace() if row["operation"] == "wait_parameters"]
         resumed = CaptureModel(responses=[
-            tool_call("ndt_action", {"action": {"operation": "resume", "action_id": wait["action_id"]}}, "recheck"),
-            tool_call("ndt_action", {"action": {"operation": "dataset", **handle}}, "read"),
+            tool_call("resume_analysis", {"action_id": wait["action_id"]}, "recheck"),
+            tool_call("get_dataset", handle, "read"),
             AIMessage(content="已复查数据版本。")])
         ndt.delegate, _ = real_delegate(ndt, monkeypatch, resumed)
         second = (await ndt.execute({"operation": "plan", "resume_plan_id": first["plan_id"],

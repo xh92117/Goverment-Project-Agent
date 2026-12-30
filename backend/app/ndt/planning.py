@@ -20,6 +20,7 @@ from langgraph.errors import GraphBubbleUp
 from pydantic import ValidationError
 from sqlalchemy import select, update
 
+from deerflow.tools.ndt_protocol import EXPERT_TOOLS, NATIVE_MESSAGES
 from app.ndt.delegation import delegation_effect_unknown, recovered_read_failures
 from app.ndt.document_acceptance import DOCUMENT_BLOCK, missing_document_rows
 from app.ndt.expert_handoff import ExpertHandoff, build_expert_handoff, verify_review_coverage
@@ -956,7 +957,7 @@ def _retry_effect_reason(result):
 def _may_have_effects(node: dict[str, Any]) -> bool:
     # Project ndt_action for a temporary worker is server-owned and read-only.
     # Unknown integrations and fixed experts with configurable capabilities are not presumed safe.
-    return node["worker"] != "temporary" or bool(set(node.get("tools", [])) - {"ndt_action"})
+    return node["worker"] != "temporary" or bool(set(node.get("tools", [])) - {"ndt_action", *(k for k, op in EXPERT_TOOLS.items() if op in READ_ONLY_OPERATIONS)})
 
 
 def _abandoned_attempt(result: dict[str, Any]) -> dict[str, Any]:
@@ -1079,7 +1080,7 @@ def _assessment(node: Any, action_result: dict[str, Any]) -> tuple[str, bool, st
     if node.acceptance == "delivery":
         if successful_operations:
             return "failed", False, "undeclared_ndt_actions:" + ",".join(sorted(successful_operations)), []
-        external_tools = tool_names - {"ndt_action", "research_progress", "stage_progress", "read_dependency"}
+        external_tools = tool_names - {*NATIVE_MESSAGES, "research_progress", "stage_progress", "read_dependency"}
         if (node.worker != "temporary" and isinstance(research, dict) and research.get("outcome") == "ready_for_review"
                 and research.get("research_id") and research.get("claims") and external_tools <= WEB_TOOL_NAMES):
             return "review_required", False, "web_research_review_required", []
@@ -1965,8 +1966,8 @@ async def _adopt_completed_results(action, control, store, coordination_version,
         receipt = await control.store.receipt(call_id)
         message = (receipt or {}).get("response") or {}
         if (not receipt or receipt.get("state") != "completed" or receipt.get("phase_id") != "lead"
-                or receipt.get("tool_name") != "ndt_action" or message.get("type") != "tool"
-                or message.get("name") != "ndt_action" or message.get("status") != "success"
+                or receipt.get("tool_name") not in {"ndt_action", "delegate_expert", "delegate_temporary"} or message.get("type") != "tool"
+                or message.get("name") != receipt.get("tool_name") or message.get("status") != "success"
                 or message.get("tool_call_id") != request.source_call_id):
             raise PlanConflictError("Adoption source is not this run's completed lead delegation receipt")
         try:

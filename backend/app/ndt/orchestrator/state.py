@@ -104,6 +104,7 @@ class TurnContext:
     web_search_enabled: bool = False
     project_intake: bool = False
     delegation_enabled: bool = True
+    legacy_actions: bool = False
     standard_web_available: bool = True
     route_tool: Any = field(default_factory=lambda: ROUTE_TOOL)
     delivery_tool: Any = field(default_factory=lambda: SUBMIT_TOOL)

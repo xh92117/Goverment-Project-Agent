@@ -21,7 +21,7 @@ from app.ndt.approval_store import ApprovalConflict, ApprovalStore
 from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime, checkpoint_resume_input
 from app.ndt.migrations import ensure_schema
 from app.ndt.research import ResearchMiddleware, ResearchRun
-from app.ndt.web_access import LeadWebAccess
+from app.ndt.web_access import WebResearchSession
 from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
 from deerflow.config.app_config import get_app_config
 from deerflow.runtime.user_context import require_current_user
@@ -189,10 +189,10 @@ async def test_child_stage_report_has_priority_over_web_handoff(tmp_path):
         child = await control.child(key="report", assignment="summarize", tools=["stage_progress", "research_progress"])
         child.info.update(require_stage_report=True, report_requested=True)
         approval = ApprovalMiddleware(control, child=child)
-        web = LeadWebAccess([], run, owner=control.store.owner, thread_id="conversation", project_id="", worker=True)
+        web = WebResearchSession([], run, owner=control.store.owner, thread_id="conversation", project_id="", worker=True)
         web.batch = run.begin(research_id=None, binding=web.binding, goals=["g"], assignment="g", limits={"web_search": 1})
         web.batch.handoff_only = True
-        research = ResearchMiddleware(run, batch=web.batch, stage_info=child.info)
+        research = ResearchMiddleware(run, web_session=web, stage_info=child.info)
         request = ModelRequest(model=None, messages=[], tools=[*approval.tools, web.batch.progress_tool()])
 
         async def provider(req):
@@ -516,20 +516,18 @@ def test_read_only_worker_uses_existing_time_for_handoff(tmp_path, implicit_web)
             worker = await control.child(key="time-handoff", assignment="查找公开资料", tools=["web_fetch", "research_progress"])
             ledger = ResearchRun(control.app_config.subagents.research)
             control.research = ledger
-            if implicit_web:
-                fetch = StructuredTool.from_function(lambda url: "不应读取网页", name="web_fetch", description="Offline fixture")
-                access = LeadWebAccess([fetch], ledger, owner=store.owner, thread_id=store.thread_id,
-                                       project_id=store.project_id, assignment="查找公开资料", worker=True)
-                worker.batch = access._ensure_batch()
-                tools, web_middleware = access.tools, access
-            else:
-                worker.batch = ledger.begin(research_id=None, binding=("owner", "thread", "", "policy"),
-                                            assignment="查找公开资料", goals=("查找公开资料",), limits={"web_fetch": 1})
-                tools, web_middleware = [worker.batch.progress_tool()], ResearchMiddleware(ledger, batch=worker.batch)
+            fetch = StructuredTool.from_function(lambda url: "不应读取网页", name="web_fetch", description="Offline fixture")
+            access = WebResearchSession([fetch], ledger, owner=store.owner, thread_id=store.thread_id,
+                                        project_id=store.project_id, assignment="查找公开资料", worker=True,
+                                        goals=() if implicit_web else ("查找公开资料",))
+            access.attach(worker)
+            assert await access.prepare()
+            access._ensure_batch()
+            research = ResearchMiddleware(ledger, web_session=access, stage_info=worker.info)
             worker.deadline = 0  # The soft checkpoint has elapsed, but the request can still submit its handoff.
             model = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": "research_progress", "id": "handoff",
                 "args": {"outcome": "blocked", "summary": "未取得可核验正文。", "gaps": ["查找公开资料"]}}])])
-            graph = create_agent(model=model, tools=tools, middleware=[ApprovalMiddleware(control, child=worker), web_middleware])
+            graph = create_agent(model=model, tools=access.tools, middleware=[ApprovalMiddleware(control, child=worker), research, access])
             result = await graph.ainvoke({"messages": [HumanMessage(content="查找公开资料")]})
             assert worker.batch.handoff_only and worker.batch.report["outcome"] == "blocked"
             assert model.bound_names == ["research_progress"]
@@ -750,8 +748,8 @@ def test_real_parent_child_empty_search_hands_back_without_approval(ndt, tmp_pat
         parent = CaptureModel(responses=[
             route_request("查询000831", "public_source"),
             AIMessage(content="", tool_calls=[{
-                "name": "ndt_action", "id": "delegate",
-                "args": {"action": {"operation": "delegate_temporary", "role": "researcher", "task": "查询000831", "tools": ["web_search"]}},
+                "name": "delegate_temporary", "id": "delegate",
+                "args": {"role": "researcher", "task": "查询000831", "tools": ["web_search"]},
             }]),
             AIMessage(content="未取得可核验来源。"),
         ])
@@ -813,9 +811,9 @@ def test_stop_and_adjust_never_execute_original(tmp_path, choice):
 def test_owner_project_and_unknown_effect_boundary(tmp_path):
     async def run():
         engine, store, control = await setup(tmp_path)
-        child = await control.child(key="publisher", assignment="核验发布状态", tools=["result_publish"])
-        call = {"name": "result_publish", "args": {"target": "A"}}
-        row = await control.request(child.phase_id, reason="unknown_result", operation=call["name"], arguments=call["args"], binding=await child.binding(call))
+        child = await control.child(key="publisher", assignment="核验发布状态", tools=["publish_result"])
+        call = {"name": "publish_result", "args": {"target": "A"}}
+        row = await control.request(child.phase_id, reason="unknown_result", operation="result_publish", arguments=call["args"], binding=await child.binding(call))
         assert {option["id"] for option in row["proposal"]["options"]} == {"adjust", "stop"}
         for owner, project in [("other-account", ""), (store.owner, "other-project")]:
             isolated = ApprovalStore(store.sf, owner=owner, project_id=project, thread_id=store.thread_id, run_id=store.run_id)
@@ -1147,7 +1145,7 @@ def test_historical_lead_lookup_cannot_deliver_without_a_reviewed_worker_at_phas
         }] if found else []
         return {"results": hits}
 
-    monkeypatch.setattr("app.ndt.tools.standard_search", search)
+    monkeypatch.setattr("app.ndt.tools.legacy.standard_search", search)
 
     async def run():
         cfg = get_app_config().model_copy(deep=True)

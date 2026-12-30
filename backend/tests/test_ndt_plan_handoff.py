@@ -11,11 +11,11 @@ from app.ndt.tools import PlanInput, PlanNode
 
 
 def test_explicit_plan_execution_is_not_a_document_preview():
-    task = "请用 ndt_action operation=plan 在当前项目执行两节点计划。先收集样品说明，再复核说明。"
+    task = "请用 create_plan 在当前项目执行两节点计划。先收集样品说明，再复核说明。"
     question = "此次仅用于交接演练。" + task
     route = CurrentRouteGoal(
         role="outcome", outcome_basis="运行节点并返回复核结果", task=task,
-        need="project", output="answer", operation="preview",
+        need="project", output="answer", operation="execute_plan", context=["此次仅用于交接演练"],
     )
     goals = assess_request(question, [route])
     assert [(goal.need, goal.output, goal.operation) for goal in goals] == [("project", "answer", "execute_plan")]
@@ -23,9 +23,9 @@ def test_explicit_plan_execution_is_not_a_document_preview():
     with pytest.raises(ValueError, match="bounded plan"):
         bind_dispatch(goals, {"operation": "delegate_temporary", "task": task})
 
-    explanatory = "说明如何用 ndt_action operation=plan 在当前项目执行两节点计划。"
+    explanatory = "说明如何用 create_plan 在当前项目执行两节点计划。"
     goals = assess_request(explanatory, [route.model_copy(update={"task": explanatory,
-        "need": "self_contained", "operation": "compose"})])
+        "need": "self_contained", "operation": "compose", "context": []})])
     assert goals[0].operation == "compose"
 
 
@@ -36,13 +36,11 @@ def test_subordinate_plan_routes_collapse_without_consuming_an_independent_reque
         "若缺少标识，登记 missing_inputs 并发出澄清。",
         "节点 verify 读取已验收的标识并复核。",
     ]
-    routes = [
-        CurrentRouteGoal(role="outcome", task=task, outcome_basis=task, output="answer",
-                         need="project" if index == 0 else "self_contained", operation="execute_plan",
-                         depends_on=parents)
-        for index, (task, parents) in enumerate(zip(tasks, [[], [1], [2], [2]], strict=True))
-    ]
     question = "".join(tasks)
+    routes = [CurrentRouteGoal(role="outcome", task=question, outcome_basis="运行收集和复核节点", output="answer",
+                               need="project", operation="execute_plan")]
+    with pytest.raises(ValueError, match="project access"):
+        assess_request(question, [routes[0].model_copy(update={"need": "self_contained"})])
     goals = assess_request(question, routes)
     assert [(goal.text, goal.operation, goal.depends_on) for goal in goals] == [(question, "execute_plan", ())]
     assert goals[0].need == "project"
@@ -50,7 +48,7 @@ def test_subordinate_plan_routes_collapse_without_consuming_an_independent_reque
     extra = "另请将走廊维护公告改写为一句礼貌提醒。"
     independent = CurrentRouteGoal(role="outcome", task=extra, outcome_basis="改写公告",
                                    need="self_contained", output="answer", operation="compose")
-    mixed = assess_request(question + extra, [*(route.model_copy(update={"need": "project"}) for route in routes), independent])
+    mixed = assess_request(question + extra, [*routes, independent])
     assert mixed[-1].text == extra and mixed[-1].direct
 
 

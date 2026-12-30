@@ -42,6 +42,14 @@ async def intake(control, human, routes, **extra):
 
     async def classify(model_request):
         calls.append(model_request)
+        inputs = control.task_contract.get("inputs", {})
+        catalog = [m for m in model_request.messages if m.name == "input_catalog"]
+        if inputs:
+            assert len(catalog) == 1
+            assert json.loads(catalog[0].text.splitlines()[-1]) == [
+                {"input_ref": ref, "filename": source["filename"]} for ref, source in inputs.items()]
+        else:
+            assert not catalog
         assert any(message.name == "goal_intake" for message in model_request.messages)
         assert [tool.name for tool in model_request.tools] == [model_request.tool_choice] == ["route_request"]
         return ModelResponse(result=[AIMessage(content="", tool_calls=[{
@@ -535,7 +543,7 @@ def test_registration_and_upload_use_separate_proofs_and_no_project_lists():
     goals = assess_request(question, route_goals(routes), coordination_version=1)
     plan = PlanInput.model_validate(independent_answer_plan(goals))
     project, upload, compare = plan.nodes
-    assert project.required_operations == ["project"] and project.tools == ["ndt_action"]
+    assert project.required_operations == ["project"] and project.tools == ["get_project"]
     assert project.review_answer and upload.required_tools == ["read_conversation_file"]
     assert compare.required_dependency_reads == ["g1", "g2"] and not compare.tools
 

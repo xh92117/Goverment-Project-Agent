@@ -6,6 +6,8 @@ from urllib.parse import quote as url_quote
 from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from app.ndt.tool_protocol import action_of
+from deerflow.tools.ndt_protocol import NATIVE_MESSAGES
 from app.ndt.contract_delivery import resolve_result_review, result_review_context
 from app.ndt.delegation import delegation_rejection, read_only_handoff
 from app.ndt.delivery_goals import GoalResult, assemble_goals, final_summary_goal, ground_clauses, local_answer_component, shared_goal_table
@@ -181,7 +183,7 @@ async def _completed_read_only_plan_answer(store, plan_id, revision, *, supplied
             if (data.get("execution_status") != "completed" or data.get("stage_outcome") != "complete"
                     or any(data.get(key) for key in ("knowledge_evidence", "research", "expert_handoff", "report_delivery"))
                     or receipt.get("schema_version") != "ndt-delegation-receipt-v1" or receipt.get("expert") != "temporary"
-                    or tools - {"ndt_action", "read_dependency", "stage_progress"}
+                    or tools - {*NATIVE_MESSAGES, "read_dependency", "stage_progress"}
                     or delegation_rejection(data, receipt) or not read_only_handoff(data, receipt)):
                 return None
             if definition.get("acceptance") == "delivery":
@@ -310,7 +312,7 @@ async def _accepted_summary(ctx, rows=None):
     key = next(reversed(ctx.delegated_calls), None)
     if key not in ctx.bound_calls or key in ctx.takeovers or ctx.queue or ctx.report_rows:
         return None
-    action = ctx.delegated_calls[key]["args"]["action"]
+    action = action_of(ctx.delegated_calls[key])
     if rows is None and not action.get("reviewed_nodes"):
         return None
     if rows is not None and any(r.status != "completed" or r.source_call_ids != [key] for r in rows):
@@ -330,7 +332,7 @@ async def _accepted_summary(ctx, rows=None):
             or plan.get("status") != "completed" or not plan.get("ready_for_delivery")
             or plan.get("coordination_version") != 1 or len(plan["nodes"]) != len(ctx.goals)):
         return None
-    definitions = {n["node_id"]: n for n in ctx.delegated_calls[initial]["args"]["action"]["nodes"]}
+    definitions = {n["node_id"]: n for n in action_of(ctx.delegated_calls[initial])["nodes"]}
     nodes = {n["node_id"]: n for n in plan["nodes"]}
     verified = []
     for goal in ctx.goals:
@@ -585,7 +587,7 @@ async def delivery(ctx):
                 and (references or len(ctx.goals) > 1 and not shared_output) and local_answer_component(ctx.goals)
                 and any(b["call_id"] in ctx.bound_calls for b in ctx.branches(completed=True)))
     if revision:
-        tools.extend(t for t in ctx.request.tools if getattr(t, "name", None) == "ndt_action")
+        tools.extend(t for t in ctx.request.tools if getattr(t, "name", None) in {"delegate_temporary", "ndt_action"})
         instructions += "\n仅当原文确需修订时，允许原临时执行者使用相同工具修订该目标一次。"
     if ctx.review_retry:
         instructions += "\n上次引用或交付未通过核验，请只使用本轮已完成的来源编号。"
@@ -595,7 +597,7 @@ async def delivery(ctx):
     if isinstance(response, ServerResponse):
         return response
     msg = response.result[-1]
-    if revision and msg.tool_calls and not msg.invalid_tool_calls and all(c["name"] == "ndt_action" for c in msg.tool_calls):
+    if revision and msg.tool_calls and not msg.invalid_tool_calls and all(c["name"] in {"delegate_temporary", "ndt_action"} for c in msg.tool_calls):
         from app.ndt.orchestrator.dispatch import accept_dispatch
         ctx.message, ctx.response = msg, response
         return await accept_dispatch(ctx, revisions_only=True)

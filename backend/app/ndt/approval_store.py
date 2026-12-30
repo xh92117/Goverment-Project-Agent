@@ -13,6 +13,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+from deerflow.tools.ndt_protocol import NATIVE_MESSAGES
 from app.ndt.models import NdtApprovalRow, NdtExecutionPlanRow, NdtExecutionSnapshotRow, NdtResearchContentRow, NdtToolExecutionRow
 from deerflow.runtime.diagnostics import measured_async, record
 
@@ -379,7 +380,7 @@ class ApprovalStore:
                 if legacy_calls:
                     receipts = await session.execute(select(NdtToolExecutionRow.call_id, NdtToolExecutionRow.response_json).where(
                         *self.scope(NdtToolExecutionRow), NdtToolExecutionRow.call_id.in_(legacy_calls),
-                        NdtToolExecutionRow.tool_name == "ndt_action", NdtToolExecutionRow.phase_id == "lead",
+                        NdtToolExecutionRow.tool_name.in_(["ndt_action", "resume_plan"]), NdtToolExecutionRow.phase_id == "lead",
                         NdtToolExecutionRow.state == "completed"))
                     for key, response in receipts:
                         try:
@@ -424,7 +425,7 @@ class ApprovalStore:
         async with self.sf() as session:
             rows = (await session.scalars(select(NdtToolExecutionRow).where(*self.scope(NdtToolExecutionRow))
                 .order_by(NdtToolExecutionRow.updated_at, NdtToolExecutionRow.call_id))).all()
-            action_ids = [canonical_json_hash([row.call_id, "ndt_action"]) for row in rows if row.tool_name == "ndt_action"]
+            action_ids = [canonical_json_hash([row.call_id, "ndt_action"]) for row in rows if row.tool_name in NATIVE_MESSAGES]
             actions = {}
             # Keep complete chains while respecting SQLite's bound-parameter limit.
             for offset in range(0, len(action_ids), 400):
@@ -435,7 +436,7 @@ class ApprovalStore:
                     "state": row.state, "references": copy.deepcopy(row.references), "error_code": row.error_code} for row in native})
             return [{"call_id": row.call_id, "phase_id": row.phase_id, "tool_name": row.tool_name,
                      "arguments_hash": row.arguments_hash, "state": row.state, "response": copy.deepcopy(row.response_json),
-                     "native_action": actions.get(canonical_json_hash([row.call_id, "ndt_action"])) if row.tool_name == "ndt_action" else None}
+                     "native_action": actions.get(canonical_json_hash([row.call_id, "ndt_action"])) if row.tool_name in NATIVE_MESSAGES else None}
                     for row in rows]
 
     async def record_call(self, call_id, *, phase_id, tool_name, arguments_hash, state, response=None):

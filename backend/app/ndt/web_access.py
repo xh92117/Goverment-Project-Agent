@@ -9,7 +9,7 @@ from langchain_core.tools import StructuredTool
 
 from app.ndt.delivery_goals import USER_SUPPLEMENT
 from app.ndt.integrations import WEB_TOOL_NAMES, research_tool_schema, search_scoped_web_tools
-from app.ndt.model_call import ServerResponse, select_tools
+from app.ndt.model_call import ServerResponse
 from app.ndt.research import WEB_RESEARCH_LIMITS, ResearchProgress
 from deerflow.agents.middlewares.clarification_middleware import clarification_options
 from deerflow.tools.mcp_metadata import is_mcp_tool
@@ -116,16 +116,21 @@ class WebSearchDisabled(PermissionError):
     """The user must enable the composer switch for a new run."""
 
 
-class LeadWebAccess(AgentMiddleware):
+class WebResearchSession(AgentMiddleware):
+    """One worker grant and one lazy batch, shared by all native web tools."""
     def __init__(self, selected, research_run, *, owner, thread_id, project_id, approval_runtime=None,
-                 actor="lead-web", binding=None, state=None, before_call=None, on_batch=None, assignment=None, worker=False):
+                 actor="lead-web", binding=None, state=None, before_call=None, on_batch=None, assignment=None, worker=False,
+                 research_id=None, goals=(), depth="standard"):
         self.run, self.control = research_run, approval_runtime
         self.legacy_binding = (owner, thread_id, project_id, actor, "public-research")
         self.binding = binding or self.legacy_binding
         self.scope_state = state if state is not None else (approval_runtime.state if approval_runtime is not None else {})
-        self.state_key = "lead_web_batch" if actor == "lead-web" else "auto_web_batch"
+        self.state_key = "batch" if worker else "lead_web_batch"
         self.before_call, self.on_batch = before_call, on_batch
-        self.originals = {t.name: t for t in selected if t.name in WEB_TOOL_NAMES and not is_mcp_tool(t)}
+        self.originals = {t.name: t for t in selected if t.name in WEB_TOOL_NAMES and (worker or not is_mcp_tool(t))}
+        self.research_id, self.goals = research_id, goals
+        self.limits = {k: v for k, v in WEB_RESEARCH_LIMITS[depth].items() if k in self.originals}
+        self.handoff_at = float("inf")
         self.assignment = assignment
         self.worker = worker
         self.question, self.batch = assignment or "", None
@@ -145,13 +150,37 @@ class LeadWebAccess(AgentMiddleware):
             self.tools.append(StructuredTool(name="research_progress", args_schema=ResearchProgress,
                 description="结束当前网页研究：用实际 web_fetch 的 evidence_id、目标编号和连续原文登记结论。若本批停止时仍有必答缺口，提交 blocked，保留已有证据和实际缺口。交主智能体进行 research_review 后答复。",
                 coroutine=self.progress, handle_validation_error=self.invalid_progress))
-        if self.control is not None and actor == "lead-web":
+        if self.control is not None and not worker:
             previous_persist = self.run.persist_budget
             async def persist():
                 self.snapshot_batch()
                 if previous_persist is not None:
                     await previous_persist()
             self.run.persist_budget = persist
+
+    def attach(self, child):
+        self.scope_state = child.info
+        self.legacy_binding = (*self.legacy_binding[:3], "expert:" + child.phase_id, "public-research")
+        self.on_batch = lambda batch: setattr(child, "batch", batch)
+        child.web_session = self
+
+    async def prepare(self, *, restoring=False):
+        if restoring and self.restore_saved_batch() is not None:
+            return True
+        if self.research_id:
+            limits = await self.run.authorize_next_batch(self.research_id, self.binding, self.limits, self.question, goals=self.goals)
+            with self.run.lock:
+                task = self.run.tasks[self.research_id]
+                if not limits or not self.run.can_continue_work() or not any(
+                        amount and self.run.available(task, tool) for tool, amount in limits.items()):
+                    return False
+            self.limits = limits
+        return True
+
+    def start(self, started, timeout):
+        self.handoff_at = started + timeout - min(30, timeout / 5)
+        if self.batch:
+            self.batch.handoff_at = min(self.batch.handoff_at, self.handoff_at)
 
     def snapshot_batch(self, *, renewed=False):
         if self.control is not None and self.batch is not None:
@@ -168,6 +197,8 @@ class LeadWebAccess(AgentMiddleware):
             await self.control.persist()
 
     def restore_saved_batch(self):
+        if self.worker and "auto_web_batch" in self.scope_state and "batch" not in self.scope_state:
+            self.scope_state["batch"] = self.scope_state.pop("auto_web_batch")
         if self.scope_state.get(self.state_key):
             return self._ensure_batch()
 
@@ -175,21 +206,21 @@ class LeadWebAccess(AgentMiddleware):
         if not self.originals or not self.question:
             raise PermissionError("本轮未启用联网搜索或缺少当前用户问题。")
         if self.batch is None:
-            limits = {name: limit for name, limit in WEB_RESEARCH_LIMITS["standard"].items() if name in self.originals}
             saved = self.scope_state.get(self.state_key)
             if saved:
                 with self.run.lock:
                     task = self.run.tasks.get(saved["research_id"])
-                    if task is None or task.binding not in (self.binding, self.legacy_binding):
+                    if task is None or (self.research_id and task.research_id != self.research_id) or task.binding not in (self.binding, self.legacy_binding):
                         raise PermissionError("网页研究不属于当前账号、项目或会话。")
                     task.binding = self.binding
-                self.batch = self.run.restore_batch(saved, limits=limits)
+                self.batch = self.run.restore_batch(saved, limits=self.limits)
                 self.progress_requested = saved.get("progress_requested", False)
                 if saved.get("closed"):
                     self.batch.close()
             else:
-                self.batch = self.run.begin(research_id=None, binding=self.binding, goals=(self.question,),
-                    assignment=self.question, limits=limits)
+                self.batch = self.run.begin(research_id=self.research_id, binding=self.binding, goals=self.goals,
+                    assignment=self.question, limits=self.limits)
+            self.batch.handoff_at = min(self.batch.handoff_at, self.handoff_at)
             if self.on_batch is not None:
                 self.on_batch(self.batch)
         return self.batch
@@ -232,7 +263,9 @@ class LeadWebAccess(AgentMiddleware):
             await self._persist()
 
     async def progress(self, **kwargs):
-        batch = self._ensure_batch()
+        if self.batch is None:
+            return {"status": "rejected", "reason": "尚未执行网页检索或读取，不能登记网页证据。"}
+        batch = self.batch
         result = await batch.progress_tool().ainvoke(kwargs)
         if isinstance(result, dict) and result.get("status") == "recorded":
             batch.close()
@@ -240,7 +273,9 @@ class LeadWebAccess(AgentMiddleware):
         return result
 
     def invalid_progress(self, error):
-        result = self._ensure_batch().invalid_progress(error)
+        if self.batch is None:
+            return "尚未执行网页检索或读取。"
+        result = self.batch.invalid_progress(error)
         self.snapshot_batch()
         return result
 
@@ -248,6 +283,10 @@ class LeadWebAccess(AgentMiddleware):
         user = next((m for m in reversed(request.messages) if isinstance(m, HumanMessage) and not m.name), None)
         if self.assignment is None and user is not None:
             self.question = research_question(request.messages)
+        if self.worker and self.batch is None and (self.research_id or self.goals):
+            goals = self.run.tasks[self.research_id].goals if self.research_id else {f"g{i}": goal for i, goal in enumerate(self.goals, 1)}
+            request = request.override(messages=[*request.messages, HumanMessage(name="research_assignment",
+                content="按已授权目标查询，使用网页后提交 research_progress。" + json.dumps(goals, ensure_ascii=False))])
         if self.worker and self.batch is not None and self.batch.closed and self.batch.task.needs_budget_decision():
             return ServerResponse(result=[AIMessage(content="本批工具额度已用完，已向主智能体交接原任务缺口与执行记录。")])
         if self.batch is not None and self.batch.stop_reason == "invalid_progress":
@@ -257,11 +296,6 @@ class LeadWebAccess(AgentMiddleware):
                 additional_kwargs={"research_delivery_gated": True})])
         if self.batch is not None and not self.batch.closed:
             request = request.override(messages=[*request.messages, HumanMessage(name="lead_web_scope", content=self.batch.prompt())])
-            if self.worker and self.batch.handoff_only:
-                tools = [tool for tool in request.tools if getattr(tool, "name", None) == "research_progress"]
-                request = select_tools(request, tools=tools, tool_choice="research_progress" if tools else None,
-                    messages=[*request.messages, HumanMessage(name="research_handoff",
-                        content="本批执行窗口即将结束，请提交已读证据和缺口。")])
         return await handler(request)
 
     @hook_config(can_jump_to=["model"])
@@ -269,7 +303,10 @@ class LeadWebAccess(AgentMiddleware):
         message = state.get("messages", [])[-1] if state.get("messages") else None
         if self.batch is None or self.batch.report or not isinstance(message, AIMessage) or message.tool_calls:
             return None
-        if self.progress_requested or any(message.additional_kwargs.get(k) for k in
+        # Worker retries (including truncated progress) belong to ResearchMiddleware.
+        if self.worker and (message.invalid_tool_calls or self.batch.prepare_handoff()):
+            return None
+        if self.progress_requested or message.invalid_tool_calls or any(message.additional_kwargs.get(k) for k in
                 ("deerflow_error_fallback", "safety_termination", "loop_termination", "refusal")):
             self.batch.close()
             await self._persist()
@@ -278,3 +315,7 @@ class LeadWebAccess(AgentMiddleware):
         await self._persist()
         return {"messages": [HumanMessage(name="lead_web_progress_required", content=
             "网页研究尚未提交原文结论，先调用 research_progress；已读内容用原样 evidence_id 和连续原文登记，无可核验来源则提交 blocked，不能直接将搜索摘要作为已核实事实。")], "jump_to": "model"}
+
+
+# Kept for callers opening a previously saved lead web session.
+LeadWebAccess = WebResearchSession

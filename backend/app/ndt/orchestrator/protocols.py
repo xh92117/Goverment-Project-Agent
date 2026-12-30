@@ -6,6 +6,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.ndt.tool_protocol import dispatch_call
 from app.ndt.delivery_goals import CurrentRoute, GoalResult, bind_dispatch, worker_scope
 from app.ndt.integrations import WEB_TOOL_NAMES
 from app.ndt.kb.access_sop import STANDARD_READ_OPERATIONS, STANDARD_SEARCH_OPERATIONS
@@ -33,7 +34,7 @@ def _web_allowed(ctx, goal):
 
 def _lookup_order(ctx, action, **metadata):
     return ModelResponse(result=[AIMessage(content="", tool_calls=[
-        {"name": "ndt_action", "id": uuid4().hex, "args": {"action": action}}],
+        dispatch_call(ctx, action, uuid4().hex)],
         additional_kwargs={"ndt_delivery_validated": True, "ndt_dispatch_scope": ctx.scope_key, **metadata})])
 
 
@@ -127,7 +128,7 @@ class FinalDeliveryVerdict(BaseModel):
     kind: Literal["general", "professional", "formal_document"] = Field(description="交付主智能体已核对的子任务结果。")
     answer: str = Field(default="", max_length=20000, description="单目标答复；多目标使用 goal_results 逐项作答。")
     source_call_ids: list[str] = Field(default_factory=list, max_length=16,
-        description="引用本轮已完成ndt_action委派/计划的tool_call_id；professional也可引用当前批次已逐项核实且无写副作用的研究交接，formal_document仍须完成执行回执；所有实质答复均须引用相应目标的回执。")
+        description="引用本轮已完成委派/计划的tool_call_id；professional也可引用当前批次已逐项核实且无写副作用的研究交接，formal_document仍须完成执行回执；所有实质答复均须引用相应目标的回执。")
     goal_results: list[GoalResult] = Field(default_factory=list, max_length=32,
         description="有多个独立目标时逐项给出服务器列出的 goal_id、答复和对应的委派编号。缺证据写 gap。")
     lookup_followup: LookupFollowup | None = Field(default=None,

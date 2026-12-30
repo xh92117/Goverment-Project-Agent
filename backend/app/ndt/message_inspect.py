@@ -4,6 +4,7 @@ import json
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from deerflow.tools.ndt_protocol import LEAD_MESSAGES
 from app.ndt.roles import PUBLIC_STANDARDS_LOOKUP
 
 
@@ -16,7 +17,7 @@ def _has_parallel_handoffs(messages):
     for message in reversed(messages):
         if isinstance(message, HumanMessage) and not message.name:
             break
-        if not isinstance(message, ToolMessage) or message.name != "ndt_action":
+        if not isinstance(message, ToolMessage) or message.name not in LEAD_MESSAGES:
             continue
         try:
             result = json.loads(message.content)

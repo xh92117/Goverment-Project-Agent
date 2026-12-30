@@ -177,8 +177,11 @@ def test_temporary_continuation_reuses_tools_and_preserves_action_audit(ndt, mon
     selected = [StructuredTool.from_function(coroutine=search, name="web_search", description="search"), StructuredTool.from_function(coroutine=fetch, name="web_fetch", description="fetch")]
     worker = CaptureModel(
         responses=[
+            AIMessage(content="", tool_calls=[{"name": "web_search", "args": {"query": "public scope"}, "id": "first-search"}]),
             AIMessage(content="", tool_calls=[{"name": "research_progress", "args": {"outcome": "needs_more", "summary": "Need another batch", "gaps": ["scope"], "next_strategy": "Read the official source"}, "id": "checkpoint"}]),
-            AIMessage(content="The continuation retained the authorized tools."),
+            AIMessage(content="", tool_calls=[{"name": "web_fetch", "args": {"url": URL}, "id": "next-read"}]),
+            AIMessage(content="", tool_calls=[{"name": "research_progress", "args": {"outcome": "blocked",
+                "summary": "The continuation retained the authorized tools.", "gaps": ["scope"]}, "id": "second-report"}]),
         ]
     )
     delegate, _ = real_delegate(ndt, monkeypatch, worker, integrations=selected)
@@ -255,7 +258,7 @@ class ResearchLead(CaptureModel):
         self.captured.append(list(messages))
         if self.bound_names == ["research_review"]:
             return ChatResult(generations=[ChatGeneration(message=scripted_research_review(messages))])
-        previous = next((json.loads(message.content)["data"] for message in reversed(messages) if isinstance(message, ToolMessage) and message.name == "ndt_action"), None)
+        previous = next((json.loads(message.content)["data"] for message in reversed(messages) if isinstance(message, ToolMessage) and message.name == "delegate_temporary"), None)
         if previous and "research_extend" in self.bound_names:
             record = previous["research"]
             reply = AIMessage(content="", tool_calls=[{"name": "research_extend", "id": "lead-extra-search",
@@ -268,16 +271,16 @@ class ResearchLead(CaptureModel):
                      "outcome_basis": "核对用户所问公开适用范围", "output": "answer", "operation": "read"}]}
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=[
                 {"name": "route_request", "id": "route", "args": route}]))])
-        action = {"operation": "delegate_temporary", "role": "public researcher", "task": topic, "tools": ["web_search", "web_fetch"], "research_goals": [topic]}
+        action = {"role": "public researcher", "task": topic, "tools": ["web_search", "web_fetch"], "research_goals": [topic]}
         if previous and previous["research"]["outcome"] == "ready_for_review":
-            source_call = next(m.tool_call_id for m in reversed(messages) if isinstance(m, ToolMessage) and m.name == "ndt_action")
+            source_call = next(m.tool_call_id for m in reversed(messages) if isinstance(m, ToolMessage) and m.name == "delegate_temporary")
             reply = AIMessage(content="", tool_calls=[{"name": "submit_delivery", "id": "delivery", "args": {
                 "kind": "professional", "answer": "依据所引原文，已确认适用范围。", "source_call_ids": [source_call]}}])
         else:
             if previous:
                 action["research_id"] = previous["research"]["research_id"]
                 action["task"] = previous["research"]["next_strategy"]
-            reply = AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": action}, "id": f"delegate-{len(self.captured)}"}])
+            reply = AIMessage(content="", tool_calls=[{"name": "delegate_temporary", "args": action, "id": f"delegate-{len(self.captured)}"}])
         return ChatResult(generations=[ChatGeneration(message=reply)])
 
 
@@ -349,7 +352,7 @@ def test_real_lead_renews_batch_switches_engine_and_verifies_evidence(ndt, tmp_p
     assert URL in result["messages"][-1].content
     goal, = result["messages"][-1].additional_kwargs["ndt_delivery"]["goals"]
     assert goal["status"] == "completed" and goal["source_call_ids"]
-    records = [json.loads(m.content)["data"]["research"] for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "ndt_action"]
+    records = [json.loads(m.content)["data"]["research"] for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "delegate_temporary"]
     assert [r["outcome"] for r in records] == ["needs_more", "ready_for_review"]
     assert records[0]["research_id"] == records[1]["research_id"]
     extensions = [json.loads(m.content) for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "research_extend"]
@@ -597,6 +600,7 @@ def test_continuation_does_not_authorize_urls_from_worker_summary(ndt, monkeypat
     fetch_tool = StructuredTool.from_function(fetch, name="web_fetch", description="fetch")
     worker = CaptureModel(
         responses=[
+            AIMessage(content="", tool_calls=[{"name": "web_search", "args": {"query": "public scope"}, "id": "first-search"}]),
             AIMessage(content="", tool_calls=[{"name": "research_progress", "args": {"outcome": "needs_more", "summary": "Possible page " + rogue, "gaps": ["scope"], "next_strategy": "Check a source"}, "id": "checkpoint"}]),
             AIMessage(content="", tool_calls=[{"name": "web_fetch", "args": {"url": rogue}, "id": "invented-url"}]),
             AIMessage(content="blocked URL"),

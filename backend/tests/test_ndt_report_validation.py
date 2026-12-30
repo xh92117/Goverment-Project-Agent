@@ -213,8 +213,8 @@ def test_cached_expert_response_rechecks_actual_report_after_external_update(ndt
     async def run():
         _, published, _ = await seed_results(ndt)
         saved = await ndt.execute(create([published]))
-        worker = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": "read",
-            "args": {"action": {"operation": "draft_read", "deliverable_id": saved["data"]["deliverable_id"]}}}]),
+        worker = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": "read_draft", "id": "read",
+            "args": {"deliverable_id": saved["data"]["deliverable_id"]}}]),
             AIMessage(content="正文已清理")])
         delegate, _ = real_delegate(ndt, monkeypatch, worker)
         first = await delegate("ndt-quality-reviewer", "核对保存的报告")

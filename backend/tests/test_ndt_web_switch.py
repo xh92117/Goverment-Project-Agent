@@ -90,8 +90,8 @@ def test_local_plan_node_with_web_available_releases_dependants(ndt, monkeypatch
     from app.ndt.planning import _assessment
     from app.ndt.tools import PlanNode
 
-    model = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": "project",
-        "args": {"action": {"operation": "project"}}}]), AIMessage(content="已读取项目登记资料。")])
+    model = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": "get_project", "id": "project",
+        "args": {}}]), AIMessage(content="已读取项目登记资料。")])
     delegate, _ = real_delegate(ndt, monkeypatch, model, integrations=public_tools(), web_search_enabled=True)
     result = asyncio.run(delegate("ndt-plan-engineer", "仅核对本地项目登记，不查询网页。"))
     node = PlanNode(node_id="project", worker="ndt-plan-engineer", task="核对登记",
@@ -111,7 +111,9 @@ def test_disabled_business_request_returns_the_composer_instruction(ndt, monkeyp
 
 @pytest.mark.parametrize("expert", ["ndt-policy-expert", "temporary"])
 def test_research_options_do_not_require_an_individual_web_grant(ndt, monkeypatch, expert):
-    model = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": "research_progress", "id": "handoff",
+    model = CaptureModel(responses=[
+        AIMessage(content="", tool_calls=[{"name": "web_search", "id": "search", "args": {"query": "IANA example"}}]),
+        AIMessage(content="", tool_calls=[{"name": "research_progress", "id": "handoff",
         "args": {"outcome": "blocked", "summary": "No supported findings.", "gaps": ["Source unavailable"]}}])])
     ndt.delegate, _ = real_delegate(ndt, monkeypatch, model, integrations=public_tools(), web_search_enabled=True)
     action = {"operation": "delegate_temporary" if expert == "temporary" else "delegate",
@@ -136,8 +138,8 @@ def test_actual_lead_catalog_never_executes_web_with_or_without_project(ndt, mon
         "ndt_web_search_enabled": enabled}}, app_config=config(), context_only=True)
     names = {t.name for t in tools}
     assert not {"web_search", "web_fetch", "research_progress"} & names
-    action = next(tool for tool in tools if tool.name == "ndt_action")
-    assert "lookup_public_standards" not in json.dumps(action.args_schema.model_json_schema())
+    assert "delegate_temporary" in names and "ndt_action" not in names
+    assert all("lookup_public_standards" not in json.dumps(t.args_schema.model_json_schema()) for t in tools)
     assert ("本轮联网搜索已开启" in prompt) is enabled
 
 
@@ -257,11 +259,11 @@ def test_compiled_weather_lookup_delegates_web_and_keeps_lead_review(ndt, monkey
                 assert any(m.name == "research_review_format" for m in messages)
                 name, body = "research_review", {"decisions": [{"claim_index": 0, "verdict": "supported", "statement": weather,
                     "source_kind": "document", "support_level": "body", "reason": "测试正文明确列出指定城市和日期的天气。"}]}
-            elif not any(isinstance(m, ToolMessage) and m.name == "ndt_action" for m in messages):
-                name, body = "ndt_action", {"action": {"operation": "delegate_temporary", "role": "weather researcher",
-                    "task": "查询成都2026年11月17日天气如何", "tools": ["web_search", "web_fetch"], "research_goals": ["指定日期的成都天气"]}}
+            elif not any(isinstance(m, ToolMessage) and m.name == "delegate_temporary" for m in messages):
+                name, body = "delegate_temporary", { "role": "weather researcher",
+                    "task": "查询成都2026年11月17日天气如何", "tools": ["web_search", "web_fetch"], "research_goals": ["指定日期的成都天气"]}
             elif enabled:
-                delegation = next(m for m in messages if isinstance(m, ToolMessage) and m.name == "ndt_action")
+                delegation = next(m for m in messages if isinstance(m, ToolMessage) and m.name == "delegate_temporary")
                 name, body = "submit_delivery", {"kind": "professional", "answer": weather,
                     "source_call_ids": [delegation.tool_call_id]}
             else:
@@ -285,7 +287,7 @@ def test_compiled_weather_lookup_delegates_web_and_keeps_lead_review(ndt, monkey
     replies = [m for m in result["messages"] if isinstance(m, ToolMessage)]
     assert not any(m.name in {"web_search", "web_fetch", "research_progress"} for m in replies)
     if enabled:
-        delegation = next(m for m in replies if m.name == "ndt_action")
+        delegation = next(m for m in replies if m.name == "delegate_temporary")
         receipt = json.loads(delegation.content)
         assert sources == [("search", "成都 2026年11月17日 天气"), ("fetch", url)]
         assert len(worker.captured) == 3 and len(lead.captured) == 3
@@ -410,18 +412,18 @@ def test_standard_lookup_switches_source_only_when_local_read_evidence_is_insuff
                     "statement": excerpt, "source_kind": "catalog_record" if catalog_only else "document",
                     "support_level": "metadata" if catalog_only else "body", "reason": "对应版本的公开来源逐字支持。"}],
                     **({"goal_gaps": {"g1": "未取得技术指标条款原文"}} if catalog_only else {})}, "review")
-            elif mode == "local_body" and any(isinstance(m, ToolMessage) and m.name == "ndt_action" for m in messages):
+            elif mode == "local_body" and any(isinstance(m, ToolMessage) and m.name == "delegate_temporary" for m in messages):
                 reply = tool_call("submit_delivery", {"kind": "professional", "answer": synthetic_clause,
                     "source_call_ids": ["lead-local"]}, "lead-delivery")
             else:
-                assert not any(isinstance(m, ToolMessage) and m.name == "ndt_action" for m in messages)
+                assert not any(isinstance(m, ToolMessage) and m.name == "delegate_temporary" for m in messages)
                 tools = ["search_public_standards"]
                 if mode == "local_body":
                     tools.append("read_public_standard")
                 if mode == "mixed_catalog":
                     tools += ["web_search", "web_fetch"]
-                reply = tool_call("ndt_action", {"action": {"operation": "delegate_temporary", "role": "标准核验",
-                    "task": question, "tools": tools}}, "lead-local")
+                reply = tool_call("delegate_temporary", {"role": "标准核验",
+                    "task": question, "tools": tools}, "lead-local")
             return ChatResult(generations=[ChatGeneration(message=reply)])
 
     async def exercise():

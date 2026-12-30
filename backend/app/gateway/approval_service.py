@@ -11,6 +11,8 @@ from langchain_core.messages.utils import convert_to_messages
 from langgraph.types import Command
 from pydantic import ValidationError
 
+from app.ndt.tool_protocol import action_of, proposal_tool
+from deerflow.tools.ndt_protocol import NATIVE_MESSAGES
 from app.gateway.deps import get_run_context, get_run_manager, get_stream_bridge
 from app.ndt.approval_store import ApprovalConflict, ApprovalStore, has_stop_decision
 from app.ndt.approvals import ApprovalRuntime, delivery_handoffs_settled, policy_digest, public_approval
@@ -241,12 +243,12 @@ async def validate_pending_proposal(record, store, approval_id, ctx):
                               preview_only=bool(info.get("document_preview")), assigned_report_source=source) if store.project_id else None
         child = ChildExecution(controller, info, operations=operations)
         args = row["proposal"]["arguments"]
-        tool_name = "ndt_action" if "action" in args else row["proposal"]["operation"]
-        if tool_name == "ndt_action" and operations is not None:
+        tool_name = proposal_tool(row["proposal"])
+        if tool_name in NATIVE_MESSAGES and operations is not None:
             try:
                 if source_changed:
                     raise PermissionError("原委派绑定的分析结果已变化。")
-                await operations.check_action_permissions(args["action"])
+                await operations.check_action_permissions(action_of({"name": tool_name, "args": args}))
             except PermissionError:
                 # Preserve the ability to stop or return this old proposal to the lead.
                 proposal = copy.deepcopy(row["proposal"])

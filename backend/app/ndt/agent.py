@@ -4,6 +4,7 @@ import json
 from datetime import date
 from functools import partial
 
+from deerflow.tools.ndt_protocol import LEAD_MESSAGES
 from app.gateway.project_store import make_project_store
 from app.ndt.conversation_inputs import ConversationInputs
 from app.ndt.datasets import DatasetService
@@ -11,7 +12,7 @@ from app.ndt.document_previews import (
     REPORT_PREVIEW_SOURCE_KEY,
     ReportPreviewSource,
 )
-from app.ndt.experts import available_expert_skills, load_expert_prompts, make_delegate, standalone_delegate_tool, web_skill_available
+from app.ndt.experts import available_expert_skills, load_expert_prompts, make_delegate, standalone_lead_tools, web_skill_available
 from app.ndt.integrations import WEB_TOOL_NAMES, external_tools, temporary_tools
 from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS, StandaloneKnowledgeGuard
 from app.ndt.memory.middleware import MemoryContextMiddleware
@@ -97,11 +98,11 @@ def _lead_prompt(owner, root, preview_only, preview_source):
         "每次交接只决定：已达到原问题完成条件则交付；还有会影响基本答案的具体缺口或关键矛盾且有可行新方法则继续；能力或服务阻塞且无可行替代则交付已知部分与真实原因。失败本身不增加任务范围。"
         "工具错误先判断是参数、服务、权限或数据缺失。同一操作和参数重复失败三次后，改用确有不同的可行方法；"
         "也可以利用已确认的部分、询问关键缺项或说明阻塞。替代方法仍遵守本轮权限，不重试结果不明的写入。"
-        "复杂任务优先一次调用 plan(nodes=...) 提交依赖图：把纯文本、外部工具和 NDT 业务动作拆成可独立验收的节点，给出最弱但安全的 acceptance；不要再重复委派计划已完成的节点。"
-        "submit 成功只表示分析已排队；报告依赖分析结果时，必须先设 analysis_succeeded 节点，可让 result(wait_seconds=60) 限时等待，以已接受的 result_id 和 output_sha256 为完成条件；超时则按计划修订号接续。"
+        "复杂任务优先一次调用 create_plan(nodes=...) 提交依赖图：把纯文本、外部工具和 NDT 业务动作拆成可独立验收的节点，给出最弱但安全的 acceptance；不要再重复委派计划已完成的节点。"
+        "submit_analysis 成功只表示分析已排队；报告依赖分析结果时，必须先设 analysis_succeeded 节点，可让 get_analysis_result(wait_seconds=60) 限时等待，以已接受的 result_id 和 output_sha256 为完成条件；超时则按计划修订号接续。"
         "只有 plan.status=completed 才可整体交付；review_required 节点需先核对原文、工具结果与证据，网页研究还须完成 research_review。"
-        "确认后用 resume_plan_id、最新 revision 和 reviewed_nodes(node_id、answer_sha256、具体复核说明) 放行，不能确认则用 retry_nodes 重做。"
-        "长节点交付先用 inspect_plan_id、inspect_node_id 分页读完；续页提交 inspect_offset、完整原文 inspect_answer_sha256 和最新 expected_revision，next_offset=null 后才复核。旧截断交付缺少全文时只能显式重试未完成节点，不能以摘要放行。"
+        "确认后用 resume_plan 的 plan_id、最新 expected_revision 和 reviewed_nodes(node_id、answer_sha256、具体复核说明) 放行，不能确认则用 retry_nodes 重做。"
+        "长节点交付先用 inspect_plan 的 plan_id、node_id 分页读完；续页提交 offset、完整原文 answer_sha256 和最新 expected_revision，next_offset=null 后才复核。旧截断交付缺少全文时只能显式重试未完成节点，不能以摘要放行。"
         "failed/blocked 使用返回的 plan_id 和 revision 恢复原计划；不要重建整张图或重跑已验收节点。"
         "成果保存后用名称和版本简要告知，并提示在产物面板打开；除非用户明确要求，不展示成果 ID、内容哈希或存储状态等内部字段，也不在对话中重复产物正文。"
     )
@@ -155,23 +156,23 @@ def _project_tools(cfg, factory, owner, project_id, thread_id, *, preview_only, 
         "标准查询委派标准专家，任务保留用户各查询主题及影响条款适用的条件。"
         "交付时按专家已核验的结果列标准编号与版本、条款号、PDF 页码、效力和缺口。"
     )
-    action = tools.tool(allowed_operations=ORCHESTRATOR_OPERATIONS if delegation_enabled else {"plan"})
+    action = tools.lead_tools(allowed_operations=ORCHESTRATOR_OPERATIONS if delegation_enabled else {"plan"})
     return tools, action, prompt
 
 
 def _standalone_tools(factory, owner, thread_id, *, delegation_enabled, app_config, model_name, integrations,
                       memory_context, research_options):
     prompt = ""
-    action = None
+    action = []
     standalone_plans = PlanStore(factory, owner=owner, thread_id=thread_id, project_id="") if delegation_enabled else None
     if delegation_enabled:
         delegate = make_delegate(None, prompts={}, app_config=app_config, model_name=model_name,
             middleware=NdtScopeMiddleware, integrations=integrations, owner=owner, thread_id=thread_id,
             memory_context=memory_context, **research_options)
-        action = standalone_delegate_tool(delegate, plan_store=standalone_plans)
+        action = standalone_lead_tools(delegate, plan_store=standalone_plans)
     prompt += (
         "\n当前为独立对话，没有项目绑定、固定项目专家或项目记忆。工具执行、外部核验、专业判断和正式文本交付均交给临时子智能体；"
-        "复杂任务可用仅含 temporary 节点的 plan DAG。不得访问项目数据或声称已保存项目成果；"
+        "复杂任务可用仅含 temporary 节点的 create_plan。不得访问项目数据或声称已保存项目成果；"
         "任务必须使用项目资料或业务服务时，说明需要项目范围。用户在本会话上传的普通文件是任务数据，"
         "需要文件工具时委派临时子智能体；按可用工具选择隔离沙箱文件工具或受限会话文本文件工具。文件成果必须由工具实际写入并返回路径，告知用户可在会话文件区下载。"
     )
@@ -200,7 +201,7 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
     # The lead has no read_file capability. Keep structured delegation/plan
     # results in context instead of externalizing them to an unreadable path.
     app_config.tool_output = app_config.tool_output.model_copy(
-        update={"exempt_tools": list(dict.fromkeys([*app_config.tool_output.exempt_tools, "ndt_action", "memory_search", "memory_get", *sorted(KNOWLEDGE_OPERATIONS), *sorted(WEB_TOOL_NAMES)]))}
+        update={"exempt_tools": list(dict.fromkeys([*app_config.tool_output.exempt_tools, *sorted(LEAD_MESSAGES), "memory_search", "memory_get", *sorted(KNOWLEDGE_OPERATIONS), *sorted(WEB_TOOL_NAMES)]))}
     )
     app_config.memory = user_memory_config(app_config.memory, owner)
     app_config.summarization = user_summarization_config(app_config.summarization, owner)
@@ -311,9 +312,7 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
         plan_store, action, instructions = _standalone_tools(factory, owner, thread_id, **options)
         guard = StandaloneKnowledgeGuard(thread_id)
     prompt += instructions
-    lead_tools = [ask_clarification_tool, handoff_tool]
-    if action is not None:
-        lead_tools.insert(0, action)
+    lead_tools = [*action, ask_clarification_tool, handoff_tool]
     if result_refs is not None:
         lead_tools.append(result_refs.reader_tool())
 

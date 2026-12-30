@@ -268,7 +268,7 @@ def test_compiled_graph_hands_off_before_exhaustion_and_streams_citation_update(
         assert task.review["status"] == "model_reviewed"
         assert task.report["optional_followups"] == ["核对原任务之外的实施细节"]
         assert task.goals == {"g1": "scope"} and task.report["gaps"] == []
-        payload = next(json.loads(m.content)["data"] for m in state["messages"] if isinstance(m, ToolMessage) and m.name == "ndt_action")
+        payload = next(json.loads(m.content)["data"] for m in state["messages"] if isinstance(m, ToolMessage) and m.name == "delegate_temporary")
         assert payload["answer"] == payload["research"]["summary"] and "已核对适用范围。" not in payload["answer"]
         assert "other_work_unreviewed" not in payload
         assert ledger.used == {"web_search": 1, "web_fetch": 1}

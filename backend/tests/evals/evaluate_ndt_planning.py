@@ -54,6 +54,9 @@ def save(path: Path, value) -> None:
 
 
 def graph_metrics(nodes: list[dict]) -> dict:
+    from deerflow.tools.ndt_protocol import EXPERT_TOOLS
+
+    project_tools = {"ndt_action", *EXPERT_TOOLS}
     node_ids = {node["node_id"] for node in nodes}
     dependencies = {node["node_id"]: list(node.get("depends_on", [])) for node in nodes}
     roots = [node_id for node_id, values in dependencies.items() if not values]
@@ -70,7 +73,7 @@ def graph_metrics(nodes: list[dict]) -> dict:
         "edge_count": sum(len(values) for values in dependencies.values()),
         "parallel_roots": len(roots),
         "depth": max((depth(node_id) for node_id in node_ids), default=0) if valid else None,
-        "temporary_only": all(node.get("worker") == "temporary" and "ndt_action" not in node.get("tools", []) for node in nodes),
+        "temporary_only": all(node.get("worker") == "temporary" and not project_tools.intersection(node.get("tools", [])) for node in nodes),
     }
 
 
@@ -199,7 +202,7 @@ def extract_plan(messages) -> dict | None:
     from langchain_core.messages import ToolMessage
 
     for message in reversed(messages):
-        if not isinstance(message, ToolMessage) or message.name != "ndt_action":
+        if not isinstance(message, ToolMessage) or message.name not in {"create_plan", "inspect_plan", "resume_plan", "ndt_action"}:
             continue
         try:
             payload = json.loads(message.content) if isinstance(message.content, str) else message.content

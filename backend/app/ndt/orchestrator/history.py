@@ -8,6 +8,8 @@ from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from app.ndt.tool_protocol import action_of, dispatch_call
+from deerflow.tools.ndt_protocol import LEAD_MESSAGES
 from app.ndt.delegation import delegation_effect_unknown
 from app.ndt.delivery_goals import _PLAN_ID, RouteGoal, UserGoal, assess_request, clause_goals, worker_scope
 from app.ndt.document_previews import ReportPreviewSource
@@ -102,7 +104,7 @@ async def restore_goals(*, contract, checkpoint, user_turn_id, original_goal, ac
     # Older checkpoints may have a worker assignment but no explicit intake. A
     # web-only assignment still needs reviewed sources in those conversations.
     if not progress and len(goals) == 1 and delegated_calls and all(
-            set(c["args"]["action"].get("tools") or ()) & WEB_TOOL_NAMES for c in delegated_calls.values()):
+            set(action_of(c).get("tools") or ()) & WEB_TOOL_NAMES for c in delegated_calls.values()):
         goals = (UserGoal("g1", goals[0].text, "public_source"),)
     return RestoredGoals(goals, progress)
 
@@ -121,7 +123,7 @@ async def replay_handoffs(ctx, handoffs=None):
 
         # No route was saved. Recover evidence requirements from the original
         # identifiers and tool records, never from a provider's proposed answer.
-        orders = [ctx.delegated_calls[m.tool_call_id]["args"]["action"] for m in trusted]
+        orders = [action_of(ctx.delegated_calls[m.tool_call_id]) for m in trusted]
         standard = expert = any(order.get("expert") == "ndt-standards-expert" for order in orders)
         public = False
         if handoffs:
@@ -146,7 +148,7 @@ async def replay_handoffs(ctx, handoffs=None):
     last = trusted[-1]
     if last.tool_call_id not in ctx.bound_calls:
         return
-    action = ctx.delegated_calls[last.tool_call_id]["args"]["action"]
+    action = action_of(ctx.delegated_calls[last.tool_call_id])
     try:
         result = json.loads(last.content)
     except (TypeError, ValueError):
@@ -184,7 +186,7 @@ class HistoricalTurnAdapter(AgentMiddleware):
             return ToolMessage(name=call["name"], tool_call_id=call["id"], status="error",
                 content="此操作由获准的子智能体执行。请委派所需查询，并依据子智能体回执交付。")
         result = await handler(request)
-        if self.approval_middleware is None and isinstance(result, ToolMessage) and result.name == call["name"] == "ndt_action":
+        if self.approval_middleware is None and isinstance(result, ToolMessage) and result.name == call["name"] in LEAD_MESSAGES:
             user = next((message for message in reversed(request.state.get("messages", []))
                          if isinstance(message, HumanMessage) and not message.name), None)
             if user is not None and user.id and result.tool_call_id == call["id"]:
@@ -194,7 +196,7 @@ class HistoricalTurnAdapter(AgentMiddleware):
 
     @staticmethod
     def intake_request(request, project):
-        choices = {"ask_clarification"} if project else {"ask_clarification", "ndt_action"}
+        choices = {"ask_clarification"} if project else {"ask_clarification", *LEAD_MESSAGES}
         return select_tools(request, tools=[LEAD_DELIVERY_TOOL, *(t for t in request.tools if t.name in choices)],
             tool_choice="required", messages=[*request.messages, HumanMessage(name="goal_intake",
             content="按用户原文用 ndt_delivery 提交 kind=route 和 routes。标明独立目标、所需来源、交付和依赖。")])
@@ -247,7 +249,7 @@ class HistoricalTurnAdapter(AgentMiddleware):
                 saved = await ctx.plan_store.read(plan_id)
                 uid = uuid4().hex
                 action = {"operation": "plan", "inspect_plan_id": plan_id, "expected_revision": saved.revision}
-                return ModelResponse(result=[AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": uid, "args": {"action": action}}],
+                return ModelResponse(result=[AIMessage(content="", tool_calls=[dispatch_call(ctx, action, uid)],
                     additional_kwargs={"ndt_dispatch_scope": ctx.scope_key,
                         "ndt_plan_takeovers": {uid: {"plan_id": plan_id, "goal_id": "g1", "selection": "id"}}})])
         if not ctx.action_available and _public_standards_replies(request.messages):

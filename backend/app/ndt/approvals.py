@@ -31,6 +31,8 @@ from app.ndt.message_inspect import _public_standards_replies
 from app.ndt.model_call import lock_tool, restrict_to_delivery, unsent_response
 from app.ndt.plan_handoff import PlanMissingInput
 from app.ndt.roles import PUBLIC_STANDARDS_LOOKUP, READ_ONLY_OPERATIONS
+from app.ndt.tool_protocol import action_call, action_of
+from deerflow.tools.ndt_protocol import EXPERT_TOOLS, LEAD_MESSAGES, NATIVE_MESSAGES
 from app.ndt.task_authorization import validate_task_policy
 from app.ndt.task_contract import assigned_web_urls, project_read_scope, uses_only_conversation_inputs
 from deerflow.runtime.user_context import require_current_user, reset_current_user, set_current_user
@@ -167,9 +169,7 @@ async def checkpoint_resume_input(graph, config):
 
 
 def operation_of(call):
-    args = call.get("args") or {}
-    action = args.get("action") if call["name"] == "ndt_action" else None
-    return str(action.get("operation", "unknown")) if isinstance(action, dict) else call["name"]
+    return str(action_of(call).get("operation", call["name"]))
 
 
 def _tool_batch(request):
@@ -1000,7 +1000,7 @@ class ChildExecution:
     def __init__(self, runtime, info, *, operations=None):
         self.runtime, self.info, self.operations = runtime, info, operations
         self.batch = None
-        self.automatic_web = None
+        self.web_session = None
         self.trace = None
         self.graph = None
         self.restoring = info["status"] == "waiting_approval"
@@ -1088,9 +1088,8 @@ class ChildExecution:
         await self.runtime.persist()
 
     def snapshot_batch(self, *, renewed=False):
-        if self.automatic_web is not None:
-            self.automatic_web.snapshot_batch(renewed=renewed)
-            self.info.pop("batch", None)
+        if self.web_session is not None:
+            self.web_session.snapshot_batch(renewed=renewed)
         elif self.batch is not None:
             self.info["batch"] = self.batch.export_state()
 
@@ -1107,10 +1106,10 @@ class ChildExecution:
     async def binding(self, call, *, runtime=None):
         operation = operation_of(call)
         args = call.get("args") or {}
-        if call["name"] == "ndt_action" and self.operations is not None:
+        if call["name"] in NATIVE_MESSAGES and self.operations is not None:
             from app.ndt.services import NdtNotFoundError
             try:
-                bound = await self.operations.approval_binding(args.get("action", {}))
+                bound = await self.operations.approval_binding(action_of(call))
             except (NdtNotFoundError, FileNotFoundError, KeyError):
                 bound = {"resource_unavailable": True, "request_scope": args, "display": ["原项目资源已不可用"]}
         else:
@@ -1272,7 +1271,7 @@ class ApprovalMiddleware(AgentMiddleware):
             return self.child.info
         info = self.control.state.setdefault("lead", {
             "phase_id": "lead", "stage": 1, "model_calls": 0, "stage_tool_calls": 0, "stage_tool_calls_peak": 0,
-            "tools": ["ndt_action", "research_review", "ask_clarification", "read_knowledge_handoff"]})
+            "tools": [*sorted(LEAD_MESSAGES), "research_review", "ask_clarification", "read_knowledge_handoff"]})
         if self.control.result_refs is not None:
             for key in ("tools", "allowed_tools"):
                 if key in info and "read_result" not in info[key]:
@@ -1442,15 +1441,15 @@ class ApprovalMiddleware(AgentMiddleware):
         if report := self.child.info.get("stage_report"):
             return AIMessage(content=report["summary"])
         tool_names = {tool.name for tool in request.tools}
-        if not {"ndt_action", "stage_progress"} <= tool_names:
+        if "stage_progress" not in tool_names or not tool_names.intersection({"publish_result", "ndt_action"}):
             return AIMessage(content="本次绑定的发布操作暂不可用。", additional_kwargs={"stage_blocked": True})
         issued = any(isinstance(msg, AIMessage) and any(call["id"] == call_id for call in msg.tool_calls)
                      for msg in request.messages)
         if not issued:
-            return AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": call_id, "args": {"action": {
+            return AIMessage(content="", tool_calls=[action_call({
                 "operation": "result_publish", "analysis_id": source.analysis_id, "target_project_id": self.control.store.project_id,
                 "idempotency_key": source.idempotency_key,
-            }}}])
+            }, call_id, legacy="publish_result" not in tool_names)])
         # Only the audited action recorded by the tool can satisfy this plan node.
         actions = self.child.trace.snapshot() if self.child.trace is not None else self.child.info.get("trace", [])
         published = next((refs for action in actions if action.get("operation") == "result_publish" and action.get("state") == "succeeded"
@@ -1799,6 +1798,8 @@ class ApprovalMiddleware(AgentMiddleware):
                 "message": "主智能体只负责编排；网页搜索、读取和进度登记须委派给子智能体执行。"}, ensure_ascii=False),
                 tool_call_id=call["id"], name=call["name"], status="error")
         operation = operation_of(call)
+        if call["name"] in NATIVE_MESSAGES and (not action_of(call) or is_mcp_tool(getattr(request, "tool", None))):
+            return ToolMessage(content="无效的项目工具或参数。", tool_call_id=call["id"], name=call["name"], status="error")
         if self.child and self.child.info.get("returned_to_lead"):
             call_id = digest([self.control.store.run_id, self.child.phase_id, call["id"]])
             return await self._cancelled_tool_result(call, call_id, self.child.phase_id)
@@ -1813,7 +1814,7 @@ class ApprovalMiddleware(AgentMiddleware):
             return ToolMessage(content=json.dumps({"state": "failed", "reason": "local_sources_only", "effect_status": "not_started",
                 "message": "本任务限定使用本地资料，未调用外部检索或 MCP 工具。"}, ensure_ascii=False),
                 tool_call_id=call["id"], name=call["name"], status="error")
-        if self.child is not None and (call["name"] == "ndt_action" or operation in _EVIDENCE_OPERATIONS):
+        if self.child is not None and (call["name"] in NATIVE_MESSAGES or operation in _EVIDENCE_OPERATIONS):
             goal_ids = self.child.info.get("budget_goal_ids") or (self.child.info.get("review_scope") or {}).get("user_goal_ids")
             contract = self.control.task_contract
             if call["name"] in {"web_search", "web_fetch"}:
@@ -1842,16 +1843,16 @@ class ApprovalMiddleware(AgentMiddleware):
         call_id = digest([self.control.store.run_id, phase_id, call["id"]])
         argument_hash = digest(call.get("args") or {})
         receipt = await self.control.on_owner_loop(self.control.store.receipt, call_id)
-        if receipt is not None and receipt["arguments_hash"] != argument_hash:
+        if receipt is not None and (receipt["arguments_hash"] != argument_hash or receipt["tool_name"] != call["name"]):
             raise ApprovalConflict("恢复的工具参数与原调用不一致。")
         if receipt is None or receipt["state"] != "completed":
             if message := self._evidence_handoff_gate(request, operation):
                 return message
-        if self.child is not None and call["name"] == "ndt_action" and self.child.operations is not None:
+        if self.child is not None and call["name"] in NATIVE_MESSAGES and self.child.operations is not None:
             from app.ndt.tools import NdtTools
             if isinstance(self.child.operations, NdtTools):
                 try:
-                    await self.child.operations.check_action_permissions(call["args"]["action"])
+                    await self.child.operations.check_action_permissions(action_of(call))
                 except PermissionError:
                     with self.control.state_lock:
                         self.child.info.setdefault("permission_denials", {})[call_id] = {
@@ -1907,17 +1908,17 @@ class ApprovalMiddleware(AgentMiddleware):
             if message := await self._tool_stage_request(request, row["proposal"]["reason_code"]):
                 return message
         read_only = call["name"] in _READ_TOOLS | _CONTROL_TOOLS or (
-            call["name"] == "ndt_action" and operation in READ_ONLY_OPERATIONS | _CONTROL_OPERATIONS)
+            call["name"] in NATIVE_MESSAGES and operation in READ_ONLY_OPERATIONS | _CONTROL_OPERATIONS)
         if self.child is not None and call["name"] in self.child.info.get("read_tools", []):
             read_only = True
-        if call["name"] == "ndt_action" and operation == "software_preflight":
+        if call["name"] in NATIVE_MESSAGES and operation == "software_preflight":
             read_only = False  # A configured plugin may launch a host process.
         mcp_sourced = is_mcp_tool(getattr(request, "tool", None))
         if mcp_sourced:
             declared = await asyncio.to_thread(mcp_read_policy, request.tool)
             read_only = (self.control.task_policy is not None and "read" in self.control.task_policy["effects"]
                          and declared is not None and mcp_read_arguments_match(declared, call.get("args") or {}))
-        resuming_dispatch = (self.child is None and call["name"] == "ndt_action" and operation in _CONTROL_OPERATIONS
+        resuming_dispatch = (self.child is None and call["name"] in NATIVE_MESSAGES and operation in _CONTROL_OPERATIONS
                              and receipt is not None and receipt["state"] == "waiting")
         closing_control = (self.control.task_policy is not None and self.child is None
                            and self.control.research.closing["started"]
@@ -2001,12 +2002,12 @@ class ApprovalMiddleware(AgentMiddleware):
         if self.child is not None and not read_only:
             binding = await self.child.binding(call, runtime=request.runtime)
             if (receipt is None and not mcp_sourced and not binding.get("resource_unavailable")
-                    and call["name"] == "ndt_action" and operation in {"draft_create", "draft_update"}):
+                    and call["name"] in NATIVE_MESSAGES and operation in {"draft_create", "draft_update"}):
                 from app.ndt.tools import NdtTools
                 if isinstance(self.child.operations, NdtTools):
                     # Respect the expert's tool schema before early domain reads.
                     request.tool.args_schema.model_validate(call["args"])
-                    preflight_error = await self.child.operations.preflight_draft(call["args"]["action"])
+                    preflight_error = await self.child.operations.preflight_draft(action_of(call))
             if preflight_error is None and (message := await self._authorize_child_write(call, request, phase_id=phase_id, call_id=call_id,
                     argument_hash=argument_hash, operation=operation, receipt=receipt, binding=binding)):
                 return message
@@ -2037,10 +2038,10 @@ class ApprovalMiddleware(AgentMiddleware):
             return message
         if await self.control.check_stopped():
             return ToolMessage(content="用户已停止执行。", tool_call_id=call["id"], name=call["name"], status="error")
-        if self.child is not None and call["name"] == "ndt_action":
+        if self.child is not None and call["name"] in NATIVE_MESSAGES:
             check_permissions = getattr(self.child.operations, "check_action_permissions", None)
             if callable(check_permissions):
-                await check_permissions(call["args"]["action"])
+                await check_permissions(action_of(call))
         if self.control.task_policy is not None and self.child is not None and not read_only and preflight_error is None:
             if message := await self.control.on_owner_loop(self._reserve_effect, call, call_id, binding, lease):
                 return message
@@ -2065,7 +2066,7 @@ class ApprovalMiddleware(AgentMiddleware):
             file_token = approved_file_versions.set({(guard["sandbox_id"], guard["path"]): binding["resource_version"]})
         try:
             if preflight_error is not None:
-                rejected = await self.child.operations.execute(call["args"]["action"], runtime=request.runtime, preflight_error=preflight_error)
+                rejected = await self.child.operations.execute(action_of(call), runtime=request.runtime, preflight_error=preflight_error)
                 result = ToolMessage(content=json.dumps(rejected, ensure_ascii=False), tool_call_id=call["id"], name=call["name"])
             else:
                 if self.control.task_policy is None:
@@ -2157,8 +2158,8 @@ class ApprovalMiddleware(AgentMiddleware):
     async def _authorize_child_write(self, call, request, *, phase_id, call_id, argument_hash, operation, receipt, binding):
         """Resolve exact write grants or return a saved/blocked outcome."""
         recovered = None
-        if receipt and receipt["state"] in {"started", "unknown"} and self.child.operations is not None and call["name"] == "ndt_action":
-            recovered = await self.child.operations.reconcile_approval_call(call["args"]["action"], call_id, runtime=request.runtime)
+        if receipt and receipt["state"] in {"started", "unknown"} and self.child.operations is not None and call["name"] in NATIVE_MESSAGES:
+            recovered = await self.child.operations.reconcile_approval_call(action_of(call), call_id, runtime=request.runtime)
         if recovered is not None:
             message = ToolMessage(content=json.dumps(recovered, ensure_ascii=False), tool_call_id=call["id"], name=call["name"])
             await self.control.on_owner_loop(self.control.store.record_call, call_id, phase_id=phase_id,
@@ -2194,7 +2195,7 @@ class ApprovalMiddleware(AgentMiddleware):
                  and row["grant"].get("invocation_id") == call_id))), None)
         if granted is None:
             args = call.get("args") or {}
-            action = args.get("action", {})
+            action = action_of(call)
             draft = action.get("draft", {}) if isinstance(action, dict) else {}
             preview = draft.get("content") or args.get("content") or args.get("command") or ""
             if not preview:
@@ -2222,7 +2223,7 @@ class ApprovalMiddleware(AgentMiddleware):
         effects = self.control.task_policy["effects"]
         if binding.get("resource_unavailable"):
             return False
-        if call["name"] == "ndt_action":
+        if call["name"] in NATIVE_MESSAGES:
             from app.ndt.task_outputs import stable_effect_key, task_owned_draft
             from app.ndt.tools import NdtTools
             if not isinstance(self.child.operations, NdtTools):
@@ -2394,7 +2395,7 @@ class ApprovalMiddleware(AgentMiddleware):
         version_changed = False
         try:
             observed = json.loads(result.content) if isinstance(result.content, str) else {}
-            if isinstance(observed, dict) and call["name"] == "ndt_action":
+            if isinstance(observed, dict) and call["name"] in NATIVE_MESSAGES:
                 uncertain_effect = not read_only and (observed.get("effect_status") == "unknown" or
                     observed.get("error_code") in {"tool_failed", "tool_timeout", "agent_interrupted"})
             elif not mcp_sourced and isinstance(observed, dict) and observed.get("effect_status") == "not_started":
@@ -2412,7 +2413,7 @@ class ApprovalMiddleware(AgentMiddleware):
 
     def _record_success(self, call_id, call, result, **knowledge_search):
         """Observe search outcomes before registering successful evidence and actions."""
-        if self.child is not None and call["name"] == "ndt_action":
+        if self.child is not None and call["name"] in NATIVE_MESSAGES:
             authorization = self.child.info.get("write_authorizations", {}).get(call_id)
             if authorization:
                 try:
@@ -2464,8 +2465,7 @@ class ApprovalMiddleware(AgentMiddleware):
         tools = set(info["tools"])
         standard_lookup_tools = STANDARD_OPERATIONS | _CONTROL_TOOLS | _WORKER_ONLY_TOOLS
         if info.get("expert_role") == "ndt-standards-expert" and not info.get("successful_calls"):
-            # The project standards expert also exposes its read-only operation wrapper.
-            standard_lookup_tools |= READ_ONLY_OPERATIONS | {"ndt_action"}
+            standard_lookup_tools |= READ_ONLY_OPERATIONS | {"ndt_action", *(k for k, op in EXPERT_TOOLS.items() if op in READ_ONLY_OPERATIONS)}
         if (self.document_kind is not None or not tools & STANDARD_SEARCH_OPERATIONS
                 or tools - standard_lookup_tools
                 or info.get("knowledge_reads") or self._acceptance_gaps() or self._pending_stage_approval() is not None):

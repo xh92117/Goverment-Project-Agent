@@ -49,9 +49,9 @@ def test_expert_overrides_preserve_tool_boundary():
     config.subagents.agents["ndt-plan-engineer"] = SubagentOverrideConfig(model="specialist", max_turns=7, timeout_seconds=17, skills=["ndt-inspection-planning"])
     expert = expert_configs({"ndt-plan-engineer": "plan"}, config)["ndt-plan-engineer"]
     assert (expert.model, expert.max_turns, expert.timeout_seconds, expert.skills) == ("specialist", 7, 17, ["ndt-inspection-planning", "web-research"])
-    from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS
+    from app.ndt.experts import expert_tool_names
 
-    assert expert.tools == ["ndt_action", *sorted(KNOWLEDGE_OPERATIONS)]
+    assert expert.tools == sorted(expert_tool_names("ndt-plan-engineer"))
     assert "子智能体" in expert.system_prompt and "mandatory policy" not in expert.system_prompt
 
 

@@ -13,6 +13,10 @@ import yaml
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 
+FILE_TASK = "STANDALONE_FILE_SMOKE 处理本次上传的文件，写入 answer.md"
+FILE_BODY = "# 处理结果\n\n42\n"
+PROJECT_RESULT = "合成模型流程检查完成。"
+
 
 async def agent_probe(client, sessions):
     config_path = Path(os.environ["AGENT_BASE_CONFIG_PATH"]).resolve()
@@ -27,6 +31,7 @@ async def agent_probe(client, sessions):
     child_results = []
     file_deliveries = []
     file_reads = []
+    selected_inputs = {}
 
     @model_app.post("/v1/chat/completions")
     async def complete(request: Request):
@@ -38,99 +43,70 @@ async def agent_probe(client, sessions):
             names -= memory_tools
         has_stage_progress = "stage_progress" in names
         names.discard("stage_progress")
-        has_delivery = "ndt_delivery" in names
-        names.discard("ndt_delivery")
-        is_parent = names == {"ndt_action", "ask_clarification"}
         messages = body["messages"]
         tool_messages = [message for message in messages if message["role"] == "tool"]
         file_mode = "STANDALONE_FILE_SMOKE" in json.dumps(messages, ensure_ascii=False)
-        user_task = next((m["content"] for m in reversed(messages) if m["role"] == "user" and not m.get("name")), "")
+        user_task = FILE_TASK if file_mode else "读取当前项目"
 
         def invoke(name, call_id, arguments):
             return {"tool_calls": [{"index": 0, "id": call_id, "type": "function", "function": {
                 "name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}}]}, "tool_calls"
 
-        def delivered(text):
-            if not has_delivery:
-                return {"content": text}, "stop"
-            source_ids = [tool_messages[-1]["tool_call_id"]]
-            return invoke("ndt_delivery", "lead-delivery", {"kind": "professional", "answer": text,
-                "source_call_ids": source_ids, "goal_results": [{"goal_id": "g1", "status": "completed",
-                    "answer": text, "source_call_ids": source_ids}]})
-
-        if names == {"review_child_request"}:
+        review = next((m for m in reversed(messages) if m.get("name") == "result_review"), None)
+        if "submit_delivery" in names and review:
+            item, = json.loads(review["content"].split("\n", 1)[1])
+            assert item["original_result"] == (FILE_BODY if file_mode else PROJECT_RESULT)
+            (file_deliveries if file_mode else received).append(item)
+            delta, finish = invoke("submit_delivery", "lead-delivery", {"kind": "general", "goal_results": [{
+                "goal_id": "g1", "status": "completed", "answer": "", "source_call_ids": [item["source_call_id"]],
+                "result_ref": item["result_ref"], "review_note": "已按用户需求核对交付原文、完整内容和依据。"}]})
+        elif names == {"review_child_request"}:
             proposal = json.loads(messages[-1]["content"])
-            assert proposal["operation"] == "write_conversation_file" and file_mode, proposal["operation"]
+            assert proposal["operation"] == "stage_continue" and file_mode, proposal["operation"]
             delta, finish = invoke("review_child_request", "lead-approval-review", {
-                "decision": "present", "summary": "已核对本次文件交付的任务范围，请确认写入会话文件。"})
-        elif messages[-1].get("name") == "goal_intake":
-            assert has_delivery and user_task
-            delta, finish = invoke("ndt_delivery", "lead-intake", {"kind": "route",
-                "routes": [{"outcome_basis": user_task, "task": user_task, "role": "outcome", "need": "expert" if file_mode else "project",
-                            "output": "answer", "operation": "read"}]})
-        elif has_stage_progress and (not names or (tool_messages and (not file_mode or len(tool_messages) >= 2))):
-            summary = "文件已处理，请在会话文件区下载。" if file_mode else "合成模型流程检查完成。"
+                "decision": "present", "summary": "已读取上传内容，请确认继续下一阶段，写入会话文件。"})
+        elif names == {"route_request"}:
+            goal = {"outcome_basis": user_task, "task": user_task, "role": "outcome", "output": "answer"}
+            if file_mode:
+                catalog = next(m for m in messages if m.get("name") == "input_catalog")
+                source, = json.loads(catalog["content"].splitlines()[-1])
+                assert source["filename"] == "input.csv"
+                selected_inputs["input_ref"] = source["input_ref"]
+                goal.update(need="provided_material", operation="compose", input_refs=[source["input_ref"]],
+                            delivery_target={"kind": "conversation_file", "filename": "answer.md"})
+            else:
+                goal.update(need="project", operation="read", constraints={"project_reads": ["project"]})
+            delta, finish = invoke("route_request", "lead-intake", {"mode": "delegate", "goals": [goal]})
+        elif "delegate_temporary" in names:
+            assert not file_mode  # Attached files use contract dispatch.
+            delta, finish = invoke("delegate_temporary", "project-call", {"role": "项目背景整理人员",
+                "task": user_task, "user_goal_ids": ["g1"], "tools": ["get_project"]})
+        elif file_mode and not tool_messages:
+            assert names == {"read_conversation_file", "write_conversation_file"}
+            delta, finish = invoke("read_conversation_file", "file-read", {"input_ref": selected_inputs["input_ref"]})
+        elif file_mode and len(tool_messages) == 1:
+            assert "42" in tool_messages[0]["content"], tool_messages[0]
+            file_reads.append(tool_messages[0])
+            assert has_stage_progress
+            delta, finish = invoke("stage_progress", "stage-read", {
+                "outcome": "partial", "summary": "已读取上传内容。", "remaining": ["写入 answer.md"]})
+        elif file_mode and not any(m["tool_call_id"] == "file-write" for m in tool_messages):
+            assert "write_conversation_file" in names, names
+            delta, finish = invoke("write_conversation_file", "file-write", {"filename": "answer.md", "content": FILE_BODY})
+        elif not tool_messages:
+            assert "get_project" in names, names
+            delta, finish = invoke("get_project", "read-project", {})
+        else:
+            assert has_stage_progress
             if file_mode:
                 assert "/mnt/user-data/outputs/" in tool_messages[-1]["content"]
             else:
                 value = json.loads(tool_messages[-1]["content"])
                 assert value["data"]["project_id"] == "agent-only-a"
                 child_results.append(value)
-            delta = {"tool_calls": [{"index": 0, "id": "stage-report", "type": "function", "function": {
-                "name": "stage_progress", "arguments": json.dumps({"outcome": "complete", "summary": summary, "remaining": []}, ensure_ascii=False)}}]}
-            finish = "tool_calls"
-        elif file_mode and names == {"read_conversation_file", "write_conversation_file"}:
-            if len(tool_messages) == 0:
-                delta = {"tool_calls": [{"index": 0, "id": "file-read", "type": "function", "function": {"name": "read_conversation_file", "arguments": json.dumps({"filename": "input.csv"})}}]}
-                finish = "tool_calls"
-            elif len(tool_messages) == 1:
-                assert "42" in tool_messages[-1]["content"], tool_messages[-1]
-                file_reads.append(tool_messages[-1])
-                delta = {"tool_calls": [{"index": 0, "id": "file-write", "type": "function", "function": {"name": "write_conversation_file", "arguments": json.dumps({"filename": "answer.md", "content": "# 处理结果\n\n42\n"}, ensure_ascii=False)}}]}
-                finish = "tool_calls"
-            else:
-                assert "/mnt/user-data/outputs/" in tool_messages[-1]["content"], tool_messages[-1]
-                delta, finish = delivered("文件已处理，请在会话文件区下载。")
-        elif file_mode and is_parent:
-            if tool_messages:
-                value = json.loads(tool_messages[-1]["content"])
-                assert value["data"]["expert"] == "temporary" and value["data"]["execution_status"] == "completed", value
-                file_deliveries.append(value)
-                delta, finish = delivered("文件已处理，请在会话文件区下载。")
-            else:
-                assert "<uploaded_files>" in json.dumps(messages, ensure_ascii=False), messages
-                delta, finish = invoke("ndt_action", "file-delegate", {"action": {"operation": "delegate_temporary",
-                    "role": "会话文本处理", "task": user_task, "user_goal_ids": ["g1"],
-                    "tools": ["read_conversation_file", "write_conversation_file"]}})
-        elif tool_messages:
-            assert is_parent or names == {"ndt_action"}
-            value = json.loads(tool_messages[-1]["content"])
-            if is_parent:
-                assert value["data"]["expert"] == "temporary"
-                assert value["data"]["role"] == "项目背景整理人员"
-                assert value["data"]["answer"] == "合成模型流程检查完成。"
-                received.append(value)
-            else:
-                assert value["data"]["project_id"] == "agent-only-a"
-                child_results.append(value)
-            delta, finish = delivered("合成模型流程检查完成。") if is_parent else ({"content": "合成模型流程检查完成。"}, "stop")
-        else:
-            assert is_parent or names == {"ndt_action"}
-            delta = {
-                "tool_calls": [
-                    {
-                        "index": 0,
-                        "id": "project-call",
-                        "type": "function",
-                        "function": {
-                            "name": "ndt_action",
-                            "arguments": json.dumps({"action": {"operation": "delegate_temporary", "role": "项目背景整理人员",
-                                "task": user_task, "user_goal_ids": ["g1"], "tools": ["ndt_action"]} if is_parent else {"operation": "project"}}),
-                        },
-                    }
-                ]
-            }
-            finish = "tool_calls"
+            delta, finish = invoke("stage_progress", "stage-report", {
+                "outcome": "complete", "summary": "文件已处理，请在会话文件区下载。" if file_mode else PROJECT_RESULT,
+                "result_body": FILE_BODY if file_mode else PROJECT_RESULT, "remaining": []})
         if body.get("stream"):
 
             async def events():
@@ -181,6 +157,8 @@ async def agent_probe(client, sessions):
         config = yaml.safe_load(original_config)
         config.setdefault("subagents", {})["enabled"] = True
         config["subagents"]["timeout_seconds"] = 35
+        # File creation is authorized by the task. Use the stage boundary to test explicit consent.
+        config["subagents"].setdefault("approvals", {})["max_tool_calls_per_phase"] = 1
         config["models"] = [
             {
                 "name": "ndt-smoke",
@@ -254,6 +232,7 @@ async def agent_probe(client, sessions):
                     "stream_mode": ["messages", "updates", "custom"],
                     "context": {
                         "project_id": "agent-only-a",
+                        "ndt_web_search_enabled": False,
                         "user_id": "forged",
                         "subagent_enabled": True,
                         "is_bootstrap": True,
@@ -321,23 +300,25 @@ async def conversation_file_probe(client, sessions, post, origin, file_deliverie
         base + "/runs/wait",
         {
             "assistant_id": "ndt",
-            "input": {"messages": [{"type": "human", "content": "STANDALONE_FILE_SMOKE 处理本次上传的文件", "additional_kwargs": {"files": [{"filename": file_info["filename"], "size": file_info["size"]}]}}]},
-            "context": {"project_id": "", "ndt_mode": "general", "subagent_enabled": True},
+            "input": {"messages": [{"type": "human", "content": FILE_TASK, "additional_kwargs": {"files": [{"filename": file_info["filename"], "size": file_info["size"]}]}}]},
+            "context": {"project_id": "", "ndt_mode": "general", "subagent_enabled": True, "ndt_auto_approve_tools": False, "ndt_web_search_enabled": False},
         },
     )
     runs = await client.get(base + "/runs")
     run = runs.json()[0]
     assert run["status"] == "waiting_approval", runs.text
     assert len(file_reads) == 1 and not file_deliveries
+    assert (await client.get(base + "/artifacts")).json()["total"] == 0
     approvals_path = base + f"/runs/{run['run_id']}/approvals"
     approvals = (await client.get(approvals_path)).json()
     proposal = next(row for row in approvals["approvals"] if row["state"] == "pending")
-    assert proposal["summary"] == "已核对本次文件交付的任务范围，请确认写入会话文件。", proposal
+    assert proposal["kind"] == "stage", proposal
+    assert proposal["summary"] == "已读取上传内容，请确认继续下一阶段，写入会话文件。", proposal
     # Ordinary messages cannot substitute for selecting an approval option.
     denied = await client.post(base + "/runs", json={"assistant_id": "ndt", "input": {"messages": [{"type": "human", "content": "continue"}]},
               "context": {"project_id": "", "ndt_mode": "general"}}, headers={"Origin": origin, "X-CSRF-Token": client.cookies.get("csrf_token", "")})
     assert denied.status_code == 409, denied.text
-    decision = {"option_id": "once", "revision": proposal["revision"], "idempotency_key": "smoke-explicit-file-write"}
+    decision = {"option_id": "once", "revision": proposal["revision"], "idempotency_key": "smoke-explicit-next-stage"}
     await post(approvals_path + f"/{proposal['approval_id']}/decision", decision)
     async with asyncio.timeout(30):
         while True:
@@ -352,7 +333,7 @@ async def conversation_file_probe(client, sessions, post, origin, file_deliverie
     artifact = listed.json()["artifacts"][0]
     assert artifact["name"].endswith("-answer.md")
     downloaded = await client.get(artifact["download_url"])
-    assert downloaded.status_code == 200 and downloaded.content == "# 处理结果\n\n42\n".encode(), downloaded.text
+    assert downloaded.status_code == 200 and downloaded.content == FILE_BODY.encode(), downloaded.text
 
     client.cookies = httpx.Cookies(sessions["owner-b"])
     for path in (base + "/uploads/list", base + "/artifacts", artifact["download_url"]):

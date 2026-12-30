@@ -141,11 +141,15 @@ def test_rebuilt_lead_defers_extra_jobs_to_the_next_turn(ndt, monkeypatch, initi
     from deerflow.config.agents_config import AgentConfig
 
     first, second = "核对领料数量", "核对登记日期"
+    def assign(task, goal, key):
+        return {"name": "delegate_temporary", "id": key,
+                "args": {"user_goal_ids": [goal], "role": "reader", "task": task, "tools": []}}
+
     lead = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": "route_request", "id": "route", "args": {
         "mode": "delegate", "goals": [{"role": "outcome", "task": task, "need": "expert",
             "outcome_basis": "核对所问事项", "output": "answer", "operation": "read"} for task in (first, second)]}}]), AIMessage(content="", tool_calls=[
-        dispatch(first, "g1", "one"), dispatch(second, "g2", "excess")]),
-        AIMessage(content="", tool_calls=[dispatch(second, "g2", "later")]),
+        assign(first, "g1", "one"), assign(second, "g2", "excess")]),
+        AIMessage(content="", tool_calls=[assign(second, "g2", "later")]),
         AIMessage(content="", tool_calls=[{"name": "submit_delivery", "id": "review", "args": {"kind": "professional",
             "goal_results": [{"goal_id": "g1", "answer": "七件。", "source_call_ids": ["one"]},
                              {"goal_id": "g2", "answer": "周四。", "source_call_ids": ["later"]}]}}])])
@@ -182,7 +186,7 @@ def test_mixed_worker_needs_local_evidence_for_a_project_goal(ndt, monkeypatch, 
                                           name="web_search", description="Search the fixture catalogue"),
              StructuredTool.from_function(lambda url: {"status": "ok", "content": BODY},
                                           name="web_fetch", description="Read a fixture source")]
-    worker = CaptureModel(responses=[*([call("ndt_action", {"action": {"operation": "project"}}, "project")] if read_project else []),
+    worker = CaptureModel(responses=[*([call("get_project", {}, "project")] if read_project else []),
         call("web_search", {"query": "适用范围"}, "search"), call("web_fetch", {"url": URL}, "fetch"),
         call("research_progress", {"outcome": "complete", "summary": "已核对目录。", "claims": [{
             "goal_id": "g1", "evidence_id": evidence_id, "quote": BODY[:30]}]}, "progress"), AIMessage(content="核对完毕。")])

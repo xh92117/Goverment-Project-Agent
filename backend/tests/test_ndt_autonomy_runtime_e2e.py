@@ -36,7 +36,7 @@ from test_runtime_lifecycle_e2e import (
     _register_user,
     _reset_process_singletons,
     _wait_for_status,
-    isolated_deer_flow_home,
+    isolated_deer_flow_home as isolated_deer_flow_home,
 )
 
 pytestmark = pytest.mark.no_auto_user
@@ -82,9 +82,9 @@ class _Scenario:
         if "review_child_request" in self.lead.tool_sets[-1]:
             return _call("review_child_request", {"decision": "present", "summary": "本次申请范围已核对，保持原任务并交用户确认。"}, "approval-review")
         if self.overwrite:
-            handoff = next((m for m in reversed(messages) if m.type == "tool" and m.name == "ndt_action"), None)
+            handoff = next((m for m in reversed(messages) if m.type == "tool" and m.name == "delegate_temporary"), None)
             if handoff:
-                return _call("ndt_delivery", {"kind": "general", "goal_results": [{
+                return _call("submit_delivery", {"kind": "general", "goal_results": [{
                     "goal_id": "g1", "status": "partial", "answer": "已按明确决定覆盖文件；原有文件不作为本任务新建成果。",
                     "source_call_ids": [handoff.tool_call_id],
                 }]}, "review-partial")
@@ -92,13 +92,13 @@ class _Scenario:
         if review:
             item = json.loads(review.content.split("\n", 1)[1])[0]
             assert item["original_result"] == BODY
-            return _call("ndt_delivery", {"kind": "general", "goal_results": [{
+            return _call("submit_delivery", {"kind": "general", "goal_results": [{
                 "goal_id": "g1", "status": "completed", "answer": "",
                 "source_call_ids": [item["source_call_id"]], "result_ref": item["result_ref"],
                 "review_note": "逐字核对原文与指定文件交付，文本和换行完整。",
             }]}, "review")
         assert any(m.name == "goal_intake" for m in messages), [m.name for m in messages]
-        return _call("ndt_delivery", {"kind": "route", "routes": [{
+        return _call("route_request", {"mode": "delegate", "goals": [{
             "role": "outcome", "outcome_basis": "需要保存并交付给定文本", "task": self.question,
             "need": "self_contained", "output": "answer", "operation": "compose",
             "delivery_target": {"kind": "conversation_file", "filename": "recovery.txt"},

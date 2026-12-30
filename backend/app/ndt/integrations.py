@@ -15,6 +15,7 @@ from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool, Tool
 from pydantic import BaseModel, Field, create_model
 
+from deerflow.tools.ndt_protocol import TOOL_OPERATIONS
 from app.ndt.json_utils import canonical_json_hash
 from app.ndt.research import canonical_url, reader_marked_truncated, source_withdrawn_response, split_reader_notes, webpage_prose
 from app.ndt.standard_catalog_search import OFFICIAL_CATALOG_PROVIDER, official_catalog_query, official_catalog_search
@@ -63,7 +64,7 @@ def isolated_execution_enabled(app_config):
 def temporary_tools(app_config, integrations=(), *, conversation_files=False):
     """Server-owned capability catalog; a generated role cannot expand it."""
     forbidden = {
-        "ndt_action", "research_progress", "research_review", "research_extend", "report_source_review", "stage_progress", "ask_clarification", "task", "memory_search", "memory_get",
+        "ndt_action", *TOOL_OPERATIONS, "research_progress", "research_review", "research_extend", "report_source_review", "stage_progress", "ask_clarification", "task", "memory_search", "memory_get",
         "delegate", "delegate_temporary", "setup_agent", "update_agent", "skill_manage",
         "read_conversation_file", "write_conversation_file", "read_tool_output", "read_knowledge_handoff", *SANDBOX_TOOL_NAMES,
     }
@@ -657,7 +658,7 @@ def external_tools(app_config):
         for tool in get_cached_mcp_tools():
             tag_mcp_tool(tool)
             tools.append(tool)
-    seen = {"ndt_action", "ask_clarification"}
+    seen = {"ndt_action", *TOOL_OPERATIONS, "ask_clarification"}
     for tool in tools:
         if tool.name in seen:
             raise ValueError(f"Duplicate NDT tool: {tool.name}")

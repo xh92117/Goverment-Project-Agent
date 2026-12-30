@@ -15,6 +15,7 @@ from typing import Any
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import ToolMessage
 
+from deerflow.tools.ndt_protocol import EXPERT_TOOLS
 from deerflow.runtime.serialization import public_trace_entry
 from deerflow.tools.results import tool_result_status
 
@@ -253,11 +254,15 @@ class ExecutionCallback(BaseCallbackHandler):
             return
         rid = str(run_id)
         name = (serialized or {}).get("name", "工具")
-        action = (inputs or {}).get("action")
-        if name == "ndt_action" and isinstance(action, dict) and isinstance(action.get("operation"), str):
-            name = "ndt:" + action["operation"]
-            if name == "ndt:resume" and isinstance(action.get("action_id"), str):
-                self.resume_requests[rid] = action["action_id"]
+        args = inputs or {}
+        if name == "ndt_action" and isinstance(args.get("action"), dict):
+            args = args["action"]
+            if isinstance(args.get("operation"), str):
+                name = "ndt:" + args["operation"]
+        elif name in EXPERT_TOOLS:
+            name = "ndt:" + EXPERT_TOOLS[name]
+        if name == "ndt:resume" and isinstance(args.get("action_id"), str):
+            self.resume_requests[rid] = args["action_id"]
         call_id = kwargs.get("tool_call_id")
         identity = f"tool:{self.actor}:{call_id}" if call_id else "tool:" + rid
         self.tools[rid] = identity

@@ -84,17 +84,19 @@ def test_standards_web_tools_require_orchestrator_authorization(ndt, monkeypatch
         "search_public_knowledge", "search_private_knowledge", "read_public_evidence", "read_private_evidence",
         "search_public_standards", "search_private_standards", "read_public_standard", "read_private_standard",
     }
-    assert set(model.bound_names) == {"ndt_action", "web_search", "web_fetch", "research_progress"} | knowledge_names
+    assigned = {"get_project", "list_actions", "list_deliverables", "read_draft", "web_search", "web_fetch", "research_progress"} | knowledge_names
+    assert set(model.bound_names) == assigned
     trace = asyncio.run(ndt.trace())
     assert any(row["operation"] == f"search_{scope}_standards" and row["state"] == "succeeded" for row in trace)
     premature = asyncio.run(ndt.execute({"operation": "delegate", "expert": "ndt-standards-expert", "task": "Find official directory", "allow_web": True}))
     assert premature["state"] == "failed" and premature["error_code"] == "permission_denied"
     online = asyncio.run(ndt.execute({"operation": "delegate", "expert": "ndt-standards-expert", "task": "Check local evidence", "allow_web": True, "local_check_action_id": local["action_id"]}))
     assert online["state"] == "succeeded"
-    assert set(model.bound_names) == {"ndt_action", "web_search", "web_fetch", "research_progress"} | knowledge_names
+    assert set(model.bound_names) == assigned
     online_plan = asyncio.run(ndt.execute({"operation": "delegate", "expert": "ndt-plan-engineer", "task": "Plan", "allow_web": True}))
     assert online_plan["state"] == "succeeded"
-    assert set(model.bound_names) == {"ndt_action", "web_search", "web_fetch", "research_progress"} | knowledge_names
+    assert set(model.bound_names) == assigned | {"list_datasets", "get_dataset", "get_capabilities",
+        "list_published_results", "list_software", "get_software_sop", "preflight_software"}
 
 
 def test_standards_web_authorization_does_not_count_generic_knowledge_search(ndt, monkeypatch):
@@ -136,8 +138,8 @@ def test_quality_reviewer_can_page_through_long_draft(ndt, monkeypatch):
     draft = asyncio.run(ndt.datasets.projects.create_deliverable(ndt.project_id, NdtDeliverableCreateRequest(
         kind="report", title="Long report", content=content, published_result_ids=[published]), idempotency_key="long"))
     model = CaptureModel(responses=[
-        AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "draft_read", "deliverable_id": draft.deliverable_id}}, "id": "read"}]),
-        AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "draft_read", "deliverable_id": draft.deliverable_id, "offset": 16000, "expected_version": draft.version}}, "id": "middle"}]),
+        AIMessage(content="", tool_calls=[{"name": "read_draft", "args": {"deliverable_id": draft.deliverable_id}, "id": "read"}]),
+        AIMessage(content="", tool_calls=[{"name": "read_draft", "args": {"deliverable_id": draft.deliverable_id, "offset": 16000, "expected_version": draft.version}, "id": "middle"}]),
         AIMessage(content="review completed"),
     ])
     delegate, _ = real_delegate(ndt, monkeypatch, model)
@@ -163,7 +165,7 @@ def test_cancelled_delegate_joins_child_and_prevents_late_draft(ndt, monkeypatch
 
     monkeypatch.setattr(type(ndt), "dispatch", delayed)
     model = CaptureModel(responses=[
-        AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "draft_create", "draft": {"kind": "report", "title": "Written after stop", "content": "late content"}, "idempotency_key": "late-save"}}, "id": "save"}], usage_metadata={"input_tokens": 30, "output_tokens": 10, "total_tokens": 40}),
+        AIMessage(content="", tool_calls=[{"name": "create_draft", "args": {"draft": {"kind": "report", "title": "Written after stop", "content": "late content"}, "idempotency_key": "late-save"}, "id": "save"}], usage_metadata={"input_tokens": 30, "output_tokens": 10, "total_tokens": 40}),
         AIMessage(content="saved"),
     ])
     delegate, executor = real_delegate(ndt, monkeypatch, model)

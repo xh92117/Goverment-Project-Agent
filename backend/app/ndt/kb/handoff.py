@@ -14,6 +14,8 @@ from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.ndt.tool_protocol import action_of
+from deerflow.tools.ndt_protocol import LEAD_MESSAGES
 from app.ndt.delegation import delegation_effect_unknown, delegation_rejection, project_handoff_messages
 from app.ndt.json_utils import canonical_json_hash
 from app.ndt.kb.access_sop import STANDARD_READ_OPERATIONS, STANDARD_SEARCH_OPERATIONS
@@ -767,13 +769,13 @@ def _handoffs_in_turn(messages):
             continue
         try:
             call = calls[message.tool_call_id]
-            operation = (call.get("args", {}).get("action") or {}).get("operation")
-            if message.status == "error" and not (message.name == call["name"] == "ndt_action" and operation == "plan"):
+            operation = action_of(call).get("operation")
+            if message.status == "error" and not (message.name == call["name"] in LEAD_MESSAGES and operation == "plan"):
                 continue
             payload = json.loads(message.content)
             if message.name == "read_knowledge_handoff" and call["name"] == message.name:
                 pages.setdefault((payload["handoff_id"], payload["manifest_sha256"]), set()).add(payload["page"])
-            if message.name != "ndt_action" or call["name"] != "ndt_action":
+            if message.name != call["name"] or message.name not in LEAD_MESSAGES:
                 continue
             if operation not in {"delegate", "delegate_temporary", "plan"}:
                 continue

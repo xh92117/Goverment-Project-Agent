@@ -16,8 +16,7 @@ from test_ndt_stage4 import gateway as gateway
 from test_ndt_stage7 import ndt as ndt
 
 from app.ndt import agent, integrations
-from app.ndt.experts import expert_configs
-from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS
+from app.ndt.experts import expert_configs, expert_tool_names
 from deerflow.agents.memory.project import ProjectMemoryStorage, create_empty_project_memory
 from deerflow.agents.memory.summarization_hook import memory_flush_hook
 from deerflow.agents.memory.updater import MemoryUpdater
@@ -41,7 +40,7 @@ def test_external_tools_and_research_experts_use_explicit_configuration(monkeypa
     assert {tool.name for tool in integrations.external_tools(config)} == {"web_search", "web_fetch"}
     prompts = yaml.safe_load((project_root() / "configs/ndt.experts.yaml").read_text(encoding="utf-8"))
     experts = expert_configs(prompts, config)
-    assert all(set(expert.tools) == {"ndt_action", "web_search", "web_fetch"} | KNOWLEDGE_OPERATIONS for expert in experts.values())
+    assert all(set(expert.tools) == {"web_search", "web_fetch"} | expert_tool_names(expert.name) for expert in experts.values())
     fake = StructuredTool.from_function(lambda query: query, name="policy_lookup", description="Test MCP tool")
     monkeypatch.setattr(ExtensionsConfig, "from_file", lambda: SimpleNamespace(get_enabled_mcp_servers=lambda: {"policy": object()}))
     monkeypatch.setattr(integrations, "get_cached_mcp_tools", lambda: [fake])
@@ -49,9 +48,10 @@ def test_external_tools_and_research_experts_use_explicit_configuration(monkeypa
     assert {tool.name for tool in integrations.external_tools(config)} == {"web_search", "web_fetch"}
     monkeypatch.setattr(integrations, "get_current_user", lambda: SimpleNamespace(system_role="admin"))
     assert integrations.external_tools(config)[-1].invoke({"query": "test"}) == "test"
-    fake.name = "ndt_action"
-    with pytest.raises(ValueError, match="Duplicate NDT tool"):
-        integrations.external_tools(config)
+    for reserved in ("ndt_action", "get_project", "submit_analysis", "delegate_expert", "create_plan"):
+        fake.name = reserved
+        with pytest.raises(ValueError, match="Duplicate NDT tool"):
+            integrations.external_tools(config)
 
 
 def test_ndt_web_fetch_only_reads_current_worker_search_results():

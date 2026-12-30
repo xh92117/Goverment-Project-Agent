@@ -26,7 +26,9 @@ from deerflow.runtime.user_context import reset_current_user, set_current_user
 class ExpertModel(FakeMessagesListChatModel):
     def bind_tools(self, tools, **kwargs):
         assert {tool.name for tool in tools} == {
-            "ndt_action", "search_public_knowledge", "search_private_knowledge",
+            "get_project", "list_actions", "list_deliverables", "read_draft", "list_datasets", "get_dataset",
+            "get_capabilities", "list_published_results", "list_software", "get_software_sop", "preflight_software",
+            "search_public_knowledge", "search_private_knowledge",
             "read_public_evidence", "read_private_evidence",
             "search_public_standards", "search_private_standards",
             "read_public_standard", "read_private_standard",
@@ -69,8 +71,8 @@ def test_real_expert_scheduler_scope_and_trace(ndt, monkeypatch):
 
     model = ExpertModel(
         responses=[
-            AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "project"}}, "id": "facts"}]),
-            AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate", "expert": "ndt-report-writer", "task": "forbidden"}}, "id": "nested"}]),
+            AIMessage(content="", tool_calls=[{"name": "get_project", "args": {}, "id": "facts"}]),
+            AIMessage(content="", tool_calls=[{"name": "delegate_expert", "args": {"expert": "ndt-report-writer", "task": "forbidden"}, "id": "nested"}]),
             AIMessage(content="已读取项目；不能再次委派。缺少检测软件不妨碍方案草稿。"),
         ]
     )
@@ -121,7 +123,10 @@ def test_modes_and_server_delegation_switch(ndt, monkeypatch, enabled, mode):
     assert graph["mode"] == "general" and graph["operations"] is not None
     assert graph["project_intake"] is enabled and graph["delegation_enabled"] is enabled
     assert ("ndt-plan-engineer" in graph["system_prompt"]) is enabled
-    assert {tool.name for tool in graph["tools"]} == {"ndt_action", "ask_clarification", "read_knowledge_handoff"}
+    expected = {"create_plan", "inspect_plan", "resume_plan", "ask_clarification", "read_knowledge_handoff"}
+    if enabled:
+        expected.update({"delegate_expert", "delegate_temporary"})
+    assert {tool.name for tool in graph["tools"]} == expected
     summary = next(item for item in graph["middleware"] if isinstance(item, AgentBaseSummarizationMiddleware))
     assert not any(isinstance(item, ResearchMiddleware) for item in graph["middleware"])
     assert summary._summary_model.bound is summary_model

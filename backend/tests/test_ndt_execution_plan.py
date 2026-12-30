@@ -353,7 +353,7 @@ def test_required_dependency_reads_gate_project_tools_in_the_worker(ndt, monkeyp
 
     source_text = "复核通过的上游正文"
     digest = hashlib.sha256(source_text.encode()).hexdigest()
-    project = {"name": "ndt_action", "args": {"action": {"operation": "project"}}}
+    project = {"name": "get_project", "args": {}}
     model = CaptureModel(responses=[
         AIMessage(content="", tool_calls=[{**project, "id": "too-early"}]),
         AIMessage(content="", tool_calls=[{"name": "read_dependency", "id": "required-read", "args": {"node_id": "source", "sha256": digest}}]),
@@ -363,7 +363,7 @@ def test_required_dependency_reads_gate_project_tools_in_the_worker(ndt, monkeyp
     ndt.delegate, _ = real_delegate(ndt, monkeypatch, model)
     source = PlanNode(node_id="source", worker="temporary", role="reader", task="source", review_answer=True)
     child = PlanNode(node_id="child", worker="temporary", role="reader", task="child", depends_on=["source"],
-                     required_dependency_reads=["source"], acceptance="ndt_action_verified", tools=["ndt_action"],
+                     required_dependency_reads=["source"], acceptance="ndt_action_verified", tools=["get_project"],
                      required_operations=["project"])
 
     async def exercise():

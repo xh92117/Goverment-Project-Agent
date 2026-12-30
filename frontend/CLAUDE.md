@@ -48,6 +48,8 @@ NDT 对话的阶段授权使用流内卡片，读取服务端选项并要求明�
 
 默认入口是 `/workspace/ndt`。`features/ndt/agentic-shell.tsx` 负责 NDT、知识库、设置页的账号外壳。旧申报组件和 API 位于 `src/legacy/declaration`，仅显式开启 `NEXT_PUBLIC_NDT_LEGACY_ENABLED=true` 后允许进入；旧路由默认重定向 NDT。兼容外壳延迟加载。共享聊天流、消息、上传和导出仍在 `features/chat` 等通用模块，不要再次混入申报提示词或默认 assistant。
 
+`features/chat/api.ts` 负责 NDT 工具卡片。接入新工具时对照后端 `deerflow/tools/ndt_protocol.py` 更新中文标签、摘要和回执状态。历史 `ndt_action` 仍从 `args.action` 取值。草稿卡片仅展示标题，测试应覆盖新旧消息及审批等待状态。
+
 ## 必须保持
 
 - 每次运行显式传 `agentId: "ndt"`，并绑定当前账号、项目或明确的独立范围、模式。后端校验是最终权限边界，不能只依赖前端隐藏按钮。

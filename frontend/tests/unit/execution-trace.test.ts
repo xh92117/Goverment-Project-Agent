@@ -13,6 +13,26 @@ const trace = (revision: number, text: string, reset = false): ExecutionTrace =>
 afterEach(() => vi.unstubAllGlobals());
 
 describe("execution trace", () => {
+  it("shows flat and historical NDT assignments without displaying draft content", () => {
+    const call = (name: string, args: unknown) => extractStreamActions({
+      type: "ai", tool_calls: [{ id: "dispatch", name, args }],
+    })[0];
+    const job = { role: "资料核对员", task: "核对编号" };
+    expect(call("delegate_temporary", job)?.detail).toBe("资料核对员：核对编号");
+    expect(call("ndt_action", { action: { operation: "delegate_temporary", ...job } })?.detail)
+      .toBe("资料核对员：核对编号");
+    expect(call("delegate_expert", JSON.stringify({ expert: "ndt-report-writer", task: "起草" }))?.detail)
+      .toBe("报告专家：起草");
+    expect(call("create_plan", { nodes: [{}, {}] })?.detail).toBe("2 个任务节点");
+    expect(call("inspect_plan", { node_id: "verify" })?.detail).toBe("节点 verify");
+    expect(call("resume_plan", { expected_revision: 2 })?.detail).toBe("计划修订 2");
+    expect(call("create_draft", { draft: { title: "检测方案", content: "内部原文" } })?.detail).toBe("检测方案");
+    expect(toolLabel("get_analysis_result")).toBe("读取分析结果");
+    expect(extractStreamActions({ type: "tool", name: "publish_result", tool_call_id: "publish",
+      content: JSON.stringify({ state: "waiting_approval" }) })[0])
+      .toMatchObject({ status: "waiting", wait_reason: "approval", title: "发布分析结果等待处理" });
+  });
+
   it("distinguishes confirmed zero, unknown and failed receipts, including old message envelopes", () => {
     const result = (content: unknown, fields = {}) => extractStreamActions({ type: "tool", name: "web_search", tool_call_id: "q", content, ...fields })[0];
     expect(result("redacted", { result_status: "no_results" })?.title).toContain("0 条结果");

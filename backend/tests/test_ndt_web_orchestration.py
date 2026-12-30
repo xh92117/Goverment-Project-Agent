@@ -163,7 +163,7 @@ async def test_automatic_web_approval_restart_preserves_renewed_batch_and_eviden
         access = LeadWebAccess([tool], runtime.research, owner=store.owner, thread_id=store.thread_id, project_id="",
             approval_runtime=runtime, actor="expert:" + child.phase_id, state=child.info, assignment=assignment, worker=True,
             on_batch=lambda batch: setattr(child, "batch", batch))
-        child.automatic_web = access
+        child.web_session = access
         if child.restoring:
             access.restore_saved_batch()
         return child, access
@@ -196,8 +196,8 @@ async def test_automatic_web_approval_restart_preserves_renewed_batch_and_eviden
         assert await resumed.apply_stage(approved, "phase", child)
         assert child.info["stage"] == child.batch.task.batches == 2
         saved = (await store.snapshot())["runtime"]["children"][child.phase_id]
-        assert "batch" not in saved
-        assert not any(saved["auto_web_batch"][key] for key in ("closed", "handoff_only", "progress_requested"))
+        assert "auto_web_batch" not in saved
+        assert not any(saved["batch"][key] for key in ("closed", "handoff_only", "progress_requested"))
 
         resumed_again = await restart()
         child, access = await attach(resumed_again)
@@ -229,7 +229,9 @@ def test_specialist_skill_instructions_match_their_effective_permissions():
     skills = Path(__file__).resolve().parents[2] / "skills" / "public"
     report = (skills / "ndt-report-writing/SKILL.md").read_text(encoding="utf-8")
     reads = report.split("按任务读取 ", 1)[1].split("。", 1)[0]
-    assert set(re.findall(r"\b[a-z_]+\b", reads)) <= EXPERT_OPERATIONS_BY_ROLE["ndt-report-writer"]
+    from app.ndt.experts import expert_tool_names
+
+    assert set(re.findall(r"\b[a-z_]+\b", reads)) <= expert_tool_names("ndt-report-writer")
     assert "再用 result" not in report and "交回主智能体委派数据专家" in report
     data = (skills / "ndt-data-validation/SKILL.md").read_text(encoding="utf-8")
     assert "analysis_delete" not in EXPERT_OPERATIONS_BY_ROLE["ndt-data-analyst"]

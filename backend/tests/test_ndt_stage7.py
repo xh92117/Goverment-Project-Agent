@@ -193,7 +193,10 @@ def test_factory_routing_and_fixed_tools(ndt, monkeypatch):
     monkeypatch.setattr(agent, "build_ndt_orchestrator", lambda **kwargs: kwargs)
     config = _make_app_config([_make_model("test", supports_thinking=False)])
     graph = agent.make_ndt_agent({"context": {"project_id": "ndt-project", "thread_id": "thread-a", "subagent_enabled": True, "is_bootstrap": True}}, app_config=config)
-    assert {tool.name for tool in graph["tools"]} == {"ndt_action", "ask_clarification", "read_knowledge_handoff"}
+    expected = {"create_plan", "inspect_plan", "resume_plan", "ask_clarification", "read_knowledge_handoff"}
+    if config.subagents.enabled:
+        expected.update({"delegate_expert", "delegate_temporary"})
+    assert {tool.name for tool in graph["tools"]} == expected
     assert all(type(m).__name__ not in {"UploadsMiddleware", "ViewImageMiddleware"} for m in graph["middleware"])
     assert any(type(m).__name__ == "MemoryMiddleware" for m in graph["middleware"])
     assert graph["project_intake"] is config.subagents.enabled and all(type(m).__name__ != "OrchestrationBridge" for m in graph["middleware"])

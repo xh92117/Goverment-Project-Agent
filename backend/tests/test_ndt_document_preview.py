@@ -112,8 +112,8 @@ def test_lead_preview_scope_exposes_no_mutations_or_external_tools(ndt, monkeypa
     _, prompt, tools = agent.make_ndt_agent({"context": {"project_id": ndt.project_id, "thread_id": "preview",
         "ndt_mode": mode, "ndt_document_preview": True, "ndt_web_search_enabled": True}}, app_config=config(), context_only=True)
     assert not {"web_search", "web_fetch"} & {tool.name for tool in tools}
-    scoped = next(tool for tool in tools if tool.name == "ndt_action")
-    assert schema_operations(scoped) == {"delegate", "plan"}
+    assert {tool.name for tool in tools} == {"delegate_expert", "create_plan", "inspect_plan", "resume_plan",
+                                           "ask_clarification", "read_knowledge_handoff"}
     assert "仅预览正文" in prompt and "尚未保存" in prompt
 
 
@@ -192,9 +192,7 @@ def test_analysis_conversation_can_draft_a_report_without_publishing_iae_result(
         }}]),
     ])
     writer = CaptureModel(responses=[
-        AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": "read-published", "args": {
-            "action": {"operation": "published_results"},
-        }}]),
+        AIMessage(content="", tool_calls=[{"name": "list_published_results", "id": "read-published", "args": {}}]),
         AIMessage(content=writer_answer),
     ])
     ndt.delegate, _ = real_delegate(ndt, monkeypatch, writer)
@@ -293,7 +291,7 @@ async def test_iae_report_uses_one_confirmed_publication_and_resumes_same_run(
                     ]})
             return super()._generate(messages, *args, **kwargs)
 
-    writer = Writer(responses=[tool_call("ndt_action", "read-bound-result", {"action": {"operation": "published_results"}}),
+    writer = Writer(responses=[tool_call("list_published_results", "read-bound-result", {}),
                                AIMessage(content="waiting for validated result")])
     lead = Lead(responses=[tool_call("ndt_delivery", "route-report", {"kind": "route", "routes": [{
         "role": "outcome", "outcome_basis": "需要回答本项问题或制作请求的成果", "task": question, "need": "project", "output": "report", "operation": "preview", "analysis_from_conversation": True,
@@ -328,7 +326,7 @@ async def test_iae_report_uses_one_confirmed_publication_and_resumes_same_run(
             approval, = await store.list()
             proposal = approval["proposal"]
             assert approval["state"] == "pending" and approval["decision"] is None and approval["grant"] is None
-            assert proposal["operation"] == "result_publish" and proposal["arguments"]["action"] == publish_action
+            assert proposal["operation"] == "result_publish" and {"operation": "result_publish", **proposal["arguments"]} == publish_action
             assert proposal["binding"]["report_source"] == {
                 "analysis_id": finished_iae, "result_id": result_id, "output_sha256": receipt["data"]["output_sha256"],
             }
@@ -336,7 +334,7 @@ async def test_iae_report_uses_one_confirmed_publication_and_resumes_same_run(
             assert [option["id"] for option in card["options"]] == ["once", "adjust", "stop"]
             assert "当前项目" in card["summary"] and "报告草稿" in card["summary"]
             binding = proposal["binding"]
-            changed_arguments = {"action": {**publish_action, "idempotency_key": "different-authorization"}}
+            changed_arguments = {**proposal["arguments"], "idempotency_key": "different-authorization"}
             out_of_scope = {**proposal, "arguments": changed_arguments, "arguments_hash": canonical_json_hash(changed_arguments)}
             expected_scope = {key: binding[key] for key in ("phase_id", "owner", "thread_id", "project_id", "operation", "policy_hash")}
             with pytest.raises(ApprovalConflict, match="参数超出"):
@@ -398,8 +396,7 @@ def test_fixed_report_worker_can_emit_outline_after_old_draft_reads_without_writ
     saved = asyncio.run(ndt.datasets.projects.create_deliverable(ndt.project_id,
         NdtDeliverableCreateRequest(kind="report", title="Existing draft", content="No published result"), idempotency_key="old"))
     ndt.preview_only = True
-    model = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": "read", "args": {
-        "action": {"operation": "draft_read", "deliverable_id": saved.deliverable_id}}}]), AIMessage(content=PREVIEW)])
+    model = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": "read_draft", "id": "read", "args": {"deliverable_id": saved.deliverable_id}}]), AIMessage(content=PREVIEW)])
     delegate, _ = real_delegate(ndt, monkeypatch, model, integrations=public_tools(), web_search_enabled=True)
     result = asyncio.run(delegate("ndt-report-writer", "Generate an unsaved empty report outline"))
     assert result["answer"] == PREVIEW and "report_delivery" not in result

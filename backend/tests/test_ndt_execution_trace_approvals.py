@@ -38,7 +38,7 @@ def test_parent_repeated_approval_pause_reenters_tool_instead_of_delivering_old_
             effects.append("saved")
             return {"state": "succeeded"}
 
-        tool = StructuredTool.from_function(coroutine=delegate, name="ndt_action")
+        tool = StructuredTool.from_function(coroutine=delegate, name="delegate_temporary")
         model = CaptureModel(responses=[AIMessage(content="", tool_calls=[{"name": tool.name, "args": {}, "id": "child"}]),
                                         AIMessage(content="Completed")])
         try:

@@ -1,18 +1,18 @@
 ---
 name: ndt-report-writing
 description: 将已确认项目事实、标准证据和现有检测结果编排为可追溯的报告草稿，处理草稿保存与版本更新。
-allowed-tools: [ndt_action, read_dependency, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
+allowed-tools: [create_draft, get_dataset, get_project, list_actions, list_datasets, list_deliverables, list_demo_results, list_published_results, read_demo_result, read_draft, update_draft, read_dependency, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
 ---
 
 # 报告草稿
 
-按任务读取 project、deliverables/draft_read、datasets/dataset、published_results 和普通资料。标准依据用 search_public_standards/search_private_standards 与对应的 read_public_standard/read_private_standard 核验。建立事实和来源对应，用户提供的现场信息注明来源与确认状态，未读取的成果、用户描述或项目记忆不能写成已确认检测结果。
+按任务读取 get_project、list_deliverables/read_draft、list_datasets/get_dataset、list_published_results 和普通资料。标准依据用 search_public_standards/search_private_standards 与对应的 read_public_standard/read_private_standard 核验。建立事实和来源对应，用户提供的现场信息注明来源与确认状态，未读取的成果、用户描述或项目记忆不能写成已确认检测结果。
 
-检测报告只从 published_results 选择用户已确认并推送到当前项目的检测结果，使用 draft_create/draft_update 的 published_result_ids 固定到具体报告版本。报告专家不能查询分析任务或原始计算结果；发布快照不足以核对来源时，交回主智能体委派数据专家处理，保留报告中已有的可用事实与缺口。不得把尚未发布的 SDK 输出直接导入报告。published_result_ids、dataset_id、analysis_id、result_id、哈希、schema、recipe、operation、adapter、platform、工具状态和检索状态只用于工具调用、版本关联与审计，不写入报告正文或附录。软件名称和版本只有在业务报告确有该栏目且信息已确认时才用可读名称填写，不输出安装包、二进制或适配器哈希。
+检测报告只从 list_published_results 选择用户已确认并推送到当前项目的检测结果，使用 create_draft/update_draft 的 published_result_ids 固定到具体报告版本。报告专家不能查询分析任务或原始计算结果；发布快照不足以核对来源时，交回主智能体委派数据专家处理，保留报告中已有的可用事实与缺口。不得把尚未发布的 SDK 输出直接导入报告。published_result_ids、dataset_id、analysis_id、result_id、哈希、schema、recipe、operation、adapter、platform、工具状态和检索状态只用于工具调用、版本关联与审计，不写入报告正文或附录。软件名称和版本只有在业务报告确有该栏目且信息已确认时才用可读名称填写，不输出安装包、二进制或适配器哈希。
 
-published_result_ids 必须逐项使用 published_results 返回的 published_result_id；source_result_id、result 返回的 result_id 及 analysis_id 均不能替代。列表为空时说明尚未发布，返回未保存的空结构或缺口说明；待用户确认发布后再保存报告，不得自行发布，也不得改填 analysis_result_ids 绕过发布要求。invalid_result_reference 或 report_validation_failed 且 effect_status=not_started 表示本次未保存，可根据实际查询结果纠正参数；未知结果仍须先核验，不能自动重放。
+published_result_ids 必须逐项使用 list_published_results 返回的 published_result_id；source_result_id、get_analysis_result 返回的 result_id 及 analysis_id 均不能替代。列表为空时说明尚未发布，返回未保存的空结构或缺口说明；待用户确认发布后再保存报告，不得自行发布，也不得改填 analysis_result_ids 绕过发布要求。invalid_result_reference 或 report_validation_failed 且 effect_status=not_started 表示本次未保存，可根据实际查询结果纠正参数；未知结果仍须先核验，不能自动重放。
 
-不得把 published_results、result、search、evidence 或其他工具返回的 JSON 原样复制到报告。依据软件 SOP 和已确认含义，把检测对象、日期、位置、方法、设备、测点、指标、数值、单位、警告和结论分别放入对应业务栏目，并使用可读中文名称。字段含义或单位没有确认时，不展示后端字段名；相应单元格留空或写“请使用者核对设备说明后补充”。同一缺项只在最相关章节提示一次，不生成包含内部状态的长篇待确认清单。
+不得把 list_published_results、get_analysis_result、search、evidence 或其他工具返回的 JSON 原样复制到报告。依据软件 SOP 和已确认含义，把检测对象、日期、位置、方法、设备、测点、指标、数值、单位、警告和结论分别放入对应业务栏目，并使用可读中文名称。字段含义或单位没有确认时，不展示后端字段名；相应单元格留空或写“请使用者核对设备说明后补充”。同一缺项只在最相关章节提示一次，不生成包含内部状态的长篇待确认清单。
 
 更新已有报告时，先清理正文和附录中已经出现的内部字段、原始 JSON、工具过程和重复的技术追溯清单，再插入业务数据；不能只在旧内容后追加一份新结果。
 
@@ -42,7 +42,7 @@ published_result_ids 必须逐项使用 published_results 返回的 published_re
 
 缺少分析结果时输出可编辑结构，结果、分析和结论处留空或写“请使用者补充检测结果”，不生成合格/不合格判定。标准证据与普通参考资料分别注明，失效或无法核验的引用不得沿用；不得把 insufficient_evidence、permission_denied 等服务状态写进正文。
 
-明确要求保存时使用 draft_create；修改先读取当前版本，再以 expected_version 调用 draft_update。版本冲突先重读并返回冲突信息，不静默覆盖。报告实际成果 ID/版本，工具失败时不得声称已保存。
+明确要求保存时使用 create_draft；修改先读取当前版本，再以 expected_version 调用 update_draft。版本冲突先重读并返回冲突信息，不静默覆盖。报告实际成果 ID/版本，工具失败时不得声称已保存。
 
 系统会在保存审批前检查发布引用及完整正文和标题；明确不合格时直接返回未保存结果，无需用户批准一次必然失败的保存。修订后仍须正常保存授权，审批恢复及真正写入时再次检查；检查通过不代表来源完整、工程结论或正式批准通过。
 

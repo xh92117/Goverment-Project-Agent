@@ -22,6 +22,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from deerflow.tools.ndt_protocol import LEAD_MESSAGES
 from app.ndt.delivery_goals import (
     catalog_record_identifier,
     catalog_record_identifies,
@@ -185,7 +186,7 @@ def _project_blocked_research(messages, diagnostics):
                 projected[i] = message.model_copy(update={"tool_calls": calls, "content": "",
                     "additional_kwargs": {key: value for key, value in message.additional_kwargs.items() if key not in {"tool_calls", "function_call"}}})
             continue
-        if not isinstance(message, ToolMessage) or message.name not in WEB_TOOL_NAMES | {"ndt_action"}:
+        if not isinstance(message, ToolMessage) or message.name not in WEB_TOOL_NAMES | LEAD_MESSAGES:
             continue
         try:
             payload = json.loads(message.content)
@@ -1278,7 +1279,7 @@ class ResearchRun:
         """Recover old phase-keyed grants from their persisted worker receipts."""
         with self.lock:
             for phase_id, phase in phases.items():
-                saved = phase.get("auto_web_batch") or {}
+                saved = phase.get("batch") or phase.get("auto_web_batch") or {}
                 task = self.tasks.get(saved.get("research_id"))
                 legacy = (owner, thread_id, project_id or "", "expert:" + phase_id, "public-research")
                 if task is None or task.binding != legacy:
@@ -2461,9 +2462,10 @@ class ResearchBatch:
 
 
 class ResearchMiddleware(AgentMiddleware):
-    def __init__(self, run, *, batch=None, lead=False, recovery_scope=(), stage_info=None, knowledge_first=False):
+    def __init__(self, run, *, batch=None, web_session=None, lead=False, recovery_scope=(), stage_info=None, knowledge_first=False):
         self.knowledge_first = knowledge_first
-        self.run, self.batch, self.lead = run, batch, lead
+        self.run, self._batch, self.lead = run, batch, lead
+        self.web_session = web_session
         self.stage_info = stage_info
         self.recovery_scope = tuple(sorted(recovery_scope or (batch.task.goals.values() if batch else ())))
         self.lead_closing = False
@@ -2472,9 +2474,13 @@ class ResearchMiddleware(AgentMiddleware):
         self._failed_model_request = None
         self.tools = [run.review_tool(), run.extension_tool()] if lead else []
 
+    @property
+    def batch(self):
+        return self.web_session.batch if self.web_session is not None else self._batch
+
     @hook_config(can_jump_to=["end"])
     async def abefore_model(self, state, runtime):
-        if self.batch and self.batch.report:
+        if self.batch and self.batch.report and not (self.stage_info or {}).get("require_stage_report"):
             return {"messages": [AIMessage(content=self.batch.report["summary"])], "jump_to": "end"}
         return None
 

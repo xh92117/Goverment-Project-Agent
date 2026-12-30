@@ -122,12 +122,12 @@ def test_persisted_plan_forwards_adopted_link_to_real_worker_operations(ndt, ser
         source_delivery["knowledge_evidence"] = knowledge
 
         def save_call(key, ids):
-            return AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": key, "args": {"action": {
-                "operation": "draft_create", "idempotency_key": key, "draft": {
+            return AIMessage(content="", tool_calls=[{"name": "create_draft", "id": key, "args": {
+                "idempotency_key": key, "draft": {
                     "kind": "plan", "title": "依标准编制的演示方案", "content": "合成正文。",
                     "evidence_ref_ids": ids,
                 },
-            }}}])
+            }}])
 
         model = CaptureModel(responses=[save_call("missing-link", []), save_call("with-link", [evidence_id]),
                                         AIMessage(content="方案正文已保存。")])

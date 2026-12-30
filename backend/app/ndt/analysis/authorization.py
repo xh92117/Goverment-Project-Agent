@@ -18,6 +18,9 @@ from deerflow.persistence.run.sql import RunRepository
 from deerflow.runtime.runs.delivery import get_delivery
 
 
+_COMPUTE_TOOLS = frozenset({"ndt_action", "submit_analysis", "preflight_software", "retry_analysis"})
+
+
 def compute_capability(request) -> dict:
     """Resolve executable identity without running a plugin or trusting its manifest."""
     denied = {"compute_allowed": False, "effect": "unclassified"}
@@ -69,7 +72,7 @@ async def capture_task_execution(owner, project_id, request, request_hash):
     capability = await asyncio.to_thread(compute_capability, request)
     async with runtime.store.sf() as session:
         receipt = await session.get(NdtToolExecutionRow, call_id)
-        if (receipt is None or receipt.tool_name != "ndt_action" or receipt.state != "started"
+        if (receipt is None or receipt.tool_name not in _COMPUTE_TOOLS or receipt.state != "started"
                 or (receipt.owner_user_id, receipt.project_id, receipt.thread_id, receipt.run_id)
                 != (owner, project_id, scope["thread_id"], scope["run_id"])):
             raise NativeExecutionError("execution_authorization_invalid")
@@ -129,7 +132,7 @@ async def verify_task_execution(sf, proof, *, owner, project_id, request, reques
             if canonical_json_hash(policy) != proof["policy_sha256"] or "compute" not in policy["effects"]:
                 raise ValueError("Original policy changed")
             receipt = await session.get(NdtToolExecutionRow, proof["call_id"])
-            if (receipt is None or receipt.tool_name != "ndt_action" or receipt.state not in {"started", "completed"}
+            if (receipt is None or receipt.tool_name not in _COMPUTE_TOOLS or receipt.state not in {"started", "completed"}
                     or receipt.arguments_hash != proof["arguments_hash"]
                     or (receipt.owner_user_id, receipt.project_id, receipt.thread_id, receipt.run_id)
                     != (owner, project_id, scope["thread_id"], scope["run_id"])):

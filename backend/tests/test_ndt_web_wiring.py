@@ -1,7 +1,6 @@
 """Actual expert tool bindings and authorization, without network or paid models."""
 
 import asyncio
-import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +17,6 @@ from app.ndt import experts
 from app.ndt.configuration import validate_ndt_assets
 from app.ndt.roles import EXPERT_SKILLS, bound_expert_names, migrate_search_skills
 from app.ndt.tools import PlanNode
-from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS
 from deerflow.skills.parser import parse_skill_file
 from deerflow.skills.tool_policy import filter_tools_by_skill_allowed_tools
 from deerflow.skills.types import SkillCategory
@@ -39,7 +37,7 @@ def test_all_fixed_experts_have_web_configuration_and_legacy_skills_migrate():
     bindings = validate_ndt_assets(config)
     assert set(bindings) == set(EXPERT_SKILLS)
     for name, binding in bindings.items():
-        assert set(binding.tools) == {"ndt_action", "web_search", "web_fetch"} | KNOWLEDGE_OPERATIONS
+        assert set(binding.tools) == {"web_search", "web_fetch"} | experts.expert_tool_names(name)
         assert binding.skills == [EXPERT_SKILLS[name], "web-research"]
     assert set(bound_expert_names(config, "web-research")) == set(EXPERT_SKILLS)
     assert bound_expert_names(config, "agent-reach") == []
@@ -48,7 +46,10 @@ def test_all_fixed_experts_have_web_configuration_and_legacy_skills_migrate():
 
 @pytest.mark.parametrize("expert_name", OPTIONAL_WEB_EXPERTS)
 def test_fixed_web_tools_are_enabled_only_for_authorized_task(ndt, monkeypatch, expert_name):
-    model = CaptureModel(responses=[AIMessage(content="project work"), AIMessage(content="web lookup incomplete")])
+    model = CaptureModel(responses=[AIMessage(content="project work"),
+        AIMessage(content="", tool_calls=[{"name": "web_search", "id": "search", "args": {"query": "public source"}}]),
+        AIMessage(content="", tool_calls=[{"name": "research_progress", "id": "report",
+            "args": {"outcome": "blocked", "summary": "web lookup incomplete", "gaps": ["Verify public source"]}}])])
     ndt.delegate, _ = real_delegate(ndt, monkeypatch, model, integrations=public_tools())
     original = experts.SubagentExecutor
     calls = []
@@ -59,17 +60,20 @@ def test_fixed_web_tools_are_enabled_only_for_authorized_task(ndt, monkeypatch, 
 
     monkeypatch.setattr(experts, "SubagentExecutor", capture)
 
+    expected = {t.name for t in ndt.expert_tools(expert_name, allowed_operations=experts.READ_ONLY_OPERATIONS)}
+    expected |= {"web_search", "web_fetch", "research_progress"}
+
     async def run():
         local = await ndt.execute({"operation": "delegate", "expert": expert_name, "task": "Use project data"})
         assert local["state"] == "succeeded"
-        assert set(model.bound_names) == {"ndt_action", "web_search", "web_fetch", "research_progress"} | KNOWLEDGE_OPERATIONS
+        assert set(model.bound_names) == expected
         assert "research" not in local["data"]
         online = await ndt.execute({
             "operation": "delegate", "expert": expert_name, "task": "Check public source",
             "allow_web": True, "web_research_depth": "focused", "research_goals": ["Verify public source"],
         })
         assert online["state"] == "succeeded"
-        assert set(model.bound_names) == {"ndt_action", "web_search", "web_fetch", "research_progress"} | KNOWLEDGE_OPERATIONS
+        assert set(model.bound_names) == expected
         assert "research" in online["data"]
         record = next(row for row in await ndt.trace() if row["action_id"] == online["action_id"])
         assert record["references"]["allow_web"] is True
@@ -78,8 +82,7 @@ def test_fixed_web_tools_are_enabled_only_for_authorized_task(ndt, monkeypatch, 
 
     asyncio.run(run())
     if expert_name == "ndt-quality-reviewer":
-        schema = json.dumps(next(tool for tool in calls[-1] if tool.name == "ndt_action").args_schema.model_json_schema())
-        assert "draft_create" not in schema and "submit" not in schema
+        assert not {"create_draft", "submit_analysis", "ndt_action"}.intersection(t.name for t in calls[-1])
 
 
 def test_policy_expert_explicit_false_does_not_start_web_research(ndt, monkeypatch):
@@ -87,7 +90,7 @@ def test_policy_expert_explicit_false_does_not_start_web_research(ndt, monkeypat
     ndt.delegate, _ = real_delegate(ndt, monkeypatch, model, integrations=public_tools())
     result = asyncio.run(ndt.execute({"operation": "delegate", "expert": "ndt-policy-expert", "task": "Local permission check", "allow_web": False}))
     assert result["state"] == "succeeded"
-    assert set(model.bound_names) == {"ndt_action", "web_search", "web_fetch", "research_progress"} | KNOWLEDGE_OPERATIONS
+    assert set(model.bound_names) == {"web_search", "web_fetch", "research_progress"} | experts.expert_tool_names("ndt-policy-expert")
     assert not result["data"].get("research") and not result["data"].get("web_audit")
 
 
@@ -100,7 +103,7 @@ def test_fixed_plan_research_options_do_not_require_an_individual_grant(expert_n
 
 def test_temporary_search_skill_preserves_other_authorized_tools():
     skill = parse_skill_file(Path(__file__).resolve().parents[2] / "skills/public/web-research/SKILL.md", SkillCategory.PUBLIC)
-    selected = [SimpleNamespace(name=name) for name in ("web_search", "web_fetch", "ndt_action", "read_conversation_file")]
+    selected = [SimpleNamespace(name=name) for name in ("web_search", "web_fetch", "get_project", "read_conversation_file")]
     assert filter_tools_by_skill_allowed_tools(selected, [skill]) == selected
     with pytest.raises(ValidationError, match="through tools"):
         PlanNode.model_validate({"node_id": "temporary", "worker": "temporary", "role": "reader", "task": "read", "allow_web": True})

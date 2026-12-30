@@ -19,14 +19,16 @@ from app.ndt.analysis_requirements import analysis_input_requirements, asks_for_
 from app.ndt.delegation import DelegationExecutionError, DelegationRegistry, DelegationTrace, InvalidToolSelection, build_delegation_receipt, delegation_fingerprint
 from app.ndt.delivery_goals import local_sources_only, plan_worker_task
 from app.ndt.expert_handoff import QualitySubmission, WorkerSubmission, build_expert_handoff, review_text
-from app.ndt.integrations import SANDBOX_TOOL_NAMES, WEB_TOOL_NAMES, WebLookupUnavailable, search_scoped_web_tools, temporary_tools, web_tools
+from app.ndt.integrations import SANDBOX_TOOL_NAMES, WEB_TOOL_NAMES, WebLookupUnavailable, temporary_tools, web_tools
 from app.ndt.kb.access_sop import STANDARD_READ_OPERATIONS, STANDARD_SEARCH_AUDIT_VERSION, STANDARD_SEARCH_OPERATIONS
-from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS, LEGACY_KNOWLEDGE_OPERATIONS, StandaloneKnowledgeGuard, standalone_tools
+from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS, StandaloneKnowledgeGuard, standalone_tools
 from app.ndt.planning import dependency_read_progress, dependency_reader
 from app.ndt.report_sources import ReportAnalysisSource
 from app.ndt.research import WEB_RESEARCH_LIMITS, ResearchGoalsChanged, ResearchMiddleware, ResearchRun
-from app.ndt.roles import EXPERT_AUXILIARY_SKILLS, EXPERT_DRAFT_KINDS, EXPERT_POLICY, EXPERT_SKILLS, READ_ONLY_OPERATIONS, TEMPORARY_POLICY, ExpertName, ExpertSkillUnavailable, expert_skill_names, migrate_search_skills
-from app.ndt.web_access import WEB_SEARCH_DISABLED_NOTICE, LeadWebAccess, WebSearchDisabled
+from app.ndt.roles import EXPERT_AUXILIARY_SKILLS, EXPERT_DRAFT_KINDS, EXPERT_OPERATIONS_BY_ROLE, EXPERT_POLICY, EXPERT_SKILLS, READ_ONLY_OPERATIONS, TEMPORARY_POLICY, ExpertName, ExpertSkillUnavailable, expert_skill_names, migrate_search_skills
+from app.ndt.tool_protocol import action_of
+from deerflow.tools.ndt_protocol import EXPERT_NAMES, EXPERT_TOOLS
+from app.ndt.web_access import WEB_SEARCH_DISABLED_NOTICE, WebResearchSession, WebSearchDisabled
 from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
 from deerflow.runtime.user_context import require_current_user
 from deerflow.skills.storage import get_or_new_skill_storage
@@ -45,7 +47,7 @@ __all__ = ["EXPERT_SKILLS", "expert_configs", "load_expert_prompts", "make_deleg
 def _assignment_goal_ids(runtime, node_contract):
     order = (node_contract or {}).get("review_scope", {})
     if not order and runtime is not None:
-        order = next((call.get("args", {}).get("action", {})
+        order = next((action_of(call)
             for message in reversed((getattr(runtime, "state", None) or {}).get("messages", []))
             for call in getattr(message, "tool_calls", ()) if call["id"] == runtime.tool_call_id), {})
     return list(order.get("user_goal_ids") or [])
@@ -83,7 +85,7 @@ def _public_composition(runtime, control, research, *, expert, task, role, tool_
                 validated = message.additional_kwargs.get("ndt_delivery_validated")
             if descriptor is None:
                 return None, None
-            action = call.get("args", {}).get("action", {})
+            action = action_of(call)
             if (control is None or expert != "temporary" or tool_names or allow_web or research_id
                     or research_goals or write_operations or output_refs
                     or scope != descriptor.get("scope_key")
@@ -176,6 +178,11 @@ def load_expert_prompts(path):
     return prompts
 
 
+def expert_tool_names(role):
+    scope = READ_ONLY_OPERATIONS if role == "temporary" else EXPERT_OPERATIONS_BY_ROLE[role]
+    return {name for name, op in EXPERT_TOOLS.items() if op in scope} | (scope & KNOWLEDGE_OPERATIONS)
+
+
 def validate_expert_skills(config, available):
     if not config.skills:
         raise ValueError(f"NDT expert {config.name} requires at least one professional skill")
@@ -213,7 +220,7 @@ def expert_configs(prompts, app_config, *, validate_skills=True, unavailable=Non
                 name=name,
                 description=description,
                 system_prompt=f"你是无损检测专业子智能体。{description}\n{EXPERT_POLICY}",
-                tools=["ndt_action", *sorted(KNOWLEDGE_OPERATIONS), *[tool.name for tool in web_tools(app_config)]],
+                tools=[*sorted(expert_tool_names(name)), *[tool.name for tool in web_tools(app_config)]],
                 skills=expert_skill_names(name),
                 max_turns=app_config.subagents.max_turns or 64,
                 timeout_seconds=app_config.subagents.timeout_seconds,
@@ -380,8 +387,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
     for reserved_name in (READ_TOOL_OUTPUT, "read_dependency", "tool_search"):
         catalog.pop(reserved_name, None)
     if operations is not None:
-        catalog["ndt_action"] = operations.tool(allowed_operations=READ_ONLY_OPERATIONS)
-        catalog.update({tool.name: tool for tool in operations.knowledge_tools()})
+        catalog.update({tool.name: tool for tool in operations.expert_tools("temporary")})
     else:
         catalog.update({tool.name: tool for tool in standalone_tools(thread_id)})
     recall_names = memory_context.recall_names if memory_context and app_config.memory.engineering.recall_enabled else frozenset()
@@ -395,7 +401,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
             "memory": app_config.memory.model_copy(update={"enabled": False, "injection_enabled": False}),
             "tool_output": app_config.tool_output.model_copy(
                 update={
-                    "exempt_tools": list(dict.fromkeys([*app_config.tool_output.exempt_tools, "ndt_action", "read_dependency", "memory_search", "memory_get", *WEB_TOOL_NAMES, *sorted(KNOWLEDGE_OPERATIONS)])),
+                    "exempt_tools": list(dict.fromkeys([*app_config.tool_output.exempt_tools, *sorted(EXPERT_TOOLS), "read_dependency", "memory_search", "memory_get", *WEB_TOOL_NAMES, *sorted(KNOWLEDGE_OPERATIONS)])),
                 }
             ),
         }
@@ -502,9 +508,6 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
             task_id = uuid4().hex
             trace = DelegationTrace(task_id)
             worker_app_config = child_app_config
-            web_enabled = False
-            web_audit = {"searches": [], "fetches": []}
-            web_tool_limits = None
             assignment = task
             scope = (owner, thread_id, getattr(operations, "project_id", None), expert, role)
             research_binding = None
@@ -522,17 +525,21 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                     raise ValueError("A temporary worker requires a task-specific role")
                 if research_goals and not set(tool_names) & WEB_TOOL_NAMES:
                     tool_names = tuple(dict.fromkeys([*tool_names, *(t.name for t in integrations if t.name in WEB_TOOL_NAMES and not is_mcp_tool(t))]))
+                if "ndt_action" in tool_names and worker_operations is not None:
+                    # A persisted v1 plan granted project reads as a group.
+                    reads = (node_contract or {}).get("required_operations") or READ_ONLY_OPERATIONS
+                    tool_names = [key for key in tool_names if key != "ndt_action"] + [
+                        EXPERT_NAMES[op] for op in sorted(reads) if op in EXPERT_NAMES and op in READ_ONLY_OPERATIONS]
                 if set(tool_names) - available_tools:
                     raise InvalidToolSelection(available_tools)
-                selected_tools = [catalog[name] for name in dict.fromkeys(tool_names) if name in catalog]
-                if project_reads is not None and worker_operations is not None and "ndt_action" in tool_names:
-                    selected_tools = [tool for tool in selected_tools if tool.name != "ndt_action"]
-                    if project_reads - KNOWLEDGE_OPERATIONS - LEGACY_KNOWLEDGE_OPERATIONS:
-                        selected_tools.append(worker_operations.tool(allowed_operations=project_reads))
-                if web_allowed and set(tool_names) & WEB_TOOL_NAMES:
-                    selected_tools.extend(t for t in integrations if t.name in WEB_TOOL_NAMES and not is_mcp_tool(t)
-                        and t.name not in {chosen.name for chosen in selected_tools})
-                web_enabled = bool(set(tool_names) & WEB_TOOL_NAMES)
+                assigned = catalog
+                if worker_operations is not None and set(tool_names).intersection(expert_tool_names("temporary")):
+                    scoped = worker_operations.expert_tools("temporary", allowed_operations=project_reads)
+                    assigned = {**{k: v for k, v in catalog.items() if k not in expert_tool_names("temporary")},
+                                **{t.name: t for t in scoped}}
+                selected_tools = [assigned[name] for name in dict.fromkeys(tool_names) if name in assigned]
+                selected_tools = [t for t in selected_tools if t.name not in WEB_TOOL_NAMES]
+                web_required = bool(set(tool_names) & WEB_TOOL_NAMES)
                 config = SubagentConfig(
                     name=f"ndt-temporary-{task_id}",
                     description=role,
@@ -571,12 +578,12 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                         "正文使用 :::ndt-document{kind=\"report\"} 与独立结束行 ::: 分隔，交接说明不入正文。")
                 if preview_only and expert == "ndt-report-writer":
                     config = replace(config, system_prompt=config.system_prompt +
-                        "\n用户要求演示报告或指定演示数据时，用 demo_result_list 查找当前项目的已保存结果，其他会话也可读取。"
+                        "\n用户要求演示报告或指定演示数据时，用 list_demo_results 查找当前项目的已保存结果，其他会话也可读取。"
                         "采用用户指定的结果，或与选定方案版本唯一匹配的结果。存在多个合理候选时请用户选定。"
                         "取得明确对应的演示结果后读取全部测点，在正文标明教学演示，将 report_table_marker 放在独立一行。")
                 if pinned_report:
                     config = replace(config, system_prompt=config.system_prompt +
-                        "\n先读取 published_results，使用其中绑定的唯一分析结果作为报告的检测数据。"
+                        "\n先读取 list_published_results，使用其中绑定的唯一分析结果作为报告的检测数据。"
                         "保存时提交该结果的 published_result_id。有 source_plan_version_id 时固定同一方案版本。"
                         "缺少这个结果时交回受阻状态，不得用历史报告或演示结果代替。")
                 if input_checklist:
@@ -588,24 +595,17 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                         "只有清单依赖项目登记时才查项目。"
                         + ("按以下方法清单提交完整正文，保留分类与触发条件。\n" + checklist_text if checklist_text else ""))
                 config = replace(config, system_prompt=config.system_prompt +
-                    "\n本角色只可执行：" + ", ".join(sorted(role_operations)) +
+                    "\n本角色只可执行：" + ", ".join(sorted(EXPERT_NAMES.get(op, op) for op in role_operations)) +
                     ("。只可保存或修改" + ("检测方案" if EXPERT_DRAFT_KINDS[expert] == "plan" else "检测报告") + "草稿"
                      if expert in EXPERT_DRAFT_KINDS and {"draft_create", "draft_update"} & role_operations else "") +
                     "。角色白名单不能通过用户批准扩展；职责外操作交回主智能体重新分配。任何角色均不得删除分析、批准或定稿。"
                     "执行审批以工具的 execution_authorization 为准：user_approved 表示已经用户确认，不能称为未要求审批；执行授权不等于工程批准。")
-                web_enabled = allow_web or bool(web_research_depth or research_id or research_goals)
-                if web_enabled and not {"web_search", "web_fetch"}.issubset({tool.name for tool in integrations}):
+                web_required = allow_web or bool(web_research_depth or research_id or research_goals)
+                if web_required and not WEB_TOOL_NAMES.issubset({tool.name for tool in integrations}):
                     raise WebLookupUnavailable("服务器未配置完整的公开网络检索服务（web_search/web_fetch）。")
-                if web_enabled:
-                    research_depth = web_research_depth or "standard"
-                    if research_depth not in WEB_RESEARCH_LIMITS:
-                        raise ValueError("Unknown web research depth")
-                selected_tools = []
-                if role_operations - KNOWLEDGE_OPERATIONS - LEGACY_KNOWLEDGE_OPERATIONS:
-                    selected_tools.append(worker_operations.tool(allowed_operations=role_operations, draft_kind=EXPERT_DRAFT_KINDS.get(expert)))
-                if not input_checklist:
-                    selected_tools.extend(tool for tool in worker_operations.knowledge_tools() if tool.name in role_operations)
-                selected_tools.extend(tool for tool in integrations if web_enabled and tool.name in WEB_TOOL_NAMES)
+                if web_research_depth and web_research_depth not in WEB_RESEARCH_LIMITS:
+                    raise ValueError("Unknown web research depth")
+                selected_tools = worker_operations.expert_tools(expert, allowed_operations=role_operations)
                 if expert == "ndt-standards-expert" and allow_web:
                     task += (
                         "\n主智能体已根据本地检索结果决定本轮查询官方公开目录。"
@@ -614,41 +614,42 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                         "根据结果尝试对象或方法同义词、标准类别、候选编号和官方详情页；说明已覆盖方向及未核实缺口，不按固定次数判定不存在。"
                         "非官方结果只用于发现候选编号，再回到官方来源核验。"
                     )
-            if (research_id or research_goals) and not web_enabled:
+            if (research_id or research_goals) and not web_required:
                 raise PermissionError("Research continuation and goals require authorized web tools")
             if expert == "ndt-quality-reviewer":
                 config = replace(config, system_prompt=config.system_prompt +
                     "\n按上游 expert_handoff.targets 逐项独立核对，不同版本不得替代。成果使用不可变 version_id，"
-                    "用 draft_read 的 deliverable_id 和 version_id 读取指定版本并逐页复核，保留同一个 version_id 直到读完。"
+                    "用 read_draft 的 deliverable_id 和 version_id 读取指定版本并逐页复核，保留同一个 version_id 直到读完。"
                     "复核意见逐项填写 target_id、verdict、reason 及 required_change。"
                     "有 stage_progress 时提交 findings，否则最终回复只输出符合下列规范的 JSON。\n"
                     + json.dumps(QualitySubmission.model_json_schema(), ensure_ascii=False))
-            elif expert in EXPERT_SKILLS and approval_runtime is None and not web_enabled:
+            elif expert in EXPERT_SKILLS and approval_runtime is None and not web_required:
                 config = replace(config, system_prompt=config.system_prompt +
                     '\n结束时提交一个 JSON 对象，schema_version 为 ndt-worker-result-v1，outcome 为 complete、partial 或 blocked。'
                     'summary 填可交付的完整答复，起草正文保留约定的文档边界。remaining 列原任务尚缺的事项，完成时为空数组。'
                     '来源、操作与版本由服务端从读取和写入记录绑定。')
-            automatic_web = None
-            bound_tools = set(tool_names)
-            if expert == "temporary" and web_allowed and not web_enabled:
-                bound_tools.update(t.name for t in integrations if t.name in WEB_TOOL_NAMES and not is_mcp_tool(t))
-            if research_binding is None:
-                research_binding = (*scope, tuple(sorted(bound_tools)), allow_web)
-            if web_allowed and not web_enabled and not input_checklist:
+            web_session = None
+            if web_allowed and not input_checklist:
                 async def before_web():
-                    if expert == "ndt-standards-expert" and worker_operations is not None and not worker_operations.standard_search_calls:
+                    if (expert == "ndt-standards-expert" and not allow_web and worker_operations is not None
+                            and not worker_operations.standard_search_calls):
                         return {"status": "blocked", "reason": "标准专家须先用专用标准工具完成本地核验，再按需要联网。"}
                     return None
-                automatic_web = LeadWebAccess(integrations, research_run, owner=owner, thread_id=thread_id,
-                    project_id=getattr(operations, "project_id", ""), approval_runtime=approval_runtime,
-                    actor="expert:"+task_id, binding=research_binding, state={}, before_call=before_web, assignment=assignment, worker=True)
-                selected_tools.extend(automatic_web.tools)
-                config = replace(config, tools=list(dict.fromkeys([*(config.tools or []), *[t.name for t in automatic_web.tools]])),
-                    skills=list(dict.fromkeys([*(config.skills or []), "web-research"])) if automatic_web.tools else config.skills,
-                    system_prompt=config.system_prompt + "\n本轮联网搜索已开启，已默认配发网页搜索和读取工具，按任务需要使用；本地任务无需联网。实际使用网页后登记 research_progress，并由主智能体复核。")
+
+                bound_tools = set(tool_names)
+                if expert == "temporary" and not web_required:
+                    bound_tools.update(t.name for t in integrations if t.name in WEB_TOOL_NAMES and not is_mcp_tool(t))
+                web_session = WebResearchSession([t for t in integrations if not is_mcp_tool(t) or web_required], research_run, owner=owner, thread_id=thread_id,
+                    project_id=getattr(operations, "project_id", ""), approval_runtime=approval_runtime, worker=True,
+                    binding=research_binding or (*scope, tuple(sorted(bound_tools)), allow_web), state={}, before_call=before_web,
+                    research_id=research_id, goals=research_goals, depth=web_research_depth or "standard", assignment=assignment)
+                selected_tools.extend(web_session.tools)
+                config = replace(config, tools=list(dict.fromkeys([*(config.tools or []), *[t.name for t in web_session.tools]])),
+                    skills=list(dict.fromkeys([*(config.skills or []), "web-research"])) if web_session.tools else config.skills,
+                    system_prompt=config.system_prompt + "\n按任务需要使用网页工具。实际查询后用 research_progress 提交证据和缺口，交主智能体复核。")
             if "web-research" in (config.skills or []) and not any(t.name in WEB_TOOL_NAMES for t in selected_tools):
                 config = replace(config, skills=[s for s in config.skills if s != "web-research"])
-            # Both native web paths charge the same request ledger; MCP and other caps remain independent.
+            # Native web tools charge the research ledger. Other caps remain independent.
             ledger_web_tools = {tool.name for tool in selected_tools if tool.name in WEB_TOOL_NAMES and not is_mcp_tool(tool)}
             if ledger_web_tools:
                 other_limits = {name: value for name, value in child_app_config.subagents.tool_call_limits.items() if name not in ledger_web_tools}
@@ -677,7 +678,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                         "\n本工单只可用 web_fetch 读取用户指定的以下原始网址，不要搜索或跟随其他链接。读取失败时报告证据缺口。\n"
                         + json.dumps(sorted(urls), ensure_ascii=False))
                 if attachment_only or project_reads is not None:
-                    excluded = KNOWLEDGE_OPERATIONS | {"ndt_action"} if attachment_only else KNOWLEDGE_OPERATIONS - project_reads
+                    excluded = KNOWLEDGE_OPERATIONS | EXPERT_TOOLS.keys() if attachment_only else KNOWLEDGE_OPERATIONS - project_reads
                     selected_tools = [tool for tool in selected_tools if tool.name not in excluded]
                     config = replace(config, tools=[name for name in config.tools or () if name not in excluded])
                 if (inputs and node_contract is None and (attachment_only or expert != "temporary")
@@ -767,7 +768,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                         task += "\n本工单固定版本输入；用 read_conversation_file 的 input_ref 分页读取至末尾：" + json.dumps([
                             {key: source[key] for key in ("input_ref", "filename", "content_hash", "total_chars")}
                             for source in inputs], ensure_ascii=False)
-                    if expert == "temporary" and not web_enabled and not node_contract:
+                    if expert == "temporary" and not web_required and not node_contract:
                         task += ("\n提交或写文件前按原材料逐项核对。遇到变更时先按对象合并生效记录，保留原条件中仍有效的部分，"
                                  "再按最终状态核对排除项、边界、次序和总数。用原始条件反查结论，发现冲突先纠正。"
                                  "summary 简述决定结果的规则、关键数值及核对依据，不含受限内容。用户没要求的核验说明不写入成品。")
@@ -780,11 +781,8 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                             task += "\n单文件交付时，result_body 与最终写入文件的正文必须逐字一致，包括末尾换行。修正正文时须同步更新原文件。"
                 if document_preview:
                     child.info["document_preview"] = True
-                if automatic_web is not None:
-                    automatic_web.scope_state = child.info
-                    automatic_web.legacy_binding = (owner, thread_id, getattr(operations, "project_id", ""), "expert:"+child.phase_id, "public-research")
-                    automatic_web.on_batch = lambda active_batch: setattr(child, "batch", active_batch)
-                    child.automatic_web = automatic_web
+                if web_session is not None:
+                    web_session.attach(child)
                 if child.info.get("cleanup_incomplete"):
                     raise RuntimeError("Previous expert cleanup is incomplete; verify unknown effects before starting a new phase")
                 old_task_id, task_id = task_id, child.phase_id
@@ -792,7 +790,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                     key: value for key, value in (node_contract or {}).items() if key in {"required_tools", "required_operations", "report_source"}}
                 if child.info["acceptance"].get("report_source") != source_scope:
                     raise PermissionError("原委派绑定的分析结果已变化。")
-                if not web_enabled:
+                if not web_required:
                     plain_text = operations is None and expert == "temporary" and node_contract is None and not selected_tools and not output_read_tools
                     ordinary_draft = (plain_text and not approval_runtime.result_refs and any(
                         g["id"] in (input_goal_ids or ()) and g["operation"] == "compose" for g in (contract or {}).get("goals", ())))
@@ -866,29 +864,16 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                          "用户未指定 IAE 参数时使用 SDK 默认，明确指定时按版本化 SOP 传入覆盖项并预检。"
                          "以下为已验证的附件引用：\n" + json.dumps(operations.conversation_inputs.model_dump(mode="json"), ensure_ascii=False))
             context = {"user_id": owner, "ndt_delegation_trace": trace, "ndt_task_id": task_id}
-            batch = None
             response = None
             failure_to_raise = None
-            scope_task = task
             execution_finished = None
             try:
-                if automatic_web is not None and child is not None and child.restoring:
-                    # Restore the same ledger before approving more work or resuming the graph.
-                    automatic_web.restore_saved_batch()
-                if web_enabled:
-                    limits = {name: limit for name, limit in WEB_RESEARCH_LIMITS[web_research_depth or "standard"].items() if name in {tool.name for tool in selected_tools}}
-                    if research_id and not (child and child.restoring and child.info.get("batch")):
-                        limits = await research_run.authorize_next_batch(research_id, research_binding, limits, assignment, goals=research_goals)
-                        if limits is None:
-                            response = {"expert": expert, "worker_id": config.name, "execution_status": "not_started",
-                                        "stage_outcome": "blocked", "answer": "本次续查额度未获批准，已保留原批次的证据与缺口。"}
-                            if child is not None:
-                                child.info["status"] = "not_started"
-                            return response
-                    batch = (research_run.restore_batch(child.info["batch"], limits=limits) if child is not None and child.restoring and child.info.get("batch")
-                             else research_run.begin(research_id=research_id, binding=research_binding, goals=research_goals, assignment=assignment, limits=limits))
+                if web_session and not await web_session.prepare(restoring=bool(child and child.restoring)):
+                    response = {"expert": expert, "worker_id": config.name, "execution_status": "not_started",
+                                "stage_outcome": "blocked", "answer": "本次续查额度未获批准，已保留原批次的证据与缺口。"}
                     if child is not None:
-                        child.batch = batch
+                        child.info["status"] = "not_started"
+                    return response
                 if resumed_stage is not None:
                     choice, approved = resumed_stage
                     applied = await approval_runtime.apply_stage(approved, choice, child) if choice != "stop" else None
@@ -898,19 +883,6 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                     if applied is False:
                         response = await child.withdrawn_result(expert, config.name)
                         return response
-                if batch is not None:
-                    web_tool_limits = batch.grant
-                    web_audit = batch.audit
-                    task += batch.prompt()
-                    if not any(batch.grant.values()):
-                        batch.stop_reason = "run_budget_unavailable"
-                        answer = "本次研究的资源额度暂不可用；保留已核实结果与剩余问题。"
-                        response = {"expert": expert, "worker_id": config.name, "answer": answer, "execution_status": "not_started", "research": batch.result(answer), "web_audit": web_audit, "web_tool_limits": web_tool_limits}
-                        return response
-                    config = replace(config, tools=[*(config.tools or []), "research_progress"])
-                    selected_tools.append(batch.progress_tool())
-                if automatic_web is None:
-                    selected_tools = search_scoped_web_tools(selected_tools, task=scope_task, audit=web_audit if web_enabled else None, research=batch)
                 from app.ndt.kb.handoff import KnowledgeSearchContextMiddleware, StandardSearchContextMiddleware
 
                 extra_middlewares = [StandardSearchContextMiddleware()]
@@ -927,10 +899,10 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                 extra_middlewares.append(DynamicContextMiddleware(agent_name="ndt", app_config=worker_app_config, memory_scope=context))
                 recovery_scope = (child.info.get("budget_goal_ids") or
                                   (child.info.get("review_scope") or {}).get("user_goal_ids") or ()) if child else ()
-                extra_middlewares.append(ResearchMiddleware(research_run, batch=batch, recovery_scope=tuple(recovery_scope),
+                extra_middlewares.append(ResearchMiddleware(research_run, web_session=web_session, recovery_scope=tuple(recovery_scope),
                     stage_info=child.info if child else None))
-                if automatic_web is not None:
-                    extra_middlewares.append(automatic_web)
+                if web_session is not None:
+                    extra_middlewares.append(web_session)
                 if child is not None:
                     extra_middlewares.insert(0, ApprovalMiddleware(approval_runtime, child=child))
                 if (read_progress := dependency_read_progress.get()) is not None:
@@ -970,14 +942,14 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                         parent_id=getattr(runtime, "tool_call_id", None),
                     )
                 def start_research(started):
-                    batch.handoff_at = min(batch.handoff_at, started + config.timeout_seconds - min(30, config.timeout_seconds / 5))
+                    web_session.start(started, config.timeout_seconds)
 
                 # The node's durable ID belongs to its delegation, not each tool
                 # invoked by the worker. A child's approval middleware assigns its own IDs.
                 parent_call = current_tool_execution_id.set("")
                 try:
                     task_id = executor.execute_async(task, task_id=task_id, queue_deadline=queue_deadline,
-                                                     on_start=start_research if batch is not None else None)
+                                                     on_start=start_research if web_session else None)
                 finally:
                     current_tool_execution_id.reset(parent_call)
                 async with asyncio.timeout(None) as watchdog:
@@ -996,8 +968,6 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                                     response = await child.withdrawn_result(expert, config.name)
                                     return response
                                 response = {"expert": expert, "worker_id": config.name, "answer": "已保存阶段进度，等待用户授权。", "execution_status": "waiting_approval"}
-                                if batch is not None:
-                                    response.update(research=batch.result(response["answer"]), web_audit=web_audit, web_tool_limits=web_tool_limits)
                                 return response
                             if result.status == SubagentStatus.TIMED_OUT:
                                 if getattr(result, "queue_timed_out", False):
@@ -1049,9 +1019,6 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                                     response["plan_missing_inputs"] = stage_report["missing_inputs"]
                             if checklist_text and response.get("stage_outcome") == "complete":
                                 response["answer"] = checklist_text
-                            if web_enabled:
-                                response.update(web_audit=web_audit, web_tool_limits=web_tool_limits)
-                                response["research"] = batch.result(result.result)
                             if expert == "ndt-standards-expert" and worker_operations is not None:
                                 response.update(
                                     standard_search_audit_version=STANDARD_SEARCH_AUDIT_VERSION,
@@ -1067,11 +1034,11 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
             except (RuntimeError, TimeoutError) as exc:
                 stop_reason = "queue_timeout" if isinstance(exc, _ExpertQueueTimeout) else (
                     "worker_timeout" if isinstance(exc, TimeoutError) else "worker_failed")
-                if batch is not None:
-                    batch.stop_reason = stop_reason
+                if web_session and web_session.batch:
+                    web_session.batch.stop_reason = stop_reason
                     logger.error("Research batch interrupted expert=%s reason=%s", expert, stop_reason)
                     answer = "本批研究执行中断，已保留来源与检索记录；尚未完成的部分需要继续核验。"
-                    response = {"expert": expert, "worker_id": config.name, "answer": answer, "execution_status": "failed", "research": batch.result(answer), "web_audit": web_audit, "web_tool_limits": web_tool_limits}
+                    response = {"expert": expert, "worker_id": config.name, "answer": answer, "execution_status": "failed"}
                     response["failure_reason"] = stop_reason
                     return response
                 else:
@@ -1083,7 +1050,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                 execution_finished = time.monotonic()
                 if response is not None and expert == "temporary":
                     response["tools"] = list(dict.fromkeys([*tool_names,
-                        *([t.name for t in automatic_web.tools if t.name in WEB_TOOL_NAMES] if automatic_web else [])]))
+                        *([t.name for t in web_session.tools if t.name in WEB_TOOL_NAMES] if web_session else [])]))
                 result = get_background_task_result(task_id)
                 if result is not None:
                     cancelled = await _wait_for_delegate_cleanup(task_id, result)
@@ -1129,39 +1096,26 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                     if response is None and runtime is not None and not result.cancel_event.is_set():
                         _cache_subagent_usage(runtime.tool_call_id, _summarize_usage(result.token_usage_records))
                     cleanup_background_task(task_id)
-                    if batch:
-                        batch.close()
-                        if response is not None and "research" in response:
-                            response["research"] = batch.result(response["answer"])
                     if cancelled:
+                        if web_session and web_session.batch:
+                            web_session.batch.close()
                         raise asyncio.CancelledError
-                elif batch:
-                    batch.close()
+                if web_session and web_session.batch:
+                    # Keep the remaining grant in an interrupted phase. Release its live reservation.
+                    if response and response.get("execution_status") == "waiting_approval":
+                        web_session.snapshot_batch()
+                    web_session.batch.close()
+                    if not response or response.get("execution_status") != "waiting_approval":
+                        web_session.snapshot_batch()
                     if response is not None:
-                        response["research"] = batch.result(response["answer"])
-                if batch and response is not None:
-                    # Mixed workers can also return artifact locations or project
-                    # operation results. Preserve those as unreviewed task output.
-                    if result is not None and any(call.get("name") not in {*WEB_TOOL_NAMES, "research_progress"}
-                                                  for message in getattr(result, "ai_messages", None) or [] for call in message.get("tool_calls", [])):
-                        response["other_work_unreviewed"] = {"status": "unreviewed", "output": response["answer"],
-                                                             "note": "Mixed worker output for locating artifacts or operation records; not verified web facts. Validate separately before use."}
-                    # Freeform worker summaries are not evidence for the lead.
-                    response["answer"] = response["research"]["summary"]
-
-                if automatic_web is not None and automatic_web.batch is not None:
-                    automatic_web.batch.close()
-                    await automatic_web._persist()
-                    web_enabled = True
-                    if response is not None:
-                        response.update(web_audit=automatic_web.batch.audit, web_tool_limits=automatic_web.batch.grant)
+                        response.update(web_audit=web_session.batch.audit, web_tool_limits=web_session.batch.grant)
                         completed_local = child is not None and has_completed_evidence_report(child.info)
-                        if automatic_web.batch.report is not None or not completed_local:
+                        if web_session.batch.report is not None or not completed_local:
                             if any(call.get("name") not in {*WEB_TOOL_NAMES, "research_progress", "stage_progress"}
                                    for message in getattr(result, "ai_messages", None) or [] for call in message.get("tool_calls", [])):
                                 response["other_work_unreviewed"] = {"status": "unreviewed", "output": response["answer"],
                                     "note": "Mixed worker delivery; validate project writes and artifacts separately from reviewed web facts."}
-                            response["research"] = automatic_web.batch.result(response["answer"])
+                            response["research"] = web_session.batch.result(response["answer"])
                             response["answer"] = response["research"]["summary"]
                             if expert == "ndt-standards-expert":
                                 response["evidence_status"] = "web_authorized_unverified"
@@ -1235,10 +1189,10 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                             response["knowledge_evidence"] = evidence
                         if "standard_search_calls" in response and "evidence_status" not in response:
                             receipt = response["delegation_receipt"]
-                            succeeded = set(receipt["tool_results"]["by_name"]) | {
+                            succeeded = {
                                 item["operation"] for item in receipt["actions"] if item["state"] == "succeeded"
                             }
-                            failed = set(receipt["tool_results"]["failed_by_name"]) | {
+                            failed = {
                                 item["operation"] for item in receipt["actions"] if item["state"] == "failed"
                             }
                             if allow_web:
@@ -1307,7 +1261,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
         if review_target_ids:
             task += "\n本次复核目标（不可变引用）：" + json.dumps(sorted(set(review_target_ids)), ensure_ascii=False)
         if review_documents:
-            task += "\n已绑定的成果复核版本。逐项使用 draft_read 的 deliverable_id 和 version_id，不得替换为当前版或其他成果：" + json.dumps(
+            task += "\n已绑定的成果复核版本。逐项使用 read_draft 的 deliverable_id 和 version_id，不得替换为当前版或其他成果：" + json.dumps(
                 list(review_documents), ensure_ascii=False, sort_keys=True)
         if preview_only and preview_source is not None and expert == "ndt-report-writer":
             task += "\n" + preview_source.read_instruction()
@@ -1465,13 +1419,12 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
     return delegate
 
 
-def standalone_delegate_tool(delegate, *, plan_store=None):
+def _standalone_executor(delegate, plan_store):
     """Use the same executor and durable temporary-worker plans without project services."""
     from langchain.tools import ToolRuntime
-    from langchain_core.tools import StructuredTool
 
     from app.ndt.planning import PlanConflictError, PlanNotFoundError, execute_persisted_plan, plan_summary
-    from app.ndt.tools import ActionInput, PlanNode, TemporaryDelegateInput, action_tool_description, action_tool_schema
+    from app.ndt.tools import ActionInput, PlanNode, TemporaryDelegateInput
 
     async def execute_delegate(action, runtime):
         result = {"action_id": uuid4().hex, "state": "succeeded", "error_code": None, "data": None}
@@ -1502,7 +1455,7 @@ def standalone_delegate_tool(delegate, *, plan_store=None):
         return result
 
     def validate_nodes(nodes):
-        if any(node.worker != "temporary" or "ndt_action" in node.tools for node in nodes):
+        if any(node.worker != "temporary" or {"ndt_action", *EXPERT_TOOLS}.intersection(node.tools) for node in nodes):
             raise PermissionError("Standalone plans may only use temporary workers without project tools")
 
     async def execute(action, runtime: ToolRuntime = None):
@@ -1561,6 +1514,24 @@ def standalone_delegate_tool(delegate, *, plan_store=None):
             result.update(state="failed", error_code="tool_failed")
         return result
 
+    return execute
+
+
+def standalone_lead_tools(delegate, *, plan_store=None):
+    from app.ndt.tools.lead_tools import lead_tools
+
+    return lead_tools(_standalone_executor(delegate, plan_store),
+                      allowed_operations={"delegate_temporary", "plan"} if plan_store else {"delegate_temporary"},
+                      temporary_tool_names=getattr(delegate, "available_tools", None), standalone=True)
+
+
+def standalone_delegate_tool(delegate, *, plan_store=None):
+    """Compatibility adapter for callers of the old Python interface."""
+    from langchain_core.tools import StructuredTool
+
+    from app.ndt.tools import action_tool_schema
+
     allowed = frozenset({"delegate_temporary", "plan"} if plan_store is not None else {"delegate_temporary"})
-    description = action_tool_description(allowed) + " Standalone plan nodes must use temporary workers and cannot request ndt_action."
-    return StructuredTool.from_function(name="ndt_action", description=description, args_schema=action_tool_schema(allowed, getattr(delegate, "available_tools", None)), coroutine=execute)
+    return StructuredTool.from_function(name="ndt_action", description="Legacy standalone delegation.",
+        args_schema=action_tool_schema(allowed, getattr(delegate, "available_tools", None)),
+        coroutine=_standalone_executor(delegate, plan_store))

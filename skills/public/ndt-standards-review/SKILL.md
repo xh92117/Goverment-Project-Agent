@@ -1,12 +1,12 @@
 ---
 name: ndt-standards-review
 description: 核验无损检测标准的版本、适用范围和条款证据，处理标准问答及方案或报告中的规范依据。
-allowed-tools: [ndt_action, read_dependency, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
+allowed-tools: [get_project, list_actions, list_deliverables, read_draft, read_dependency, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
 ---
 
 # 标准核验
 
-判断项目适用性时读取 project，提取检测对象、材料、方法、项目地区和用户要判断的具体事项。一般标准知识问答不强制读取项目。未知的关键条件列为问题，不假定某项标准适用。
+判断项目适用性时读取 get_project，提取检测对象、材料、方法、项目地区和用户要判断的具体事项。一般标准知识问答不强制读取项目。未知的关键条件列为问题，不假定某项标准适用。
 
 通过 search_public_standards 或 search_private_standards 检索标准规程。已知标准号、版本、试验方法和条款号时，分别作为检索条件填写。再用对应范围的 read_public_standard 或 read_private_standard 原样读取返回的 reference。引用保留标准号、版本、试验方法、条款位置及证据标识。历史引用重新核验，不使用记忆中的条款补空缺。
 

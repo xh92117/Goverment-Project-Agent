@@ -378,7 +378,53 @@ const NDT_EXPERT_LABELS: Record<string, string> = {
   "ndt-quality-reviewer": "质量复核专家",
 };
 
+const NDT_OPERATIONS: Record<string, string> = {
+  delegate_expert: "delegate",
+  delegate_temporary: "delegate_temporary",
+  create_plan: "plan",
+  inspect_plan: "plan",
+  resume_plan: "plan",
+  get_project: "project",
+  get_capabilities: "capabilities",
+  list_deliverables: "deliverables",
+  read_draft: "draft_read",
+  create_draft: "draft_create",
+  update_draft: "draft_update",
+  list_published_results: "published_results",
+  list_demo_results: "demo_result_list",
+  read_demo_result: "demo_result_read",
+  check_demo_input: "demo_input_check",
+  calculate_demo: "demo_calculate",
+  list_datasets: "datasets",
+  get_dataset: "dataset",
+  list_analyses: "analyses",
+  list_software: "software_catalog",
+  match_software: "software_match",
+  get_software_sop: "software_sop",
+  preflight_software: "software_preflight",
+  submit_analysis: "submit",
+  get_analysis_status: "status",
+  get_analysis_result: "result",
+  publish_result: "result_publish",
+  wait_parameters: "wait_parameters",
+  resume_analysis: "resume",
+  cancel_analysis: "analysis_cancel",
+  retry_analysis: "analysis_retry",
+  list_actions: "trace",
+};
+
 const TOOL_LABELS: Record<string, string> = {
+  create_plan: "创建任务计划",
+  inspect_plan: "查看任务计划",
+  resume_plan: "接续任务计划",
+  "ndt:software_match": "匹配分析软件",
+  "ndt:demo_result_list": "列出演示结果",
+  "ndt:demo_result_read": "读取演示结果",
+  "ndt:demo_input_check": "校验演示输入",
+  "ndt:demo_calculate": "计算演示结果",
+  "ndt:search_private_standards": "检索私有标准",
+  "ndt:read_private_standard": "读取私有标准原文",
+  "ndt:read_public_standard": "读取公共标准原文",
   "ndt:project": "读取项目资料",
   "ndt:datasets": "列出数据集",
   "ndt:dataset": "读取数据集",
@@ -439,7 +485,7 @@ const TOOL_LABELS: Record<string, string> = {
 
 export function toolLabel(toolName?: string) {
   if (!toolName) return "工具调用";
-  return TOOL_LABELS[toolName] ?? TOOL_LABELS[`ndt:${toolName}`] ?? NDT_EXPERT_LABELS[toolName] ?? toolName.replace(/_/g, " ");
+  return TOOL_LABELS[toolName] ?? TOOL_LABELS[`ndt:${NDT_OPERATIONS[toolName] ?? toolName}`] ?? NDT_EXPERT_LABELS[toolName] ?? toolName.replace(/_/g, " ");
 }
 
 function toolTitle(toolName: string | undefined, status: StreamActionStatus) {
@@ -454,19 +500,31 @@ function toolTitle(toolName: string | undefined, status: StreamActionStatus) {
 
 function toolCallDetail(toolName: string | undefined, args: unknown) {
   const record = asRecord(args);
-  if (toolName === "ndt_action") {
-    const action = asRecord(record?.action);
-    if (action?.operation === "delegate_temporary")
+  if (toolName === "ndt_action" || (toolName && NDT_OPERATIONS[toolName])) {
+    const params = asRecord(decodeToolContent(args));
+    const action = toolName === "ndt_action" ? asRecord(params?.action) : params;
+    const operation = toolName === "ndt_action" ? action?.operation : NDT_OPERATIONS[toolName];
+    if (action && operation === "delegate_temporary")
       return compactText(
         `${asString(action.role) ?? "临时子智能体"}：${asString(action.task) ?? ""}`,
         150,
       );
-    if (action?.operation === "delegate")
+    if (action && operation === "delegate")
       return compactText(
         `${NDT_EXPERT_LABELS[String(action.expert)] ?? String(action.expert)}：${asString(action.task) ?? ""}`,
         150,
       );
-    return asString(action?.operation) ?? undefined;
+    if (operation === "plan") {
+      if (Array.isArray(action?.nodes)) return `${action.nodes.length} 个任务节点`;
+      if (action?.list_saved) return "已保存的计划";
+      const node = asString(action?.node_id) ?? asString(action?.inspect_node_id);
+      if (node) return compactText(`节点 ${node}`);
+      if (typeof action?.expected_revision === "number")
+        return `计划修订 ${action.expected_revision}`;
+    }
+    if (toolName === "ndt_action") return asString(operation) ?? undefined;
+    return compactText(asString(asRecord(action?.draft)?.title) ?? asString(action?.title)
+      ?? asString(action?.software_id) ?? asString(action?.filename));
   }
   const primary =
     asString(record?.query) ??
@@ -573,7 +631,7 @@ function extractToolResultFromRecord(
   const result = asRecord(received);
   const wire = record.result_status ?? nested?.result_status;
   const receipt = envelopeError ? "error" : isResultStatus(wire) ? wire : legacyResultStatus(received);
-  if (toolName === "ndt_action") {
+  if (toolName === "ndt_action" || (toolName && NDT_OPERATIONS[toolName])) {
     const state = asString(result?.state);
     const labels: Record<string, string> = {
       running: "执行中",
@@ -594,7 +652,8 @@ function extractToolResultFromRecord(
       kind: "tool",
       toolName,
       status,
-      title: status === "error" ? (state && ["failed", "blocked", "interrupted"].includes(state) ? labels[state]! : "操作失败")
+      title: toolName !== "ndt_action" ? toolTitle(toolName, status)
+        : status === "error" ? (state && ["failed", "blocked", "interrupted"].includes(state) ? labels[state]! : "操作失败")
         : state ? (labels[state] ?? `操作状态：${state}`) : "操作结果待确认",
       ...(status === "waiting" ? { wait_reason: state === "waiting_parameters" ? "parameters" as const : "approval" as const } : {}),
       detail:

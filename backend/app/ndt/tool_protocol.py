@@ -1,0 +1,67 @@
+"""Convert at the wire boundary. Stored arguments and receipt hashes stay untouched."""
+
+from deerflow.tools.ndt_protocol import EXPERT_NAMES, TOOL_OPERATIONS
+
+PLAN_FIELDS = {
+    "create_plan": {"nodes": "nodes", "adopt_completed": "adopt_completed"},
+    "inspect_plan": {
+        "plan_id": "inspect_plan_id", "node_id": "inspect_node_id", "offset": "inspect_offset",
+        "max_chars": "inspect_max_chars", "answer_sha256": "inspect_answer_sha256",
+        "expected_revision": "expected_revision", "list_saved": "list_saved",
+        "list_offset": "list_offset", "list_limit": "list_limit", "include_completed": "include_completed",
+    },
+    "resume_plan": {
+        "plan_id": "resume_plan_id", "expected_revision": "expected_revision", "retry_nodes": "retry_nodes",
+        "reviewed_nodes": "reviewed_nodes", "reviewed_inputs": "reviewed_inputs", "resume_inputs": "resume_inputs",
+    },
+}
+
+
+def legacy_ndt_action_replay(args):
+    """Read an old checkpoint without granting any current tool capability."""
+    action = args.get("action")
+    return action if isinstance(action, dict) else {}
+
+
+def action_of(call):
+    name, args = call.get("name"), call.get("args")
+    if not isinstance(args, dict):
+        return {}
+    if name == "ndt_action":
+        return legacy_ndt_action_replay(args)
+    if name not in TOOL_OPERATIONS or "operation" in args or "action" in args:
+        return {}
+    if name in PLAN_FIELDS:
+        fields = PLAN_FIELDS[name]
+        if args.keys() - fields.keys():
+            return {}
+        args = {fields[key]: value for key, value in args.items()}
+    return {"operation": TOOL_OPERATIONS[name], **args}
+
+
+def action_call(action, uid, *, legacy=False):
+    if legacy:
+        return {"name": "ndt_action", "args": {"action": action}, "id": uid}
+    args = dict(action)
+    op = args.pop("operation")
+    if op == "plan":
+        name = "resume_plan" if args.get("resume_plan_id") else "create_plan" if args.get("nodes") else "inspect_plan"
+        fields = {internal: key for key, internal in PLAN_FIELDS[name].items()}
+        if args.keys() - fields.keys():
+            raise ValueError("Unexpected fields for " + name)
+        args = {fields[key]: value for key, value in args.items()}
+    else:
+        name = EXPERT_NAMES.get(op, "delegate_expert" if op == "delegate" else op)
+    return {"name": name, "args": args, "id": uid}
+
+
+def dispatch_call(ctx, action, uid):
+    """Old test/replay clients advertise only the historical tool."""
+    return action_call(action, uid, legacy=ctx.legacy_actions)
+
+
+def proposal_tool(proposal):
+    if "action" in proposal["arguments"]:
+        return "ndt_action"
+    operation = proposal["operation"]
+    return EXPERT_NAMES.get(operation, operation)

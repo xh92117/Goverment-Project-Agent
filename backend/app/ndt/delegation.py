@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import contextmanager, nullcontext
 from typing import Any
 
+from deerflow.tools.ndt_protocol import EXPERT_TOOLS, LEAD_MESSAGES, NATIVE_MESSAGES
 from app.ndt.json_utils import canonical_json_hash
 from app.ndt.kb.access_sop import STANDARD_SEARCH_OPERATIONS
 from app.ndt.roles import PUBLIC_STANDARDS_LOOKUP, READ_ONLY_OPERATIONS
@@ -50,7 +51,7 @@ def delegation_rejection(data, receipt):
 
 def read_only_handoff(data, receipt):
     """Only observed reads and orchestration messages are safe to replay or partially deliver."""
-    read_tools = {"ndt_action", "stage_progress", "research_progress", "web_search", "web_fetch",
+    read_tools = {"ndt_action", *(name for name, op in EXPERT_TOOLS.items() if op in READ_ONLY_OPERATIONS), "stage_progress", "research_progress", "web_search", "web_fetch",
                   "read_tool_output", "read_dependency", "memory_search", "memory_get", "read_file", "ls", "glob", "grep", "tool_search",
                   "read_conversation_file", "list_conversation_files", *READ_ONLY_OPERATIONS}
     observed = set(receipt.get("tool_calls", {}).get("by_name", {})) | set(receipt.get("tool_results", {}).get("by_name", {}))
@@ -70,7 +71,7 @@ def _needs_fresh_read(result, receipt):
     observed = set((receipt.get("tool_calls") or {}).get("by_name", {})) | set((receipt.get("tool_results") or {}).get("by_name", {}))
     observed -= {"stage_progress", "research_progress"}
     if actions:
-        observed.discard("ndt_action")  # The audited operations describe the actual reads.
+        observed -= NATIVE_MESSAGES  # The audited operations describe the actual reads.
     observed.update(action.get("operation") for action in actions)
     if (result.get("knowledge_evidence") or {}).get("status") == "available":
         observed -= {"read_public_evidence", "read_private_evidence", "evidence", *STANDARD_READ_OPERATIONS}
@@ -162,7 +163,7 @@ def project_handoff_messages(messages, *, result_refs=None):
                         "review": view["review"], "summary": view["summary"], "body_access": "read_result"}, ensure_ascii=False)})
             except (PermissionError, ValueError, KeyError, TypeError):
                 message = message.model_copy(update={"content": json.dumps({"status": "unavailable", "content": ""})})
-        if isinstance(message, ToolMessage) and message.name == "ndt_action" and isinstance(message.content, str):
+        if isinstance(message, ToolMessage) and message.name in LEAD_MESSAGES and isinstance(message.content, str):
             try:
                 packet = json.loads(message.content)
                 if project(packet, current_plan_page=index > boundary):
@@ -229,7 +230,7 @@ class InvalidToolSelection(PermissionError):
         super().__init__("Select tools from the current worker catalog")
         self.data = {"reason": "invalid_tool_selection", "effect_status": "not_started",
                      "available_tools": sorted(available_tools),
-                     "message": "工具名称不在当前目录中；尚未执行资料读取，不能据此判断文件权限。项目资料操作须选择 ndt_action，再由子智能体调用具体 operation。"}
+                     "message": "工具名称不在当前目录中；尚未执行资料读取，不能据此判断文件权限。请按本次工具目录选择具体的项目读取工具。"}
 
 
 class DelegationExecutionError(RuntimeError):

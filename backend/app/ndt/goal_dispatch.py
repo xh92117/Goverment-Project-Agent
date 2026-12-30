@@ -3,6 +3,7 @@
 import json
 import re
 
+from deerflow.tools.ndt_protocol import EXPERT_NAMES
 from app.ndt.goal_clauses import standard_candidate_group
 from app.ndt.goal_scope import (
     _DOCUMENT_OUTPUTS,
@@ -314,7 +315,7 @@ def independent_answer_plan(goals):
         direct = set(goal.input_refs) - inherited
         if (goal.need == "project" and not goal.input_refs
                 and (reads := project_read_operations(goal.constraints))):
-            node.update(tools=["ndt_action"], required_operations=sorted(reads), acceptance="ndt_action_verified")
+            node.update(tools=sorted(EXPERT_NAMES.get(op, op) for op in reads), required_operations=sorted(reads), acceptance="ndt_action_verified")
         elif goal.need in {"self_contained", "provided_material"}:
             if direct:
                 # Mixed direct and inherited inputs need a separately scoped plan.

@@ -5,9 +5,8 @@ import hashlib
 import json
 import logging
 import time
-from copy import copy
 from datetime import date
-from functools import lru_cache, reduce, wraps
+from functools import reduce, wraps
 from operator import or_
 from pathlib import PureWindowsPath
 from typing import Annotated, Any, Literal, get_args
@@ -16,9 +15,8 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 from langchain.tools import ToolRuntime
-from langchain_core.messages import ToolMessage
 from langchain_core.tools import InjectedToolArg, StructuredTool
-from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic.json_schema import SkipJsonSchema
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
@@ -33,13 +31,13 @@ from app.ndt.integrations import WebLookupUnavailable
 from app.ndt.json_utils import canonical_json_hash
 from app.ndt.kb.access_sop import STANDARD_READ_OPERATIONS, STANDARD_SEARCH_AUDIT_VERSION, STANDARD_SEARCH_OPERATIONS
 from app.ndt.kb.library import StandardReferenceRequiresDedicatedTool, UnretrievedReference
-from app.ndt.kb.retrieval import RetrievalConfig, read_evidence, search_standards
+from app.ndt.kb.retrieval import read_evidence
 from app.ndt.kb.applicability import StandardApplicabilityRequest
 from app.ndt.kb.schemas import EvidenceRead, EvidenceRef, MaterialReference, StandardImageKey, StandardSearchPage, StandardSupplement, StandardsLookup, StandardsSearch
 from app.ndt.kb.library_schemas import GeneralKnowledgeSearch, LibraryReference
-from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS, LEGACY_KNOWLEDGE_OPERATIONS, ToolLibraryReference, search as search_library, standard_observations, standard_search, standard_search_candidates
+from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS, ToolLibraryReference, search as search_library, standard_observations, standard_search_candidates
 from app.ndt.kb.search_results import SearchPageUnavailable
-from app.ndt.kb.standard_context import project_standard_lookup_result, project_standard_search_result
+from app.ndt.kb.standard_context import project_standard_search_result
 from app.ndt.models import NdtActionRow, NdtAgentThreadRow
 from app.ndt.plan_handoff import PlanInputReview, PlanResumeInput
 from app.ndt.planning import PlanConflictError, PlanNotFoundError, PlanStore, execute_persisted_plan, plan_summary
@@ -51,6 +49,7 @@ from app.ndt.reports import report_delivery_summary, report_recovery, review_sto
 from app.ndt.review_sections import section_range
 from app.ndt.roles import EXPERT_DRAFT_KINDS, EXPERT_OPERATIONS, EXPERT_OPERATIONS_BY_ROLE, READ_ONLY_OPERATIONS, ExpertName, ExpertSkillUnavailable, PUBLIC_STANDARDS_LOOKUP
 from app.ndt.web_access import WebSearchDisabled
+from deerflow.tools.ndt_protocol import EXPERT_NAMES, EXPERT_TOOLS, LEAD_MESSAGES
 from app.ndt.schemas import NdtAnalysisPublishRequest, NdtDeliverableCreateRequest, NdtDeliverablePatchRequest, project_registered_inputs
 from app.ndt.services import NdtConflictError, NdtNotFoundError
 from app.ndt.software import SoftwareInput, SoftwareMatchRequest, SoftwarePreflightRequest, SoftwareService
@@ -59,6 +58,8 @@ from deerflow.skills.parser import read_skill_body
 from deerflow.skills.types import Skill, SkillCategory
 
 TOOL_VERSION = "ndt-tools-v3"
+_REPLAY_READS = frozenset({"search", "evidence", "materials_search", "materials_read", PUBLIC_STANDARDS_LOOKUP})
+_NON_MUTATING_OPERATIONS = READ_ONLY_OPERATIONS | _REPLAY_READS | {"delegate", "delegate_temporary", "plan", "wait_parameters"}
 PREVIEW_OPERATIONS = READ_ONLY_OPERATIONS | {"delegate", "plan"}
 logger = logging.getLogger(__name__)
 
@@ -353,7 +354,7 @@ class PlanNode(StrictInput):
     depends_on: list[str] = Field(default_factory=list, max_length=11)
     required_dependency_reads: list[str] = Field(default_factory=list, max_length=11, exclude_if=lambda values: not values,
         description="Direct dependency node IDs whose full reviewed answers must be read before this node uses business tools. Each listed upstream node must set review_answer=true.")
-    document_acceptance: PlanDocumentAcceptance | None = Field(
+    document_acceptance: SkipJsonSchema[PlanDocumentAcceptance | None] = Field(
         default=None, exclude_if=lambda value: value is None, description="Assigned by the server from the user's document goal.")
     report_source: SkipJsonSchema[ReportAnalysisSource | None] = Field(default=None, exclude_if=lambda value: value is None)
     dataset_source: SkipJsonSchema[DatasetAttachment | None] = Field(default=None, exclude_if=lambda value: value is None)
@@ -371,7 +372,7 @@ class PlanNode(StrictInput):
     required_operations: list[str] = Field(
         default_factory=list,
         max_length=8,
-        description="Every audited NDT operation that must succeed; valid values: " + ", ".join(sorted(EXPERT_OPERATIONS - {"wait_parameters"})),
+        description="Every audited operation required for this worker to succeed.",
     )
     max_attempts: int = Field(default=2, ge=1, le=3)
     role: str | None = Field(default=None, min_length=1, max_length=200)
@@ -413,7 +414,7 @@ class PlanNode(StrictInput):
         if self.acceptance == "tool_executed":
             if not self.required_tools:
                 raise ValueError("tool_executed requires required_tools")
-            if "ndt_action" in self.tools:
+            if "ndt_action" in self.tools or set(self.tools).intersection(EXPERT_TOOLS):
                 raise ValueError("tool_executed cannot mix ndt_action; split the work into plan nodes")
             if self.worker != "temporary" or set(self.required_tools) - set(self.tools):
                 raise ValueError("required_tools must be assigned to the temporary worker")
@@ -423,15 +424,17 @@ class PlanNode(StrictInput):
             if self.worker != "ndt-data-analyst" or self.required_operations != ["result"]:
                 raise ValueError("analysis_succeeded requires ndt-data-analyst and required_operations=['result']")
         elif self.acceptance == "ndt_action_verified":
-            if not self.required_operations or set(self.required_operations) - (EXPERT_OPERATIONS - {"wait_parameters"}):
+            # Persisted plan nodes may still refer to pre-migration reads.
+            required = set(self.required_operations) - (_REPLAY_READS - {PUBLIC_STANDARDS_LOOKUP})
+            if not self.required_operations or required - (EXPERT_OPERATIONS - {"wait_parameters"}):
                 raise ValueError("ndt_action_verified requires valid required_operations")
-            if self.worker == "temporary" and "ndt_action" not in self.tools:
-                raise ValueError("Temporary ndt_action_verified nodes require the ndt_action tool")
-            if self.worker == "temporary" and set(self.tools) - {"ndt_action"}:
-                raise ValueError("ndt_action_verified cannot mix external tools; split the work into plan nodes")
-            if self.worker in {"temporary", "ndt-quality-reviewer"} and set(self.required_operations) - READ_ONLY_OPERATIONS:
+            if self.worker == "temporary" and self.tools != ["ndt_action"]:
+                names = {EXPERT_NAMES.get(op, op) for op in self.required_operations}
+                if names != set(self.tools):
+                    raise ValueError("Temporary project tools must match the required operations")
+            if self.worker in {"temporary", "ndt-quality-reviewer"} and required - READ_ONLY_OPERATIONS:
                 raise ValueError("This worker cannot satisfy mutating required_operations")
-            if self.worker != "temporary" and set(self.required_operations) - EXPERT_OPERATIONS_BY_ROLE[self.worker]:
+            if self.worker != "temporary" and required - EXPERT_OPERATIONS_BY_ROLE[self.worker]:
                 raise ValueError("This expert cannot satisfy the required operations")
         elif self.required_operations:
             raise ValueError("required_operations is only valid for ndt_action_verified or analysis_succeeded")
@@ -456,7 +459,7 @@ class PlanInput(StrictInput):
     steps: list[Literal["standards", "policy", "plan", "analysis", "report", "quality_review", "temporary"]] = Field(default_factory=list, max_length=7)
     nodes: list[PlanNode] = Field(default_factory=list, max_length=12)
     adopt_completed: list[PlanAdoption] = Field(default_factory=list, max_length=12,
-        description="For a new explicit plan only: adopt an already completed delegation after reading its entire signed ResultRef and reviewing it against this node. Supply the original ndt_action tool_call_id and a substantive review note; never copy result text or invent completion.")
+        description="For a new explicit plan only: adopt an already completed delegation after reading its entire signed ResultRef and reviewing it against this node. Supply the original delegation tool_call_id and a substantive review note; never copy result text or invent completion.")
     list_saved: bool = False
     list_limit: int = Field(default=20, ge=1, le=50)
     list_offset: int = Field(default=0, ge=0)
@@ -570,7 +573,7 @@ class ResearchDelegateInput(StrictInput):
 class DelegateInput(ResearchDelegateInput):
     operation: Literal["delegate"]
     expert: ExpertName
-    document_acceptance: PlanDocumentAcceptance | None = Field(
+    document_acceptance: SkipJsonSchema[PlanDocumentAcceptance | None] = Field(
         default=None, exclude_if=lambda value: value is None, description="Assigned by the server from the user's document goal.")
     review_documents: ReviewDocuments = Field(default_factory=list, exclude_if=lambda documents: not documents,
         description="For quality review of specified draft revisions, provide each deliverable_id and exact version_id or version number. Compare revisions of one draft using the same deliverable_id.")
@@ -635,9 +638,6 @@ ACTION_TYPES = (
     AnalysisControlInput,
     AnalysisDeleteInput,
     AnalysisPublishInput,
-    SearchInput,
-    PublicStandardsLookupInput,
-    EvidenceInput,
     ResumeInput,
     PlanInput,
     SubmitInput,
@@ -646,14 +646,17 @@ ACTION_TYPES = (
     DraftReadInput,
     DraftCreateInput,
     DraftUpdateInput,
-    MaterialsSearchInput,
-    MaterialsReadInput,
 )
+
+
+# Historical Python clients can still decode their original command bodies.
+_REPLAY_TYPES = (SearchInput, PublicStandardsLookupInput, EvidenceInput, MaterialsSearchInput, MaterialsReadInput)
+_OPERATION_MODELS = {op: model for model in ACTION_TYPES for op in get_args(model.model_fields["operation"].annotation)}
 
 
 class ActionInput(StrictInput):
     action: Annotated[
-        reduce(or_, ACTION_TYPES),
+        reduce(or_, ACTION_TYPES + _REPLAY_TYPES),
         Field(discriminator="operation"),
     ]
 
@@ -663,147 +666,11 @@ class ActionToolInput(ActionInput):
     runtime: Annotated[Any, InjectedToolArg] = None
 
 
-@lru_cache(maxsize=32)
-def action_tool_schema(allowed_operations, temporary_tool_names=None, legacy_compatibility=False, draft_kind=None):
-    """Expose only executable operations; dispatch also checks the permission."""
-    models = []
-    for model in ACTION_TYPES:
-        operations = set(get_args(model.model_fields["operation"].annotation))
-        operations -= KNOWLEDGE_OPERATIONS
-        if not legacy_compatibility:
-            operations -= LEGACY_KNOWLEDGE_OPERATIONS
-        if allowed_operations is not None:
-            operations &= allowed_operations
-        if operations:
-            fields = {"operation": (Literal[tuple(sorted(operations))], ...)}
-            if draft_kind is not None and model is DraftCreateInput:
-                draft = create_model("ScopedDraftCreate", __base__=NdtDeliverableCreateRequest, kind=(Literal[draft_kind], ...))
-                fields["draft"] = (draft, ...)
-            if temporary_tool_names is not None:
-                tool_field = copy(TemporaryDelegateInput.model_fields["tools"])
-                tool_type = list[Literal[temporary_tool_names]] if temporary_tool_names else list[str]
-                if not temporary_tool_names:
-                    tool_field = Field(default_factory=list, max_length=0)
-                if model is TemporaryDelegateInput:
-                    fields["tools"] = (tool_type, tool_field)
-                elif model is PlanInput:
-                    node = create_model("ScopedPlanNode", __base__=PlanNode, tools=(tool_type, tool_field))
-                    fields["nodes"] = (list[node], copy(PlanInput.model_fields["nodes"]))
-            models.append(create_model(f"Scoped{model.__name__}", __base__=model, **fields))
-    if not models:
-        raise ValueError("No NDT operations available")
-    return create_model("ScopedActionToolInput", __base__=StrictInput, action=(Annotated[reduce(or_, models), Field(discriminator="operation")], ...), runtime=(Annotated[Any, InjectedToolArg], None))
+def action_tool_schema(*args, **kwargs):
+    """Compatibility import for the historical standalone executor."""
+    from app.ndt.tools.legacy import action_tool_schema as schema
 
-
-def action_tool_description(allowed_operations, legacy_compatibility=False):
-    operations = allowed_operations if allowed_operations is not None else {op for model in ACTION_TYPES for op in get_args(model.model_fields["operation"].annotation)}
-    has_knowledge = bool(operations & (KNOWLEDGE_OPERATIONS | LEGACY_KNOWLEDGE_OPERATIONS))
-    operations = operations - KNOWLEDGE_OPERATIONS
-    if not legacy_compatibility:
-        operations = operations - LEGACY_KNOWLEDGE_OPERATIONS
-    parts = ["Authorized NDT operations: " + ", ".join(sorted(operations)) + "."]
-    if PUBLIC_STANDARDS_LOOKUP in operations:
-        parts.append("For public standards lookup only, call lookup_public_standards once with one short search per topic. "
-                     "It returns bounded candidate previews, clause locations and current status from the public library. "
-                     "Narrow a search by standard number, edition or clause when more candidates are needed.")
-    if "delegate" in operations:
-        parts.append(
-            "Delegate domain work to a fixed expert with expert and task; send only necessary context and resource IDs. "
-            "Direct experts are read-only by default. Declare write_operations only for the exact writes required by the user. "
-            "Use server execution_authorizations and permission_denials to report approvals and refusals; user_approved means the operation required and received user confirmation, never engineering approval. "
-            "For standards, first review the local evidence result and retain its action_id. "
-            "The run web switch authorizes public web tools for every expert by default; allow_web is optional for an explicit research batch. "
-            "For standards, reuse local_check_action_id when available; otherwise the service first runs the required local standards review automatically. "
-            "For authorized web work, web_research_depth chooses the initial batch size, not the total research allowance. "
-            "A completed worker does not prove that standards were found."
-        )
-    if "delegate_temporary" in operations:
-        parts.append(
-            "For work outside the fixed experts, derive role, task and minimal tools from the user's needs and current worker catalog. "
-            "The lead chooses depth from required outcomes, dependencies and material risks. Include the minimum sufficient answer and stopping condition in task; simple requests normally need one bounded delegation, not a multi-node plan. "
-            "Identical assignments can share in-flight work. Current-state observations are read again on a new call; previously committed effects retain their replay identity."
-        )
-    if operations & {"delegate", "delegate_temporary"}:
-        parts.append(
-            "Inspect delegation_receipt: execution_status only describes the executor, actions are server-recorded NDT tool outcomes, "
-            "and verification.business_complete is deliberately unset. Validate unverified text or required lead review before dependent writes. "
-            "For web research, define research_goals only from the user's required questions and necessary verification; never turn optional background or advice into goals or gaps. Inspect the returned research evidence, gaps and next_strategy. "
-            "Continue valuable unfinished work using the same research_id and permissions. All batches share the request budget. "
-            "ready_for_review requires checking citation meaning; partial is not completion. "
-            "Stop when the original request is answered with sufficient verified evidence; extra work may only be offered in one optional question at the end, never executed first. "
-            "Tool failure does not make the request complex. Continue only for a gap or conflict affecting the basic answer and a feasible new strategy; otherwise deliver verified results and the actual blocker. "
-            "Complete the full scope when the user explicitly requests comprehensive research. Do not abandon required gaps solely because one batch was unproductive."
-        )
-    if "plan" in operations:
-        parts.append(
-            "Use plan(list_saved=true) to find unfinished plans in the current project or standalone conversation. "
-            "Use plan(inspect_plan_id=...) for status and nodes; inspect_node_id reads an immutable delivery page of at most 4000 characters. "
-            "Read through delivery_page.next_offset=null before review; each continuation requires inspect_offset, inspect_answer_sha256 and the latest expected_revision. "
-            "For a multi-step request, submit executable nodes instead of legacy steps. Give every node a stable node_id, explicit dependencies, one worker, a bounded task and the weakest safe acceptance rule. "
-            "Independent ready nodes run concurrently; longer dependency chains start first. The service passes bounded accepted upstream output to dependants, "
-            "retries failed verification up to max_attempts, and blocks dependants after failure or required lead review. "
-            "Use delivery for text work or a fixed expert's public web research. Review the research evidence with research_review before accepting that node. "
-            "Use tool_executed with exact required_tools for a temporary worker's external calls. Both modes stop for lead review before downstream use. "
-            "ndt_action_verified with exact required_operations for project reads or writes, and analysis_succeeded with required_operations=['result'] for a completed accepted analysis result. "
-            "Use review_answer=true when downstream work needs the worker's interpretation. Otherwise these nodes pass only verified operation references. "
-            "A successful submit only queues an analysis; place an analysis_succeeded node before any node that needs its result, and call result(wait_seconds=60) to wait briefly for completion. "
-            "For explicitly requested synthetic observation calculations, assign demo_calculate to ndt-data-analyst and verify it with ndt_action_verified. Pass its verified demo_result_id to ndt-report-writer. "
-            "Split work into dependent nodes instead of mixing acceptance modes in one node. "
-            "Keep text handoffs concise; long business outputs should be saved by the responsible expert and passed downstream through audited output references. "
-            "Web research can continue under the same research_id within max_attempts, but evidence review remains a lead-agent gate. Legacy steps only records a plan and does not execute it. "
-            "When a saved plan is not completed, resume it with resume_plan_id and its latest expected_revision. "
-            "For a plan node waiting for a user input, ask its recorded question. Resume with retry_nodes and resume_inputs containing that node ID, its requested field, and the actual reply. "
-            "After inspecting a review_required node, pass reviewed_nodes with its node_id, exact answer_sha256 and a concrete review note, "
-            "or use retry_nodes to rerun it. "
-            "Completed nodes are immutable and reused, while unfinished downstream nodes are released after their selected dependency succeeds."
-        )
-    if has_knowledge:
-        parts.append("Use the separately registered public/private standards tools for normative clauses and the general knowledge tools for templates and other materials. Read cited evidence before claiming requirements.")
-    if operations & {"datasets", "analyses"}:
-        parts.append(
-            "datasets/analyses return items, offset, limit and next_offset. Follow next_offset until null before claiming a complete list or that a record is absent; stop earlier when the requested record is found. "
-            "These are live lists: restart at offset 0 if records are added or deleted during discovery."
-        )
-    if "demo_calculate" in operations:
-        parts.append(
-            "For a user-requested synthetic pile observation calculation, use demo_calculate with input_format='pile-round-trip-csv-v1', "
-            "the dataset ID, pinned version and raw SHA-256 from the selected CSV. The table declares synthetic provenance and stores wave_speed_m_s and round_trip_ms. "
-            "Use the accepted source plan version when assigned. Read the saved demo result to give per-row values. This operation never invokes an SDK."
-        )
-    if "demo_input_check" in operations:
-        parts.append(
-            "Use demo_input_check with the attached dataset ID, version and raw SHA-256 to distinguish registered synthetic observation CSVs from waveforms before asking for calculation approval. "
-            "If exactly one selected dataset passes, use that input. If several pass and the user has not selected one, ask which to use. "
-            "A successful check only confirms input format and rows; use demo_calculate to persist and hand off the result."
-        )
-    if "demo_result_read" in operations:
-        parts.append(
-            "Use demo_result_read for a selected immutable teaching result, following next_offset through the last row. "
-            "Use demo_result_list to find candidates scoped to this project. If multiple match and there is no explicit choice, ask which version to use. "
-            "For a report preview, put report_table_marker on an isolated line to insert the verified table. If directly saving a teaching draft, use the canonical report_results_markdown and demo_result_ids. "
-            "Label these values as demonstration data."
-        )
-    if "draft_read" in operations:
-        parts.append("For draft_read of a specified version, send the deliverable_id and immutable version_id. "
-                     "Follow next_offset until null before a complete review; keep version_id from the first page throughout. "
-                     "Read library evidence with the separate fixed-scope tools; ordinary material is not normative evidence.")
-    if "draft_create" in operations:
-        parts.append("draft_create saves supplied text; draft_update requires the current expected_version. Report actual IDs and versions only after success. published_result_ids accepts only published_results.published_result_id, never result_id or analysis_id; report missing publication instead of substituting an ID.")
-    if "wait_parameters" in operations:
-        parts.append("Persist wait_parameters before returning blocking questions to the orchestrator; resume revalidates the recorded input version.")
-    if "software_catalog" in operations:
-        parts.append(
-            "Use software_catalog for capability questions. For requested analyses use software_match with the user's goal, "
-            "explicit selection and pinned data when known. Resolve ambiguity and missing input before reading the selected version with software_sop. "
-            "IAE uses the Windows or Linux SDK installed in the task environment. Report platform, library and license blockers from preflight. "
-            "Leave IAE parameters empty for SDK defaults. If the user specifies a method or parameter, use the selected operation's exact names, "
-            "choices, units and user source. Send the same overrides to preflight and submit. Only submit requested analyses after successful preflight. "
-            "Reuse the same idempotency key after an uncertain response and use status/result for existing task IDs."
-        )
-    if "result_publish" in operations:
-        parts.append("Use result_publish only after the user confirms publishing an accepted SDK result to a target project; reports import only published_results.")
-    parts.append("No raw waveforms, arbitrary host paths, metrics editing or approval.")
-    return " ".join(parts)
+    return schema(*args, **kwargs)
 
 
 def dataset_summary(value):
@@ -1227,7 +1094,7 @@ class NdtTools:
     def _replay_output(row, *, conflict=None):
         # Only an audit projection is durable here; it is not a reconstructed
         # draft, model delivery or proof that an interrupted effect completed.
-        mutating = row.operation not in READ_ONLY_OPERATIONS | {PUBLIC_STANDARDS_LOOKUP, "delegate", "delegate_temporary", "plan", "wait_parameters"}
+        mutating = row.operation not in _NON_MUTATING_OPERATIONS
         unknown = row.state in {"running", "interrupted"} or row.references.get("effect_status") == "unknown" or (
             mutating and row.error_code in {"tool_timeout", "tool_failed", "agent_interrupted"})
         references = dict(row.references)
@@ -1264,7 +1131,7 @@ class NdtTools:
             if saved_hash is not None and saved_hash != arguments_hash:
                 return self._replay_output(existing, conflict="action_replay_conflict")
             if existing.state != "waiting_approval":
-                if saved_hash is None and action.operation not in READ_ONLY_OPERATIONS | {PUBLIC_STANDARDS_LOOKUP, "delegate", "delegate_temporary", "plan", "wait_parameters"}:
+                if saved_hash is None and action.operation not in _NON_MUTATING_OPERATIONS:
                     return self._replay_output(existing, conflict="action_replay_unverified")
                 return self._replay_output(existing)
             if saved_hash is None:
@@ -1366,7 +1233,7 @@ class NdtTools:
                     references=replay["data"]["references"], elapsed_ms=replay["data"]["elapsed_ms"] or 0)
             return replay
         references = {"action_arguments_sha256": arguments_hash}
-        mutating = action.operation not in READ_ONLY_OPERATIONS | {PUBLIC_STANDARDS_LOOKUP, "delegate", "delegate_temporary", "plan", "wait_parameters"}
+        mutating = action.operation not in _NON_MUTATING_OPERATIONS
         if mutating:
             self._delegation_state.begin_mutation()
         replayed_final = None
@@ -1533,7 +1400,7 @@ class NdtTools:
                       if isinstance(messages[index], HumanMessage) and not messages[index].name), -1)
         ids = []
         for message in messages[start + 1:]:
-            if not isinstance(message, ToolMessage) or message.name != "ndt_action":
+            if not isinstance(message, ToolMessage) or message.name not in LEAD_MESSAGES:
                 continue
             try:
                 output = json.loads(message.content)
@@ -1693,6 +1560,10 @@ class NdtTools:
 
     async def dispatch(self, action, refs, *, runtime=None):
         op = action.operation
+        if op in _REPLAY_READS:
+            from app.ndt.tools.legacy import replay_read
+
+            return await replay_read(self, action, refs)
         projects = self.datasets.projects
         scope = self.assigned_document_acceptance
         registered_specimens = ({"expected_registered_specimens": tuple(scope.required_rows)}
@@ -1755,23 +1626,6 @@ class NdtTools:
             refs.update(deliverable_title=row.title, version=page["version"], content_hash=page["content_hash"])
             refs.update({key: page[key] for key in ("version_id", "report_review") if key in page})
             return page
-        if op == "materials_search":
-            from deerflow.knowledge import KnowledgeIndexSearchRequest, search_knowledge_index_entries_combined
-
-            result = await asyncio.to_thread(
-                search_knowledge_index_entries_combined, KnowledgeIndexSearchRequest(query=action.query, limit=action.limit), user_id=self.owner, include_public=getattr(require_current_user(), "system_role", "user") == "admin"
-            )
-            return {"source_type": "general_material", "results": result.model_dump(mode="json"), "notice": "普通资料不是已授权标准条款；引用时注明文件和资料范围。"}
-        if op == "materials_read":
-            if action.scope == "public" and getattr(require_current_user(), "system_role", "user") != "admin":
-                raise PermissionError("Public knowledge is available to administrators only")
-            from deerflow.knowledge import KnowledgeFileReadRequest, read_knowledge_file_combined
-
-            result = await asyncio.to_thread(read_knowledge_file_combined, KnowledgeFileReadRequest(file_path=action.file_path, offset=action.offset, max_chars=action.max_chars), user_id=self.owner, scope=action.scope)
-            if (action.offset and action.expected_hash is None) or (action.expected_hash is not None and action.expected_hash != result.content_hash):
-                raise NdtConflictError("Material changed; read again from offset zero")
-            refs["material"] = {"file_path": result.file_path, "scope": result.scope}
-            return {"source_type": "general_material", **result.model_dump(mode="json", exclude={"resolved_path"})}
         if op in {"delegate", "delegate_temporary"}:
             if self.delegate is None:
                 raise PermissionError("Delegation unavailable")
@@ -2085,37 +1939,6 @@ class NdtTools:
             if access:
                 refs["evidence_access"] = access
             return {**result, "evidence_ref_id": evidence_ref_id}
-        if op == PUBLIC_STANDARDS_LOOKUP:
-            if not RetrievalConfig.from_environment().enabled:
-                raise PermissionError("NDT retrieval is disabled")
-            groups = []
-            for search in action.searches:
-                fields = search.model_dump(exclude_none=True)
-                fields.setdefault("statuses", ["current"] if search.valid_on is not None else ["current", "unknown"])
-                request = StandardsLookup(**fields)
-                result = await asyncio.to_thread(standard_search, self.owner, "public", request)
-                groups.append({"query": search.query or search.standard_number, **result})
-            hits = [hit for group in groups for hit in group["results"]]
-            refs["evidence"] = [hit["reference"] for hit in hits]
-            refs["evidence_statuses"] = {_evidence_key(hit["reference"]): _evidence_snapshot(hit) for hit in hits}
-            refs["evidence_access"] = {_evidence_key(hit["reference"]): hit["access_sha256"]
-                                       for hit in hits if hit.get("access_sha256")}
-            return {"groups": groups, "count": len(hits)}
-        if op == "search":
-            request = action.search.model_copy(update={"purpose": "external_model"})
-            result = await asyncio.to_thread(search_standards, self.owner, request)
-            refs["evidence"] = [row["reference"] for row in result["results"]]
-            refs["evidence_statuses"] = {_evidence_key(row["reference"]): _evidence_snapshot(row) for row in result["results"]}
-            self.standard_search_calls += 1
-            self.standard_evidence_count = max(self.standard_evidence_count, result["count"])
-            self.standard_generations.update(result["generations"])
-            return result
-        if op == "evidence":
-            result, evidence_ref_id = await projects.read_and_pin_standard_evidence(self.project_id, action.reference)
-            refs["evidence"] = [result["reference"]]
-            refs["evidence_statuses"] = {_evidence_key(result["reference"]): _evidence_snapshot(result)}
-            refs["evidence_ref_id"] = evidence_ref_id
-            return {**result, "evidence_ref_id": evidence_ref_id}
         if op == "plan":
             refs["steps"] = action.steps
             if action.list_saved:
@@ -2208,36 +2031,38 @@ class NdtTools:
 
         return [make_tool(operation) for operation in sorted(KNOWLEDGE_OPERATIONS)]
 
-    def tool(self, *, allowed_operations=None, legacy_compatibility=False, draft_kind=None):
-        if self.permitted_operations is not None:
-            allowed_operations = self.permitted_operations if allowed_operations is None else self.permitted_operations & allowed_operations
-        if self.expert_role is not None:
-            draft_kind = EXPERT_DRAFT_KINDS.get(self.expert_role)
+    def lead_tools(self, *, allowed_operations=None):
+        from app.ndt.tools.lead_tools import lead_tools
+
         if self.preview_only:
-            allowed_operations = PREVIEW_OPERATIONS if allowed_operations is None else PREVIEW_OPERATIONS & allowed_operations
-        allowed_operations = frozenset(allowed_operations) if allowed_operations is not None else None
-        if draft_kind not in {None, "plan", "report"}:
-            raise ValueError("Unknown assigned draft kind")
+            allowed_operations = PREVIEW_OPERATIONS if allowed_operations is None else allowed_operations & PREVIEW_OPERATIONS
+        if self.permitted_operations is not None:
+            return []
 
-        async def execute_scoped(action, runtime: ToolRuntime = None):
-            await self.check_action_permissions(action, allowed_operations=allowed_operations, draft_kind=draft_kind)
-            result = await self.execute(action, allowed_operations=allowed_operations, runtime=runtime)
-            if legacy_compatibility and action.operation == "trace" and result["state"] == "succeeded":
-                page = result["data"]
-                return {**result, "data": page["items"], "next_cursor": page["next_cursor"]}
-            if action.operation == PUBLIC_STANDARDS_LOOKUP:
-                if isinstance(result.get("data"), dict):
-                    result = {**result, "data": project_standard_lookup_result(result["data"])}
-                if runtime is not None and runtime.tool_call_id:
-                    return ToolMessage(name="ndt_action", tool_call_id=runtime.tool_call_id,
-                                       content=json.dumps(result, ensure_ascii=False), artifact=PUBLIC_STANDARDS_LOOKUP)
-            if action.operation == "search" and isinstance(result.get("data"), dict):
-                return {**result, "data": project_standard_search_result(result["data"])}
-            return result
+        async def run(action, runtime):
+            return await self.execute(action, allowed_operations=allowed_operations, runtime=runtime)
 
-        return StructuredTool.from_function(
-            name="ndt_action",
-            description=action_tool_description(allowed_operations, legacy_compatibility),
-            args_schema=action_tool_schema(allowed_operations, getattr(self.delegate, "available_tools", None), legacy_compatibility, draft_kind),
-            coroutine=execute_scoped,
-        )
+        return lead_tools(run, allowed_operations=allowed_operations,
+                          temporary_tool_names=getattr(self.delegate, "available_tools", None))
+
+    def expert_tools(self, role, *, allowed_operations=None):
+        from app.ndt.tools.expert_tools import expert_tools
+
+        scope = READ_ONLY_OPERATIONS if role == "temporary" else EXPERT_OPERATIONS_BY_ROLE[role]
+        if self.expert_role and self.expert_role != role:
+            return []
+        if self.permitted_operations is not None:
+            scope &= self.permitted_operations
+        if allowed_operations is not None:
+            scope &= allowed_operations
+        if self.preview_only:
+            scope &= READ_ONLY_OPERATIONS
+        return expert_tools(self, scope, EXPERT_DRAFT_KINDS.get(role))
+
+    def legacy_ndt_action_adapter(self, *, allowed_operations=None, legacy_compatibility=False, draft_kind=None):
+        from app.ndt.tools.legacy import legacy_ndt_action_adapter
+
+        return legacy_ndt_action_adapter(self, allowed_operations=allowed_operations,
+                                         legacy_compatibility=legacy_compatibility, draft_kind=draft_kind)
+
+    tool = legacy_ndt_action_adapter

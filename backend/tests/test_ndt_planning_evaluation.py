@@ -33,6 +33,12 @@ def test_graph_metrics_measure_parallel_dependency_shape():
     assert metrics == {"node_count": 3, "edge_count": 2, "parallel_roots": 2, "depth": 2, "temporary_only": True}
 
 
+@pytest.mark.parametrize("tool", ["ndt_action", "read_draft", "get_project"])
+def test_standalone_metrics_exclude_project_grants(tool):
+    nodes = [{"node_id": "read", "worker": "temporary", "tools": [tool], "depends_on": []}]
+    assert not evaluation.graph_metrics(nodes)["temporary_only"]
+
+
 def test_structural_success_is_not_task_accuracy_until_all_traces_are_reviewed():
     _, cases = evaluation.load_cases()
     selected = [case for case in cases if case["split"] == "dev"]
@@ -72,7 +78,8 @@ def test_cli_requires_explicit_model_opt_in(monkeypatch, tmp_path):
     assert not output.exists()
 
 
-def test_agent_runner_extracts_the_real_plan_tool_contract(monkeypatch, tmp_path):
+@pytest.mark.parametrize("name", ["create_plan", "inspect_plan", "resume_plan", "ndt_action"])
+def test_agent_runner_extracts_the_real_plan_tool_contract(monkeypatch, tmp_path, name):
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
     plan = {
@@ -88,7 +95,7 @@ def test_agent_runner_extracts_the_real_plan_tool_contract(monkeypatch, tmp_path
             return {
                 "messages": [
                     HumanMessage(content="task"),
-                    ToolMessage(content=json.dumps({"data": plan}), tool_call_id="plan-call", name="ndt_action"),
+                    ToolMessage(content=json.dumps({"data": plan}), tool_call_id="plan-call", name=name),
                     AIMessage(content="done"),
                 ]
             }

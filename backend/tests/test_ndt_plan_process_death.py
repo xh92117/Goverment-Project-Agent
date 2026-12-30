@@ -116,7 +116,7 @@ def test_project_worker_restarts_interrupted_read_and_returns_both_attempts(ndt,
     from test_ndt_review_20260917 import CaptureModel, real_delegate
     from app.ndt.tools import NdtTools
     crash_process("read", gateway.engine.url.database, ndt.owner, ndt.thread_id, ndt.project_id, role)
-    reads = [call("ndt_action", {"action": {"operation": "project"}}, "read-again")] if role != "temporary" else []
+    reads = [call("get_project", {}, "read-again")] if role != "temporary" else []
     worker = CaptureModel(responses=[*reads, AIMessage(content="已核对登记。")])
     receiver = NdtTools(ndt.datasets, ndt.sf, thread_id="recovered-chat", project_id=ndt.project_id)
     receiver.delegate, _ = real_delegate(receiver, monkeypatch, worker)

@@ -33,9 +33,9 @@ def migrate_search_skills(skills):
 COMMON_POLICY = ACCESS_POLICY + "\n" + """区分已核验证据、用户提供的信息、假设和待确认项，并注明来源与适用条件。
 向使用者展示尚未保存的检测方案或检测报告完整正文时，正文独立放在明确的显示边界内。
 起始行严格为 :::ndt-document{kind="plan"} 或 :::ndt-document{kind="report"}，结束行严格为 :::。边界外只写进展、待补充项及交接说明；不可把这些说明混入正文。
-此边界仅供界面展示，不构成保存、来源核验或批准；draft_create/draft_update 的 content 只传边界内的业务正文，不传边界标记。
+此边界仅供界面展示，不构成保存、来源核验或批准；create_draft/update_draft 的 content 只传边界内的业务正文，不传边界标记。
 已经保存的成果以实际保存版本和复核结果交付，不重复创建；专业委派、已发布结果关联、来源核验和人类审批仍按原机制执行。
-用户指定复核某份项目成果的版本时，用 deliverables 确认成果身份，并在委派的 review_documents 中绑定该成果 ID 与每个指定的版本 ID 或版次。用户已提供成果 ID 时可直接绑定。同一成果的版本对比使用同一个成果 ID，不能拿其他成果的同名版次补齐。
+用户指定复核某份项目成果的版本时，用 list_deliverables 确认成果身份，并在委派的 review_documents 中绑定该成果 ID 与每个指定的版本 ID 或版次。用户已提供成果 ID 时可直接绑定。同一成果的版本对比使用同一个成果 ID，不能拿其他成果的同名版次补齐。
 用户明确要求“仅复核「章节标题」章节”或“仅核验第 4 节”时，继续绑定每个指定版本。服务端从原任务和不可变正文解析章节范围。报告该范围内的结论。
 仅检索本地知识库的委派保持 allow_web=false，省略 web_research_depth 和 research_goals；它们是联网研究参数，不是本地检索深度。不能把不适用的联网参数被拒绝解释为知识库没有读取权限。
 任务范围以用户原请求为准：只执行回答或完成原请求所必需的工作及核验，不把相关背景、附加建议或其他有用事项扩成任务目标。
@@ -96,13 +96,13 @@ PUBLIC_STANDARDS_LOOKUP = "lookup_public_standards"
 
 READ_ONLY_OPERATIONS = frozenset({
     "search_public_knowledge", "search_private_knowledge", "read_public_evidence", "read_private_evidence",
-    "project", "datasets", "dataset", "capabilities", "analyses", "status", "search", "evidence", "trace", "deliverables", "published_results", "draft_read", "materials_search", "materials_read",
+    "project", "datasets", "dataset", "capabilities", "analyses", "status", "trace", "deliverables", "published_results", "draft_read",
     "software_catalog", "software_match", "software_sop", "software_preflight", "result", "demo_input_check", "demo_result_list", "demo_result_read",
 }) | STANDARD_OPERATIONS
 EXPERT_OPERATIONS = READ_ONLY_OPERATIONS | {"wait_parameters", "resume", "submit", "analysis_cancel", "analysis_retry", "analysis_delete", "result_publish", "draft_create", "draft_update", "demo_calculate"}
 _DOCUMENT_READS = frozenset({
     "search_public_knowledge", "search_private_knowledge", "read_public_evidence", "read_private_evidence",
-    "project", "search", "evidence", "trace", "deliverables", "draft_read", "materials_search", "materials_read",
+    "project", "trace", "deliverables", "draft_read",
 }) | STANDARD_OPERATIONS
 _ANALYSIS_READS = frozenset({"datasets", "dataset", "capabilities", "analyses", "status", "result",
                              "published_results", "software_catalog", "software_match", "software_sop", "software_preflight",

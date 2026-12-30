@@ -2,6 +2,8 @@
 
 import json
 
+from app.ndt.tool_protocol import action_of
+from deerflow.tools.ndt_protocol import EXPERT_TOOLS
 from app.ndt.conversation_files import conversation_output_from_receipt
 from app.ndt.json_utils import canonical_json_hash
 
@@ -11,13 +13,14 @@ def _hash(value):
 
 
 def _draft_effect(receipt, store):
-    if receipt.get("state") != "completed" or receipt.get("tool_name") != "ndt_action":
+    if receipt.get("state") != "completed" or receipt.get("tool_name") not in {"ndt_action", "create_draft", "update_draft"}:
         return None
     native, response = receipt.get("native_action"), receipt.get("response")
     if (not isinstance(native, dict) or native.get("operation") not in {"draft_create", "draft_update"}
             or native.get("state") != "succeeded" or native.get("error_code")
             or not isinstance(response, dict) or response.get("type") != "tool" or response.get("status") != "success"
-            or response.get("name") != "ndt_action" or (response.get("additional_kwargs") or {}).get("error")):
+            or response.get("name") != receipt["tool_name"]
+            or EXPERT_TOOLS.get(receipt["tool_name"], native["operation"]) != native["operation"] or (response.get("additional_kwargs") or {}).get("error")):
         return None
     call_id = receipt["call_id"]
     if canonical_json_hash([store.run_id, receipt["phase_id"], response.get("tool_call_id")]) != call_id:
@@ -103,9 +106,7 @@ def stable_effect_key(call, binding, original_goal_ids=()):
     scope = [binding.get(key) for key in ("owner", "thread_id", "project_id", "run_id")]
     if any(not isinstance(value, str) for value in scope) or not scope[0] or not scope[1] or not scope[3]:
         return None
-    if call.get("name") != "ndt_action":
-        return None
-    action = (call.get("args") or {}).get("action")
+    action = action_of(call)
     if not isinstance(action, dict) or action.get("operation") != binding.get("operation"):
         return None
     operation = action["operation"]

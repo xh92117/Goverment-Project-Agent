@@ -320,6 +320,7 @@ async def run_agents(cases, args):
 
     from langchain_core.messages import HumanMessage, ToolMessage, message_to_dict
 
+    from deerflow.tools.ndt_protocol import LEAD_MESSAGES
     from app.ndt import agent, experts
     from app.ndt.research import ResearchRun
     from deerflow.config import get_app_config
@@ -367,7 +368,7 @@ async def run_agents(cases, args):
                                 result = await graph.ainvoke({"messages": [HumanMessage(content=agent_input(case))]}, config={"recursion_limit": 120})
                             record["messages"] = [message_to_dict(message) for message in result["messages"]]
                             record["answer"] = result["messages"][-1].content
-                            record["research"] = [json.loads(message.content).get("data") for message in result["messages"] if isinstance(message, ToolMessage) and message.name == "ndt_action"]
+                            record["research"] = [json.loads(message.content).get("data") for message in result["messages"] if isinstance(message, ToolMessage) and message.name in LEAD_MESSAGES]
                             record["status"] = "completed"
                         except Exception as exc:
                             # Never serialize exception text: provider errors may

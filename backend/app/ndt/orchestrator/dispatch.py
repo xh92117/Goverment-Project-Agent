@@ -31,13 +31,15 @@ from app.ndt.planning import PlanConflictError, PlanNotFoundError, bind_plan_rep
 from app.ndt.report_sources import analysis_report_plan
 from app.ndt.research import goal_review_questions, shared_catalog_tools
 from app.ndt.tools import NdtTools
+from app.ndt.tool_protocol import action_of, dispatch_call
+from deerflow.tools.ndt_protocol import LEAD_MESSAGES
 from app.ndt.web_access import WEB_SEARCH_DISABLED_NOTICE
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
 
 
 async def resume_bound_plan(ctx):
     if ctx.plan_input_reply and not ctx.delegated_calls and ctx.plan_store is not None and ctx.delegation_enabled and any(
-        getattr(tool, "name", None) == "ndt_action" for tool in ctx.request.tools
+        getattr(tool, "name", None) in {"resume_plan", "ndt_action"} for tool in ctx.request.tools
     ):
         mark, answer = ctx.plan_input_reply
         if answer is None:
@@ -72,7 +74,7 @@ async def resume_bound_plan(ctx):
         action = {"operation": "plan", "resume_plan_id": saved.plan_id, "expected_revision": saved.revision,
                   "retry_nodes": list(dict.fromkeys(item.node_id for item in answers)),
                   "resume_inputs": [item.model_dump(mode="json") for item in answers]}
-        return ModelResponse(result=[AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": call_id, "args": {"action": action}}],
+        return ModelResponse(result=[AIMessage(content="", tool_calls=[dispatch_call(ctx, action, call_id)],
             additional_kwargs={"ndt_delivery_validated": True, "ndt_dispatch_scope": ctx.scope_key,
                 "ndt_plan_takeovers": {call_id: {"plan_id": saved.plan_id, "goal_id": "g1", "selection": "id"}}})])
 
@@ -81,9 +83,8 @@ _NO_PUBLISH = re.compile(r"(?:不要|不用|无需|不必|不需要|不能|别|�
 
 
 def _dispatches_worker(call):
-    action = (call.get("args") or {}).get("action")
-    return (call.get("name") == "ndt_action" and isinstance(action, dict)
-            and (action.get("operation") in {"delegate", "delegate_temporary"} or executable_plan_call(action)))
+    action = action_of(call)
+    return action.get("operation") in {"delegate", "delegate_temporary"} or executable_plan_call(action)
 
 
 async def _inspection_report_action(ctx, goal, route, supplements, user_text, *, stage_goals=None):
@@ -136,7 +137,7 @@ def dependency_coordination(ctx):
             key = branch["call_id"]
             if key not in ctx.bound_calls or key not in ctx.delegated_calls or not branch["result_ref"]:
                 continue
-            ids = ctx.delegated_calls[key]["args"]["action"].get("user_goal_ids", [])
+            ids = action_of(ctx.delegated_calls[key]).get("user_goal_ids", [])
             if gid in ids and set(ids) <= completed:
                 results[key] = {"source_call_id": key, "result_ref": branch["result_ref"], "user_goal_ids": ids}
     return list(results.values())
@@ -157,7 +158,7 @@ async def retry_coordination(ctx, message, feedback):
 
 
 async def prepare_dispatch(ctx):
-    route_tools = {"ndt_action"}
+    route_tools = set(LEAD_MESSAGES)
     if ctx.clarification_allowed:
         route_tools.add("ask_clarification")
     routing = [tool for tool in ctx.request.tools if getattr(tool, "name", None) in route_tools]
@@ -170,9 +171,9 @@ async def prepare_dispatch(ctx):
         messages.append(HumanMessage(name="user_goals", content="只派发以下目标，按 id 绑定 user_goal_ids。\n"
             + json.dumps(rows, ensure_ascii=False)))
     ctx.request = select_tools(ctx.request,
-        tools=routing, tool_choice="required" if len(routing) > 1 else "ndt_action",
+        tools=routing, tool_choice="required" if len(routing) != 1 else routing[0].name,
         messages=[*messages, HumanMessage(
-            content=(f"本轮请求是正式文稿交付。先调用 ndt_action 委派起草（复杂任务可用 plan），任务中明确要求起草{ctx.document_kind}。未知业务信息留待确认。只有用户明确要求保存时才分配写入任务，否则只交付本轮对话草稿。"
+            content=(f"本轮请求是正式文稿交付。先调用 delegate_expert 委派起草（复杂任务可用 create_plan），任务中明确要求起草{ctx.document_kind}。未知业务信息留待确认。只有用户明确要求保存时才分配写入任务，否则只交付本轮对话草稿。"
                      if ctx.formal_draft else
                      "本轮用户明确要求查询。必要信息缺失时澄清；信息充分时委派有相应工具的子智能体。"
                      "需要查公共标准库时交标准专家，普通公开事实交临时子智能体。task 只包含原问题及必要核验。"
@@ -181,7 +182,7 @@ async def prepare_dispatch(ctx):
         )],
     )
     if results := dependency_coordination(ctx):
-        ctx.coordination_feedback = ("先复核上游成果，用 plan.adopt_completed 填写来源的 source_call_id、原样 result_ref、"
+        ctx.coordination_feedback = ("先复核上游成果，用 create_plan.adopt_completed 填写来源的 source_call_id、原样 result_ref、"
             "node_id、review_note。下游节点用 depends_on 引用采用节点，不重复执行已完成工单。\n" + json.dumps(results, ensure_ascii=False))
         ctx.request = ctx.request.override(messages=[*ctx.request.messages,
             HumanMessage(name="dependency_coordination", content=ctx.coordination_feedback)])
@@ -194,18 +195,15 @@ async def accept_dispatch(ctx, *, revisions_only=False):
         response_message = clone_ai_message_with_tool_calls(ctx.message, asks[:1], content="")
         return ModelResponse(result=[response_message])
     if not ctx.web_search_enabled and ctx.message.tool_calls:
-        public_calls = [action for c in ctx.message.tool_calls if c.get("name") == "ndt_action"
-                        and isinstance(action := (c.get("args") or {}).get("action"), dict)
+        public_calls = [action for c in ctx.message.tool_calls if c.get("name") in LEAD_MESSAGES
+                        and (action := action_of(c))
                         and (set(action.get("tools") or ()) & WEB_TOOL_NAMES or action.get("research_goals"))]
         if public_calls and len(public_calls) == len(ctx.message.tool_calls) and len(ctx.goals) == 1:
             return ModelResponse(result=[AIMessage(content=WEB_SEARCH_DISABLED_NOTICE, additional_kwargs={"web_search_disabled": True})])
 
-    def permitted_call(call):
-        return (call.get("name") == "ndt_action" and ctx.action_available
-                and isinstance(call.get("args"), dict) and isinstance(call["args"].get("action"), dict)
-                and call["args"]["action"].get("operation") in {"delegate", "delegate_temporary", "plan"})
+    assigned = {getattr(t, "name", None) for t in ctx.request.tools}
 
-    if ctx.message.tool_calls and all(c.get("name") == "ndt_action" for c in ctx.message.tool_calls):
+    if ctx.message.tool_calls and all(c.get("name") in LEAD_MESSAGES for c in ctx.message.tool_calls):
         completed = {b["call_id"] for b in ctx.branches(completed=True)}
         refs = {b["call_id"]: b["result_ref"] for b in ctx.branches(completed=True)
                 if b["result_ref"] and b["call_id"] in ctx.bound_calls and b["call_id"] in ctx.delegated_calls}
@@ -217,136 +215,134 @@ async def accept_dispatch(ctx, *, revisions_only=False):
                     rid = b["research"]["research_id"]
                     continuations.setdefault(rid, []).append(gid)
                     if b["state"] == "blocked" and b["node_id"] is None:
-                        previous = ctx.delegated_calls[b["call_id"]]["args"]["action"]
+                        previous = action_of(ctx.delegated_calls[b["call_id"]])
                         failed_research[rid] = (set(previous.get("user_goal_ids", ())), previous["task"])
         calls = []
-        rejected = [(call, "Invalid work order arguments") for call in ctx.message.invalid_tool_calls if call.get("name") == "ndt_action"]
+        rejected = [(call, "Invalid work order arguments") for call in ctx.message.invalid_tool_calls if call.get("name") in LEAD_MESSAGES]
         plan_takeovers = {}
-        completed_orders = [ctx.delegated_calls[key]["args"]["action"] for key in completed & ctx.bound_calls if key in ctx.delegated_calls]
+        completed_orders = [action_of(ctx.delegated_calls[key]) for key in completed & ctx.bound_calls if key in ctx.delegated_calls]
         finished_orders = completed_orders if len(ctx.goals) > 1 else []
         finished_goals = {gid for order in finished_orders for gid in order.get("user_goal_ids", [])}
         for call in ctx.message.tool_calls:
             try:
-                if not permitted_call(call):
+                proposed = action_of(call)
+                if (not ctx.action_available or call.get("name") not in assigned
+                        or proposed.get("operation") not in {"delegate", "delegate_temporary", "plan"}):
                     raise ValueError("This operation is outside the current delegation scope")
-                if call["name"] == "ndt_action":
-                    proposed = call["args"]["action"]
-                    if (proposed.get("operation") in {"delegate", "delegate_temporary"} and not proposed.get("research_id")
-                            and any(proposed.get("user_goal_ids") == sorted(ids) for ids, _ in failed_research.values())):
-                        continue  # Changing a worker label cannot restart a failed web assignment.
-                    action = bind_dispatch(ctx.goals, call["args"]["action"], supplements=ctx.active_inputs[1:],
-                                           supplement_owners=ctx.supplement_owners, continuations=continuations,
-                                           failed_research=failed_research,
-                                           untried_public={g.id for g in ctx.goals if g.web and g.id not in ctx.outcomes},
-                                           routed=bool(ctx.progress),
-                                           standalone_rebind=not ctx.operations and not ctx.web_search_enabled and not ctx.progress)
-                    if rid := action.get("research_id"):
-                        prior = next((ctx.delegated_calls[b["call_id"]]["args"]["action"] for b in ctx.branches()
-                            if b["call_id"] in ctx.bound_calls and b["node_id"] is None and b["research"] and b["research"]["research_id"] == rid), None)
-                        if not prior or prior["operation"] != action["operation"]:
-                            raise ValueError("Continuation requires its original assignment")
-                        if prior.get("role"):
-                            action = {**action, "role": prior["role"]}
-                    if revisions_only and (action.get("operation") != "delegate_temporary" or not any(
-                            order.get("operation") == "delegate_temporary"
-                            and set(order.get("user_goal_ids", [])) == set(action.get("user_goal_ids", []))
-                            for order in completed_orders)):
-                        raise ValueError("Only revisions of completed local work are available")
-                    adoptions = action.get("adopt_completed", [])
-                    if not isinstance(adoptions, list) or any(not isinstance(item, dict) for item in adoptions):
-                        raise ValueError("Expected adopted result references")
-                    if ctx.coordination_feedback and action.get("nodes") and not adoptions:
-                        raise ValueError("Use adopt_completed to reuse completed upstream results")
-                    for adopted in adoptions:
-                        source = adopted.get("source_call_id")
-                        node = next((node for node in action.get("nodes", []) if node.get("node_id") == adopted.get("node_id")), None)
-                        if (not isinstance(source, str) or source not in refs
-                                or refs[source] != adopted.get("result_ref") or node is None
-                                or set(node["user_goal_ids"]) != set(ctx.delegated_calls[source]["args"]["action"].get("user_goal_ids", []))):
-                            raise ValueError("Adopt only this run's completed original result for the same assigned goals")
-                    if action.get("resume_inputs"):
-                        reply_record = (await ctx.plan_store.read(action["resume_plan_id"])
-                            if ctx.plan_store is not None and ctx.plan_input_reply and ctx.plan_input_reply[0].get("coordination_version") == 1 else None)
-                        action = _bind_plan_resume_inputs(action, ctx.plan_input_reply, record=reply_record)
-                    if (ctx.standard and not ctx.formal_draft and action.get("operation") in {"delegate", "delegate_temporary"}
-                            and not action.get("allow_web") and not action.get("research_id") and not action.get("research_goals")
-                            and not action.get("web_research_depth") and not action.get("write_operations")
-                            and not (set(action.get("tools") or ()) & WEB_TOOL_NAMES)
-                            and all(g.need in {"standard", "unclassified"} for g in ctx.goals if g.id in action["user_goal_ids"])
-                            and (action.get("expert") == "ndt-standards-expert"
-                                 or (set(action.get("tools") or ()) & STANDARD_SEARCH_OPERATIONS))):
-                        # Let the lead decide whether the local evidence warrants a change of source.
-                        cue = "\n本阶段只查本地知识库，禁止联网。按目标交接已读依据与缺口。"
-                        if not local_sources_only(action["task"]) and len(action["task"]) + len(cue) <= 12000:
-                            action["task"] += cue
-                    if _NO_PUBLISH.search(ctx.user_text) and any(
-                        "result_publish" in (node.get("write_operations") or node.get("required_operations") or ())
-                        for node in (action.get("nodes") or [action])
-                    ):
-                        raise ValueError("用户限制本次不得发布检测结果。")
-                    if action.get("operation") in {"delegate", "delegate_temporary"} and action in finished_orders:
-                        continue  # A correction to a sibling must not rerun this completed assignment.
-                    selected_ids = set(action.get("user_goal_ids", []))
-                    if (ctx.dispatch_feedback and not revisions_only and not action.get("research_id")
-                            and selected_ids.intersection(finished_goals)):
-                        if selected_ids <= finished_goals:
+                if (proposed.get("operation") in {"delegate", "delegate_temporary"} and not proposed.get("research_id")
+                        and any(proposed.get("user_goal_ids") == sorted(ids) for ids, _ in failed_research.values())):
+                    continue  # Changing a worker label cannot restart a failed web assignment.
+                action = bind_dispatch(ctx.goals, proposed, supplements=ctx.active_inputs[1:],
+                                       supplement_owners=ctx.supplement_owners, continuations=continuations,
+                                       failed_research=failed_research,
+                                       untried_public={g.id for g in ctx.goals if g.web and g.id not in ctx.outcomes},
+                                       routed=bool(ctx.progress),
+                                       standalone_rebind=not ctx.operations and not ctx.web_search_enabled and not ctx.progress)
+                if rid := action.get("research_id"):
+                    prior = next((action_of(ctx.delegated_calls[b["call_id"]]) for b in ctx.branches()
+                        if b["call_id"] in ctx.bound_calls and b["node_id"] is None and b["research"] and b["research"]["research_id"] == rid), None)
+                    if not prior or prior["operation"] != action["operation"]:
+                        raise ValueError("Continuation requires its original assignment")
+                    if prior.get("role"):
+                        action = {**action, "role": prior["role"]}
+                if revisions_only and (action.get("operation") != "delegate_temporary" or not any(
+                        order.get("operation") == "delegate_temporary"
+                        and set(order.get("user_goal_ids", [])) == set(action.get("user_goal_ids", []))
+                        for order in completed_orders)):
+                    raise ValueError("Only revisions of completed local work are available")
+                adoptions = action.get("adopt_completed", [])
+                if not isinstance(adoptions, list) or any(not isinstance(item, dict) for item in adoptions):
+                    raise ValueError("Expected adopted result references")
+                if ctx.coordination_feedback and action.get("nodes") and not adoptions:
+                    raise ValueError("Use adopt_completed to reuse completed upstream results")
+                for adopted in adoptions:
+                    source = adopted.get("source_call_id")
+                    node = next((node for node in action.get("nodes", []) if node.get("node_id") == adopted.get("node_id")), None)
+                    if (not isinstance(source, str) or source not in refs
+                            or refs[source] != adopted.get("result_ref") or node is None
+                            or set(node["user_goal_ids"]) != set(action_of(ctx.delegated_calls[source]).get("user_goal_ids", []))):
+                        raise ValueError("Adopt only this run's completed original result for the same assigned goals")
+                if action.get("resume_inputs"):
+                    reply_record = (await ctx.plan_store.read(action["resume_plan_id"])
+                        if ctx.plan_store is not None and ctx.plan_input_reply and ctx.plan_input_reply[0].get("coordination_version") == 1 else None)
+                    action = _bind_plan_resume_inputs(action, ctx.plan_input_reply, record=reply_record)
+                if (ctx.standard and not ctx.formal_draft and action.get("operation") in {"delegate", "delegate_temporary"}
+                        and not action.get("allow_web") and not action.get("research_id") and not action.get("research_goals")
+                        and not action.get("web_research_depth") and not action.get("write_operations")
+                        and not (set(action.get("tools") or ()) & WEB_TOOL_NAMES)
+                        and all(g.need in {"standard", "unclassified"} for g in ctx.goals if g.id in action["user_goal_ids"])
+                        and (action.get("expert") == "ndt-standards-expert"
+                             or (set(action.get("tools") or ()) & STANDARD_SEARCH_OPERATIONS))):
+                    # Let the lead decide whether the local evidence warrants a change of source.
+                    cue = "\n本阶段只查本地知识库，禁止联网。按目标交接已读依据与缺口。"
+                    if not local_sources_only(action["task"]) and len(action["task"]) + len(cue) <= 12000:
+                        action["task"] += cue
+                if _NO_PUBLISH.search(ctx.user_text) and any(
+                    "result_publish" in (node.get("write_operations") or node.get("required_operations") or ())
+                    for node in (action.get("nodes") or [action])
+                ):
+                    raise ValueError("用户限制本次不得发布检测结果。")
+                if action.get("operation") in {"delegate", "delegate_temporary"} and action in finished_orders:
+                    continue  # A correction to a sibling must not rerun this completed assignment.
+                selected_ids = set(action.get("user_goal_ids", []))
+                if (ctx.dispatch_feedback and not revisions_only and not action.get("research_id")
+                        and selected_ids.intersection(finished_goals)):
+                    if selected_ids <= finished_goals:
+                        continue
+                    raise ValueError("Repair only the unfinished goals")
+                if action.get("operation") == "delegate_temporary" and local_answer_component([g for g in ctx.goals if g.id in selected_ids]):
+                    prior = [order for order in completed_orders if order.get("operation") == "delegate_temporary"
+                             and selected_ids.intersection(order.get("user_goal_ids", []))]
+                    if prior:
+                        if action in prior:
                             continue
-                        raise ValueError("Repair only the unfinished goals")
-                    if action.get("operation") == "delegate_temporary" and local_answer_component([g for g in ctx.goals if g.id in selected_ids]):
-                        prior = [order for order in completed_orders if order.get("operation") == "delegate_temporary"
-                                 and selected_ids.intersection(order.get("user_goal_ids", []))]
-                        if prior:
-                            if action in prior:
-                                continue
-                            if any(set(order.get("user_goal_ids", [])) != selected_ids
-                                   or set(order.get("tools", [])) != set(action.get("tools", [])) for order in prior):
-                                raise ValueError("Revise the same assigned local goals with their original tools")
-                            ledger = ctx.research_run
-                            if ledger is not None and ledger.budget_policy_version is not None:
-                                scope = canonical_json_hash(["result_revision", sorted(selected_ids)])
-                                if not ledger.reserve_recovery(scope, call["id"]):
-                                    raise ValueError("The original result's bounded revision allowance is exhausted")
-                                await ledger.persist_budget_reservation()
-                            elif len(prior) >= 2 or any(c["name"] == "ndt_action"
-                                    and c["args"]["action"].get("operation") == "delegate_temporary"
-                                    and selected_ids.intersection(c["args"]["action"].get("user_goal_ids", [])) for c in calls):
-                                raise ValueError("The original result has already used its bounded revision")
-                    plan_id = action.get("resume_plan_id")
-                    if isinstance(plan_id, str) and plan_id in adopted_plans:
-                        if ctx.task_contract is not None:
-                            from app.ndt.task_contract import adopted_plan_goal_ids, bind_plan_adoption
-                            saved = await ctx.plan_store.read(plan_id)
-                            if action.get("expected_revision") != saved.revision:
-                                raise ValueError("Inspect the current plan revision before taking it over")
-                            if plan_id in ctx.control.state.get("plan_adoptions", {}):
-                                for node in saved.nodes:
-                                    adopted_plan_goal_ids(ctx.control, saved, node["node_id"])
-                            else:
-                                goal_id, selection = takeover_reference(ctx.goals, plan_id)
-                                if not goal_id:
-                                    raise ValueError("The current request does not explicitly adopt this plan")
-                                await bind_plan_adoption(ctx.control, ctx.plan_store, saved,
-                                    next(goal for goal in ctx.goals if goal.id == goal_id), selection=selection)
-                        plan_takeovers[call["id"]] = adopted_plans[plan_id]
-                    elif ctx.plan_store is not None and isinstance(plan_id, str) and plan_id not in ctx.progress.get("plans", {}):
+                        if any(set(order.get("user_goal_ids", [])) != selected_ids
+                               or set(order.get("tools", [])) != set(action.get("tools", [])) for order in prior):
+                            raise ValueError("Revise the same assigned local goals with their original tools")
+                        ledger = ctx.research_run
+                        if ledger is not None and ledger.budget_policy_version is not None:
+                            scope = canonical_json_hash(["result_revision", sorted(selected_ids)])
+                            if not ledger.reserve_recovery(scope, call["id"]):
+                                raise ValueError("The original result's bounded revision allowance is exhausted")
+                            await ledger.persist_budget_reservation()
+                        elif len(prior) >= 2 or any(action_of(c).get("operation") == "delegate_temporary"
+                                and selected_ids.intersection(action_of(c).get("user_goal_ids", [])) for c in calls):
+                            raise ValueError("The original result has already used its bounded revision")
+                plan_id = action.get("resume_plan_id")
+                if isinstance(plan_id, str) and plan_id in adopted_plans:
+                    if ctx.task_contract is not None:
+                        from app.ndt.task_contract import adopted_plan_goal_ids, bind_plan_adoption
                         saved = await ctx.plan_store.read(plan_id)
                         if action.get("expected_revision") != saved.revision:
                             raise ValueError("Inspect the current plan revision before taking it over")
-                        goal_id, selection = takeover_reference(ctx.goals, plan_id)
-                        if goal_id:
-                            if selection != "id":
-                                recent, more = await ctx.plan_store.list(limit=1, offset=0)
-                                if not recent or recent[0].plan_id != plan_id or selection == "unique" and more is not None:
-                                    raise ValueError("Resolve the previous plan in this project before taking it over")
-                            if ctx.task_contract is not None:
-                                from app.ndt.task_contract import bind_plan_adoption
-                                await bind_plan_adoption(ctx.control, ctx.plan_store, saved,
-                                    next(goal for goal in ctx.goals if goal.id == goal_id), selection=selection)
-                            plan_takeovers[call["id"]] = {"plan_id": plan_id, "goal_id": goal_id}
-                        elif ctx.task_contract is not None or not all(any(g.text in node["task"] for g in ctx.goals) for node in saved.nodes):
-                            raise ValueError("The saved plan does not belong to the current goals")
-                    call = {**call, "args": {**call["args"], "action": action}}
-                calls.append(call)
+                        if plan_id in ctx.control.state.get("plan_adoptions", {}):
+                            for node in saved.nodes:
+                                adopted_plan_goal_ids(ctx.control, saved, node["node_id"])
+                        else:
+                            goal_id, selection = takeover_reference(ctx.goals, plan_id)
+                            if not goal_id:
+                                raise ValueError("The current request does not explicitly adopt this plan")
+                            await bind_plan_adoption(ctx.control, ctx.plan_store, saved,
+                                next(goal for goal in ctx.goals if goal.id == goal_id), selection=selection)
+                    plan_takeovers[call["id"]] = adopted_plans[plan_id]
+                elif ctx.plan_store is not None and isinstance(plan_id, str) and plan_id not in ctx.progress.get("plans", {}):
+                    saved = await ctx.plan_store.read(plan_id)
+                    if action.get("expected_revision") != saved.revision:
+                        raise ValueError("Inspect the current plan revision before taking it over")
+                    goal_id, selection = takeover_reference(ctx.goals, plan_id)
+                    if goal_id:
+                        if selection != "id":
+                            recent, more = await ctx.plan_store.list(limit=1, offset=0)
+                            if not recent or recent[0].plan_id != plan_id or selection == "unique" and more is not None:
+                                raise ValueError("Resolve the previous plan in this project before taking it over")
+                        if ctx.task_contract is not None:
+                            from app.ndt.task_contract import bind_plan_adoption
+                            await bind_plan_adoption(ctx.control, ctx.plan_store, saved,
+                                next(goal for goal in ctx.goals if goal.id == goal_id), selection=selection)
+                        plan_takeovers[call["id"]] = {"plan_id": plan_id, "goal_id": goal_id}
+                    elif ctx.task_contract is not None or not all(any(g.text in node["task"] for g in ctx.goals) for node in saved.nodes):
+                        raise ValueError("The saved plan does not belong to the current goals")
+                calls.append(dispatch_call(ctx, action, call["id"]))
             except (ValueError, PlanNotFoundError, PlanConflictError) as exc:
                 rejected.append((call, str(exc)))
         feedback = None
@@ -357,9 +353,9 @@ async def accept_dispatch(ctx, *, revisions_only=False):
                         "call_id": rejected_call.get("id"), "arguments": rejected_call.get("args", {}), "reason": error}
                         for rejected_call, error in rejected)
                 await ctx.control.persist()
-            rejected_actions = [c.get("args", {}).get("action") for c, _ in rejected if isinstance(c.get("args"), dict)]
+            rejected_actions = [action_of(c) for c, _ in rejected if isinstance(c.get("args"), dict)]
             recovery = any(isinstance(a, dict) and a.get("resume_plan_id") for a in rejected_actions)
-            accepted_orders = [*finished_orders, *(c["args"]["action"] for c in calls if c["name"] == "ndt_action")]
+            accepted_orders = [*finished_orders, *(action_of(c) for c in calls)]
             accepted_ids = {gid for order in accepted_orders if order.get("operation") in {"delegate", "delegate_temporary"}
                             for gid in (order.get("user_goal_ids") or [])}
             remaining = [{"user_goal_ids": [g.id], "task": worker_scope(g.text)} for g in ctx.goals
@@ -395,7 +391,7 @@ async def initial_dispatch(ctx):
                "supplement_owners": clarification_owners(selected, ctx.original_goal, ctx.clarification_prompts)}
 
     def tool_call(action, uid=call_id):
-        return {"name": "ndt_action", "id": uid, "args": {"action": action}}
+        return dispatch_call(ctx, action, uid)
 
     def bind(action, *, routed=True):
         return tool_call(bind_dispatch(selected, action, **binding, routed=routed))
@@ -519,7 +515,7 @@ async def dispatch_composition(ctx, *, correction=False):
         "projection_sha256": projection["sha256"], "action_sha256": canonical_json_hash(action)}
     run.validate_composition(ctx.task_contract, descriptor)
     return ModelResponse(result=[AIMessage(content="", tool_calls=[
-        {"name": "ndt_action", "id": call_id, "args": {"action": action}}],
+        dispatch_call(ctx, action, call_id)],
         additional_kwargs={"ndt_delivery_validated": True, "ndt_dispatch_scope": ctx.scope_key,
                            "ndt_public_composition": {call_id: descriptor}})])
 
@@ -542,7 +538,7 @@ def pending_research(ctx):
                 if (not task.review or not task.review.get("goal_gaps") or not task.goal_review_scope
                         or task.goal_review_scope.get("key") != ctx.scope_key or len(task.binding) != 7
                         or task.goal_review_scope.get("standard_lookup") or task.needs_review()
-                        or any(ctx.delegated_calls[k]["args"]["action"].get("research_id") == task.research_id
+                        or any(action_of(ctx.delegated_calls[k]).get("research_id") == task.research_id
                                for k in ctx.bound_calls if k in ctx.delegated_calls)):
                     continue
                 pending[task.research_id] = {"batch": task.batches, "budget_handoff": {}, "gaps": task.review["goal_gaps"]}
@@ -581,7 +577,7 @@ async def dispatch(ctx):
         return ctx.response
     ctx.message = ctx.response.result[-1]
     if any(g.id not in ctx.outcomes and (g.web or g.need == "standard") for g in ctx.goals) and ctx.outcomes and not any(
-            call["name"] in {"ndt_action", "ask_clarification"} for call in ctx.message.tool_calls):
+            call["name"] in LEAD_MESSAGES | {"ask_clarification"} for call in ctx.message.tool_calls):
         return ctx.retry("dispatch", ctx.message)
     if pending and len(ctx.message.tool_calls) == 1:
         call, = ctx.message.tool_calls

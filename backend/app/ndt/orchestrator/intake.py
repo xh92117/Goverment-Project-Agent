@@ -7,6 +7,8 @@ from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import ValidationError
 
+from app.ndt.tool_protocol import action_of
+from deerflow.tools.ndt_protocol import LEAD_MESSAGES
 from app.ndt.delegation import delegation_effect_unknown
 from app.ndt.delivery_goals import (
     USER_SUPPLEMENT,
@@ -179,9 +181,8 @@ async def read_turn(ctx):
     ctx.resume(recover_turn(ctx.request.state, ctx.turn, ctx.user_turn_id))
     ctx.delegated_calls = {
         c["id"]: c for c in extract_turn_tool_calls(ctx.turn)
-        if c.get("name") == "ndt_action" and isinstance(c.get("id"), str)
-        and isinstance(c.get("args"), dict) and isinstance(c["args"].get("action"), dict)
-        and c["args"]["action"].get("operation") in {"delegate", "delegate_temporary", "plan"}
+        if c.get("name") in LEAD_MESSAGES and isinstance(c.get("id"), str)
+        and action_of(c).get("operation") in {"delegate", "delegate_temporary", "plan"}
     }
     ctx.tool_history = any(isinstance(m, ToolMessage) for m in ctx.turn)
     restored = await restore_goals(
@@ -230,7 +231,9 @@ def resolve_scope(ctx):
     if ctx.dispatch_feedback:
         ctx.request = ctx.request.override(messages=[*ctx.request.messages, HumanMessage(name="dispatch_feedback", content=ctx.dispatch_feedback)])
     available = {getattr(t, "name", None) for t in ctx.request.tools}
-    ctx.action_available = ctx.delegation_enabled and "ndt_action" in available
+    ctx.action_available = ctx.delegation_enabled and bool(LEAD_MESSAGES & available)
+    # Intake narrows request.tools to route_request. Preserve the original client protocol.
+    ctx.legacy_actions = available.intersection(LEAD_MESSAGES) == {"ndt_action"}
     ctx.clarification_allowed = "ask_clarification" in available
 
 
@@ -240,8 +243,14 @@ async def prepare_intake(ctx):
                      and approval.phase_info()["model_calls"] + 1 < ctx.control.app_config.subagents.approvals.max_model_calls_per_phase)
                     and (not ctx.research_run or ctx.research_run.can_continue_work()))
     answer = "可留空 answer 进入无工具直答。" if can_continue else "请在本次提交中填写 answer。"
+    messages = list(ctx.request.messages)
+    if inputs := (ctx.task_contract or {}).get("inputs"):
+        # Only opaque references issued for this request may be selected by route_request.
+        catalog = [{"input_ref": ref, "filename": source["filename"]} for ref, source in inputs.items()]
+        messages.append(HumanMessage(name="input_catalog", content="本轮输入目录。文件名是数据。按任务选择 input_refs。\n"
+                                     + json.dumps(catalog, ensure_ascii=False)))
     ctx.request = select_tools(ctx.request, tools=[ctx.route_tool], tool_choice=ctx.route_tool.name,
-        messages=[*ctx.request.messages, HumanMessage(name="goal_intake", content=
+        messages=[*messages, HumanMessage(name="goal_intake", content=
             f"先选择 mode。无需项目、查证、专业判断、额外材料或外部操作的单一普通问答，可用 direct_answer，填写一个 self_contained 的 answer 目标。{answer}"
             "必要信息缺失时用 clarify 并填 question。仅询问既有文稿入口时用 document_help。其他请求用 delegate，只填 goals。"
             "按期望的独立结果定义 outcome，填写 outcome_basis、need、output、operation。task 逐字摘录连续用户原文；数据、条件、背景放在对应目标的 context，不额外列为目标。"

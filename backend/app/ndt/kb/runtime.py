@@ -146,7 +146,6 @@ def _legacy_materials(owner, scope, request):
     return output
 
 KNOWLEDGE_OPERATIONS = frozenset({"search_public_knowledge", "search_private_knowledge", "read_public_evidence", "read_private_evidence"}) | STANDARD_SEARCH_OPERATIONS | STANDARD_READ_OPERATIONS
-LEGACY_KNOWLEDGE_OPERATIONS = frozenset({"search", "evidence", "materials_search", "materials_read"})
 
 
 def knowledge_handoff(owner, messages, tool_results, *, store=None, claims=None, access=None):
@@ -414,8 +413,32 @@ class StandaloneKnowledgeGuard(AgentMiddleware):
         await asyncio.to_thread(check)
 
 
+async def _traced_read(operation, runtime, read):
+    """Standalone reads have no project action row, but use the same delegation ledger."""
+    from app.ndt.delegation import trace_from_runtime
+    from app.ndt.json_utils import canonical_json_hash
+
+    trace = trace_from_runtime(runtime)
+    if trace is None:
+        return await read
+    started = time.monotonic()
+    state, error = "failed", "knowledge_read_failed"
+    try:
+        result = await read
+        if result.get("status") == "blocked":
+            state, error = "blocked", result.get("reason")
+        else:
+            state, error = "succeeded", None
+        return result
+    finally:
+        trace.record(action_id=canonical_json_hash([trace.delegation_id, runtime.tool_call_id, operation]),
+                     operation=operation, state=state, error_code=error, references={},
+                     elapsed_ms=int((time.monotonic() - started) * 1000))
+
+
 def standalone_tools(thread_id=""):
     """Read-only tools for authenticated conversations without a project."""
+    from langchain.tools import ToolRuntime
     from langchain_core.tools import StructuredTool
 
     from app.ndt.kb.retrieval import read_evidence
@@ -458,8 +481,8 @@ def standalone_tools(thread_id=""):
             return result
 
         if operation in STANDARD_SEARCH_OPERATIONS:
-            async def invoke(search_request: StandardsLookup | StandardSearchPage):
-                return await run_search(standard_search, search_request)
+            async def invoke(search_request: StandardsLookup | StandardSearchPage, runtime: ToolRuntime = None):
+                return await _traced_read(operation, runtime, run_search(standard_search, search_request))
             description = ("Search standards by number, edition, test method and clause in this fixed scope. "
                            "Returns a bounded set of candidate previews. Read selected references before citing; "
                            "Use {cursor: next_cursor} in the same search tool to continue this finite recall. "
@@ -468,19 +491,19 @@ def standalone_tools(thread_id=""):
             async def invoke(reference: EvidenceRef | ToolLibraryReference,
                              include: Annotated[list[StandardSupplement], Field(max_length=5)] | None = None,
                              image_key: StandardImageKey | None = None,
-                             applicability: StandardApplicabilityRequest | None = None):
-                return await run_read(reference, include or (), image_key, applicability)
+                             applicability: StandardApplicabilityRequest | None = None, runtime: ToolRuntime = None):
+                return await _traced_read(operation, runtime, run_read(reference, include or (), image_key, applicability))
             description = (
                 "Read an authorized standards excerpt from the exact reference. "
                 "Use applicability to check known facts against quoted conditions from a prior read."
             )
         elif operation.startswith("search_"):
-            async def invoke(search_request: GeneralKnowledgeSearch):
-                return await run_search(search, search_request)
+            async def invoke(search_request: GeneralKnowledgeSearch, runtime: ToolRuntime = None):
+                return await _traced_read(operation, runtime, run_search(search, search_request))
             description = "Search templates and reference material in this fixed scope."
         else:
-            async def invoke(reference: ToolLibraryReference | MaterialReference):
-                return await run_read(reference)
+            async def invoke(reference: ToolLibraryReference | MaterialReference, runtime: ToolRuntime = None):
+                return await _traced_read(operation, runtime, run_read(reference))
             description = "Read authorized template or reference material. Copy the exact reference from general knowledge search or navigation."
         return StructuredTool.from_function(name=operation, coroutine=invoke, description=description)
     return [make(operation) for operation in sorted(KNOWLEDGE_OPERATIONS)]

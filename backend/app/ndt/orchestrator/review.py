@@ -8,6 +8,8 @@ from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import ValidationError
 
+from app.ndt.tool_protocol import action_of, dispatch_call
+from deerflow.tools.ndt_protocol import LEAD_MESSAGES, NATIVE_MESSAGES
 from app.ndt.delegation import delegation_effect_unknown, delegation_rejection, read_only_handoff
 from app.ndt.delivery_goals import GoalResult, assigned_goals, ground_clauses, shared_goal_table
 from app.ndt.expert_handoff import ExpertHandoff
@@ -50,7 +52,7 @@ def _observed_lookup(data, *, standard=False, clauses=(), numbers=(), pages=None
                 str(meta.get("standard_number") or "").translate(_NUMBER_DASHES), str(meta.get("edition") or "")
             )) for source in standards if (meta := source.get("metadata")))
         return bool(standards)
-    controls = {"ndt_action", "stage_progress", "research_progress", "ask_clarification", "write_file", "str_replace"}
+    controls = {*NATIVE_MESSAGES, "stage_progress", "research_progress", "ask_clarification", "write_file", "str_replace"}
     return (bool(data.get("knowledge_evidence"))
             or any(item.get("state") == "succeeded" and item.get("operation") in READ_ONLY_OPERATIONS
                    for item in receipt.get("actions", []))
@@ -189,7 +191,7 @@ async def _plan(ctx, action, data, message):
     if ctx.plan_store and ctx.clarification_allowed and questions:
         _enqueue(ctx, "plan_question", "ask_clarification", key, questions[0])
     elif missing:
-        _enqueue(ctx, "plan_input_review", "ndt_action", key, {"plan_id": plan_id, "revision": revision, "nodes": missing})
+        _enqueue(ctx, "plan_input_review", "resume_plan", key, {"plan_id": plan_id, "revision": revision, "nodes": missing})
 
 
 async def _record(ctx, action, message, data, wrapper, succeeded):
@@ -201,7 +203,7 @@ async def _record(ctx, action, message, data, wrapper, succeeded):
     order = action
     if node_id:
         origin = (ctx.progress or {}).get("plans", {}).get(data.get("plan_id"), key)
-        source = ctx.delegated_calls.get(origin, {}).get("args", {}).get("action", action)
+        source = action_of(ctx.delegated_calls.get(origin, {})) or action
         order = next((n for n in source.get("nodes", ()) if n.get("node_id") == node_id), {})
     ids = order.get("user_goal_ids", [])
     if (takeover := ctx.takeovers.get(key)) and action.get("resume_plan_id") == data.get("plan_id") == takeover["plan_id"]:
@@ -383,12 +385,12 @@ async def record_outputs(ctx, messages, *, authenticated=False):
     for message in messages:
         if not isinstance(message, ToolMessage):
             continue
-        if message.name != "ndt_action":
+        if message.name not in LEAD_MESSAGES:
             if authenticated:
                 _review_output(ctx, message)
             continue
         call = ctx.delegated_calls.get(message.tool_call_id)
-        if not call or (not ctx.control and not authenticated):
+        if not call or call["name"] != message.name or (not ctx.control and not authenticated):
             continue
         try:
             result = json.loads(message.content)
@@ -400,13 +402,13 @@ async def record_outputs(ctx, messages, *, authenticated=False):
             if (authenticated and message.tool_call_id in ctx.bound_calls and result.get("tool_call_id") == message.tool_call_id
                     and result.get("error_code") == "subagent_response_limit"):
                 ctx.feedback.setdefault("deferred", []).append(message.tool_call_id)
-            if call["args"]["action"].get("operation") != "plan" or result.get("state") not in {"blocked", "failed"}:
+            if action_of(call).get("operation") != "plan" or result.get("state") not in {"blocked", "failed"}:
                 continue
         if ctx.control and not await trusted_handoff(ctx.control, call, message):
             continue
         if not isinstance(data := result.get("data"), dict):
             continue
-        action = call["args"]["action"]
+        action = action_of(call)
         succeeded = result.get("state") == "succeeded"
         if action["operation"] == "plan":
             if ctx.progress is None:
@@ -497,7 +499,7 @@ async def _plan_review(ctx, item):
     if takeover := ctx.takeovers.get(item["call_id"]):
         metadata["ndt_plan_takeovers"] = {uid: takeover}
     return ModelResponse(result=[AIMessage(content="", additional_kwargs=metadata,
-        tool_calls=[{"name": "ndt_action", "args": {"action": action}, "id": uid}])])
+        tool_calls=[dispatch_call(ctx, action, uid)])])
 
 
 async def _report_review(ctx, item):
@@ -691,14 +693,15 @@ async def review(ctx):
     if item["kind"] == "plan_input_review":
         from app.ndt.orchestrator.dispatch import accept_dispatch
         instructions = "逐项核对必要输入、原始来源和接收节点，不能仅根据字段名或问题相同合并。仅用原计划的 reviewed_inputs 保存复核。\n"
-        request = select_tools(ctx.request, tools=[t for t in ctx.request.tools if t.name == "ndt_action"], tool_choice="ndt_action",
+        tools = [t for t in ctx.request.tools if t.name in {"resume_plan", "ndt_action"}]
+        request = select_tools(ctx.request, tools=tools, tool_choice=tools[0].name if tools else None,
             messages=[*ctx.request.messages, HumanMessage(name="plan_input_review", content=instructions + json.dumps([item["binding"]], ensure_ascii=False))])
         ctx.response = await ctx.invoke(request)
         if isinstance(ctx.response, ServerResponse):
             return ctx.response
         ctx.message = ctx.response.result[-1]
         calls = ctx.message.tool_calls
-        if len(calls) == 1 and (action := calls[0]["args"].get("action", {})) and action.get("reviewed_inputs") and (
+        if len(calls) == 1 and (action := action_of(calls[0])) and action.get("reviewed_inputs") and (
                 action.get("resume_plan_id") == item["binding"]["plan_id"] and action.get("expected_revision") == item["binding"]["revision"]):
             return await accept_dispatch(ctx)
         return failed("计划输入未核实，未执行操作。")

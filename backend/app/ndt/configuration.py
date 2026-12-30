@@ -2,7 +2,7 @@
 
 from dataclasses import asdict
 
-from app.ndt.experts import expert_configs, load_expert_prompts, validate_expert_skills, web_skill_available
+from app.ndt.experts import expert_configs, expert_tool_names, load_expert_prompts, validate_expert_skills, web_skill_available
 from app.ndt.integrations import WEB_TOOL_NAMES, external_tools, isolated_execution_enabled, temporary_tools
 from app.ndt.roles import ORCHESTRATOR_OPERATIONS
 from deerflow.agents.runtime import _resolve_model_name
@@ -11,6 +11,7 @@ from deerflow.config.app_config import AppConfig
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.runtime_paths import project_root
 from deerflow.skills.storage import get_or_new_skill_storage
+from deerflow.tools.ndt_protocol import LEAD_TOOLS
 
 
 def validate_ndt_assets(app_config, *, validate_skills=True, unavailable=None):
@@ -68,7 +69,7 @@ def effective_ndt_config(owner, app_config):
         ],
         "summarization_enabled": user_summarization_config(app_config.summarization, owner).enabled,
         "capabilities": {
-            "tools": ["ndt_action", "ask_clarification"],
+            "tools": [*(LEAD_TOOLS if app_config.subagents.enabled else ("create_plan", "inspect_plan", "resume_plan")), "ask_clarification"],
             "main_operations": sorted(ORCHESTRATOR_OPERATIONS if app_config.subagents.enabled else {"plan"}),
             "main_skills": ["ndt-workflow"],
             "mcp_supported": True,
@@ -79,7 +80,7 @@ def effective_ndt_config(owner, app_config):
             "memory_scope": "user/project",
             "online_policy_search": {"web_search", "web_fetch"}.issubset(web),
             "temporary_workers": app_config.subagents.enabled,
-            "temporary_worker_tools": sorted({"ndt_action", *temporary_tools(app_config, integrations)}) if app_config.subagents.enabled else [],
+            "temporary_worker_tools": sorted({*expert_tool_names("temporary"), *temporary_tools(app_config, integrations)}) if app_config.subagents.enabled else [],
             "isolated_code_execution": isolated_execution_enabled(app_config),
         },
         "override_source": "config.yaml: subagents.agents.<expert-name>; custom_agents does not add NDT roles",

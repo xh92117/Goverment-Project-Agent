@@ -39,10 +39,10 @@ def test_repeat_status_reads_observe_the_background_worker(ndt, monkeypatch, tmp
         async with ndt.sf() as session:
             (await session.get(NdtAnalysisRequestRow, analysis_id)).recipe_id = RECIPE_ID
             await session.commit()
-        args = {"action": {"operation": "status", "analysis_id": analysis_id}}
+        args = {"analysis_id": analysis_id}
         responses = []
         for index, status in enumerate(("queued", "running")):
-            responses.append(call("ndt_action", args, f"read-{index}"))
+            responses.append(call("get_analysis_status", args, f"read-{index}"))
             responses.append(call("stage_progress", {"outcome": "complete", "summary": status, "remaining": []},
                                   f"handoff-{index}") if durable else AIMessage(content=status))
         cfg = app_config()
@@ -97,8 +97,8 @@ def test_worker_cannot_create_an_undeclared_draft(ndt, monkeypatch, tmp_path, ap
     mutation = {"operation": "draft_create", "draft": {"kind": "plan", "title": "Synthetic", "content": "Synthetic plan body"},
                 "idempotency_key": "unassigned-draft"}
     stage = {"outcome": "complete", "summary": "已读取项目。", "document_body": "", "remaining": []}
-    model = CaptureModel(responses=[call("ndt_action", {"action": mutation}, "write"),
-        call("ndt_action", {"action": {"operation": "project"}}, "read"),
+    model = CaptureModel(responses=[call("create_draft", {k: v for k, v in mutation.items() if k != "operation"}, "write"),
+        call("get_project", {}, "read"),
         *([call("stage_progress", stage, "handoff")] if approvals_enabled else [AIMessage(content="已读取项目。")])])
 
     async def run():
@@ -180,7 +180,7 @@ def test_declared_write_waits_for_user_consent_then_commits_once(ndt, monkeypatc
         "task": "保存检测方案草稿", "acceptance": "ndt_action_verified", "required_operations": ["draft_create"]}]}
     if not as_plan:
         action = {"operation": "delegate", "expert": "ndt-plan-engineer", "task": "保存检测方案草稿", "write_operations": ["draft_create"]}
-    model = CaptureModel(responses=[call("ndt_action", {"action": mutation}, "save"),
+    model = CaptureModel(responses=[call("create_draft", {k: v for k, v in mutation.items() if k != "operation"}, "save"),
         call("stage_progress", {"outcome": "complete", "summary": "已保存检测方案草稿。", "document_body": "", "remaining": []}, "handoff")])
 
     async def run():

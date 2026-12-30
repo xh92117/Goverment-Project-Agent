@@ -171,7 +171,7 @@ def test_missing_web_skill_allows_local_operations_and_reports_web_failure(ndt, 
     inventory = experts.available_expert_skills
     monkeypatch.setattr(experts, "available_expert_skills", lambda config: {
         name: skill for name, skill in inventory(config).items() if name != "web-research"})
-    model = CaptureModel(responses=[tool_call("ndt_action", {"action": {"operation": "project"}}, "read"),
+    model = CaptureModel(responses=[tool_call("get_project", {}, "read"),
                                     AIMessage(content="已核对项目登记。")])
     ndt.delegate, _ = real_delegate(ndt, monkeypatch, model, integrations=local_web())
     async def exercise():

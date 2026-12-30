@@ -8,6 +8,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.ndt.tool_protocol import action_of, proposal_tool
 from app.ndt.approval_store import ApprovalConflict
 from app.ndt.json_utils import canonical_json_hash as digest
 from app.ndt.report_sources import ReportAnalysisSource
@@ -172,7 +173,7 @@ async def _review_child_request(control, child, proposal, *, expected_scope):
     elif proposal["operation"] == "stage_continue":
         in_scope = set(binding.get("tools", [])) == set(phase["tools"])
     else:
-        tool = "ndt_action" if "action" in proposal["arguments"] else proposal["operation"]
+        tool = proposal_tool(proposal)
         in_scope = tool in phase["tools"]
     if not in_scope:
         raise ApprovalConflict("该操作超出本次委派工具范围。")
@@ -191,7 +192,7 @@ async def _review_child_request(control, child, proposal, *, expected_scope):
                 or digest(proposal["arguments"]) != proposal["arguments_hash"]):
             raise ApprovalConflict("发布申请与本次报告绑定的结果不一致。")
         source = ReportAnalysisSource.model_validate(source_data)
-        action = proposal["arguments"].get("action", {})
+        action = action_of({"name": tool, "args": proposal["arguments"]})
         project_id = expected_scope["project_id"]
         if (action.get("operation") != "result_publish" or action.get("analysis_id") != source.analysis_id
                 or action.get("target_project_id") != project_id or action.get("title") is not None

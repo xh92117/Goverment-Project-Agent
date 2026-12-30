@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from deerflow.tools.ndt_protocol import NATIVE_MESSAGES
 from deerflow.tools.results import tool_result_status
 
 
@@ -58,7 +59,7 @@ def serialize_lc_object(obj: Any) -> Any:
             extra = obj.get("additional_kwargs")
             obj = {**obj, "result_status": tool_result_status(obj.get("content"), status=obj.get("status"),
                                                               extra_error=isinstance(extra, dict) and extra.get("error"))}
-        if obj.get("name") in ("ndt_action", "read_knowledge_handoff") and "tool_call_id" in obj:
+        if obj.get("name") in NATIVE_MESSAGES | {"read_knowledge_handoff"} and "tool_call_id" in obj:
             # A model/checkpoint retains the complete worker handoff. The chat,
             # event history and status clients only consume its execution state.
             payload = obj.get("content")

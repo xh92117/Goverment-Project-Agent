@@ -31,17 +31,17 @@ class DocumentReviewModel(CaptureModel):
         last_tool = next((m for m in reversed(messages) if isinstance(m, ToolMessage)), None)
         if assigned is None:
             response = AIMessage(content="已形成草案。标注信息只留在未复核的专家说明。") if last_tool else tool_call(
-                "ndt_action", {"action": {"operation": "draft_create", "idempotency_key": "handoff-plan",
+                "create_draft", {"idempotency_key": "handoff-plan",
                     "draft": {"kind": "plan", "title": "点位计划",
-                        "content": "点位负责人为现场记录员。" if self.scenario == "accept" else "点位负责人待补充。"}}}, "write")
+                        "content": "点位负责人为现场记录员。" if self.scenario == "accept" else "点位负责人待补充。"}}, "write")
         else:
             packet = json.loads(assigned.split("上游节点交付", 1)[1].split("\n", 1)[1].splitlines()[0])[0]
             self.upstream_packets.append(packet)
             document, = packet["expert_handoff"]["targets"]
             if not last_tool:
                 doc_id = self.other_document if self.scenario == "other" else document["deliverable_id"]
-                response = tool_call("ndt_action", {"action": {"operation": "draft_read", "deliverable_id": doc_id,
-                    "expected_version": document["version"]}}, "read")
+                response = tool_call("read_draft", {"deliverable_id": doc_id,
+                    "expected_version": document["version"]}, "read")
             elif self.scenario == "prose":
                 response = AIMessage(content="已经全部通过。")
             else:
@@ -144,7 +144,7 @@ def test_supervised_quality_findings_survive_stage_and_are_bound_to_real_read(nd
         engine, _, control = await setup(tmp_path)
         try:
             model = CaptureModel(responses=[
-                tool_call("ndt_action", {"action": {"operation": "draft_read", "deliverable_id": doc["deliverable_id"]}}, "read"),
+                tool_call("read_draft", {"deliverable_id": doc["deliverable_id"]}, "read"),
                 tool_call("stage_progress", {"outcome": "complete", "summary": "已核对。", "remaining": [], "findings": [
                     {"target_id": doc["version_id"], "verdict": "changes_required", "reason": "负责人待补。",
                      "required_change": "补全负责人栏。"}]}, "stage"),
@@ -168,8 +168,8 @@ def test_large_handoff_and_legacy_receipt_keep_node_version_and_authorization(nd
     from app.ndt.planning import _dependency_context, _dependency_reader
 
     async def run():
-        writer = CaptureModel(responses=[tool_call("ndt_action", {"action": {"operation": "draft_create",
-            "idempotency_key": "paged", "draft": {"kind": "plan", "title": "现场点位", "content": "负责人待补。"}}}, "write"),
+        writer = CaptureModel(responses=[tool_call("create_draft", {
+            "idempotency_key": "paged", "draft": {"kind": "plan", "title": "现场点位", "content": "负责人待补。"}}, "write"),
             AIMessage(content="保留在主会话。")])
         ndt.delegate, _ = real_delegate(ndt, monkeypatch, writer)
         result = await ndt.execute({"operation": "plan", "nodes": [{"node_id": "write", "worker": "ndt-plan-engineer",
@@ -238,7 +238,7 @@ def test_direct_review_must_cover_each_requested_immutable_target(ndt, monkeypat
             saved = await ndt.execute({"operation": "draft_create", "idempotency_key": name,
                 "draft": {"kind": "plan", "title": name, "content": "点位待核对。"}})
             refs.append(saved["data"])
-        reads = [tool_call("ndt_action", {"action": {"operation": "draft_read", "deliverable_id": ref["deliverable_id"]}},
+        reads = [tool_call("read_draft", {"deliverable_id": ref["deliverable_id"]},
                            "read-" + str(index)) for index, ref in enumerate(refs)]
         if issue == "wrong_revision":
             await ndt.execute({"operation": "draft_update", "deliverable_id": refs[0]["deliverable_id"], "idempotency_key": "newer",
@@ -308,7 +308,7 @@ def test_quality_display_resolves_the_uploaded_filename_only_at_final_delivery(n
     action = {"operation": "delegate", "expert": "ndt-quality-reviewer", "task": question, "review_target_ids": [target]}
     finding = {"target_id": target, "verdict": "changes_required", "reason": "缺少采样说明。", "required_change": "补充采样说明。"}
     model = CaptureModel(responses=[
-        tool_call("ndt_action", {"action": {"operation": "dataset", "dataset_id": dataset["dataset_id"], "expected_version": dataset["version"]}}, "read"),
+        tool_call("get_dataset", {"dataset_id": dataset["dataset_id"], "expected_version": dataset["version"]}, "read"),
         AIMessage(content=json.dumps({"summary": "资料需补充。", "findings": [finding]}, ensure_ascii=False))])
 
     async def run():

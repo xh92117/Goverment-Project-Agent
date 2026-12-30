@@ -34,7 +34,11 @@ async def update_plan(ndt, old, content):
 
 
 def draft_read(version, **kwargs):
-    return {"operation": "draft_read", "deliverable_id": version["deliverable_id"], "version_id": version["version_id"], **kwargs}
+    return {"operation": "draft_read", **draft_args(version, **kwargs)}
+
+
+def draft_args(version, **kwargs):
+    return {"deliverable_id": version["deliverable_id"], "version_id": version["version_id"], **kwargs}
 
 
 def test_bound_version_coverage_ignores_an_unrelated_revision():
@@ -114,7 +118,7 @@ def test_review_can_compare_archived_and_current_revisions_of_the_same_plan(ndt,
         second = await update_plan(ndt, first, "新版已填试件")
         other = await write_plan(ndt, "无关成果", "另一份首版")
         reviewed = [other if substitute else first, second]
-        reads = [tool_call("ndt_action", {"action": draft_read(version)}, f"read-{index}") for index, version in enumerate(reviewed)]
+        reads = [tool_call("read_draft", draft_args(version), f"read-{index}") for index, version in enumerate(reviewed)]
         findings = [{"target_id": version["version_id"], "verdict": "changes_required" if index == 0 and not substitute else "accepted",
             "reason": "方案缺少试件" if index == 0 and not substitute else "已核对",
             **({"required_change": "填写试件编号"} if index == 0 and not substitute else {})}
@@ -187,7 +191,7 @@ def test_historical_review_uses_bound_scope_for_acceptance(ndt, monkeypatch, sco
         start, end = body.index("## 受检对象"), body.index("## 结论")
         page_end = end if read_complete else end - 5
         midpoint = (start + page_end) // 2
-        reads = [tool_call("ndt_action", {"action": draft_read(first, offset=left, max_chars=right - left)}, f"read-{left}")
+        reads = [tool_call("read_draft", draft_args(first, offset=left, max_chars=right - left), f"read-{left}")
                  for left, right in ((start, midpoint), (midpoint, page_end))]
         finding = {"target_id": first["version_id"], "verdict": verdict, "reason": "已逐项核对指定范围。",
                    **({"required_change": "核对 P-1 登记。"} if verdict == "changes_required" else {})}
