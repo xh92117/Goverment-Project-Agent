@@ -4,7 +4,7 @@
 
 **结论**　预算误扣、跨层工具覆盖、报告复核重入和反向导入均已确认，足以启动 P0。五组诊断中，部分性能及故障频率推断缺少运行数据。P0 保持业务工具名、交付协议 v1、历史检查点和现有委派规则。
 
-**2026-12-30 Gate 未通过。** [完整对比与放行条件](#gate-全量验收与改造前后对比2026-12-30)见文末。P1 状态及回归迁移清单见第 8 节，后接 P2、P3 验收结果。
+**2026-12-30 全量 Gate 未通过，用户批准本地合并豁免。** 见[完整对比与放行条件](#gate-全量验收与改造前后对比2026-12-30)及[S4 最终复验与本地合并豁免](#s4-最终复验与本地合并豁免)。P1 状态及回归迁移清单见第 8 节，后接 P2、P3 验收结果。
 
 ## 1. 逐项核对
 
@@ -403,3 +403,33 @@ S4 另以标准读取和会话文件测试低额度运行，未取得可用的�
 受影响的 73 个后端测试文件及末轮复测按用例去重后，**2,174 通过、7 跳过、0 失败**。其中最后一轮 609 项全部通过，包含指定的四个测试文件。Ruff 检查所有改动的 Python 文件通过。按原架构护栏口径，`re.compile` 20/25，中间件注册点 10/10，最长函数 194/200 行，受检模块新增 `ContextVar` 为零。未调整护栏或四个既有失败文件，原 13 项不计入本轮通过数。
 
 本地证据见 `test-results/ndt-orchestration-gate/` 下的 `route-recheck.json`、`finalroute-*-audit.json`、`pause-S4-wait*.json`、`pause-S4-resumed*-audit.json`、`pause-live-pole.log`、`handoff-S3-offline-assembly.json`、`repeat-S3.json`、`finalroute-*.xml` 和 `recheck-acceptance.xml`。原始审计及测试数据不入库。
+
+## S4 最终复验与本地合并豁免
+
+**2026-12-30，按用户明确决定，允许将 `refactor/ndt-orchestration-v2` 快进合并到本地 `main`。** 本次豁免限于本地合并。保留全量 Gate 未通过的结论，未授权推送或生产放行。以下三项留在本次编排改造范围外。
+
+- Windows 原生 SDK 返回 `license_invalid`。已在首次执行失败后停止，没有重试或修改许可逻辑。分析未产出结果，发布和报告未验收。
+- 改造前后共有的 13 项基线失败（天气 9、原生分析 2、原始预览参数 1、标准语料更新 1）仍按前文记录。本轮未改动或重跑这四个文件。
+- 2026-09-28 历史冻结轨迹仍缺失，未补造。依赖这些轨迹的回放和评分缺口保留。
+
+### 实际调用与回执
+
+使用隔离 Gateway、`deepseek-v4-flash` 和 Windows 电杆样本 `1.bin`、`1.oac3`。关闭自动审批，阶段工具额度 3，进程并发上限 1。对照工作节点调用、工具回执和作业记录，分别统计原始 S4 和独立只读补测。
+
+| 运行 | 验证项 | 实测结果 |
+|---|---|---|
+| S4 原题 | 路由与审批 | `route_request` 一次成功，形成四节点计划。岗位调用模型时发生一次 `ConnectError`，自动恢复。首次 `waiting_approval` 时无作业，批准继续一个阶段后恢复同一运行。 |
+| S4 原题 | 软件选择 | `get_capabilities` 已返回软件版本和包摘要。`list_software` 受阶段额度限制未执行。恢复后直接读取 SOP，本次没有调用 `match_software`。 |
+| S4 原题 | 预检与提交 | `preflight_software` 以顶层软件标识、版本、包摘要、操作和 `inputs` 一次成功，`can_submit=true`。`submit_analysis` 以顶层数据和配方字段、软件版本、包摘要、`idempotency_key` 一次成功。回执为 `queued`，仅创建作业 `d778cdd9dcb34dbea3be57e6f3d6362a`。 |
+| S4 原题 | 执行边界 | 该作业第一次执行返回 `license_invalid`，状态为 `failed`，无 `result_id`。运行停在下一次阶段审批，未再授权。两次真实暂停时进程槽占用均为 0。 |
+| 独立只读补测 | 软件匹配 | 在另一隔离项目使用相同样本。模型调用 `match_software` 一次，顶层字段为 `goal`、`inputs`，返回 `telegraphpole 1.6.0 / analyze-original`，无阻塞项。未预检、未提交，作业数为 0。 |
+
+三项工具发给模型的 Schema 和实际参数均无顶层 `request`，两次运行均未出现 `ValidationError` 或 `ActionInput` 泄漏。对比前文首轮缺少 `request` 导致零作业，本轮已验证一次真实提交。匹配证据来自独立调用，不能计为同一条链连续调用三项工具。
+
+### 离线回归
+
+公开工具沿用请求模型的字段和校验规则。审批中间件先核对工具是否已为岗位注册，再按公开 Schema 校验参数，随后按原有内部动作执行权限检查。回归核对了内部模型、审批绑定、动作参数哈希、幂等键原值和旧 `ndt_action` 回放。实测后补充了反向转换异常输入和未注册工具的拒绝处理，仅用离线测试验证这两处，未重跑原生任务。
+
+指定 8 个文件 226 项、直接调用与相关契约 8 个文件 154 项、补充审批 5 个文件 40 项，合计 **420 通过、0 失败、0 跳过**。Ruff `F/E9` 和 `git diff --check` 通过。原架构护栏保持 `re.compile` 20/25、中间件 10/10、最长函数 194/200 行、受检模块 `ContextVar` 0。
+
+本地证据位于 `test-results/ndt-orchestration-gate/` 下的 `wire-final-summary.json`、`wire1-wire.json`、`wire1-S4-wait*.json`、`wire1-S4-resumed0-audit.json`、`wire1-S4-jobs.json`、`wire1-native.json`、`wirematch-wire.json`、`wirematch-match-readonly-audit.json`、`wire-tests.json` 和其中列出的 5 份测试报告。原始证据不入库。

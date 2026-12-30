@@ -2,6 +2,9 @@
 
 from deerflow.tools.ndt_protocol import EXPERT_NAMES, TOOL_OPERATIONS
 
+# Only the fields listed here belong to the command rather than its request body.
+REQUEST_TOOLS = {"match_software": (), "preflight_software": (), "submit_analysis": ("idempotency_key",)}
+
 PLAN_FIELDS = {
     "create_plan": {"nodes": "nodes", "adopt_completed": "adopt_completed"},
     "inspect_plan": {
@@ -31,7 +34,11 @@ def action_of(call):
         return legacy_ndt_action_replay(args)
     if name not in TOOL_OPERATIONS or "operation" in args or "action" in args:
         return {}
-    if name in PLAN_FIELDS:
+    if name in REQUEST_TOOLS:
+        body = args.copy()
+        args = {key: body.pop(key) for key in REQUEST_TOOLS[name] if key in body}
+        args["request"] = body
+    elif name in PLAN_FIELDS:
         fields = PLAN_FIELDS[name]
         if args.keys() - fields.keys():
             return {}
@@ -52,6 +59,12 @@ def action_call(action, uid, *, legacy=False):
         args = {fields[key]: value for key, value in args.items()}
     else:
         name = EXPERT_NAMES.get(op, "delegate_expert" if op == "delegate" else op)
+        if name in REQUEST_TOOLS:
+            body = args.pop("request", None)
+            outer = REQUEST_TOOLS[name]
+            if not isinstance(body, dict) or args.keys() - set(outer) or body.keys() & {*outer, "action", "operation", "request"}:
+                raise ValueError("Unexpected fields for " + name)
+            args.update(body)
     return {"name": name, "args": args, "id": uid}
 
 

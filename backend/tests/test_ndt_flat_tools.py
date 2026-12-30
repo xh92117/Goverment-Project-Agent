@@ -4,21 +4,24 @@ import asyncio
 import json
 from types import SimpleNamespace
 from typing import get_args
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import ToolMessage
 from pydantic import ValidationError
 from test_ndt_orchestration import config
+from test_ndt_phase_approvals import setup
 from test_ndt_stage4 import gateway as gateway
 from test_ndt_stage7 import ndt as ndt
 from test_ndt_web_switch import public_tools
 
+from app.ndt.approvals import ApprovalMiddleware, digest
 from app.ndt.delegation import DelegationTrace
 from app.ndt.experts import expert_tool_names
 from app.ndt.research import ResearchRun
 from app.ndt.roles import EXPERT_SKILLS, READ_ONLY_OPERATIONS
-from app.ndt.tool_protocol import action_call, action_of
-from app.ndt.tools import ACTION_TYPES, NdtTools
+from app.ndt.tool_protocol import REQUEST_TOOLS, action_call, action_of
+from app.ndt.tools import ACTION_TYPES, ActionInput, NdtTools, SoftwareMatchInput, SoftwarePreflightInput, SubmitInput
 from app.ndt.web_access import WebResearchSession
 from deerflow.runtime.serialization import serialize_lc_object
 from deerflow.tools.ndt_protocol import EXPERT_NAMES, LEAD_TOOLS, NATIVE_MESSAGES
@@ -88,11 +91,104 @@ def test_flat_project_read_records_one_durable_action(ndt):
     assert result["action_id"] == action["action_id"] == asyncio.run(ndt.trace())[0]["action_id"]
 
 
+_DATA = {"dataset_id": "sample", "dataset_version": 2, "raw_sha256": "a" * 64, "input_manifest_sha256": "b" * 64}
+_PACKAGE = {"software_version": "1.0", "package_sha256": "c" * 64}
+_MATCH = {"goal": "check material", "inputs": [_DATA]}
+_PREFLIGHT = {**_PACKAGE, "software_id": "test", "operation_id": "analyze", "inputs": [_DATA]}
+_SUBMIT = {**_PACKAGE, **_DATA, "recipe_id": "test", "recipe_version": "1"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,model,operation,body,outer", [
+    ("match_software", SoftwareMatchInput, "software_match", _MATCH, {}),
+    ("preflight_software", SoftwarePreflightInput, "software_preflight", _PREFLIGHT, {}),
+    ("submit_analysis", SubmitInput, "submit", _SUBMIT, {"idempotency_key": " same-key "}),
+])
+async def test_analysis_wire_matches_legacy_action_approval_and_audit(ndt, monkeypatch, name, model, operation, body, outer):
+    tool = next(t for t in ndt.expert_tools("ndt-data-analyst") if t.name == name)
+    schema = tool.tool_call_schema.model_json_schema()
+    request_schema = model.model_fields["request"].annotation.model_json_schema()
+    props = schema["properties"]
+    assert props.keys() == request_schema["properties"].keys() | outer.keys()
+    assert "request" not in props and all(props[k] == v for k, v in request_schema["properties"].items())
+    assert schema.get("$defs") == request_schema.get("$defs")
+    assert set(schema.get("required", [])) == set(request_schema.get("required", [])) | outer.keys()
+    internal = {"operation": operation, "request": body, **outer}
+    expected = ActionInput(action=internal).action
+    legacy = action_call(internal, "old", legacy=True)
+    call = action_call(internal, "new")
+    assert call == {"name": name, "args": {**body, **outer}, "id": "new"}
+    before = digest(call["args"])
+    assert action_of(legacy) == action_of(call) == internal
+    assert legacy["args"] == {"action": internal}
+    monkeypatch.setattr(ndt.datasets, "get", AsyncMock(return_value=SimpleNamespace(dataset_id="sample", version=2, raw_sha256="a" * 64)))
+    monkeypatch.setattr("app.ndt.analysis.authorization.compute_capability", lambda request: {"compute_allowed": False})
+    assert await ndt.approval_binding(action_of(call)) == await ndt.approval_binding(action_of(legacy))
+
+    # Keep the real permission check and durable ledger, replacing only the business operation.
+    dispatch = AsyncMock(return_value={})
+    monkeypatch.setattr(ndt, "dispatch", dispatch)
+    assert (await tool.ainvoke(call["args"]))["state"] == "succeeded"
+    actual = dispatch.await_args.args[0]
+    assert type(actual) is model and actual == expected
+    receipt, = await ndt.trace()
+    assert receipt["references"]["action_arguments_sha256"] == digest(expected.model_dump(mode="json"))
+    assert digest(call["args"]) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,args,field", [
+    ("match_software", {"dataset_id": "bad"}, "dataset_id"),
+    ("match_software", {"request": _MATCH}, "request"),
+    ("preflight_software", {**_PREFLIGHT, "inputs": [{"dataset_id": "sample"}]}, "inputs.0.dataset_version"),
+    ("preflight_software", {**_PREFLIGHT, "inputs": [_DATA, _DATA]}, "批次不能重复"),
+    ("submit_analysis", _SUBMIT, "idempotency_key"),
+    ("submit_analysis", {**_SUBMIT, "idempotency_key": "key", "dataset_version": "2"}, "dataset_version"),
+])
+async def test_analysis_errors_use_public_fields_before_permissions(ndt, tmp_path, name, args, field):
+    tool = next(t for t in ndt.expert_tools("ndt-data-analyst") if t.name == name)
+    engine, store, control = await setup(tmp_path)
+    try:
+        child = await control.child(key="analysis", assignment="check", tools=[name], operations=ndt)
+        request = SimpleNamespace(tool=tool, tool_call={"name": name, "id": "invalid", "args": args}, runtime=None)
+        middleware = ApprovalMiddleware(control, child=child)
+        for invocation in (tool.ainvoke(args), middleware.awrap_tool_call(request, AsyncMock())):
+            with pytest.raises(ValidationError) as error:
+                await invocation
+            assert error.value.title == name + "_input" and field in str(error.value)
+            assert "ActionInput" not in str(error.value) and "action.software_match.request" not in str(error.value)
+        assert not await store.list() and not await ndt.trace()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_unregistered_analysis_tool_is_denied_before_action_validation(ndt, tmp_path):
+    engine, store, control = await setup(tmp_path)
+    try:
+        child = await control.child(key="readonly", assignment="read", tools=["get_project"], operations=ndt)
+        call = {"name": "submit_analysis", "id": "unbound", "args": {"request": _SUBMIT}}
+        request = SimpleNamespace(tool=None, tool_call=call, runtime=None)
+        handler = AsyncMock()
+        result = await ApprovalMiddleware(control, child=child).awrap_tool_call(request, handler)
+        assert json.loads(result.content)["error_code"] == "permission_denied"
+        handler.assert_not_awaited()
+        assert not await store.list() and not await ndt.trace()
+    finally:
+        await engine.dispose()
+
+
 def test_wire_translation_preserves_stored_arguments_and_public_receipt_privacy():
     assert action_of({"name": "get_project", "args": {"operation": "submit"}}) == {}
     assert action_of({"name": "inspect_plan", "args": {"resume_plan_id": "forged"}}) == {}
+    with pytest.raises(ValueError, match="match_software"):
+        action_call({"operation": "software_match"}, "missing")
+    with pytest.raises(ValueError, match="submit_analysis"):
+        action_call({"operation": "submit", "request": {"idempotency_key": "forged"}, "idempotency_key": "key"}, "collision")
     for operation in (*EXPERT_NAMES, "delegate", "delegate_temporary"):
         action = {"operation": operation}
+        if EXPERT_NAMES.get(operation) in REQUEST_TOOLS:
+            action["request"] = {}
         assert action_of(action_call(action, "execution")) == action
     for action in ({"operation": "plan", "nodes": [{"node_id": "n"}]},
                    {"operation": "plan", "inspect_plan_id": "id", "inspect_offset": 2},

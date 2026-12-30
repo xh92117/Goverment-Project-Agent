@@ -6,11 +6,11 @@ from typing import Annotated, Any, Literal
 
 from langchain.tools import ToolRuntime
 from langchain_core.tools import InjectedToolArg, StructuredTool
-from pydantic import Field, create_model, model_validator
+from pydantic import Field, StringConstraints, create_model, model_validator
 
 from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS
 from app.ndt.roles import ORCHESTRATOR_OPERATIONS, READ_ONLY_OPERATIONS
-from app.ndt.tool_protocol import PLAN_FIELDS, action_of
+from app.ndt.tool_protocol import PLAN_FIELDS, REQUEST_TOOLS, action_of
 from app.ndt.tools import _OPERATION_MODELS, PlanNode, StrictInput
 from deerflow.tools.ndt_protocol import EXPERT_NAMES, LEAD_TOOLS
 
@@ -25,6 +25,13 @@ _DESCRIPTIONS = {
 
 @lru_cache(maxsize=64)
 def flat_schema(name, model, *, temporary_tool_names=None, draft_kind=None, standalone=False):
+    runtime = (Annotated[Any, InjectedToolArg], None)
+    if name in REQUEST_TOOLS:
+        # Inherit constraints and batch validators without exposing the internal envelope.
+        # The outer idempotency key must not inherit the submit body's whitespace stripping.
+        outer = {key: (Annotated[str, StringConstraints(strip_whitespace=False)], copy(model.model_fields[key]))
+                 for key in REQUEST_TOOLS[name]}
+        return create_model(name + "_input", __base__=model.model_fields["request"].annotation, runtime=runtime, **outer)
     mapping = PLAN_FIELDS.get(name) or {k: k for k in model.model_fields if k != "operation"}
     fields = {}
     for key, original in mapping.items():
@@ -66,7 +73,7 @@ def flat_schema(name, model, *, temporary_tool_names=None, draft_kind=None, stan
         return self
 
     return create_model(name + "_input", __base__=StrictInput, **fields,
-                        runtime=(Annotated[Any, InjectedToolArg], None), __validators__={"validate_command": validate_command})
+                        runtime=runtime, __validators__={"validate_command": validate_command})
 
 
 def flat_tool(name, operation, description, run, **scope):

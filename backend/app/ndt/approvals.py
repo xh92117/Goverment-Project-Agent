@@ -1847,6 +1847,11 @@ class ApprovalMiddleware(AgentMiddleware):
             from app.ndt.tools import NdtTools
             if isinstance(self.child.operations, NdtTools):
                 try:
+                    # ToolNode can pass unregistered calls here before it checks the tool or its inputs.
+                    if call["name"] in EXPERT_TOOLS:
+                        if request.tool is None:
+                            raise PermissionError("Tool not registered for this expert")
+                        request.tool.args_schema.model_validate(call["args"])
                     await self.child.operations.check_action_permissions(action_of(call))
                 except PermissionError:
                     with self.control.state_lock:
@@ -2000,8 +2005,6 @@ class ApprovalMiddleware(AgentMiddleware):
                     and call["name"] in NATIVE_MESSAGES and operation in {"draft_create", "draft_update"}):
                 from app.ndt.tools import NdtTools
                 if isinstance(self.child.operations, NdtTools):
-                    # Respect the expert's tool schema before early domain reads.
-                    request.tool.args_schema.model_validate(call["args"])
                     preflight_error = await self.child.operations.preflight_draft(action_of(call))
             if preflight_error is None and (message := await self._authorize_child_write(call, request, phase_id=phase_id, call_id=call_id,
                     argument_hash=argument_hash, operation=operation, receipt=receipt, binding=binding)):
