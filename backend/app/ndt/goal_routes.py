@@ -9,11 +9,10 @@ from app.ndt.goal_scope import (
     _ANSWER_CITATION,
     _COORDINATED_CATALOG_FIELD,
     _DELIVERY_MODIFIER,
-    _EXAMPLE_OR_CONDITION,
     _INDEPENDENT_WORKER_QUOTES,
     _INDEPENDENT_WORKERS,
     _LIST_ITEM,
-    _NEGATED_SCOPE,
+    _NON_BINDING_SCOPE,
     _QUOTED,
     _REGISTERED_SCOPE,
     _SCOPE_EXCEPTION,
@@ -436,7 +435,7 @@ def _explicit_registered_specimen_scope(inputs):
     for part in re.split(r"[。！!?？；;\n]", visible):
         for match in _REGISTERED_SCOPE.finditer(part):
             prefix = re.split(r"[，,]", part[:match.start()])[-1]
-            if _NEGATED_SCOPE.search(prefix) or _EXAMPLE_OR_CONDITION.search(prefix):
+            if _NON_BINDING_SCOPE.search(prefix):
                 continue
             if _SCOPE_PREFIX.search(prefix) or _SCOPE_SUFFIX.match(part[match.end():]) or match.group() == part.strip():
                 return True

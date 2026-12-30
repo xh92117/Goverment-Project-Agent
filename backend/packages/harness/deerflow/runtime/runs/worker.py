@@ -35,10 +35,10 @@ from deerflow.runtime.stream_bridge import StreamBridge
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.tracing import inject_langfuse_metadata, resolve_trace_environment
 
+from .delivery import get_delivery, safe_feedback
 from .manager import RunManager, RunRecord
 from .naming import resolve_root_run_name
 from .schemas import RunStatus, ndt_business_outcome
-from .delivery import get_delivery, safe_feedback
 
 logger = logging.getLogger(__name__)
 
@@ -99,20 +99,16 @@ def _build_runtime_context(
     return runtime_ctx
 
 
-def _delivery_events(chunk, *, stream, size=256):
-    """Send validated text as deltas with one stable ID and one terminal receipt."""
-    message = chunk[0] if isinstance(chunk, (list, tuple)) and len(chunk) == 2 else None
-    if (not stream or not isinstance(message, AIMessage) or isinstance(message, AIMessageChunk)
-            or message.tool_calls or not isinstance(message.content, str) or len(message.content) <= size
-            or not isinstance(message.additional_kwargs.get("ndt_delivery"), dict)):
-        yield chunk
-        return
-    for start in range(0, len(message.content), size):
-        end = start + size
-        last = end >= len(message.content)
-        yield (AIMessageChunk(content=message.content[start:end], id=message.id,
-                              additional_kwargs=message.additional_kwargs if last else {},
-                              usage_metadata=message.usage_metadata if last else None), chunk[1])
+def _delivery_tail(chunk, guard):
+    """The full message is stored once. Only send text not already streamed."""
+    if not isinstance(chunk, (list, tuple)) or len(chunk) != 2 or not isinstance(chunk[0], AIMessage):
+        return chunk
+    message, metadata = chunk
+    sent = guard.get("sent", {}).get(message.id)
+    if not sent or not isinstance(message.content, str) or not message.content.startswith(sent):
+        return chunk
+    return (AIMessageChunk(content=message.content[len(sent):], id=message.id,
+                           additional_kwargs=message.additional_kwargs, usage_metadata=message.usage_metadata), metadata)
 
 
 def _safe_research_message(message: Any) -> bool:
@@ -148,6 +144,8 @@ def _guard_research_stream_chunk(mode: str, chunk: Any, guard: dict[str, Any]) -
         if provisional:
             suppressed.update(message.id for message in provisional if message.id)
             return None
+    if mode == "messages":
+        return _delivery_tail(chunk, guard)
     if mode == "values" and isinstance(chunk, dict) and isinstance(chunk.get("messages"), list):
         messages = chunk["messages"]
         if guard["suppress"] and messages and isinstance(messages[-1], (AIMessage, AIMessageChunk)):
@@ -396,6 +394,17 @@ async def run_agent(
         research_stream_guard = runtime_ctx["__research_stream_guard"]
         if record.assistant_id == "ndt":
             from deerflow.runtime.execution_trace import ExecutionTrace
+
+            if requested_modes & {"messages", "messages-tuple"}:
+                async def publish_text(message_id, text):
+                    if record.abort_event.is_set():
+                        return
+                    delta = AIMessageChunk(content=text, id=message_id)
+                    await bridge.publish(run_id, "messages", serialize((delta, {}), mode="messages"))
+                    sent = research_stream_guard.setdefault("sent", {})
+                    sent[message_id] = sent.get(message_id, "") + text
+
+                research_stream_guard["publish_text"] = publish_text
             execution_trace = ExecutionTrace(bridge, event_store, thread_id, run_id)
             await execution_trace.restore()
             attach_trace = getattr(ctx.execution_controller, "attach_execution_trace", None)
@@ -509,10 +518,9 @@ async def run_agent(
                 sse_event = _lg_mode_to_sse_event(single_mode)
                 if execution_trace is not None:
                     execution_trace.observe_main(single_mode, chunk, research_stream_guard)
-                if single_mode == "messages" and isinstance(chunk, (tuple, list)) and chunk and isinstance(chunk[0], AIMessage) and chunk[0].text.strip():
+                if single_mode == "messages" and isinstance(chunk, (tuple, list)) and chunk and isinstance(chunk[0], AIMessage) and (chunk[0].text.strip() or chunk[0].additional_kwargs.get("ndt_delivery")):
                     published_answer_ids.add(chunk[0].id)
-                for event in _delivery_events(chunk, stream=record.assistant_id == "ndt" and single_mode == "messages"):
-                    await bridge.publish(run_id, sse_event, serialize(event, mode=single_mode))
+                await bridge.publish(run_id, sse_event, serialize(chunk, mode=single_mode))
         else:
             # Multiple modes or subgraphs: astream yields tuples
             async for item in agent.astream(
@@ -546,10 +554,9 @@ async def run_agent(
                 if execution_trace is not None:
                     execution_trace.observe_main(mode, chunk, research_stream_guard)
                 if mode not in internal_modes:
-                    if mode == "messages" and isinstance(chunk, (tuple, list)) and chunk and isinstance(chunk[0], AIMessage) and chunk[0].text.strip():
+                    if mode == "messages" and isinstance(chunk, (tuple, list)) and chunk and isinstance(chunk[0], AIMessage) and (chunk[0].text.strip() or chunk[0].additional_kwargs.get("ndt_delivery")):
                         published_answer_ids.add(chunk[0].id)
-                    for event in _delivery_events(chunk, stream=record.assistant_id == "ndt" and mode == "messages"):
-                        await bridge.publish(run_id, sse_event, serialize(event, mode=mode))
+                    await bridge.publish(run_id, sse_event, serialize(chunk, mode=mode))
 
         waiting_approval = False
         if ctx.execution_controller is not None:
@@ -567,8 +574,8 @@ async def run_agent(
                 except Exception:
                     logger.exception("Failed to journal validated delivery for %s", run_id)
             if requested_modes & {"messages", "messages-tuple"} and last_delivery_message.id not in published_answer_ids:
-                for event in _delivery_events((last_delivery_message, {}), stream=record.assistant_id == "ndt"):
-                    await bridge.publish(run_id, "messages", serialize(event, mode="messages"))
+                event = _delivery_tail((last_delivery_message, {}), research_stream_guard)
+                await bridge.publish(run_id, "messages", serialize(event, mode="messages"))
 
         # 8. Final status
         if record.abort_event.is_set():

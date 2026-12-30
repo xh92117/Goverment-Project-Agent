@@ -1,7 +1,7 @@
 """One admitted lead step. The parent graph checkpoints the result and owns ToolNode.
 
-A new admission always rebuilds the evidence index from authorized receipts. Only
-serializable decisions survive a pause. No graph node can reserve another call.
+Evidence is rebuilt from authorized receipts when needed. Only serializable
+decisions survive a pause. No graph node can reserve another call.
 """
 
 from functools import lru_cache
@@ -28,9 +28,18 @@ from app.ndt.orchestrator.state import NdtOrchestratorState, TurnContext
 
 async def restore_node(state, runtime: Runtime[TurnContext]):
     ctx = runtime.context
-    for step in (read_turn, resume_bound_plan, resolve_scope, prepare_evidence, read_receipts,
-                 prioritize_reviews, prepare_delivery, resolve_ready_results, prepare_choices):
-        if step == resolve_ready_results and ctx.request.tool_choice == "read_knowledge_handoff":
+    ctx.stream_guard.update(suppress=True, redact_response=True)
+    for step in (read_turn, resume_bound_plan, resolve_scope, prepare_evidence):
+        if (result := await step(ctx)) is not None:
+            ctx.reply = result
+            return ctx.snapshot("done")
+    if ctx.checkpoint.get("ndt_stage") == "direct_answer":
+        return ctx.snapshot("direct_answer")
+    if (ctx.intake and not ctx.lead.legacy and not ctx.delegated_calls and not ctx.tool_history
+            and not ctx.progress and not ctx.corrected and not ctx.request.tool_choice):
+        return ctx.snapshot("intake")
+    for step in (read_receipts, prioritize_reviews, prepare_delivery, resolve_ready_results, prepare_choices):
+        if step is resolve_ready_results and ctx.request.tool_choice == "read_knowledge_handoff":
             continue
         if (result := await step(ctx)) is not None:
             ctx.reply = result
@@ -121,7 +130,7 @@ def admission_graph():
     graph.add_node("model_call", call_model)
     graph.add_node("done", finish_node)
     graph.add_edge(START, "restore")
-    graph.add_conditional_edges("restore", stage, ["intake", "clarify", "dispatch", "review", "delivery", "done"])
+    graph.add_conditional_edges("restore", stage, ["intake", "clarify", "dispatch", "review", "delivery", "direct_answer", "done"])
     for name in ("intake", "clarify", "dispatch", "review", "delivery"):
         graph.add_edge(name, "model_call")
     graph.add_conditional_edges("model_call", stage, ["direct_answer", "dispatch", "clarify", "done"])

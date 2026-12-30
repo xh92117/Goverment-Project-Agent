@@ -346,7 +346,7 @@ def user_goals(text, *, attach_delivery=True):
         if end < start:
             continue
         piece = text[start:end].strip(" ，,。；;")
-        if parts and _QUALIFIER.match(piece):
+        if parts and piece.removeprefix("请").startswith(_QUALIFIER):
             parts[-1] += "；" + piece
         elif parts and attach_delivery and not declared and _DELIVERY_MODIFIER.fullmatch(piece.strip()):
             parts[-1] = text[previous_start:end].strip()

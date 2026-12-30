@@ -125,7 +125,14 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
             return "[Tool call could not be executed because its arguments were invalid.]"
         return "[Tool call was interrupted and did not return a result.]"
 
-    def _build_patched_messages(self, messages: list) -> list | None:
+    @classmethod
+    def project(cls, messages: list) -> list:
+        """Normalize the provider transcript without changing the checkpoint."""
+        patched = cls._build_patched_messages(messages)
+        return messages if patched is None else patched
+
+    @classmethod
+    def _build_patched_messages(cls, messages: list) -> list | None:
         """Return messages with tool results grouped after their tool-call AIMessage.
 
         This normalizes model-bound causal order before provider serialization while
@@ -140,7 +147,7 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         for msg in messages:
             if getattr(msg, "type", None) != "ai":
                 continue
-            for tc in self._message_tool_calls(msg):
+            for tc in cls._message_tool_calls(msg):
                 tc_id = tc.get("id")
                 if tc_id:
                     tool_call_ids.add(tc_id)
@@ -155,7 +162,7 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
             if getattr(msg, "type", None) != "ai":
                 continue
 
-            for tc in self._message_tool_calls(msg):
+            for tc in cls._message_tool_calls(msg):
                 tc_id = tc.get("id")
                 if not tc_id:
                     continue
@@ -167,7 +174,7 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                 else:
                     patched.append(
                         ToolMessage(
-                            content=self._synthetic_tool_message_content(tc),
+                            content=cls._synthetic_tool_message_content(tc),
                             tool_call_id=tc_id,
                             name=tc.get("name", "unknown"),
                             status="error",
@@ -188,8 +195,8 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
-        patched = self._build_patched_messages(request.messages)
-        if patched is not None:
+        patched = self.project(request.messages)
+        if patched is not request.messages:
             request = request.override(messages=patched)
         return handler(request)
 
@@ -199,7 +206,7 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelCallResult:
-        patched = self._build_patched_messages(request.messages)
-        if patched is not None:
+        patched = self.project(request.messages)
+        if patched is not request.messages:
             request = request.override(messages=patched)
         return await handler(request)

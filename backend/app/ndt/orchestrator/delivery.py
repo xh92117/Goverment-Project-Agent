@@ -2,16 +2,18 @@ import json
 from uuid import uuid4
 
 from langchain.agents.middleware.types import ModelResponse
+from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.runtime import Runtime
 from pydantic import ValidationError
 
 from app.ndt.delivery_goals import GoalResult, local_answer_component, shared_table_requirements
 from app.ndt.json_utils import canonical_json_hash
-from app.ndt.model_call import select_tools
+from app.ndt.model_call import ServerResponse, locked_tool, select_tools
 from app.ndt.orchestrator.composition import dispatch_composition
 from app.ndt.orchestrator.documents import _VERSION_GAP, _document_goal_kind
 from app.ndt.orchestrator.inputs import _DELEGATION_UNAVAILABLE, _ENGINEERING_CONTENT, _LOOKUP_UNAVAILABLE, _REPORT_PUBLICATION_NEEDED
+from app.ndt.orchestrator.intake import allowed_text, check_direct_answer
 from app.ndt.orchestrator.outcomes import apply_quality, bind_composition_citations, finish_goals, goal_records, reviewed_reply
 from app.ndt.orchestrator.plans import _completed_read_only_plan_answer
 from app.ndt.orchestrator.protocols import FinalDeliveryVerdict, _lookup_followup_action
@@ -451,11 +453,77 @@ async def delivery_node(state, runtime: Runtime[TurnContext]):
     return {"ndt_stage": "delivery"}
 
 
-def direct_answer_node(state, runtime: Runtime[TurnContext]):
+class DirectText(AsyncCallbackHandler):
+    """Publish only complete, checked sentences from this tool-free invocation."""
+
+    run_inline = True
+
+    def __init__(self, guard, turn):
+        self.publish = guard.get("publish_text")
+        self.id = canonical_json_hash(["ndt_direct", turn])
+        self.text = ""
+        self.sent = guard.get("sent", {}).get(self.id, "")
+        self.blocked = False
+
+    async def on_llm_new_token(self, token, *, chunk=None, **kwargs):
+        message = getattr(chunk, "message", None)
+        if not self.publish or self.blocked or message is None:
+            return
+        if message.tool_call_chunks or message.invalid_tool_calls:
+            self.blocked = True
+            return
+        if not message.text:
+            return
+        self.text += message.text
+        if len(self.text) > 4000:
+            self.blocked = True
+            return
+        end = 1 + max(self.text.rfind(mark) for mark in "。！？!?\n")
+        if end <= len(self.sent) or not self.text[:end].strip():
+            return
+        complete = self.text[:end]
+        if not complete.startswith(self.sent) or not allowed_text(complete):
+            self.blocked = True
+            return
+        await self.publish(self.id, complete[len(self.sent):])
+        self.sent = complete
+
+
+async def direct_answer_node(state, runtime: Runtime[TurnContext]):
     ctx = runtime.context
-    goal, answer = ctx.direct
+    if ctx.direct:
+        goal, answer = ctx.direct
+        message_id = ctx.message.id
+    else:
+        stream = DirectText(ctx.stream_guard, ctx.user_turn_id)
+        message_id = stream.id
+        try:
+            check_direct_answer(ctx, ctx.goals)
+            if locked_tool(ctx.request) or ctx.request.tool_choice or ctx.lead.legacy:
+                raise ValueError("This step already has a tool lock")
+        except ValueError:
+            ctx.reply = ServerResponse(result=[AIMessage(content="当前目标需要重新核验，请重新提交请求。",
+                                                       additional_kwargs={"ndt_delivery_failed": True})])
+            return {"ndt_stage": "done"}
+        goal = ctx.goals[0]
+        ctx.stream_direct = callable(stream.publish)
+        request = select_tools(ctx.request, tools=[], tool_choice=None, messages=[ctx.request.messages[ctx.user_index],
+            HumanMessage(name="direct_answer", content="已核对本轮只需普通问答。直接用纯文本回答，不调用工具，不声明操作结果或专业结论。")])
+        if ctx.stream_direct:
+            request = request.override(model=request.model.with_config(callbacks=[stream]))
+        result = await ctx.invoke(request)
+        if isinstance(result, ServerResponse):
+            ctx.reply = result
+            return {"ndt_stage": "done"}
+        ctx.message = result.result[-1]
+        answer = ctx.message.text
+        if (stream.blocked or ctx.message.tool_calls or ctx.message.invalid_tool_calls
+                or not answer.startswith(stream.sent) or not allowed_text(answer)):
+            ctx.reply = ModelResponse(result=[AIMessage(content=stream.sent + "本轮答复未通过核验。", id=message_id,
+                usage_metadata=ctx.message.usage_metadata, additional_kwargs={"ndt_delivery_failed": True, "delegation_delivery_gated": True})])
+            return {"ndt_stage": "done"}
     record = {"goal_id": goal.id, "task": goal.text, "status": "completed", "answer": answer,
               "source_call_ids": [], "web": False}
-    ctx.reply = ModelResponse(result=[AIMessage(content=answer, id=ctx.message.id, usage_metadata=ctx.message.usage_metadata,
+    ctx.reply = ModelResponse(result=[AIMessage(content=answer, id=message_id, usage_metadata=ctx.message.usage_metadata,
         additional_kwargs={"ndt_delivery": {"kind": "general", "goals": [record], "source_call_ids": [], "engineering_approval": False}})])
     return {"ndt_stage": "delivery"}

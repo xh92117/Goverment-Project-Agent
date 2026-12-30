@@ -237,11 +237,8 @@ class OrchestrationBridge(AgentMiddleware):
 
         async def invoke(req):
             nonlocal invoked
-            context = getattr(req.runtime, "context", None)
-            guard = context.get("__research_stream_guard") if isinstance(context, dict) else None
-            # Raw tool arguments must never reach a subscriber.
-            stream = (not self.legacy and req.tool_choice == self.delivery_tool.name
-                      and isinstance(guard, dict) and guard.get("redact_response") is True)
+            # Only a server-approved plain text turn has a streaming consumer.
+            stream = ctx.stream_direct and not req.tools and not req.tool_choice
             result = await handler(req.override(model_settings={**req.model_settings, "stream": stream}))
             if isinstance(result, ServerResponse):
                 return result
@@ -267,8 +264,8 @@ class OrchestrationBridge(AgentMiddleware):
             return ModelResponse(result=clean, structured_response=result.structured_response)
 
 
-        from app.ndt.kb.handoff import project_standard_search_messages
-        request = request.override(messages=project_standard_search_messages(request.messages))
+        from app.ndt.kb.handoff import project_lead_history
+        request = request.override(messages=project_lead_history(request.messages))
         ctx = TurnContext(self, request, invoke)
         snapshot = await admission_graph().ainvoke({"ndt_stage": "intake", "ndt_branch_outcomes": {}}, context=ctx)
         response = ctx.reply

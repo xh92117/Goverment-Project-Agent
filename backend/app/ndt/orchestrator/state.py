@@ -1,6 +1,7 @@
 """Serializable state owned by the outer agent checkpoint and one-call graph."""
 
 from dataclasses import asdict, dataclass, field
+from functools import cached_property
 from typing import Any, Literal, TypedDict
 
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
@@ -134,7 +135,6 @@ class TurnContext:
     lead: Any
     request: ModelRequest
     invoke: Any
-    receipts: ReceiptIndex = field(default_factory=ReceiptIndex)
     response: ModelResponse | None = None
     message: AIMessage | None = None
     checkpoint: dict = field(default_factory=dict)
@@ -157,7 +157,19 @@ class TurnContext:
     dispatch_decision: Any = None
     adoption: tuple | None = None
     direct: tuple | None = None
+    stream_direct: bool = False
     invalid_submission: bool = False
+    coordination_feedback: str = ""
+
+    @cached_property
+    def receipts(self):
+        return ReceiptIndex()
+
+    @property
+    def stream_guard(self):
+        context = getattr(self.request.runtime, "context", None)
+        guard = context.get("__research_stream_guard") if isinstance(context, dict) else None
+        return guard if isinstance(guard, dict) else {}
 
     def resume(self, checkpoint):
         self.checkpoint = checkpoint

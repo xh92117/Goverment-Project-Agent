@@ -23,8 +23,6 @@ _SAVED_PLAN_LOOKUP = re.compile(r"(?:请\s*)?(?:只|仅)?\s*(?:核对|核验|查
                                 r"(?:当前|本)项目(?:的|中)?\s*(?:已保存|已归档|已入库)的?(?:检测|检验)?(?:方案|计划)"
                                 r"(?:的)?(?:各|所有)?(?:有效|已保存)?版本[。！!]?")
 _NO_PUBLISH = re.compile(r"(?:不要|不用|无需|不必|不需要|不能|别|不)\s*(?:先|再)?\s*(?:发布|推送)")
-_STANDARD_TOPIC = re.compile(r"规程|规范|标准")
-_STANDARD_LOOKUP = re.compile(r"查|检索|核对|核验|原文|依据哪|规定了什么|有何要求|有什么要求|要求是什么|怎么规定")
 _NO_STANDARD_LOOKUP = re.compile(r"(?:不要|无需|不用|不必|禁止|不)\s*(?:查询|查找|查阅|检索|搜索|引用|查)"
                                  r"\s*(?:任何|相关)?(?:的)?(?:标准|规程|规范)(?:原文|条款)?")
 _STANDARD_WEB_INSTRUCTION = (
@@ -33,6 +31,14 @@ _STANDARD_WEB_INSTRUCTION = (
 _STANDARD_NUMBER = re.compile(r"(?:标准(?:编号|号)?[是为：:\s]*|(?<![A-Z])(?=(?:GB|JB|NB|JGJ|DL|Q|T)(?:/|\s+\d)))"
                               r"([A-Z][A-Z0-9/－—–-]*(?:\s+\d+[.\d－—–-]*)?)", re.I)
 _NUMBER_DASHES = str.maketrans("－—–", "---")
+
+
+def standard_lookup(text, identified):
+    topic = identified or any(word in text for word in ("规程", "规范", "标准"))
+    return topic and any(word in text for word in (
+        "查", "检索", "核对", "核验", "核实", "原文", "依据哪", "规定了什么", "有何要求", "有什么要求", "要求是什么", "怎么规定"))
+
+
 def _resume_after_clarification(question, answered_prompts):
     """Remove only an ask-and-wait step answered by a matched clarification receipt."""
     pending = list(answered_prompts)
@@ -78,7 +84,12 @@ _DOCUMENT_HELP = re.compile(
     r"(?:在哪[里儿]?|在哪里|怎么(?:查看|打开|编辑)|如何(?:查看|打开|编辑))"
     r"|(?:在哪里|在哪|怎么|如何)(?:查看|打开|编辑)(?:方案|报告)?(?:正文|草稿))[？?。！!\s]*\Z"
 )
-_PROJECT_ACKNOWLEDGEMENT = re.compile(r"\s*(?:请继续|继续|可以的|可以继续)[。！!\s]*\Z")
+
+
+def project_acknowledgement(text):
+    return text.strip().rstrip("。！!").strip() in {"请继续", "继续", "可以的", "可以继续"}
+
+
 _REPORT_PUBLICATION_NEEDED = (
     "本轮查询时，当前项目没有已发布的检测结果。请在分析结果中确认并发布要引用的结果，再在本对话中请我生成报告。"
 )
@@ -156,7 +167,18 @@ async def _confirmed_empty_standard_search(control, phases, goal, clauses):
 
 # Finite fallback catches known engineering claims mislabeled as general. The
 # primary boundary is typed delivery plus server receipts/mode, not intent regex.
-_ENGINEERING_CONTENT = re.compile(r"无损检测|检测报告|检测方案|电杆|测点|缺陷|校准|检测(?:合格|不合格|结果)|(?:标准|规范).{0,20}(?:条款|限值)|工程判定")
+_ENGINEERING_CONTENT = re.compile(r"无损检测|检测报告|检测方案|电杆|测点|缺陷|校准|检测(?:合格|不合格|结果)|(?:标准|规范).{0,20}(?:条款|限值)|工程判定|超声|磁粉|射线|渗透检测")
+
+
+def needs_receipt(text):
+    """A self-contained answer cannot imply an external read, write or professional verdict."""
+    evaluation = ("检测" in text or "检验" in text) and any(
+        term in text for term in ("合格", "结果", "分析", "数据", "判定", "评定", "达标", "符合", "结论"))
+    return (evaluation or _ENGINEERING_CONTENT.search(text) or _STANDARD_NUMBER.search(text)
+            or any(verb in text for verb in ("写入", "保存", "发布", "提交", "发送", "上传", "读取", "联网", "审批", "鉴定", "验收"))
+            or any(scope in text for scope in ("本项目", "这个项目", "当前项目", "该项目", "项目中", "附件", "项目数据", "项目资料"))
+            or any(verb in text for verb in ("查", "打开", "分析", "根据", "依据", "导出", "修改", "审阅"))
+            and any(obj in text for obj in ("项目", "文件", "标准", "规范", "条款", "报告")))
 
 
 def _dispatches_worker(call):

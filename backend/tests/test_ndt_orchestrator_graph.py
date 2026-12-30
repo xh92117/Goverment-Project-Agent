@@ -6,10 +6,12 @@ import pytest
 from langchain.agents import create_agent
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+from langchain_core.outputs import ChatGenerationChunk
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.runtime import Runtime
 from pydantic import Field, ValidationError
 from test_ndt_auto_delegation import text_worker
+from test_ndt_final_delivery import execute
 from test_ndt_review_20260917 import CaptureModel
 
 from app.ndt.orchestrator.bridge import OrchestrationBridge
@@ -17,8 +19,9 @@ from app.ndt.orchestrator.graph import admission_graph, build_ndt_orchestrator
 from app.ndt.orchestrator.history import adapt_legacy_turn_state, recover_turn
 from app.ndt.orchestrator.protocols import FinalDeliveryVerdict, IntakeRouteDecision
 from app.ndt.orchestrator.state import NdtOrchestratorState, ReceiptIndex
-from deerflow.runtime.runs.worker import _delivery_events, _guard_research_stream_chunk
+from deerflow.runtime.runs.worker import _delivery_tail, _guard_research_stream_chunk
 from deerflow.runtime.serialization import serialize_channel_values, serialize_lc_object
+from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
 from deerflow.tools.builtins import ask_clarification_tool
 
 
@@ -42,10 +45,10 @@ class Lead(CaptureModel):
         return super().bind_tools(tools, **kwargs)
 
 
-def build(responses, seen, **options):
+def build(responses, seen, *, project=False, **options):
     model = Lead(responses=responses)
     graph = build_ndt_orchestrator(create_agent, model=model, tools=[text_worker("有依据的答案", seen), ask_clarification_tool],
-                                   middleware=[OrchestrationBridge()], **options)
+                                   middleware=[OrchestrationBridge(project_intake=project)], **options)
     return model, graph
 
 
@@ -58,10 +61,12 @@ def test_graph_has_distinct_routing_and_delivery_contracts():
         IntakeRouteDecision.model_validate({"kind": "professional", "source_call_ids": ["claimed"]})
 
 
-def test_one_call_direct_answer_has_no_tool_roundtrip_or_private_state_in_public_events():
+@pytest.mark.parametrize("project", [False, True])
+def test_one_call_direct_answer_has_no_tool_roundtrip_or_private_state_in_public_events(monkeypatch, project):
+    monkeypatch.setattr("app.ndt.orchestrator.state.ReceiptIndex", lambda: pytest.fail("no worker receipts on intake"))
     question, answer = "什么是会议纪要？", "会议纪要记录讨论和决定。" * 60
     seen = []
-    model, graph = build([route_request(question, answer=answer)], seen)
+    model, graph = build([route_request(question, answer=answer)], seen, project=project)
     result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=question, id="turn-a")]}))
     assert model.bindings == [["route_request"]] and not seen
     assert result["ndt_stage"] == "done" and result["ndt_turn_id"] == "turn-a"
@@ -70,13 +75,71 @@ def test_one_call_direct_answer_has_no_tool_roundtrip_or_private_state_in_public
     assert set(final.additional_kwargs) == {"ndt_delivery"}
     assert not any(key.startswith("ndt_") for key in serialize_channel_values(result))
     assert not any(key.startswith("ndt_") for key in serialize_lc_object(result))
-    events = list(_delivery_events((final, {}), stream=True))
-    assert len(events) > 1 and {m.id for m, _ in events} == {final.id}
-    assert "".join(m.text for m, _ in events) == answer
-    assert [bool(m.additional_kwargs) for m, _ in events].count(True) == 1
+    assert _delivery_tail((final, {}), {}) == (final, {})
 
 
-@pytest.mark.parametrize("question", ["检测报告合格吗？", "帮我发布项目结果", "读取附件文件", "请查阅标准原文"])
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unsafe", [False, True])
+async def test_real_stream_reaches_gateway_before_provider_finishes(monkeypatch, unsafe):
+    question = "如何组织会议？"
+    route = route_request(question)
+    route.tool_calls[0]["args"]["mode"] = "direct_answer"
+    events, observed = [], []
+    publish = MemoryStreamBridge.publish
+
+    async def record(self, run_id, event, data):
+        if event == "messages" and data[0].get("type") in {"ai", "AIMessageChunk"}:
+            events.append(data[0])
+        await publish(self, run_id, event, data)
+
+    monkeypatch.setattr(MemoryStreamBridge, "publish", record)
+
+    class Provider(Lead):
+        def bind_tools(self, tools, **kwargs):
+            self.bindings.append([t.name for t in tools])
+            return self.bind(stream=False)
+
+        async def _astream(self, messages, **kwargs):
+            for text in ("先明确", "会议目标。", "再确定参会人。"):
+                if text.startswith("再"):
+                    observed.append("".join(event["content"] for event in events))
+                yield ChatGenerationChunk(message=AIMessageChunk(content=text))
+            if unsafe:
+                for text in ("已成", "功保存报告。"):
+                    yield ChatGenerationChunk(message=AIMessageChunk(content=text))
+
+    model = Provider(responses=[route])
+    graph = build_ndt_orchestrator(create_agent, model=model, tools=[ask_clarification_tool], middleware=[OrchestrationBridge()])
+    status, _ = await execute(graph, messages=[HumanMessage(content=question)], modes=["messages"])
+    assert observed == ["先明确会议目标。"]
+    assert model.bindings == [["route_request"]]
+    assert len({event["id"] for event in events}) == 1
+    assert "保存报告" not in str(events) and "route_request" not in str(events)
+    if unsafe:
+        assert not any(m.get("additional_kwargs", {}).get("ndt_delivery") for m in events)
+    else:
+        assert status.status.value == "success", status.error
+        assert "".join(m["content"] for m in events) == "先明确会议目标。再确定参会人。"
+        assert sum("ndt_delivery" in m["additional_kwargs"] for m in events) == 1
+
+
+@pytest.mark.parametrize("question, answer", [
+    ("什么是项目管理？", "项目管理就是围绕目标协调时间、人员和资源。"),
+    ("请解释文件夹和目录的区别", "文件夹是目录的一种图形化表示。"),
+    ("请解释什么叫标准差", "标准差描述数据的离散程度。"),
+])
+def test_direct_answer_does_not_treat_a_noun_as_an_operation(question, answer):
+    model, graph = build([route_request(question, answer=answer)], [])
+    state = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=question)]}))
+    assert state["messages"][-1].text == answer
+    assert len(model.captured) == 1 and not state["ndt_retry_counts"]
+
+
+@pytest.mark.parametrize("question", [
+    "检测报告合格吗？", "帮我发布项目结果", "读取附件文件", "请查阅标准原文",
+    "查询今天的天气", "请检查这个项目的原始数据", "请替我上传材料", "请核实 GB/T 11345 的适用范围",
+    "这个构件检测是否合格？", "请分析基桩检测数据",
+])
 def test_no_direct_answer_for_work_requiring_a_receipt(question):
     seen = []
     model, graph = build([route_request(question, answer="未经核验的结论")], seen)
@@ -186,7 +249,77 @@ async def test_validated_v1_contract_is_bound_before_direct_delivery_and_survive
         await engine.dispose()
 
 
-def test_terminal_submission_alone_enables_guarded_streaming():
+@pytest.mark.asyncio
+@pytest.mark.parametrize("calls", [1, 2])
+async def test_direct_answer_reserves_each_call_and_obeys_phase_limit(tmp_path, calls):
+    from test_ndt_task_contract import controller
+
+    from app.ndt.approvals import ApprovalMiddleware
+    from app.ndt.orchestrator.protocols import SUBMIT_TOOL
+
+    question, answer = "请解释会议纪要", "会议纪要记录讨论和决定。"
+    engine, store, control, human = await controller(tmp_path, question)
+    try:
+        admission = ApprovalMiddleware(control, delivery_tool=SUBMIT_TOOL)
+        control.app_config.subagents.approvals.max_model_calls_per_phase = calls
+        route = route_request(question, answer=answer)
+        if calls == 2:
+            route.tool_calls[0]["args"]["answer"] = ""
+        model = Lead(responses=[route, AIMessage(content=answer)])
+        graph = build_ndt_orchestrator(create_agent, model=model, tools=[ask_clarification_tool],
+            middleware=[admission, OrchestrationBridge(approval_middleware=admission)])
+        async def publish(*_):
+            pass
+        state = await graph.ainvoke({"messages": [human]}, config={"configurable": {"thread_id": store.thread_id}},
+            context={"__research_stream_guard": {"suppress": False, "message_ids": set(), "publish_text": publish}})
+        assert len(model.captured) == admission.phase_info()["model_calls"] == calls
+        assert ("留空 answer" in model.captured[0][-1].text) == (calls == 2)
+        assert state["messages"][-1].text == answer
+        assert state["ndt_stage"] == "done" and not state["ndt_continue"]
+        assert control.task_contract["state"] == "ready"
+    finally:
+        await engine.dispose()
+
+
+def test_plan_recency_must_describe_the_plan():
+    from app.ndt.delivery_goals import UserGoal, takeover_reference
+
+    def selection(text):
+        return takeover_reference([UserGoal("g1", text)], "0" * 32)
+
+    assert selection("继续之前的计划，然后提供最新进展。") == ("g1", "unique")
+    assert selection("请核对最新进展，继续原计划。") == ("g1", "unique")
+    assert selection("继续最近的计划。") == ("g1", "latest")
+    assert selection("Continue the latest plan.") == ("g1", "latest")
+
+
+@pytest.mark.asyncio
+async def test_resume_between_routing_and_answer_does_not_repeat_intake():
+    async def publish(*_):
+        pytest.fail("a route or an internal draft was published")
+
+    question = "请介绍会议纪要"
+    route = route_request(question, answer="placeholder")
+    route.tool_calls[0]["args"]["answer"] = ""
+    config = {"configurable": {"thread_id": "direct-restart"}}
+    checkpoint = InMemorySaver()
+    seen = []
+    first, graph = build([route], seen, checkpointer=checkpoint, interrupt_after=["model"])
+    pause = await graph.ainvoke({"messages": [HumanMessage(content=question, id="turn")]}, config,
+        context={"__research_stream_guard": {"suppress": False, "message_ids": set(), "publish_text": publish}})
+    assert pause["ndt_stage"] == "direct_answer" and pause["ndt_continue"]
+    assert pause["ndt_progress"] == {"turn": "turn"}
+    assert first.bindings == [["route_request"]] and not pause["messages"][-1].text
+    # A reconnect may ask only for the finished reply.
+    second, resumed = build([AIMessage(content="会议纪要记录讨论和决定。")], seen, checkpointer=checkpoint)
+    state = await resumed.ainvoke(None, config)
+    assert not second.bindings and len(second.captured) == 1 and not seen
+    assert state["ndt_stage"] == "done" and not state["ndt_continue"]
+    assert state["messages"][-1].text == "会议纪要记录讨论和决定。"
+    assert sum("ndt_delivery" in m.additional_kwargs for m in state["messages"]) == 1
+
+
+def test_structured_submission_never_streams_unverified_tool_arguments():
     question = "写一段会议纪要"
     seen, sent = [], []
 
@@ -201,7 +334,7 @@ def test_terminal_submission_alone_enables_guarded_streaming():
     guard = {"suppress": False, "message_ids": set()}
     result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=question)]}, context={"__research_stream_guard": guard}))
     assert result["messages"][-1].text == "有依据的答案" and guard["suppress"]
-    assert sent == [(["route_request"], False), (["submit_delivery"], True)]
+    assert sent == [(["route_request"], False), (["submit_delivery"], False)]
     assert result["ndt_dispatches"]["intake"]["scope"]
     assert all("ndt_dispatch_scope" not in m.additional_kwargs for m in result["messages"])
 

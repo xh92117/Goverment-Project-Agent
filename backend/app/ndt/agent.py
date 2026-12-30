@@ -63,7 +63,6 @@ from app.ndt.services import NdtProjectService
 from app.ndt.tools import NdtTools
 from deerflow.agents.context_budget import ContextBudgetMiddleware, bind_input_budget
 from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
-from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
 from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
 from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
 from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware, RepeatedToolFailureMiddleware
@@ -343,7 +342,7 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
     middlewares.append(guard)
     if not project_id:
         middlewares.append(UploadsMiddleware(delegate_only=True))
-    middlewares.extend([DanglingToolCallMiddleware(), TokenUsageMiddleware()])
+    middlewares.append(TokenUsageMiddleware())
     if memory_context and not project_id:
         middlewares.append(memory_context)
     middlewares.extend([ResearchMiddleware(research_run, lead=True, knowledge_first=True), bridge])

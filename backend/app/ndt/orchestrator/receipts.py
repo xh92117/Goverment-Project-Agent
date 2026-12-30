@@ -41,14 +41,8 @@ async def prepare_evidence(ctx):
     ctx.observed_lookup = partial(_observed_lookup, standard=ctx.standard, pages=ctx.pages,
         clauses=ctx.targets, numbers=ctx.standard_numbers if ctx.standard else set())
 
-    ctx.corrected = bool(ctx.retry_counts.get("dispatch"))
     if ctx.current_fact and not ctx.lead.web_search_enabled and not ctx.ask_first:
         return ModelResponse(result=[AIMessage(content=WEB_SEARCH_DISABLED_NOTICE, additional_kwargs={"web_search_disabled": True})])
-    context = getattr(ctx.request.runtime, "context", None)
-    delivery_guard = context.get("__research_stream_guard") if isinstance(context, dict) else None
-    if isinstance(delivery_guard, dict):
-        # Provider callbacks precede validation, including the local preparation step.
-        delivery_guard.update(suppress=True, redact_response=True)
     # Older checkpoints can contain a direct lookup by the lead. Its rows
     # are not a worker handoff, even if that historical lookup succeeded.
     if (ctx.lead.operations is not None and _public_standards_replies(ctx.request.messages)

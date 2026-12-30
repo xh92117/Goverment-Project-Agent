@@ -50,9 +50,9 @@ def recover_turn(state, turn, turn_id):
 
 async def restore_goals(*, contract, checkpoint, user_turn_id, turn, original_goal, active_inputs,
                         clarification_prompts, bind_registered_specimens, dispatch_scope, delegated_calls,
-                        project_intake, tool_history, pending_plan):
+                        project_intake, tool_history, pending_plan, legacy=False):
     if contract is not None and contract["state"] == "ready":
-        return RestoredGoals(contract_goals(contract["goals"]), {"turn": user_turn_id, "goals": contract["goals"]})
+        return RestoredGoals(contract_goals(contract["goals"]), {"turn": user_turn_id})
     progress = None if contract is not None else checkpoint.get("ndt_progress")
     if progress and checkpoint.get("ndt_goals") and checkpoint.get("ndt_turn_id") == user_turn_id:
         # These rows were already bound by a graph admission. Revalidate the
@@ -61,7 +61,9 @@ async def restore_goals(*, contract, checkpoint, user_turn_id, turn, original_go
         if pinned := progress.get("registered_specimen_rows"):
             saved_goals = await bind_registered_specimens(saved_goals, pinned)
         return RestoredGoals(saved_goals, progress, unavailable=all(g.need == "unavailable" for g in saved_goals))
-    if pending_plan and not progress or project_intake and not tool_history:
+    # A new request has no server-issued work yet. The model supplies the
+    # goal boundaries once, instead of splitting the same text twice.
+    if not progress and (pending_plan or not tool_history and (project_intake or not legacy and not delegated_calls)):
         goals = (UserGoal("g1", original_goal),)
     else:
         goals = user_goals(original_goal)
@@ -100,6 +102,26 @@ async def restore_goals(*, contract, checkpoint, user_turn_id, turn, original_go
             set(c["args"]["action"].get("tools") or ()) & WEB_TOOL_NAMES for c in delegated_calls.values()):
         goals = (UserGoal("g1", goals[0].text, "public_source"),)
     return RestoredGoals(goals, progress)
+
+
+def legacy_progress(ctx, assessed):
+    """Only message-based clients need a second, legacy encoding of the goal rows."""
+    return {"turn": ctx.user_turn_id,
+            "goals": [{"id": g.id, "text": g.text, "need": g.need, "reason": g.reason,
+                       **({"outcome_basis": g.outcome_basis} if g.outcome_basis else {}),
+                       **({"input_refs": list(g.input_refs)} if g.input_refs else {}),
+                       **({"delivery_target": g.delivery_target} if g.delivery_target else {}),
+                       **({"clarification_inputs": list(g.clarification_inputs)} if g.clarification_inputs else {}),
+                       **({"source_context": g.source_context} if g.source_context else {}),
+                       **({"output": g.output, "operation": g.operation} if g.output or g.operation else {}),
+                       **({"required_rows": list(original.required_rows)} if original.required_rows else {}),
+                       **({"context": list(g.context)} if g.context else {}),
+                       **({"delivery_requirements": [{"kind": kind, "text": text} for kind, text in g.delivery_requirements]}
+                          if g.delivery_requirements else {}),
+                       **({"execution_methods": list(g.execution_methods)} if g.execution_methods else {}),
+                       **({"work_order": g.work_order} if g.work_order else {}),
+                       **({"depends_on": [int(key[1:]) for key in g.depends_on]} if g.depends_on else {})}
+                      for original, g in zip(assessed, ctx.goals, strict=True)]}
 
 
 def legacy_result(ctx, response):

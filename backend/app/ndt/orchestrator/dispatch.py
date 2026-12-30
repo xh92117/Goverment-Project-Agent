@@ -100,7 +100,7 @@ async def prepare_choices(ctx):
         ctx.request = select_tools(ctx.request, tools=[tool for tool in ctx.request.tools if tool.name != "ask_clarification"],
             messages=[*ctx.request.messages, HumanMessage(name="draft_constraints", content=
                 "用户要求直接交付。把已知数据交给专家，允许缺省的字段按用户要求标待确认。")])
-    if ctx.request.tool_choice != "research_review" and (len(ctx.goals) > 1 or ctx.progress and ctx.progress.get("goals")):
+    if ctx.request.tool_choice != "research_review" and (len(ctx.goals) > 1 or ctx.progress):
         visible = list(ctx.request.messages)
         instructions = [{"goal_id": g.id, "task": g.text, "need": g.need, "output": g.output,
                          "operation": g.operation, "required_rows": g.required_rows, "context": g.worker_context,
@@ -132,10 +132,8 @@ async def prepare_choices(ctx):
                 "需要续查时沿用已有 research_id 并指定新的执行步骤。\n" + json.dumps({
                     "failed": {rid: sorted(ids) for rid, (ids, _) in ctx.receipts.failed_public_jobs.items()},
                     "untried": {gid: ctx.public_goals[gid] for gid in sorted(ctx.untried_public)}}, ensure_ascii=False))])
-    ctx.action_available = ctx.lead.delegation_enabled and any(getattr(tool, "name", None) == "ndt_action" for tool in ctx.request.tools)
     if ctx.coordination_feedback:
         ctx.request = ctx.request.override(messages=[*ctx.request.messages, HumanMessage(name="dependency_coordination", content=ctx.coordination_feedback)])
-    ctx.clarification_allowed = any(getattr(tool, "name", None) == "ask_clarification" for tool in ctx.request.tools)
     if (ctx.receipts.partial_web_goals and not ctx.receipts.goal_evidence and not ctx.budget_handoffs and not ctx.formal_draft and set(ctx.delegated_calls) == ctx.receipts.partial_only_calls
             and all(g.web or g.need == "unclassified" for g in ctx.goals) and ctx.request.tool_choice != "research_review"):
         partial_branches = [(gid, key, node, summary) for gid, values in ctx.receipts.partial_web_goals.items()
@@ -392,81 +390,61 @@ async def initial_dispatch(ctx):
     """Bind deterministic local, report, adoption and source work to the issued goals."""
     selected = ctx.goals
     decision, adopted_at_intake = ctx.dispatch_decision, ctx.adoption
+    call_id = ctx.message.tool_calls[0]["id"]
     calls = []
-    dispatch = {}
-    if adopted_at_intake is not None:
+    takeover = None
+    validated = True
+    preview = getattr(ctx.lead.operations, "preview_only", False)
+    binding = {"supplements": ctx.active_inputs[1:],
+               "supplement_owners": clarification_owners(selected, ctx.original_goal, ctx.clarification_prompts)}
+
+    def tool_call(action, uid=call_id):
+        return {"name": "ndt_action", "id": uid, "args": {"action": action}}
+
+    def bind(action, *, routed=True):
+        return tool_call(bind_dispatch(selected, action, **binding, routed=routed))
+
+    def temporary(role, tools, *, routed=True):
+        return bind({"operation": "delegate_temporary", "role": role, "tools": tools,
+                     "task": "\n".join(worker_scope(g.text) for g in selected),
+                     "user_goal_ids": [g.id for g in selected]}, routed=routed)
+
+    if adopted_at_intake:
         candidate, selection = adopted_at_intake
-        call_id = ctx.message.tool_calls[0]["id"]
-        calls = [{"name": "ndt_action", "id": call_id, "args": {"action": {
-            "operation": "plan", "inspect_plan_id": candidate.plan_id, "expected_revision": candidate.revision}}}]
-        dispatch = {"ndt_dispatch_scope": dispatch_scope(ctx, selected), "ndt_delivery_validated": True,
-            "ndt_plan_takeovers": {call_id: {"plan_id": candidate.plan_id, "goal_id": selected[0].id, "selection": selection}}}
-    elif (ctx.coordination_version == 1 and not getattr(ctx.lead.operations, "preview_only", False)
-          and (plan := independent_answer_plan(selected))):
-        action = bind_dispatch(selected, plan, supplements=ctx.active_inputs[1:],
-            supplement_owners=clarification_owners(selected, ctx.original_goal, ctx.clarification_prompts), routed=True)
-        calls = [{"name": "ndt_action", "id": ctx.message.tool_calls[0]["id"], "args": {"action": action}}]
+        calls.append(tool_call({"operation": "plan", "inspect_plan_id": candidate.plan_id, "expected_revision": candidate.revision}))
+        takeover = {"plan_id": candidate.plan_id, "goal_id": selected[0].id, "selection": selection}
+    elif ctx.coordination_version == 1 and not preview and (plan := independent_answer_plan(selected)):
+        calls.append(bind(plan))
     elif (ctx.coordination_version is None and len(selected) == 1 and selected[0].direct
           or ctx.coordination_version == 1 and local_answer_component(selected)):
-        # The issued contract already identifies this bounded local work.
-        # Bind its goals once instead of asking the model to reconstruct IDs.
-        input_tools = ["read_conversation_file"] if any(goal.input_refs for goal in selected) else []
-        if any((goal.delivery_target or {}).get("kind") == "conversation_file" for goal in selected):
+        input_tools = ["read_conversation_file"] if any(g.input_refs for g in selected) else []
+        if any((g.delivery_target or {}).get("kind") == "conversation_file" for g in selected):
             input_tools.append("write_conversation_file")
-        action = bind_dispatch(selected, {"operation": "delegate_temporary",
-            "task": "\n".join(worker_scope(goal.text) for goal in selected),
-            "role": "临时任务执行者", "tools": input_tools, "user_goal_ids": [goal.id for goal in selected]},
-            supplements=ctx.active_inputs[1:], supplement_owners=clarification_owners(selected, ctx.original_goal, ctx.clarification_prompts),
-            routed=ctx.coordination_version == 1)
-        calls = [{"name": "ndt_action", "id": ctx.message.tool_calls[0]["id"], "args": {"action": action}}]
-    elif (ctx.action_available and not getattr(ctx.lead.operations, "preview_only", False)
-          and shared_private_document(selected)):
-        action = bind_dispatch(selected, {"operation": "delegate_temporary", "role": "私人资料核验",
-            "task": "\n".join(worker_scope(goal.text) for goal in selected),
-            "tools": ["search_private_knowledge", "read_private_evidence"],
-            "user_goal_ids": [goal.id for goal in selected]},
-            supplements=ctx.active_inputs[1:], supplement_owners=clarification_owners(selected, ctx.original_goal, ctx.clarification_prompts),
-            routed=True)
-        calls = [{"name": "ndt_action", "id": ctx.message.tool_calls[0]["id"], "args": {"action": action}}]
-        dispatch = {"ndt_dispatch_scope": dispatch_scope(ctx, selected), "ndt_delivery_validated": True}
-    elif (ctx.lead.web_search_enabled and not ctx.local_only and not getattr(ctx.lead.operations, "preview_only", False)
+        validated = False
+        calls.append(temporary("临时任务执行者", input_tools, routed=ctx.coordination_version == 1))
+    elif ctx.action_available and not preview and shared_private_document(selected):
+        calls.append(temporary("私人资料核验", ["search_private_knowledge", "read_private_evidence"]))
+    elif (ctx.lead.web_search_enabled and not ctx.local_only and not preview
           and (catalog := shared_catalog_context(selected)) and (catalog_tools := shared_catalog_tools(catalog))):
-        action = bind_dispatch(selected, {"operation": "delegate_temporary", "role": "国家标准目录字段核验",
-            "task": "\n".join(worker_scope(goal.text) for goal in selected), "tools": catalog_tools,
-            "user_goal_ids": [goal.id for goal in selected]},
-            supplements=ctx.active_inputs[1:], supplement_owners=clarification_owners(selected, ctx.original_goal, ctx.clarification_prompts),
-            routed=True)
-        calls = [{"name": "ndt_action", "id": ctx.message.tool_calls[0]["id"], "args": {"action": action}}]
-        dispatch = {"ndt_dispatch_scope": dispatch_scope(ctx, selected), "ndt_delivery_validated": True}
+        calls.append(temporary("国家标准目录字段核验", catalog_tools))
     elif (not ctx.lead.legacy and len(selected) == 1 and selected[0].web and selected[0].output == "answer"
           and selected[0].operation == "read" and ctx.lead.web_search_enabled and ctx.lead.standard_web_available
-          and not (ctx.local_only or ctx.standard or ctx.formal_draft or ctx.targets or ctx.clarification_prompts
+          and not (preview or ctx.local_only or ctx.standard or ctx.formal_draft or ctx.targets or ctx.clarification_prompts
                    or selected[0].input_refs or selected[0].delivery_target or selected[0].context
                    or selected[0].execution_methods or selected[0].delivery_requirements)
-          and not getattr(ctx.lead.operations, "preview_only", False)
           and (scope := worker_scope(selected[0].text)) and len(scope) <= 500):
-        # A single public read already specifies its entire authorized scope.
-        action = bind_dispatch(selected, {"operation": "delegate_temporary", "role": "公开资料核验",
-            "task": scope, "tools": sorted(WEB_TOOL_NAMES), "research_goals": [scope],
-            "user_goal_ids": [selected[0].id]}, routed=True)
-        calls = [{"name": "ndt_action", "id": ctx.message.tool_calls[0]["id"], "args": {"action": action}}]
-        dispatch = {"ndt_dispatch_scope": dispatch_scope(ctx, selected), "ndt_delivery_validated": True}
-    elif (isinstance(ctx.lead.operations, NdtTools) and not ctx.lead.operations.preview_only
-          and (local_candidates := standard_candidate_group(selected))):
-        action = bind_dispatch(selected, {"operation": "delegate", "expert": "ndt-standards-expert",
-            "task": "\n".join(worker_scope(goal.text) for goal in selected), "user_goal_ids": list(local_candidates.ids)},
-            supplements=ctx.active_inputs[1:], supplement_owners=clarification_owners(selected, ctx.original_goal, ctx.clarification_prompts), routed=True)
-        calls = [{"name": "ndt_action", "id": ctx.message.tool_calls[0]["id"], "args": {"action": action}}]
-        dispatch = {"ndt_dispatch_scope": dispatch_scope(ctx, selected), "ndt_delivery_validated": True}
-    elif (ctx.action_available and not getattr(ctx.lead.operations, "preview_only", False)
-          and public_clause_reads(selected)):
+        calls.append(bind({"operation": "delegate_temporary", "role": "公开资料核验",
+                           "task": scope, "tools": sorted(WEB_TOOL_NAMES), "research_goals": [scope],
+                           "user_goal_ids": [selected[0].id]}))
+    elif isinstance(ctx.lead.operations, NdtTools) and not preview and (group := standard_candidate_group(selected)):
+        calls.append(bind({"operation": "delegate", "expert": "ndt-standards-expert",
+                           "task": "\n".join(worker_scope(g.text) for g in selected), "user_goal_ids": list(group.ids)}))
+    elif ctx.action_available and not preview and public_clause_reads(selected):
         for goal in selected:
             action = bind_dispatch(selected, {"operation": "delegate_temporary", "role": "公共标准条款核验",
                 "task": worker_scope(goal.text), "tools": ["search_public_standards", "read_public_standard"],
-                "user_goal_ids": [goal.id]}, supplements=ctx.active_inputs[1:],
-                supplement_owners=clarification_owners(selected, ctx.original_goal, ctx.clarification_prompts), routed=True)
-            calls.append({"name": "ndt_action", "id": uuid4().hex, "args": {"action": action}})
-        dispatch = {"ndt_dispatch_scope": dispatch_scope(ctx, selected), "ndt_delivery_validated": True}
+                "user_goal_ids": [goal.id]}, **binding, routed=True)
+            calls.append(tool_call(action, uuid4().hex))
     elif (ctx.lead.project_intake and isinstance(ctx.lead.operations, NdtTools) and not ctx.lead.operations.preview_only
           and ctx.lead.approval_middleware is not None):
         from app.ndt.inspection_workflow import inspection_stage_goals
@@ -482,14 +460,15 @@ async def initial_dispatch(ctx):
                 goal, route, ctx.active_inputs[1:], ctx.user_text, stage_goals=stage_goals,
             )
             if action is not None:
-                calls = [{"name": "ndt_action", "id": ctx.message.tool_calls[0]["id"], "args": {"action": action}}]
-                dispatch = {"ndt_dispatch_scope": dispatch_scope(ctx, selected), "ndt_delivery_validated": True}
+                calls.append(tool_call(action))
             elif gap and len(selected) == 1:
                 rows = [GoalResult(goal_id=goal.id, status="gap", answer=gap)]
                 ctx.goals = selected
                 return await reviewed_reply(ctx, ctx.message, "professional", gap, rows)
-    if calls and (not ctx.lead.legacy or ctx.coordination_version == 1):
-        dispatch = {**dispatch, "ndt_dispatch_scope": dispatch_scope(ctx, selected), "ndt_delivery_validated": True}
+    validated = calls and (validated or not ctx.lead.legacy or ctx.coordination_version == 1)
+    dispatch = {"ndt_dispatch_scope": dispatch_scope(ctx, selected), "ndt_delivery_validated": True} if validated else {}
+    if takeover:
+        dispatch["ndt_plan_takeovers"] = {call_id: takeover}
     ctx.intake_ids = [call["id"] for call in calls]
     if not calls:
         ctx.next_stage = "dispatch"

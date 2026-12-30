@@ -82,7 +82,7 @@ def test_orchestration_complexity_cannot_grow():
                 assert node.end_lineno - node.lineno + 1 <= limits.get(path.stem, 200), (path, node.name)
             if isinstance(node, ast.Call) and ast.unparse(node.func) == "re.compile":
                 regexes += 1
-    assert regexes <= 92
+    assert regexes <= 86
 
 
 def test_middleware_registration_budget():
@@ -91,7 +91,7 @@ def test_middleware_registration_budget():
     assert not any(isinstance(node, ast.ClassDef) and node.name == "FormalDraftDelegationMiddleware"
                    for node in ast.walk(parse(NDT / "agent.py")))
     assert any(isinstance(node, ast.Call) and ast.unparse(node.func) == "build_ndt_orchestrator" for node in ast.walk(factory))
-    name, limit = "middlewares", 19
+    name, limit = "middlewares", 18
     slots = 0
     for node in ast.walk(factory):
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):

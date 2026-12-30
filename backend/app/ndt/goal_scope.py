@@ -34,7 +34,8 @@ _REGISTERED_SCOPE = re.compile(
     r"\s+(?:in|for)\s+(?:this|the current)\s+project\b",
     re.I,
 )
-_NEGATED_SCOPE = re.compile(
+_NON_BINDING_SCOPE = re.compile(
+    r"(?:如果|假如|假设|例如|譬如|举例|示例)|\b(?:if|suppose|for example)\b|"
     r"(?:不要|无需|不必|不需要|不能|别|并非|不是|勿)(?:再|逐项|一一|全部|按|为|对|向|给|将|把|使用|列出|列入|纳入|包含|处理|覆盖|针对|\s)*$"
     r"|\b(?:do not|don't|need not|not to)(?:\s+(?:use|include|list|cover|process|draft|for))*\s*$",
     re.I,
@@ -59,7 +60,6 @@ _SCOPE_SUFFIX = re.compile(
     r"|(?:must|should|shall)\s+(?:be\s+)?(?:listed|covered|included))",
     re.I,
 )
-_EXAMPLE_OR_CONDITION = re.compile(r"(?:如果|假如|假设|例如|譬如|举例|示例)|\b(?:if|suppose|for example)\b", re.I)
 
 USER_SUPPLEMENT = "\n用户补充："
 _WORK_STEP = "\n本次执行原请求中的步骤："
@@ -194,7 +194,7 @@ _LOCAL_SOURCES_ONLY = re.compile(
 _NEXT_REQUEST = r"(?:另外|另行|其次|以及|然后|再[请让]?|并请|也请|还请|同时请|第[二三四五六七八九十\d]+(?:件|项|个目标))"
 _LIST_ITEM = re.compile(r"(?:^|(?<=[\s。；;：:]))(?:[-*•]\s+|(?:\d+|[一二三四五六七八九十]+)[、.)）](?!\d)\s*|[（(](?:\d+|[一二三四五六七八九十]+)[）)]\s*)", re.M)
 _BOUNDARY = re.compile(r"[;；\n]+|[。！？!?，,]\s*(?=" + _NEXT_REQUEST + r")|\s+(?:and then|and also|then)\s+", re.I)
-_QUALIFIER = re.compile(r"^(?:请)?(?:不要|不用|不得|不必|无需|仅限|仅供|只需|如果|若|除非|即使|以便)")
+_QUALIFIER = ("不要", "不用", "不得", "不必", "无需", "仅限", "仅供", "只需", "如果", "若", "除非", "即使", "以便")
 _ANSWER_CITATION = re.compile(
     r"(?:请\s*)?(?:(?:仅|只)(?:需|须)?(?:回答|答复)(?:这些|上述|以上)(?:问题|内容|事项)?\s*[，,]?\s*)?"
     r"(?:并|同时)?\s*(?:附上?|注明|标明|标注|给出?|提供)\s*(?:出处|来源|原文位置|来源链接)\s*[。！!]?"
@@ -367,21 +367,24 @@ def _has_scope(task, goal):
 _PLAN_ID = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])", re.I)
 _TAKEOVER = re.compile(r"(?:^|[，,。；;\n])\s*(?:请(?:你|帮我)?|麻烦|帮我|现在|我想|我希望|please\s+)*"
                        r"(?:接手|接续|接着|接管|继续|恢复|续办|完成|复核|交付|resume\b|continue\b|take\s+over\b|finish\b|deliver\b)", re.I)
-_LATEST_PLAN = re.compile(r"上(?:次|一[次个轮份]?|个|轮)|最近|最新|\b(?:previous|last|latest|most recent)\b", re.I)
-_PLAN_REFERENCE = re.compile(r"(?:上[次一轮个]|最近|最新|之前|前[次一个]|原(?:有|来)?|旧|已[有存]|未完成|中断|该|这个|那[个份]|"
-                             r"previous|last|latest|recent|existing|interrupted|unfinished|that|the)\s*.{0,18}?(?:计划|任务|工作|plan\b|task\b)", re.I)
+_PLAN_REFERENCE = re.compile(
+    r"(?:(?P<latest>上[次一轮个]|最近|最新|\b(?:the\s+)?(?:previous|last|latest|most recent)\b)"
+    r"|之前|前[次一个]|原(?:有|来)?|旧|已[有存]|未完成|中断|该|这个|那[个份]|\b(?:recent|existing|interrupted|unfinished|that|the)\b)"
+    r"\s*[^，,。；;！？.!?\n]{0,18}?(?:计划|任务|工作|plan\b|task\b)", re.I)
 
 
 def takeover_reference(goals, plan_id):
-    """Resolve the user's plan reference independently of the proposed resume call."""
+    """Resolve recency only within the reference, never from an unrelated sentence."""
     matches = []
     for goal in goals:
+        if not _TAKEOVER.search(goal.text):
+            continue
         ids = {value.lower() for value in _PLAN_ID.findall(goal.text)}
-        if _TAKEOVER.search(goal.text) and (ids == {plan_id} if ids else _PLAN_REFERENCE.search(goal.text)):
-            selection = "id" if ids else "latest" if _LATEST_PLAN.search(goal.text) else "unique"
-            matches.append((goal.id, selection))
+        if ids == {plan_id}:
+            matches.append((goal.id, "id"))
+        elif not ids and (ref := _PLAN_REFERENCE.search(goal.text)):
+            matches.append((goal.id, "latest" if ref["latest"] else "unique"))
     return matches[0] if len(matches) == 1 else (None, None)
-
 
 
 _ACCESS_LIMIT = re.compile(

@@ -2,7 +2,7 @@
 
 主智能体由 `agent.make_ndt_agent` 装配。`orchestrator.graph` 内的状态图负责一次准入内的判断，外层保留原工具节点、审批中断及检查点。跨调用只保存可序列化的 `NdtOrchestratorState`。原文、授权服务、模型处理器和本次回执索引仅在本次调用中使用。新输入不得提交服务端状态，事件序列化不得公开重试反馈或未核验的分支。恢复时优先使用服务端校验过的任务合同，再读取同轮状态。旧消息字段由 `orchestrator.history` 适配，禁止为历史运行补签权限。
 
-路由只绑定 `route_request`。知识交接、网页证据、计划和报告按待审项处理，已有审批锁和收尾预算优先。`submit_delivery` 的 schema 不接受路由。普通直答同样要经过范围检查。仅允许受保护的最终交付请求开启模型流，网关只发布核验后的文本，分段沿用同一消息 ID。协议与结构检查见 `test_ndt_orchestrator_graph.py`、`test_ndt_architecture_guards.py`。
+路由只绑定 `route_request`。知识交接、网页证据、计划和报告按待审项处理，已有审批锁和收尾预算优先。`submit_delivery` 的 schema 不接受路由。普通直答同样要经过范围检查。仅允许已通过目标检查的无工具直答开启模型流。空答案仅表示本次路由已获准进入直答阶段，下一次准入仍需独立计费。网关只推送已检查的完整句子，末次只发未显示正文和交付凭证。工具参数、委派结果和专业结论等待完整核验。协议与结构检查见 `test_ndt_orchestrator_graph.py`、`test_ndt_architecture_guards.py`。
 
 证据失效的重置指令必须穿过预算层。阶段和请求账本通过 `model_call.unsent_response` 识别普通与带 `Command` 的服务端回复。内层保留未发送信号供外层结算，不能由普通消息元数据触发退款。相关用例见 `test_ndt_phase_approvals.py`。
 

@@ -24,7 +24,10 @@ from deerflow.tools.results import tool_result_outcome
 
 class ClaimSource(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    source_call_id: str = Field(min_length=1, max_length=250, description="Copy source_call_id from the successful original read result body, e.g. source_1. It binds only that result's content, not related/context clauses. Read a related clause's own reference to obtain its own ID. Do not invent an ID.")
+    source_call_id: str = Field(min_length=1, max_length=250, description=(
+        "Copy source_call_id from the successful original read result body, e.g. source_1. "
+        "It binds only that result's content, not related/context clauses. "
+        "Read a related clause's own reference to obtain its own ID. Do not invent an ID."))
     quote: str = Field(min_length=1, max_length=2000, description="Exact contiguous excerpt from the content bound to this source_call_id. Related/context excerpts require their own original read and source_call_id.")
 
 
@@ -124,8 +127,14 @@ def project_standard_search_messages(messages):
     return projected
 
 
+def project_lead_history(messages):
+    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
+
+    return project_standard_search_messages(DanglingToolCallMiddleware.project(messages))
+
+
 def project_lead_context_messages(messages, *, result_refs=None):
-    return project_handoff_messages(project_standard_search_messages(messages), result_refs=result_refs)
+    return project_handoff_messages(project_lead_history(messages), result_refs=result_refs)
 
 
 class StandardSearchContextMiddleware(AgentMiddleware):
@@ -593,7 +602,10 @@ def validate_claims(owner, claims, observations, *, complete, wiki_navigation=()
             "binding_sources": repair_sources,
             "binding_sources_truncated": any(item["content_truncated"] for item in repair_sources) or
                 len(shown) < len({actual_id(error["source_call_id"]) for error in binding_errors if error["reason"] == "quote_not_verbatim"}),
-            "repair_instructions": "field 中编号从 0 起。binding_sources 是错误编号实际对应的已核验正文，只能据其 content 修正陈述和连续引文；不支持的陈述须删除或改为待核验，不可只换编号或原样重交。检索摘要及 related.context 不是已读证据，须按其原样 reference 单独读取才能引用。原文变化须重新读取，不用旧引文替代。若当前只能调用 stage_progress，先以 partial 交接已核验结论并在 remaining 列出原问题必需的补读；原问题已能说明时交付已有依据和限制，不增加无关要求。"}
+            "repair_instructions": (
+                "field 中编号从 0 起。binding_sources 是错误编号实际对应的已核验正文，只能据其 content 修正陈述和连续引文；不支持的陈述须删除或改为待核验，不可只换编号或原样重交。"
+                "检索摘要及 related.context 不是已读证据，须按其原样 reference 单独读取才能引用。原文变化须重新读取，不用旧引文替代。"
+                "若当前只能调用 stage_progress，先以 partial 交接已核验结论并在 remaining 列出原问题必需的补读；原问题已能说明时交付已有依据和限制，不增加无关要求。")}
     return {"status": "bindings_verified", "claims": mapped, "semantic_status": "lead_review_required",
         "access_checks": {"wiki_page_reads": len(wiki_pages), "wiki_navigation": navigation,
             "wiki_navigation_not_needed_reason": wiki_navigation_not_needed_reason}}
