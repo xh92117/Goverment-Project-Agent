@@ -1,6 +1,7 @@
 """Consume verified ToolNode outputs once. Checkpoints contain references, never duplicate evidence bodies."""
 import asyncio
 import json
+import re
 from urllib.parse import quote as url_quote
 from uuid import uuid4
 
@@ -8,10 +9,8 @@ from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import ValidationError
 
-from app.ndt.tool_protocol import action_of, dispatch_call
-from deerflow.tools.ndt_protocol import LEAD_MESSAGES, NATIVE_MESSAGES
 from app.ndt.delegation import delegation_effect_unknown, delegation_rejection, read_only_handoff
-from app.ndt.delivery_goals import GoalResult, assigned_goals, ground_clauses, shared_goal_table
+from app.ndt.delivery_goals import GoalResult, assigned_goals, ground_clauses, shared_goal_table, worker_scope
 from app.ndt.expert_handoff import ExpertHandoff
 from app.ndt.json_utils import canonical_json_hash
 from app.ndt.kb.retrieval import standard_number_aliases
@@ -23,7 +22,9 @@ from app.ndt.planning import PlanConflictError, PlanNotFoundError, plan_input_qu
 from app.ndt.repositories import content_hash
 from app.ndt.research import goal_review_questions
 from app.ndt.roles import READ_ONLY_OPERATIONS
+from app.ndt.tool_protocol import action_of, dispatch_call
 from app.ndt.web_access import WEB_SEARCH_DISABLED_NOTICE
+from deerflow.tools.ndt_protocol import LEAD_MESSAGES, NATIVE_MESSAGES
 
 _NUMBER_DASHES = str.maketrans("－—–", "---")
 
@@ -194,6 +195,20 @@ async def _plan(ctx, action, data, message):
         _enqueue(ctx, "plan_input_review", "resume_plan", key, {"plan_id": plan_id, "revision": revision, "nodes": missing})
 
 
+def _blocked_lookup(goal, diagnostic, *, multiple):
+    """Label a gap with user-authored codes only, never with worker or runtime metadata."""
+    heading = goal.text if multiple else ""
+    if goal.web:
+        codes = dict.fromkeys(
+            code for span in (worker_scope(goal.text), *goal.worker_context)
+            for code in re.findall(r"(?<![A-Za-z0-9._/@=-])[A-Za-z][A-Za-z0-9_-]{1,63}(?![A-Za-z0-9_/@-])", span)
+            if any(c.isdigit() for c in code) and code not in heading
+        )
+        if codes:
+            heading = (heading + "\n用户提供的标识：" + "、".join(codes)).lstrip()
+    return f"{heading}\n{diagnostic}" if heading else diagnostic
+
+
 async def _record(ctx, action, message, data, wrapper, succeeded):
     key = message.tool_call_id
     node_id = wrapper.get("node_id")
@@ -292,7 +307,7 @@ async def _record(ctx, action, message, data, wrapper, succeeded):
             status, diagnostic = ctx.research_run.reviewed_handoff(ref) if safe else (None, None)
             valid = safe and (valid or status == "complete" and not node_id and value.get("execution_status") == "failed")
             if status == "diagnostic":
-                outcome["gaps"].append(diagnostic if len(ctx.goals) == 1 else f"{goal.text}\n{diagnostic}")
+                outcome["gaps"].append(_blocked_lookup(goal, diagnostic, multiple=len(ctx.goals) > 1))
                 valid = False
             if (valid or review_only) and (status is None or any(p["research_id"] == ref["research_id"] and p["batch"] == ref["batch"]
                                                                  for p in ctx.research_run.pending_reviews())):

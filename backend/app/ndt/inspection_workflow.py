@@ -9,17 +9,20 @@ def inspection_stage_goals(goals):
     """Recognize a single report chain without absorbing independent user goals."""
     if len(goals) < 2:
         return {}
-    by_output = {goal.output: goal for goal in goals}
+    # Computing and publishing are separate stages with distinct user grants.
+    by_output = {("publish" if goal.output == "analysis" and goal.operation == "publish" else goal.output): goal for goal in goals}
     outputs = set(by_output)
     if (len(by_output) != len(goals) or not {"analysis", "report"} <= outputs
-            or outputs - {"standard_evidence", "plan", "analysis", "report"}
+            or outputs - {"standard_evidence", "plan", "analysis", "publish", "report"}
+            or ("publish" in outputs and (by_output["analysis"].need != "expert" or by_output["publish"].need != "project"))
             or ("standard_evidence" in outputs and "plan" not in outputs)):
         return {}
-    stage_order = [by_output[kind] for kind in ("standard_evidence", "plan", "analysis", "report") if kind in by_output]
+    stage_order = [by_output[kind] for kind in ("standard_evidence", "plan", "analysis", "publish", "report") if kind in by_output]
     if any(upstream.id not in downstream.depends_on for upstream, downstream in zip(stage_order, stage_order[1:])):
         return {}
-    expected = {"standard_evidence": {"read"}, "plan": {"preview", "create"}, "analysis": {"compute"}, "report": {"preview", "create"}}
-    return by_output if all(goal.operation in expected[goal.output] for goal in goals) else {}
+    expected = {"standard_evidence": {"read"}, "plan": {"preview", "create"}, "analysis": {"compute"},
+                "publish": {"publish"}, "report": {"preview", "create"}}
+    return by_output if all(goal.operation in expected[stage] for stage, goal in by_output.items()) else {}
 
 
 def _stage_task(goal):
@@ -41,6 +44,7 @@ def inspection_report_plan(goal, inputs, *, include_plan, supplements=(), stage_
     plan_goal = stage_goals.get("plan")
     standard_goal = stage_goals.get("standard_evidence")
     analysis_goal = stage_goals.get("analysis")
+    publication = stage_goals.get("publish")
     if include_plan and (plan_goal or not inputs.get("plan_version_id")):
         plan_intent = plan_goal.operation if plan_goal else "create"
         plan_task = _stage_task(plan_goal) if plan_goal else task
@@ -103,7 +107,8 @@ def inspection_report_plan(goal, inputs, *, include_plan, supplements=(), stage_
             **shared,
             "node_id": "publish-result",
             "worker": "ndt-data-analyst",
-            "task": task + "\n对上游已接纳结果发起发布确认。按项目审批处理，执行结果只有在确认后才可交给报告专家。",
+            "user_goal_ids": [publication.id] if publication else shared["user_goal_ids"],
+            "task": (_stage_task(publication) if publication else task) + "\n对上游已接纳结果发起发布确认。按项目审批处理，执行结果只有在确认后才可交给报告专家。",
             "depends_on": ["accept-analysis"],
             "required_operations": ["result_publish"],
         },

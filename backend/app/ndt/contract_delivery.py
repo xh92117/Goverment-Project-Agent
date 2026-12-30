@@ -8,7 +8,7 @@ from app.ndt.delivery_goals import _INDEPENDENT_WORKER_QUOTES, worker_scope
 from app.ndt.result_refs import ResultRef
 
 
-async def result_review_context(control, references, goals=()):
+async def result_review_items(control, references, goals):
     items = []
     for call_id, value in references.items():
         ref = ResultRef.model_validate(value)
@@ -30,6 +30,11 @@ async def result_review_context(control, references, goals=()):
         else:
             item["body_access"] = "read_result"
         items.append(item)
+    return items
+
+
+async def result_review_context(control, references, goals=()):
+    items = await result_review_items(control, references, goals)
     file_review = ""
     if any((goal.delivery_target or {}).get("kind") == "conversation_file" for goal in goals):
         file_review = ("文件正文与聊天回执分别核对。用户要求回复文件名时由服务端从实际写入回执提供，文件内无需添加文件名。"

@@ -214,7 +214,8 @@ def test_model_prefix_stable_across_dates_attachments_and_unavailable_experts(nd
         assert len(reminders) == 1 and human[0] is reminders[0]
         assert human[1].id == "real-user" and human[1].text == question
         assert f"<current_date>2026-01-{day}" in reminders[0].text
-        assert f"dataset-{day}" in reminders[0].text
+        assert "已绑定 1 组项目检测附件" in reminders[0].text
+        assert f"dataset-{day}" not in reminders[0].text and attachment["raw_sha256"] not in reminders[0].text
         assert ("当前不可派工" in reminders[0].text) is (day == 12)
         assert ("本轮委派已关闭" in reminders[0].text) is (day == 13)
     assert len(set(prefixes)) == 1
@@ -235,3 +236,19 @@ async def test_project_worker_prompt_keeps_per_assignment_grants_out_of_system_m
     assert systems[0] == systems[1]
     reminders = [next(m.text for m in messages if is_dynamic_context_reminder(m)) for messages in model.captured]
     assert "update_draft" not in reminders[0] and "update_draft" in reminders[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operations", [[], ["project"]])
+async def test_preview_node_only_exposes_business_tools_when_accepted(ndt, monkeypatch, operations):
+    from app.ndt.tools import PlanDocumentAcceptance
+
+    delegate, _, model = worker_fixture(ndt, monkeypatch)
+    contract = {"required_operations": operations, "required_tools": [], "output_refs": [],
+                "review_scope": {"task": "起草方案供预览", "node_id": "draft", "user_goal_ids": ["g1"]}}
+    runtime = WorkerExecutionContext(node_identity="draft:1", node_contract=contract).bind()
+    await delegate("ndt-plan-engineer", "起草方案供预览", runtime=runtime,
+                   document_acceptance=PlanDocumentAcceptance(kind="plan", intent="preview"))
+    reminder = next(m.text for m in model.captured[-1] if is_dynamic_context_reminder(m))
+    assert ("get_project" in reminder) is bool(operations)
+    assert "create_draft" not in reminder

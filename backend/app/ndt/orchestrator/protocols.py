@@ -6,10 +6,10 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.ndt.tool_protocol import dispatch_call
 from app.ndt.delivery_goals import CurrentRoute, GoalResult, bind_dispatch, worker_scope
 from app.ndt.integrations import WEB_TOOL_NAMES
 from app.ndt.kb.access_sop import STANDARD_READ_OPERATIONS, STANDARD_SEARCH_OPERATIONS
+from app.ndt.tool_protocol import dispatch_call
 
 _STANDARD_WEB_INSTRUCTION = (
     "优先核对发布机关、官方目录和可核验的公开正文。目录可以支持标准编号、版本、状态和实施日期。"
@@ -170,13 +170,15 @@ class IntakeRouteDecision(BaseModel):
     mode: Literal["direct_answer", "clarify", "delegate", "document_help"]
     clarification_field: Literal["plan_title"] | None = Field(default=None,
         description="仅在询问当前项目中要查阅的已存方案名称时使用。")
-    goals: list[CurrentRoute] = Field(default_factory=list, max_length=32)
+    goals: list[CurrentRoute] = Field(default_factory=list, max_length=32,
+        description="一次列全独立成果及依赖。仅无依赖的单一本地自足答复或单个文件交付可用 task=@current_request。"
+                    "多个目标、项目操作、标准核验或外部取证必须分别摘录用户原文。")
     answer: str = Field(default="", max_length=4000)
     question: str = Field(default="", max_length=1000)
 
 
 ROUTE_TOOL = StructuredTool.from_function(_lead_delivery_only, name="route_request", args_schema=IntakeRouteDecision,
-    description="识别本轮目标。仅自足普通问答可填 answer，澄清只填 question，委派填写 goals。")
+    description="仅从用户原文提取目标。自足普通问答可填 answer，澄清只填 question，委派填写 goals。多目标禁止 @current_request。")
 SUBMIT_TOOL = StructuredTool.from_function(_lead_delivery_only, name="submit_delivery", args_schema=FinalDeliveryVerdict,
     description="核对真实回执，按目标提交交付、引用与缺口。")
 

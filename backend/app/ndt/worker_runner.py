@@ -405,6 +405,11 @@ class WorkerConfigurator:
                 self.worker_operations._delegation_state = self.env.operations._delegation_state
                 if self.project_reads is not None:
                     self.worker_operations.permitted_operations &= self.project_reads
+                if (self.execution.node_contract is not None and not assigned_operations
+                        and self.document_acceptance and self.document_acceptance.intent == "preview"):
+                    # A delivery-only plan node rejects every NDT operation, including fresh reads.
+                    self.worker_operations.permitted_operations = frozenset()
+                    self.instructions.append("\n本节点只起草预览正文，依据工单及已复核的上游材料，不另行查询。")
                 self.worker_operations.assigned_analysis_id = (self.execution.node_contract or {}).get("analysis_id")
                 if (self.execution.node_contract or {}).get("dataset"):
                     from app.ndt.conversation_inputs import DatasetAttachment

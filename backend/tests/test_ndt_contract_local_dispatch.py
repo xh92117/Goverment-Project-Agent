@@ -9,7 +9,6 @@ import json
 import pytest
 from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, ToolMessage
-from app.ndt.worker_context import WorkerExecutionContext
 from test_ndt_auto_delegation import request
 from test_ndt_task_contract import controller
 
@@ -18,7 +17,7 @@ from app.ndt.agent import FormalDraftDelegationMiddleware, LeadDelivery
 from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime
 from app.ndt.delivery_goals import assess_request, bind_dispatch, final_summary_goal, independent_answer_plan, local_answer_component, summary_format_issue, worker_scope
 from app.ndt.json_utils import canonical_json_hash
-from app.ndt.orchestrator.dispatch import dispatch
+from app.ndt.orchestrator.dispatch import dispatch, initial_dispatch
 from app.ndt.orchestrator.history import legacy_progress, legacy_result
 from app.ndt.orchestrator.intake import accept_route, prepare_intake, read_turn
 from app.ndt.orchestrator.protocols import IntakeRouteDecision
@@ -26,6 +25,7 @@ from app.ndt.orchestrator.state import TurnContext
 from app.ndt.repositories import content_hash
 from app.ndt.task_contract import assigned_web_urls, build_task_contract, project_read_scope
 from app.ndt.tools import PlanInput
+from app.ndt.worker_context import WorkerExecutionContext
 from deerflow.config.paths import Paths
 
 
@@ -36,6 +36,77 @@ def route(task, *, need="self_contained", operation="read", output="answer", **e
 
 def route_goals(routes):
     return IntakeRouteDecision(mode="delegate", goals=routes).goals
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [
+    [route("核对标准第 1 条", need="standard", output="standard_evidence")],
+    [route("解读附件", need="provided_material", input_refs=["issued"]),
+     route("查阅标准", need="standard", output="standard_evidence"),
+     route("起草方案", need="expert", output="plan", operation="preview", depends_on=[1, 2], context=["不保存"])],
+    [route("运行软件分析", need="expert", output="analysis", operation="compute"),
+     route("发布结果", need="project", output="analysis", operation="publish", depends_on=[1]),
+     route("预览报告", need="expert", output="report", operation="preview", depends_on=[2])],
+])
+async def test_route_excerpts_are_only_from_the_current_user(payload):
+    from types import SimpleNamespace
+
+    from langchain_core.messages import HumanMessage
+
+    from app.ndt.dynamic_context import NdtDynamicContextMiddleware
+
+    question = "，".join([p["task"] for p in payload] + payload[-1].get("context", []))
+    ctx = TurnContext(request([HumanMessage(content=question)]), None, project_intake=True)
+    ctx.original_goal, ctx.coordination_version, ctx.intake_retry = question, 1, False
+    ctx.task_contract = {"inputs": {"issued": {"filename": "登记.txt", "raw_sha256": "private"}}}
+    notes = ("本轮联网搜索已关闭", "项目专家角色：标准专家", "dataset_id=server-only")
+    middleware = NdtDynamicContextMiddleware(app_config=SimpleNamespace(memory=SimpleNamespace(enabled=False)),
+                                             memory_scope={}, instructions=notes)
+    await prepare_intake(ctx)
+
+    async def capture(req):
+        assert req.tool_choice == "route_request"
+        state, original, catalog, prompt = req.messages
+        assert state.name == "ndt_context" and "只读" in state.text and "<current_date>" in state.text
+        assert all(note in state.text and note not in prompt.text for note in notes)
+        assert original.text == question and prompt.text.splitlines()[-1] == question
+        assert "唯一摘录来源" in prompt.text and "issued" in catalog.text and "private" not in catalog.text
+        return route_goals(payload)
+
+    routes = await middleware.awrap_model_call(ctx.request, capture)
+    goals = assess_request(question, routes, coordination_version=1)
+    assert [g.text for g in goals] == [p["task"] for p in payload]
+    assert goals[-1].worker_context == tuple(payload[-1].get("context", []))
+    for invalid in (*notes, "用户授权保存"):
+        forged = [{**payload[0], "context": [invalid]}, *payload[1:]]
+        with pytest.raises(ValueError, match="Invalid context"):
+            assess_request(question, route_goals(forged), coordination_version=1)
+
+
+@pytest.mark.asyncio
+async def test_preview_dispatch_only_sends_independent_reads_to_their_assigned_workers():
+    first, second, draft = "解读附件", "核对标准", "按两项结果预览方案"
+    question = "，".join([first, second, draft])
+    routes = [route(first, need="provided_material", input_refs=["issued"]),
+              route(second, need="standard", output="standard_evidence"),
+              route(draft, need="expert", output="plan", operation="preview", depends_on=[1, 2])]
+    ctx = TurnContext(request([]), None, project_intake=True)
+    ctx.dispatch_decision = IntakeRouteDecision(mode="delegate", goals=routes)
+    ctx.goals = assess_request(question, ctx.dispatch_decision.goals, coordination_version=1)
+    ctx.coordination_version, ctx.action_available, ctx.legacy_actions = 1, True, True
+    ctx.original_goal, ctx.active_inputs, ctx.clarification_prompts = question, [question], []
+    ctx.message = AIMessage(content="", tool_calls=[{"name": "route_request", "id": "route", "args": {}}])
+    result = await initial_dispatch(ctx)
+    attachment, standard = [call["args"]["action"] for call in result.result[-1].tool_calls]
+    assert attachment["tools"] == ["read_conversation_file"] and attachment["user_goal_ids"] == ["g1"]
+    assert standard["expert"] == "ndt-standards-expert" and standard["user_goal_ids"] == ["g2"]
+    assert attachment["task"] == first and standard["task"] == second
+
+
+def test_whole_request_alias_never_binds_one_part_of_a_split_even_if_quoted():
+    payload = [route("解读附件", need="provided_material", input_refs=["issued"]), route("@current_request")]
+    with pytest.raises(ValueError, match="仅单个"):
+        assess_request("解读附件，@current_request", route_goals(payload), coordination_version=1)
 
 
 async def intake(control, human, routes, **extra):

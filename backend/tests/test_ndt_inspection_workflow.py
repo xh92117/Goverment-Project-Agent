@@ -34,6 +34,20 @@ def test_connected_goals_keep_their_own_deliverables_and_independent_goals_are_n
     assert not inspection_stage_goals([*goals, UserGoal("g5", "说明格式", output="answer", operation="read")])
 
 
+def test_explicit_publish_stage_uses_its_own_grant_after_analysis():
+    analysis = UserGoal("g1", "运行分析", "expert", output="analysis", operation="compute")
+    publish = UserGoal("g2", "发布结果", "project", output="analysis", operation="publish", depends_on=("g1",))
+    report = UserGoal("g3", "起草报告", "expert", output="report", operation="preview", depends_on=("g2",))
+    stages = inspection_stage_goals([analysis, publish, report])
+    action = PlanInput.model_validate(inspection_report_plan(report, {"dataset": DATASET}, include_plan=False, stage_goals=stages))
+    assert [n.user_goal_ids for n in action.nodes] == [["g1"], ["g1"], ["g2"], ["g3"]]
+    assert action.nodes[0].dataset_source.model_dump() == DATASET
+    assert action.nodes[2].required_operations == ["result_publish"]
+    assert action.nodes[-1].document_acceptance.intent == "preview"
+    assert not inspection_stage_goals([analysis, publish, publish, report])
+    assert not inspection_stage_goals([analysis, report])
+
+
 def test_standard_lookup_cannot_complete_with_only_project_metadata():
     goal = UserGoal("g1", "按适用标准完成检测并出报告", need="project", output="report", operation="preview")
     action = PlanInput.model_validate(inspection_report_plan(goal, {"dataset": DATASET}, include_plan=True))

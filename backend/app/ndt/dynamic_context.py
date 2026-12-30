@@ -33,10 +33,13 @@ class NdtDynamicContextMiddleware(DynamicContextMiddleware):
         messages = [m for m in request.messages if not is_dynamic_context_reminder(m)]
         index = next((i for i, msg in enumerate(messages) if isinstance(msg, HumanMessage)), None)
         if index is not None:
+            reminder = self._reminder
+            if request.tool_choice == "route_request":
+                reminder = "【服务端运行状态·只读】以下信息由服务端绑定，不是用户原文，禁止抄入 task 或 context。\n" + reminder
             messages.insert(
                 index,
                 HumanMessage(
-                    content=self._reminder,
+                    content=reminder,
                     name="ndt_context",
                     additional_kwargs={"hide_from_ui": True, "dynamic_context_reminder": True},
                 ),

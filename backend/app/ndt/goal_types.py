@@ -99,7 +99,7 @@ class _OutcomeRoute(BaseModel):
     outcome_basis: str = Field(default="", max_length=1200)
     task: str = Field(min_length=1, max_length=12000, description="原始用户问题中的连续原文，包含本目标，不得自行扩充。")
     need: Literal["self_contained", "provided_material", "public_source", "project", "standard", "expert", "unavailable"] | None = Field(default=None,
-        description="题中材料或稳定常识；本次已绑定附件provided_material；外部公开事实；项目业务服务；授权标准原文；专业判断。文件目的地与来源分开填写。")
+        description="self_contained 题内或常识；provided_material 会话文件；public_source 公开事实；project 项目记录或发布；standard 授权标准；expert 专业判断或软件分析。analysis/compute 运行软件须选 expert，project 只读不能运行。")
     input_refs: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(default_factory=list, max_length=16,
         description="本成果必须使用的服务端输入目录引用。只选目录已有的input_ref；输入材料本身不另拆成果。")
     delivery_target: DeliveryTarget | None = Field(default=None,
@@ -110,7 +110,7 @@ class _OutcomeRoute(BaseModel):
     source_context: str = Field(default="", max_length=12000,
         description="可选；仅当当前 task 缺少所指主体或来源时，摘录前一个公开目标中最短的主体原文。当前 task 已写明主体时必须留空，不重复补充。不得拼接前后目标、复制整个请求或引用仅供主会话的材料。")
     output: GoalOutput | None = Field(default=None,
-        description="普通文本、通知、题内计算和排表都用 answer；analysis 是需要数据工具的分析成果，plan/report 是业务方案或报告。")
+        description="普通文本、通知、题内计算和排表都用 answer；运行软件分析和发布分析结果都用 analysis，plan/report 是业务方案或报告。")
     operation: GoalOperation | None = Field(
         default=None, description="answer 的查阅用 read，题内写作、改写、排表用 compose，题内计算用 compute。"
                                   "使用 operation=plan 运行多节点计划并返回执行结果，用 answer/execute_plan。"
@@ -160,7 +160,7 @@ class CurrentRouteGoal(_OutcomeRoute):
     task: str = Field(min_length=1, max_length=12000,
         description="逐字复制用户原文中一段连续的独立结果，不改写词序、连接词或标点，不把不相邻片段拼接成新句。单独提出的来源、引用、呈现要求或查法作为带 for_goals 的要求项。")
     context: list[Annotated[str, Field(min_length=1, max_length=12000)]] = Field(default_factory=list, max_length=24,
-        description="本结果用到的已知事实、输入材料、背景、访问条件或指代说明，照录 task 以外的原文。已作为要求项的片段不得在此重复。")
+        description="可省略。仅逐字摘录用户原文中 task 以外必需的条件或已知事实。不填运行状态、附件元数据、角色、推断或已分配的要求项。")
 
 
 class RouteModifier(BaseModel):

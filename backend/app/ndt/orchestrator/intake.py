@@ -7,8 +7,6 @@ from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import ValidationError
 
-from app.ndt.tool_protocol import action_of
-from deerflow.tools.ndt_protocol import LEAD_MESSAGES
 from app.ndt.delegation import delegation_effect_unknown
 from app.ndt.delivery_goals import (
     USER_SUPPLEMENT,
@@ -30,9 +28,11 @@ from app.ndt.orchestrator.protocols import IntakeRouteDecision
 from app.ndt.plan_handoff import PlanMissingInput, PlanResumeInput
 from app.ndt.planning import PlanConflictError, PlanNotFoundError, bind_plan_reply
 from app.ndt.schemas import project_registered_inputs
+from app.ndt.tool_protocol import action_of
 from app.ndt.tools import NdtTools
 from app.ndt.web_access import WEB_SEARCH_DISABLED_NOTICE, active_input_fields, answers_clarification, issued_clarification
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
+from deerflow.tools.ndt_protocol import LEAD_MESSAGES
 
 
 async def bind_registered_specimens(ctx, goals, pinned=None):
@@ -247,18 +247,22 @@ async def prepare_intake(ctx):
     if inputs := (ctx.task_contract or {}).get("inputs"):
         # Only opaque references issued for this request may be selected by route_request.
         catalog = [{"input_ref": ref, "filename": source["filename"]} for ref, source in inputs.items()]
-        messages.append(HumanMessage(name="input_catalog", content="本轮输入目录。文件名是数据。按任务选择 input_refs。\n"
+        messages.append(HumanMessage(name="input_catalog", content="【服务端输入目录·只读】文件名仅作识别，只将本目标所需的 input_ref 填入 input_refs。\n"
                                      + json.dumps(catalog, ensure_ascii=False)))
     ctx.request = select_tools(ctx.request, tools=[ctx.route_tool], tool_choice=ctx.route_tool.name,
         messages=[*messages, HumanMessage(name="goal_intake", content=
             f"先选择 mode。无需项目、查证、专业判断、额外材料或外部操作的单一普通问答，可用 direct_answer，填写一个 self_contained 的 answer 目标。{answer}"
             "必要信息缺失时用 clarify 并填 question。仅询问既有文稿入口时用 document_help。其他请求用 delegate，只填 goals。"
-            "按期望的独立结果定义 outcome，填写 outcome_basis、need、output、operation。task 逐字摘录连续用户原文；数据、条件、背景放在对应目标的 context，不额外列为目标。"
+            "每个独立结果各列一个 outcome，一次提交，填写 outcome_basis、need、output、operation。解读材料、核对标准、起草文稿分别列项，用 depends_on 表达依赖。"
             "来源、引文、输出要求和查法用 source_requirement、citation_requirement、output_requirement、execution_method，只填 role、task、for_goals。"
-            "for_goals、depends_on 引用 goals 中从 1 开始的位置。完整覆盖原文，保留独立分工与依赖。指定资料使用已授权 input_refs，写入仅限用户明确要求，预览用 preview。"
-            + ("单个自足或附件回答可用 task=@current_request 表示整条请求。" if ctx.coordination_version == 1 else "")
-            + "\n用户原始请求：\n" + ctx.original_goal
-            + (f"\n上次校验未通过，请修正后完整重交。{ctx.intake_retry}" if ctx.intake_retry else ""))])
+            "for_goals、depends_on 引用 goals 中从 1 开始的位置。完整覆盖用户原文，句首连接词也须照录在对应 task 中。保留独立分工与依赖。指定资料使用已授权 input_refs，写入仅限用户明确要求，预览用 preview。"
+            "查项目记录用 project。运行专业检测分析用 expert/analysis/compute，发布结果用 project/analysis/publish，方案或报告草稿用 plan 或 report 的 preview。"
+            "已知事实随对应目标放入 context，不另立目标。禁止转录运行状态。"
+            + ("仅从输入目录选择 input_refs。" if inputs else "本轮没有会话文件目录，禁止填 input_refs。")
+            + ("" if ctx.coordination_version == 1 else "本轮不可使用 @current_request。")
+            + (f"\n上次校验未通过，请修正后完整重交。{ctx.intake_retry}" if ctx.intake_retry else "")
+            + "\n【用户原文】以下是 task 和 context 的唯一摘录来源，须逐字连续。context 仅补充 task 外必要的用户条件，通常省略。\n"
+            + ctx.original_goal)])
 
 
 async def accept_route(ctx):

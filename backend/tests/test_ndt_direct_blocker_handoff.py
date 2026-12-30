@@ -14,6 +14,7 @@ from app.ndt.approvals import ApprovalMiddleware
 from app.ndt.delegation import DelegationTrace
 from app.ndt.delivery_goals import UserGoal, assess_request, bind_dispatch, local_answer_component
 from app.ndt.json_utils import canonical_json_hash as digest
+from app.ndt.orchestrator.review import _blocked_lookup
 from app.ndt.research import ResearchRun
 from deerflow.config.subagents_config import ResearchBudgetConfig
 from deerflow.tools.builtins import ask_clarification_tool
@@ -164,5 +165,13 @@ async def test_public_connection_failure_survives_blocked_research_handoff():
         assert "连接" in batch.task.blocked_diagnostic()
         batch.task.fetches[0]["error_type"] = "ValueError"
         assert "连接" not in batch.task.blocked_diagnostic()
+        task = "说明公开页面的用途"
+        context = "已知试件为 A01 和 ZX-28。"
+        goal, = assess_request(context + task, LeadDelivery(kind="route", routes=[
+            route(task, need="public_source", context=[context])]).routes, coordination_version=1)
+        batch.task.exhausted_tools.append("web_fetch")
+        gap = _blocked_lookup(goal, batch.task.blocked_diagnostic(), multiple=False)
+        assert "A01" in gap and "ZX-28" in gap and "额度" in gap
+        assert "未取得正文" not in gap
     finally:
         batch.close()

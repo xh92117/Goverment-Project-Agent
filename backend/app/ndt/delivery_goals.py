@@ -166,7 +166,9 @@ def _bind_spans(question, routes, *, require_coverage):
         contexts[route.task] = list(dict.fromkeys(fragments))
         for part in (route.task, *fragments):
             if not part.strip() or part not in question:
-                raise ValueError(f"Invalid task or context at outcome position {index}. Use distinct excerpts. 请逐字摘录连续原文")
+                field = "context" if part in route.context else "task or requirement"
+                raise ValueError(f"Invalid {field} at outcome position {index}. Use distinct excerpts. "
+                                 "请逐字摘录连续用户原文，勿填运行状态或推断。没有额外用户条件时省略 context。")
             start = question.index(part)
             covered = set(range(start, start + len(part)))
             if part == route.task and used.intersection(covered):
@@ -193,9 +195,9 @@ def _bind_spans(question, routes, *, require_coverage):
 def assess_request(question, routes, *, supplements=(), clarification_prompts=(), honor_registered_scope=True, coordination_version=None, require_coverage=True):
     """Bind the lead's semantic decision to the original turn before allowing execution."""
     fresh_route = any(isinstance(route, CurrentRouteGoal) for route in routes)
-    if fresh_route and coordination_version == 1 and len(routes) == 1 and routes[0].task == "@current_request":
+    if fresh_route and any(r.task == "@current_request" for r in routes):
         route = routes[0]
-        if (route.need not in {"self_contained", "provided_material"} or route.output != "answer"
+        if (coordination_version != 1 or len(routes) != 1 or route.need not in {"self_contained", "provided_material"} or route.output != "answer"
                 or route.operation not in {"read", "compose", "compute"} or route.context or route.source_context
                 or route.work_order or route.depends_on):
             raise ValueError("仅单个本地答复或文件成果可引用整份原请求。分工、依赖或外部取证须逐项目标摘录原文。")
@@ -384,8 +386,16 @@ def assemble_goals(goals, declaration, bindings, *, web_enabled, web_notice, gro
         if status != "gap":
             try:
                 if not body:
-                    raise ValueError("Empty goal result")
+                    # A reviewed preview can cite its completed plan node. Grounding must still
+                    # recover one unambiguous original from that receipt, never the review note.
+                    source = items[ids[0]] if len(ids) == 1 else None
+                    if not (goal.output in _DOCUMENT_OUTPUTS and goal.operation == "preview" and status == "completed"
+                            and item.review_note.strip() and item.result_ref is None and isinstance(source, dict)
+                            and source.get("node_id") and source.get("state") == "completed"):
+                        raise ValueError("Empty goal result")
                 body = ground(goal, body, ids)
+                if not body:
+                    raise ValueError("No verified goal result")
             except ValueError:
                 # A bad section cannot invalidate independently accepted siblings.
                 ids, body, status = [], gap, "gap"

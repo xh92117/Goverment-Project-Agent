@@ -13,7 +13,7 @@ from test_ndt_task_contract import controller
 
 from app.ndt.agent import FormalDraftDelegationMiddleware, LeadDelivery, _ground_document
 from app.ndt.approvals import ApprovalMiddleware
-from app.ndt.delivery_goals import UserGoal, assess_request, bind_dispatch
+from app.ndt.delivery_goals import GoalResult, UserGoal, assemble_goals, assess_request, bind_dispatch
 from app.ndt.json_utils import canonical_json_hash as digest
 from deerflow.runtime.runs.worker import FinalResponseError
 
@@ -199,6 +199,8 @@ async def test_partial_chain_keeps_bounded_coordination_available_instead_of_rev
         assert any(tool.name == "ndt_action" for tool in req.tools)
         feedback = next(m.text for m in req.messages if m.name == "dependency_coordination")
         assert ref.ref_id in feedback and "source_call_id" in feedback and "adopt_completed" in feedback
+        assert "甲组合计 18，乙组合计 12。" in feedback
+        assert await control.result_refs.review_body(ref.ref_id, ref.content_hash) == "甲组合计 18，乙组合计 12。"
         if correction == "no_progress":
             return await invalid(req)
         value = ref.model_dump()
@@ -432,3 +434,19 @@ def test_worker_visible_context_preserves_independent_dispatch_and_quoted_bounda
     else:
         bound = bind_dispatch(goals, action, routed=True)
         assert bound["user_goal_ids"] == ["g1", "g2", "g3"]
+
+
+@pytest.mark.parametrize("state,bodies,expected", [
+    ("completed", {"原始草稿"}, "completed"), ("completed", set(), "gap"),
+    ("completed", {"原稿甲", "原稿乙"}, "gap"), ("blocked", {"原始草稿"}, "gap"),
+])
+def test_review_note_only_delivers_one_verified_preview(state, bodies, expected):
+    goal = UserGoal("g1", "预览方案", "expert", output="plan", operation="preview")
+    row = GoalResult(goal_id=goal.id, source_call_ids=["resume"], review_note="已复核全文")
+    sources = {goal.id: {"resume": {"state": state, "node_id": "draft"}}}
+    text, rows = assemble_goals([goal], LeadDelivery(kind="professional", goal_results=[row]), sources,
+        web_enabled=False, web_notice="", ground=lambda g, body, ids:
+        _ground_document(body, ids, {"resume": {"plan": bodies}}, {}, g.output, g.text))
+    assert rows[0].status == expected
+    assert ("原始草稿" in text) == (expected == "completed")
+    assert "已复核全文" not in text
