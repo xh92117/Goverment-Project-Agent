@@ -8,6 +8,12 @@ from langchain.agents import create_agent
 from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
+from test_ndt_auto_delegation import TOOL, declaration, intake_decision, record_handoffs, request, text_worker
+from test_ndt_execution_plan import accepted_delivery, delivery
+from test_ndt_final_delivery import execute
+from test_ndt_review_20260917 import CaptureModel, real_delegate
+from test_ndt_stage4 import gateway as gateway
+from test_ndt_stage7 import ndt as ndt
 
 from app.ndt.agent import FormalDraftDelegationMiddleware
 from app.ndt.delegation import DelegationExecutionError, DelegationRegistry
@@ -19,12 +25,6 @@ from deerflow.agents.middlewares.clarification_middleware import ClarificationMi
 from deerflow.config.subagents_config import ResearchBudgetConfig
 from deerflow.runtime.runs.schemas import RunStatus
 from deerflow.tools.builtins import ask_clarification_tool
-from test_ndt_auto_delegation import TOOL, declaration, intake_decision, record_handoffs, request, text_worker
-from test_ndt_execution_plan import accepted_delivery, delivery
-from test_ndt_final_delivery import execute
-from test_ndt_review_20260917 import CaptureModel, real_delegate
-from test_ndt_stage4 import gateway as gateway
-from test_ndt_stage7 import ndt as ndt
 
 
 def call(action, key="worker"):
@@ -79,12 +79,16 @@ def test_clarification_owns_this_turn_and_next_reply_retains_assignment():
 
 
 def test_explicit_single_field_clarification_keeps_authored_scope():
-    model = CaptureModel(responses=[AIMessage(content="不应直接起草")])
-    graph = create_agent(model, tools=[TOOL, ask_clarification_tool],
-                         middleware=[FormalDraftDelegationMiddleware(), ClarificationMiddleware()])
+    from test_ndt_orchestrator_graph import build
+
+    seen = []
+    model, graph = build([AIMessage(content="", tool_calls=[{
+        "name": "route_request", "id": "floor", "args": {"mode": "clarify", "question": "请告诉我楼层。"},
+    }])], seen)
     original = "起草一份场地使用申请。我还没告诉你楼层，请先只问我楼层，等我回复后再写申请。不要保存。"
     messages = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=original)]}))["messages"]
-    assert not model.captured
+    assert len(model.captured) == 1 and model.bindings == [["route_request"]] and not seen
+    assert [m.name for m in messages if isinstance(m, ToolMessage)] == ["ask_clarification"]
     ask, = messages[-3].tool_calls
     assert ask["args"] == {"question": "请告诉我楼层。", "clarification_type": "missing_info"}
     assert messages[-2].tool_call_id == ask["id"] and messages[-1].text == "需要补充信息：请告诉我楼层。"

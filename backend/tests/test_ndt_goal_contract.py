@@ -76,7 +76,10 @@ def test_dependent_citation_only_attaches_without_losing_real_work(suffix, indep
     task = "查阅官网核实展览时间"
     parts = [{"role": "outcome", "outcome_basis": text, "task": text, "need": "public_source",
               "output": "answer", "operation": "read"} for text in (task, suffix)]
-    parts[1]["depends_on"] = [1]
+    if independent:
+        parts[1]["depends_on"] = [1]
+    else:
+        parts[1] = {"role": "citation_requirement", "task": suffix, "for_goals": [1]}
     routes = LeadDelivery.model_validate({"kind": "route", "routes": parts}).routes
     goals = assess_request(task + "；" + suffix + "。", routes, coordination_version=1)
     if independent:
@@ -130,7 +133,9 @@ def test_shared_presentation_normalization_keeps_real_derived_outcomes(requires_
     routed = route(first, second, display, need="project")
     parts = routed.tool_calls[0]["args"]["routes"]
     parts[2].update(need="self_contained", output="answer", operation="compose", depends_on=[1, 2])
-    parts.append({"role": "source_requirement", "task": restriction, "for_goals": [1, 2, 3]})
+    if not requires_calculation:
+        parts[2] = {"role": "output_requirement", "task": display, "for_goals": [1, 2]}
+    parts.append({"role": "source_requirement", "task": restriction, "for_goals": [1, 2, 3] if requires_calculation else [1, 2]})
     decision = LeadDelivery.model_validate(routed.tool_calls[0]["args"])
     goals = assess_request("；".join((first, second, display, restriction)), decision.routes, coordination_version=1)
     assert all(("source", restriction) in goal.delivery_requirements for goal in goals)
@@ -148,10 +153,11 @@ def test_embedded_shared_table_keeps_the_same_owned_output_contract(embedded):
     first, second = "核对展馆开放日期", "核对停车场开放日期"
     display = "用同一张两行表格展示两项结果，各行附该设施的对应链接"
     parts = route(first, second + ("。" + display if embedded else "")).tool_calls[0]["args"]["routes"]
-    if not embedded:
-        parts.append({"role": "output_requirement", "task": display, "for_goals": [1, 2]})
+    for part in parts:
+        part.update(constraints={"table": "shared"}, output="answer")
+    parts.append({"role": "output_requirement", "task": display, "for_goals": [1, 2]})
     goals = assess_request(f"{first}。{second}。{display}", LeadDelivery(kind="route", routes=parts).routes)
-    assert [goal.text for goal in goals] == [first, second]
+    assert [goal.text for goal in goals] == [first, parts[1]["task"]]
     assert all(("output", display) in goal.delivery_requirements for goal in goals)
     rows = [GoalResult(goal_id=goal.id, answer=f"已核对[{index}](https://example.org/{index})")
             for index, goal in enumerate(goals)]
@@ -180,10 +186,11 @@ def test_embedded_shared_table_keeps_modifier_owners_with_original_route_positio
     first, second, citation = "核对展馆开放日期", "核对停车场开放日期", "附展馆的官方链接"
     display = "用同一张两行表格展示两项结果"
     authored = f"{first}；{citation}；{second}。{display}"
-    outcomes = route(first, second + "。" + display).tool_calls[0]["args"]["routes"]
+    outcomes = route(first, second).tool_calls[0]["args"]["routes"]
     if reverse:
         outcomes.reverse()
     parts = [outcomes[0], {"role": "citation_requirement", "task": citation, "for_goals": [3 if reverse else 1]}, outcomes[1]]
+    parts.append({"role": "output_requirement", "task": display, "for_goals": [1, 3]})
     goals = assess_request(authored, LeadDelivery(kind="route", routes=parts).routes)
     assert {goal.text for goal in goals} == {first, second}
     assert all(("output", display) in goal.delivery_requirements for goal in goals)
@@ -347,7 +354,7 @@ def test_fresh_route_has_one_requirement_channel_and_keeps_harmless_reason():
 
 
 @pytest.mark.parametrize(("prompt", "source", "operation", "expected"), [
-    ("您好！请改写这条简讯。", "请改写这条简讯。", "preview", "compose"),
+    ("您好！请改写这条简讯。", "您好！请改写这条简讯。", "preview", "compose"),
     ("请改写这条简讯。", "请改写这条简讯。", "compose", "compose"),
     ("计算 12 和 14 的平均数。", "计算 12 和 14 的平均数。", "compute", "compute"),
 ])
@@ -379,12 +386,13 @@ def test_self_contained_output_annotation_preserves_constraints_and_never_grants
     shape = {"role": "output_requirement", "task": output, "for_goals": [1]}
     method = {"role": "execution_method", "task": restriction, "for_goals": [1]}
     routes = LeadDelivery.model_validate({"kind": "route", "routes": [outcome, shape, method]}).routes
+    routes[0].context = ["早上好。"]
     goal, = assess_request(f"早上好。{task}{restriction}", routes)
     assert goal.delivery_requirements == (("output", output),) and restriction in goal.worker_context
     with pytest.raises(ValueError, match="missing"):
         assess_request(f"早上好。{task}{restriction}", routes[:2])
     with pytest.raises(ValueError, match="missing"):
-        assess_request(f"‘早上好’是原始记录。{task}{restriction}", routes)
+        assess_request(f"‘早上好’是原始记录。{task}{restriction}", [routes[0].model_copy(update={"context": []}), *routes[1:]])
     with pytest.raises(ValueError, match="incompatible"):
         assess_request(task, [RouteGoal(task=task, need="project", output="answer", operation="compute")])
 
@@ -402,7 +410,11 @@ def test_shared_table_renders_only_answers_with_their_own_verified_sources(requi
     parts = routed.tool_calls[0]["args"]["routes"]
     parts[0].update(output="answer", operation="compose")
     parts[1].update(output="answer", operation="compute")
-    parts.append({"role": "output_requirement", "task": requirement, "for_goals": [1, 2]})
+    display, restriction = requirement.split("，")
+    for part in parts:
+        part["constraints"] = {"table": "shared"} if combine else {}
+    parts.append({"role": "output_requirement", "task": display, "for_goals": [1, 2]})
+    parts.append({"role": "execution_method", "task": restriction, "for_goals": [1, 2]})
     answers = {"g1": "| 项目 | 结果 |\n| --- | --- |\n| 改写 | 甲\\|乙 |",
                "g2": "| 最小值 | 最大值 |\n| --- | --- |\n| 2 | 6 |"}
     works = []
@@ -423,7 +435,7 @@ def test_shared_table_renders_only_answers_with_their_own_verified_sources(requi
     answer = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=authored)]}))["messages"][-1]
     assert len(works) == 2 and all("不要联网" in work["task"] for work in works)
     assert all(("同一张" in work["task"]) != combine for work in works)
-    assert (model.bound_names == ["ndt_delivery"]) == (combine and not worker_blocked)
+    assert model.bound_names == ["ndt_delivery"]
     assert [(item["goal_id"], item["source_call_ids"]) for item in answer.additional_kwargs["ndt_delivery"]["goals"]] == [
         ("g1", [] if worker_blocked else ["first"]), ("g2", ["second"])]
     first_cell = f"{first}：本轮尚未取得该项目标的可核验结果。" if worker_blocked else r"甲\|乙"
@@ -441,7 +453,8 @@ def test_only_table_projection_preserves_verified_cells_and_respects_exclusive_r
     authored = f"制作一张盘点记录表。{instruction}。"
     answer = f"记录模板：\n\n{table}\n\n请按盘点结果填写。"
     routed = route(authored, need="self_contained")
-    routed.tool_calls[0]["args"]["routes"][0].update(output="answer", operation="compose")
+    routed.tool_calls[0]["args"]["routes"][0].update(output="answer", operation="compose",
+        constraints={"table": "only", "blank_rows": 1} if instruction == "只提供表头和一行空白记录" else {})
 
     def execute(action: dict):
         return {"state": "succeeded", "data": accepted_delivery(answer)}
@@ -457,7 +470,7 @@ def test_only_table_projection_preserves_verified_cells_and_respects_exclusive_r
 
 def test_unquantified_task_list_can_attach_a_requirement_without_adding_a_goal():
     goal, requirement = "核实通知的截止日期", "附发布来源"
-    routes = [RouteGoal(task=goal, need="public_source"),
+    routes = [RouteGoal(task=goal, need="public_source", context=["完成以下任务："]),
               RouteGoal(role="citation_requirement", task=requirement, for_goals=[1])]
     question = f"完成以下任务：\n1. {goal}\n2. {requirement}"
     goals = assess_request(question, routes)
@@ -465,14 +478,14 @@ def test_unquantified_task_list_can_attach_a_requirement_without_adding_a_goal()
     with pytest.raises(ValueError, match="missing"):
         assess_request(question, routes[:1])
     with pytest.raises(ValueError, match="missing"):
-        assess_request(question.replace("以下任务", "两个独立目标"), routes)
+        assess_request(question.replace("以下任务", "两个独立目标"), [routes[0].model_copy(update={"context": []}), routes[1]])
 
 
 @pytest.mark.parametrize("separator", ["；", "\n"])
 def test_numbered_points_can_attach_requirements_and_methods_to_one_outcome(separator):
     goal, citation, method = "核实通知的截止日期", "附发布方链接", "用通知编号检索"
     question = f"请完成以下 3 点：1. {goal}{separator}2. {citation}{separator}3. {method}"
-    routes = [RouteGoal(task=goal, need="public_source"),
+    routes = [RouteGoal(task=goal, need="public_source", context=["请完成以下 3 点：1.", "2.", "3."]),
               RouteGoal(role="citation_requirement", task=citation, for_goals=[1]),
               RouteGoal(role="execution_method", task=method, for_goals=[1])]
     outcome, = assess_request(question, routes)
@@ -493,14 +506,14 @@ def test_route_preserves_purpose_and_owned_modifiers_when_excerpts_overlap(greet
     citation, method = "附来源链接及支撑原文", "按编号或中文关键词找都可以。"
     question = f"{greeting}{purpose}，{task}，{citation}。{method}"
     outcome = {"role": "outcome", "outcome_basis": "核实同一标准的名称及实施日期", "need": "public_source", "output": "answer",
-               "operation": "read", "task": f"{purpose[purpose_start:]}，{task}", "context": [purpose]}
-    routes = [outcome, {"role": "source_requirement", "task": f"{purpose}，{source}", "for_goals": [1]},
+               "operation": "read", "task": task, "context": [greeting + purpose, purpose[purpose_start:]]}
+    routes = [outcome, {"role": "source_requirement", "task": source, "for_goals": [1]},
               {"role": "citation_requirement", "task": citation, "for_goals": [1]},
               {"role": "execution_method", "task": method, "for_goals": [1]}]
 
     goal, = assess_request(question, LeadDelivery.model_validate({"kind": "route", "routes": routes}).routes)
 
-    assert goal.text == task and goal.context == (purpose, source, citation, method)
+    assert goal.text == task and set(goal.context) == {greeting + purpose, purpose[purpose_start:], source, citation, method}
     assert goal.delivery_requirements == (("source", source), ("citation", citation))
     assert goal.execution_methods == (method,)
     work = bind_dispatch([goal], dispatch(task, "g1", "standard")["args"]["action"], routed=True)
@@ -525,6 +538,8 @@ def test_inline_counted_facts_require_one_outcome_per_item_and_keep_shared_sourc
     question = f"{source}，{header}{date}；2. {second}{unavailable}{url}"
     outcomes = [{"role": "outcome", "outcome_basis": "明确核实该项事实", "need": "public_source", "task": task}
                 for task in (first, second)]
+    outcomes[0]["context"] = [] if task_starts_with_header else [header]
+    outcomes[1]["context"] = ["2."]
     modifiers = [{"role": "source_requirement", "task": source, "for_goals": [1, 2]},
                  {"role": "source_requirement", "task": url, "for_goals": [1, 2]},
                  {"role": "output_requirement", "task": unavailable, "for_goals": [1, 2]}]
@@ -537,7 +552,7 @@ def test_inline_counted_facts_require_one_outcome_per_item_and_keep_shared_sourc
     assert all(goal.delivery_requirements == (("source", source), ("source", url), ("output", unavailable)) for goal in goals)
     restored = [RouteGoal(task=goal.text, need=goal.need, context=list(goal.context)) for goal in goals]
     assert assess_request(question, restored)[1].context == goals[1].context
-    with pytest.raises(ValueError, match="numbered outcome"):
+    with pytest.raises(ValueError, match="missing"):
         assess([{**outcomes[0], "task": date.partition(" 的")[0]}, {**outcomes[1], "task": "实施日期"}, *modifiers])
 
 
@@ -551,10 +566,12 @@ def test_two_fields_share_original_source_prefix_without_sharing_project_purpose
     question = f"{purpose}，{source}{title}和实施日期，{citation}。{method}。"
     first = source + title if prefix_in_outcome else title
     second = "和实施日期" if prefix_in_outcome else "实施日期"
-    declared_source = source.removeprefix("请") if prefix_in_outcome else source + "核实"
+    declared_source = source
     parts = [{"role": "outcome", "outcome_basis": "核实本项独立字段", "need": "public_source", "task": task}
              for task in (first, second)]
-    parts.extend([{ "role": role, "task": text, "for_goals": [1, 2]} for role, text in (
+    parts[0]["context"] = [purpose]
+    parts[1].update(source_context=record, context=[] if prefix_in_outcome else ["和"])
+    parts.extend([{"role": role, "task": text, "for_goals": [1, 2]} for role, text in (
         ("source_requirement", declared_source), ("citation_requirement", citation), ("execution_method", method))])
     goals = assess_request(question, LeadDelivery.model_validate({"kind": "route", "routes": parts}).routes)
     assert [goal.text for goal in goals] == [first, second]
@@ -575,8 +592,12 @@ def test_inline_official_detail_source_survives_split_catalog_route_and_replay(p
     question = f"{purpose}{first}{second}，{citation}{unrelated}"
     parts = [{"role": "outcome", "outcome_basis": "核实本项独立事实", "need": "public_source", "task": task}
              for task in (first, second, unrelated)]
-    if explicit_reference:
-        parts[1]["source_context"] = record
+    if purpose:
+        parts[0]["context"] = [purpose]
+    if not explicit_reference:
+        assert not parts[1].get("source_context")
+    parts[1]["source_context"] = record
+    parts.append({"role": "source_requirement", "task": source, "for_goals": [1, 2]})
     parts.append({"role": "source_requirement", "task": citation, "for_goals": [1, 2]})
     goals = assess_request(question, LeadDelivery.model_validate({"kind": "route", "routes": parts}).routes)
     assert [(goal.text, goal.source_context) for goal in goals] == [(first, ""), (second, record), (unrelated, "")]
@@ -591,13 +612,14 @@ def test_inline_official_detail_source_survives_split_catalog_route_and_replay(p
     assert [goal.delivery_requirements for goal in assess_request(question, saved)] == [goal.delivery_requirements for goal in goals]
 
 
-def test_unassigned_purpose_belongs_to_first_authored_outcome_only():
+def test_explicit_purpose_belongs_to_its_assigned_outcome_only():
     from app.ndt.agent import LeadDelivery
 
     purpose, local, public = "为了核对项目内部交接资料", "请列出当前项目交接记录", "查询市图书馆开放时间"
     question = f"{purpose}，{local}；{public}。"
     parts = [{"role": "outcome", "outcome_basis": "交付当前请求中的独立信息", "task": task, "need": need}
              for task, need in ((public, "public_source"), (local, "project"))]
+    parts[1]["context"] = [purpose]
     remote, project = assess_request(question, LeadDelivery.model_validate({"kind": "route", "routes": parts}).routes)
     assert project.context == (purpose,) and remote.context == ()
     work = bind_dispatch([remote, project], dispatch(public, remote.id, "public")["args"]["action"], routed=True)
@@ -615,6 +637,8 @@ def test_private_document_split_keeps_authored_source_and_conditional_continuati
     question = f"{named}{first}{tail}，{citation}。{continuation}。{restriction}。{purpose}"
     parts = [{"role": "outcome", "outcome_basis": "核实指定资料中的独立事实", "need": "project", "operation": "read",
               "output": "answer", "task": task, "context": [context]} for task, context in ((first, named), (tail, continuation + "。"))]
+    parts[0]["context"].append(purpose)
+    parts[1]["context"].append(named)
     parts.extend({"role": role, "task": text, "for_goals": owners} for role, text, owners in (
         ("source_requirement", private, [1, 2]), ("source_requirement", restriction, [1, 2]),
         ("citation_requirement", citation, [1, 2]), ("execution_method", continuation, [2])))
@@ -647,10 +671,10 @@ def test_named_private_read_preserves_every_field_in_one_dispatch(split):
     first, second = "请报告首页的批号", "末页的复核标签"
     citation, restriction, purpose = "分别逐字引用", "不要联网或使用其他资料。", "这是软件流程验证。"
     question = f"{opening}{first}和{second}，{citation}。{restriction}{purpose}"
-    tasks = [opening + first, second] if split else [f"{first}和{second}"]
+    tasks = [opening + first, "和" + second] if split else [f"{first}和{second}"]
     context = [f"{citation}。", restriction + purpose]
     outcome = {"role": "outcome", "outcome_basis": "核对已指定资料中要求的字段并提供原文",
-               "need": "project", "output": "answer", "operation": "read"}
+               "constraints": {"library": "private"}, "need": "project", "output": "answer", "operation": "read"}
     routes = [{**outcome, "task": task, "context": context if split else [opening, *context]} for task in tasks]
     routes.append({"role": "source_requirement", "task": restriction, "for_goals": list(range(1, len(tasks) + 1))})
     decision = AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "intake",
@@ -671,7 +695,7 @@ def test_private_read_does_not_duplicate_a_heading_from_compound_context():
     first, second = "请报告首页的批号", "末页的复核标签"
     text = f"{context}{first}和{second}。{source}。"
     base = {"role": "outcome", "need": "project", "operation": "read", "output": "answer", "outcome_basis": "核对资料所问字段"}
-    routes = [{**base, "task": first, "context": [context]}, {**base, "task": second},
+    routes = [{**base, "task": first, "context": [context]}, {**base, "task": "和" + second},
               {"role": "source_requirement", "task": source, "for_goals": [1, 2]}]
     goals = assess_request(text, LeadDelivery.model_validate({"kind": "route", "routes": routes}).routes)
     assert goals[0].context == (context, source)
@@ -694,7 +718,7 @@ def test_private_read_counts_same_owner_typed_annotations_once(source_in_task):
         citation += "。"
     else:
         source_requirement = {"role": "source_requirement", "task": scope, "for_goals": [1]}
-    routes = [{"role": "outcome", "need": "project", "operation": "read", "output": "answer",
+    routes = [{"role": "outcome", "constraints": {"library": "private"}, "need": "project", "operation": "read", "output": "answer",
                "outcome_basis": "核对指定私库记录的编号并引用原文",
                "task": source + report if source_in_task else report,
                "context": [context] if source_in_task else [source, context]}, source_requirement,
@@ -726,7 +750,7 @@ def test_numbered_outcomes_allow_original_markers_and_owned_citation_suffix():
     source, citation = "只查公共知识库中的 NDT-TEST-724 2024版。", "逐字引用并给页码。"
     first, second = f"1. 核实第6条的登记项目。{citation}", f"2. 核实第7条的复核项目。{citation}"
     text = f"{source}分别核对两项：{first}{second}"
-    routes = [{"role": "outcome", "task": task, "need": "standard", "outcome_basis": "核对指定条款的记录要求"}
+    routes = [{"role": "outcome", "task": task, "need": "standard", "context": ["分别核对两项："], "constraints": {"library": "public"}, "outcome_basis": "核对指定条款的记录要求"}
               for task in (first, second)]
     routes += [{"role": "source_requirement", "task": source, "for_goals": [1, 2]},
                {"role": "citation_requirement", "task": citation, "for_goals": [1, 2]}]
@@ -749,8 +773,9 @@ def test_read_only_analysis_input_advice_does_not_assign_the_prohibition():
 
     data, query = "原始检测数据尚未提供。", "请说明完成分析至少需要哪些输入"
     limit = "不要启动分析、填写估计值或保存成果。"
-    routes = [{"role": "outcome", "task": part, "need": "expert", "outcome_basis": "交付分析前须核对的资料",
-               "context": [data], "output": "answer", "operation": "read"} for part in (query, limit)]
+    routes = [{"role": "outcome", "task": query, "need": "expert", "outcome_basis": "交付分析前须核对的资料",
+               "context": [data], "output": "answer", "operation": "read"},
+              {"role": "execution_method", "task": limit, "for_goals": [1]}]
     goals = assess_request(f"{data}{query}。{limit}", LeadDelivery.model_validate({"kind": "route", "routes": routes}).routes)
     assert len(goals) == 1 and goals[0].text == query
     assert limit in goals[0].execution_methods
@@ -768,6 +793,8 @@ def test_numeric_records_stay_inputs_to_one_supplied_comparison(separate_request
               "need": "self_contained", "output": "answer", "operation": "compute"}
     decision = AIMessage(content="", tool_calls=[{"id": "intake", "name": "ndt_delivery", "args": {
         "kind": "route", "routes": [{**common, "task": first}, {**common, "task": second, "depends_on": [1]}]}}])
+    if not separate_request:
+        decision.tool_calls[0]["args"]["routes"] = [{**common, "task": second, "context": [first]}]
     _, response = run([HumanMessage(content=prompt, id="numeric-turn")], decision)
     goals = response.additional_kwargs["ndt_goal_progress"]["goals"]
     if separate_request:
@@ -818,15 +845,15 @@ def test_numbered_language_inside_quoted_material_has_one_outcome(opening, closi
     assert goal.text == task
 
 
-def test_fallback_groups_only_adjacent_delivery_modifiers_and_preserves_the_original_span():
+def test_fallback_preserves_unsplit_text_until_an_explicit_route_is_bound():
     first = "核实本次办理时限；并请附上官方原文链接\n结果用表格展示"
     second = "用表格展示核定的期限和收费"
     question = f"{first}；{second}"
-    assert [(g.id, g.text) for g in user_goals(question)] == [("g1", first), ("g2", second)]
+    assert [(g.id, g.text) for g in user_goals(question)] == [("g1", question)]
     legacy = [g.text for g in user_goals(question, attach_delivery=False)]
-    assert legacy == ["核实本次办理时限", "并请附上官方原文链接", "结果用表格展示", second]
+    assert legacy == [question]
     explicit = "请分别完成两项：\n1. 核实办理时限\n2. 附发布方链接"
-    assert len(user_goals(explicit)) == 2
+    assert [g.text for g in user_goals(explicit)] == [explicit]
     result = "核实办理时限；整理为表格"
     assert [g.text for g in user_goals(result)] == [result]
 
@@ -896,7 +923,7 @@ def test_parallel_fact_fields_keep_shared_subject_when_dispatched_separately():
     basis = "说明同一公共场所的另一项事实；不得用本说明替换原请求。"
     routes = [
         {"role": "outcome", "outcome_basis": "该场所何时开放", "task": first, "need": "public_source"},
-        {"role": "outcome", "outcome_basis": basis, "task": second, "need": "public_source", "source_context": subject},
+        {"role": "outcome", "outcome_basis": basis, "task": second, "need": "public_source", "source_context": subject, "context": ["和"]},
         {"role": "citation_requirement", "task": requirement, "for_goals": [1, 2]},
     ]
     works = []
@@ -929,13 +956,14 @@ def test_parallel_fact_fields_keep_shared_subject_when_dispatched_separately():
     "分别确认本馆开放时间及预约方式；这两项都注明出处。",
     "核对甲展馆地址、乙展馆票价以及丙展馆开放时间。仅核对上述三项事实。",
 ])
-def test_fresh_route_cannot_merge_a_referenced_count_of_independent_facts(question):
+def test_fresh_route_owns_fact_count_but_must_cover_the_question(question):
     from app.ndt.agent import LeadDelivery
 
     proposed = LeadDelivery.model_validate({"kind": "route", "routes": [{
         "role": "outcome", "outcome_basis": "需要回答首项事实", "task": question, "need": "public_source"}]})
-    with pytest.raises(ValueError, match="declares .* outcomes"):
-        assess_request(question, proposed.routes)
+    assert [g.text for g in assess_request(question, proposed.routes)] == [question]
+    with pytest.raises(ValueError, match="missing"):
+        assess_request(question, [proposed.routes[0].model_copy(update={"task": question[:4]})])
 
 
 @pytest.mark.parametrize("question", [
@@ -972,23 +1000,25 @@ def test_explicit_fact_arity_preserves_each_outcome_and_shared_requirements(conn
     question = f"{first} {connector} {second}；{requirement}"
     parts = [{"role": "outcome", "task": text, "need": "public_source", "outcome_basis": "本项独立待核实事实"}
              for text in (first, second)]
+    parts[1]["context"] = [connector]
     modifier = {"role": "citation_requirement", "task": requirement, "for_goals": [1, 2]}
     goals = assess_request(question, LeadDelivery.model_validate({"kind": "route", "routes": [*parts, modifier]}).routes)
     assert [goal.text for goal in goals] == [first, second]
     assert all(goal.delivery_requirements == (("citation", requirement),) for goal in goals)
     # Explicit arity also rejects splitting a field into an extra outcome.
-    over_split = [{**parts[0], "task": "请分别核实展馆"}, {**parts[0], "task": "创办日期（年、月（日历月份）、日）"},
+    over_split = [{**parts[0], "task": "请分别核实展馆创办日期"}, {**parts[0], "task": "创办日期（年、月（日历月份）、日）"},
                   parts[1], {**modifier, "for_goals": [1, 2, 3]}]
-    with pytest.raises(ValueError, match="declares 2 outcomes"):
+    with pytest.raises(ValueError, match="nonoverlapping"):
         assess_request(question, LeadDelivery.model_validate({"kind": "route", "routes": over_split}).routes)
 
 
-def test_referenced_fact_count_retries_before_dispatch_and_keeps_shared_requirements():
+def test_missing_fact_retries_before_dispatch_and_keeps_shared_requirements():
     first, second = "请分别核实市展馆创办日期（年、月、日）", "市展馆所在城市"
     requirement = "两项均附发布方原文链接。只核实这两项事实。"
     question = f"{first}和{second}；{requirement}"
-    bad = route(question, need="public_source")
+    bad = route(first, need="public_source")
     good = route(first, second, need="public_source")
+    good.tool_calls[0]["args"]["routes"][1]["context"] = ["和"]
     good.tool_calls[0]["args"]["routes"].append({"role": "citation_requirement", "task": requirement, "for_goals": [1, 2]})
     works = []
 
@@ -1061,7 +1091,9 @@ def test_every_source_requirement_must_be_covered_or_routed_again(question, firs
         assess_request(question, [RouteGoal(task=first, need="expert")])
     worker = StructuredTool.from_function(lambda action: {"state": "succeeded", "data": accepted_delivery(action["task"])},
                                           name="ndt_action", description="Delegate one goal")
-    model = CaptureModel(responses=[route(first), route(first, second), AIMessage(content="", tool_calls=[
+    complete = route(first, second)
+    complete.tool_calls[0]["args"]["routes"][1]["context"] = [question.split(first)[1].split(second)[0]]
+    model = CaptureModel(responses=[route(first), complete, AIMessage(content="", tool_calls=[
         dispatch(first, "g1", "one"), dispatch(second, "g2", "two")]), review(
         {"goal_id": "g1", "answer": "review A", "source_call_ids": ["one"]},
         {"goal_id": "g2", "answer": "review B", "source_call_ids": ["two"]})])
@@ -1164,11 +1196,11 @@ def test_split_lead_only_material_does_not_enter_the_work_order():
     ("Complete the following two tasks", ("Check the start date", "List the missing records")),
     ("请分别回答以下问题", ("表中有多少条记录", "哪一项尚无来源")),
 ])
-def test_one_route_cannot_merge_explicitly_requested_deliverables(header, items):
+def test_route_cannot_omit_an_authored_item_from_the_delivery(header, items):
     question = header + ":\n" + "\n".join(f"{i}. {item}" for i, item in enumerate(items, 1))
     with pytest.raises(ValueError, match="separately requested"):
-        assess_request(question, [RouteGoal(task=question, need="expert")])
-    assert [goal.text for goal in assess_request(question, [RouteGoal(task=text, need="expert") for text in items])] == list(items)
+        assess_request(question, [RouteGoal(task=items[0], need="expert", context=[header])])
+    assert [goal.text for goal in assess_request(question, [RouteGoal(task=text, need="expert", context=[header]) for text in items])] == list(items)
 
 
 def test_provider_cannot_attach_its_own_goal_state_to_an_allowed_tool_call():
@@ -1298,7 +1330,7 @@ def test_public_source_reference_keeps_only_the_authorized_antecedent():
     first = "查看青岚公示的实施时间。仅供主会话查看：内部批号。"
     follow = "核实同一公示的适用地区。"
     independent = "查看本项目档案。"
-    routes = [RouteGoal(task=first, need="public_source"), RouteGoal(task=follow, need="public_source"),
+    routes = [RouteGoal(task=first, need="public_source"), RouteGoal(task=follow, need="public_source", source_context="青岚公示"),
               RouteGoal(task=independent, need="project")]
     question = first + follow + independent
     goals = assess_request(question, routes)
@@ -1489,17 +1521,18 @@ def test_bare_report_followups_offer_a_next_step_without_replaying_writes():
         }}),
         AIMessage(content="没有已发布的检测结果，报告正文未完成。", additional_kwargs={"ndt_delivery_failed": True}),
     ]
-    provider = AsyncMock(return_value=ModelResponse(result=[AIMessage(content="未经核验的报告")]))
+    provider = AsyncMock(return_value=ModelResponse(result=[AIMessage(content="", tool_calls=[{
+        "name": "ask_clarification", "id": "clarify", "args": {"question": "请说明具体请求和发布状态。"}}])]))
     middleware = FormalDraftDelegationMiddleware(mode="analysis", project_intake=True)
 
     async def check():
         for reply in ("继续", "请继续", "可以的", "可以继续"):
             history.append(HumanMessage(content=reply))
-            final = (await middleware.awrap_model_call(request(history), provider)).result[-1]
-            assert not final.tool_calls
+            final = (await middleware.awrap_model_call(request(history, [SimpleNamespace(name="ask_clarification")]), provider)).result[-1]
+            assert [call["name"] for call in final.tool_calls] == ["ask_clarification"]
             assert not final.additional_kwargs.get("ndt_intake_retry")
             assert not final.additional_kwargs.get("ndt_delivery_failed")
-            assert "具体请求" in final.text or "发布" in final.text
+            assert "具体请求" in final.tool_calls[0]["args"]["question"]
             history.append(final)
 
     asyncio.run(check())

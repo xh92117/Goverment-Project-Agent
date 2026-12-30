@@ -1,11 +1,11 @@
 """Public route schemas and immutable server goal records."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
-from app.ndt.goal_scope import GoalOperation, GoalOutput, RouteRole
+from app.ndt.goal_scope import CatalogField, GoalOperation, GoalOutput, RouteRole
 from app.ndt.result_refs import ResultRef
 
 
@@ -30,6 +30,8 @@ class UserGoal:
     input_refs: tuple[str, ...] = ()
     delivery_target: dict | None = None
     work_order: Literal["separate", "final"] | None = None
+
+    constraints: dict = field(default_factory=dict)
 
     @property
     def web(self):
@@ -67,7 +69,31 @@ class DeliveryTarget(BaseModel):
         return self
 
 
+class OutcomeConstraints(BaseModel):
+    """Explicit choices made during intake. These can narrow, never grant, access."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    all_registered: bool = False
+    formal_document: bool = Field(default=False, description="仅普通正式文稿的起草交付。禁止用作项目文档写入许可。")
+    library: Literal["public", "private"] | None = None
+    location: list[Literal["page", "edition"]] = Field(default_factory=list, max_length=2)
+    plan_selection: Literal["unique", "latest"] | None = None
+    catalog_fields: list[CatalogField] = Field(default_factory=list, max_length=4)
+    project_reads: list[str] = Field(default_factory=list, max_length=16,
+        description="项目读取按目标逐个填写所需只读操作名，例如 project、datasets、published_results、capabilities。未绑定的项目来源不可读取。")
+    table: Literal["shared", "only"] | None = None
+    blank_rows: int | None = Field(default=None, ge=1, le=100)
+    table_sentences: int | None = Field(default=None, ge=1, le=20, description="用户明确限定表格所附说明的句数。")
+    fields_only: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(default_factory=list, max_length=32,
+        description="用户限定只交付指定字段时，逐项摘录字段名称。")
+    show_project_id: str | None = Field(default=None, min_length=1, max_length=256, description="原文中明确要求汇总时展示项目编号的完整指令。")
+    show_field_names: str | None = Field(default=None, min_length=1, max_length=256, description="原文中明确要求汇总时展示接口字段名的完整指令。")
+    list_count: int | None = Field(default=None, ge=1, le=100)
+    on_miss: Literal["stop", "continue"] | None = None
+
+
 class _OutcomeRoute(BaseModel):
+    constraints: OutcomeConstraints = Field(default_factory=OutcomeConstraints,
+        description="仅声明原文明确限制。项目只读范围填 project_reads 操作名；登记全量、库、位置、目录字段、格式、无命中停止和接管选择须明示。")
     """A user's requested outcome and the source of facts needed to fulfill it."""
     model_config = ConfigDict(extra="forbid", strict=True)
     outcome_basis: str = Field(default="", max_length=1200)

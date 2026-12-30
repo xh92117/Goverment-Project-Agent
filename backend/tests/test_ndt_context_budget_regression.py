@@ -5,8 +5,8 @@ import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from test_lead_agent_model_resolution import _make_app_config, _make_model
-from test_ndt_stage7 import ndt as ndt
 from test_ndt_stage4 import gateway as gateway
+from test_ndt_stage7 import ndt as ndt
 
 from app.ndt import agent
 from deerflow.agents.context_budget import context_budget
@@ -28,7 +28,7 @@ def test_input_pressure_bound_even_without_memory_rollout(ndt, monkeypatch, proj
     monkeypatch.setattr(agent, "load_agent_config", lambda *a, **k: AgentConfig(name="ndt"))
     monkeypatch.setattr(agent, "create_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(runtime, "create_chat_model", lambda **kwargs: model)
-    monkeypatch.setattr(agent, "create_agent", lambda **kwargs: kwargs)
+    monkeypatch.setattr(agent, "build_ndt_orchestrator", lambda **kwargs: kwargs)
     config = _make_app_config([_make_model("test", supports_thinking=False)])
     config.memory.enabled = False
     config.subagents.enabled = False
@@ -38,14 +38,11 @@ def test_input_pressure_bound_even_without_memory_rollout(ndt, monkeypatch, proj
     assert callable(summary.input_budget_check)
     assert summary.input_budget_check([HumanMessage("旧约束" * 30000), HumanMessage("当前问题")])
     assert not summary.input_budget_check([HumanMessage("当前问题")])
-    from app.ndt.research import ResearchMiddleware
-    research = next(item for item in result["middleware"] if isinstance(item, ResearchMiddleware))
-    assert summary._async_model_call.__self__ is research.run
+    assert summary._async_model_call.__self__ is result["research_run"]
     other = agent.make_ndt_agent({"context": {"project_id": project, "thread_id": "thread-a"}}, app_config=config)
     other_summary = next(item for item in other["middleware"] if isinstance(item, AgentBaseSummarizationMiddleware))
-    other_research = next(item for item in other["middleware"] if isinstance(item, ResearchMiddleware))
-    assert other_summary._async_model_call.__self__ is other_research.run
-    assert other_research.run is not research.run
+    assert other_summary._async_model_call.__self__ is other["research_run"]
+    assert other["research_run"] is not result["research_run"]
     assert other_summary is not summary
 
 
@@ -62,8 +59,9 @@ def test_checkpoint_bookkeeping_is_not_part_of_model_input():
 
 @pytest.mark.asyncio
 async def test_disabled_compaction_reports_why_and_blocks_over_budget_input():
-    from deerflow.agents.context_budget import ContextBudgetMiddleware
     from langchain.agents.middleware import ModelRequest
+
+    from deerflow.agents.context_budget import ContextBudgetMiddleware
     limits = SimpleNamespace(max_input_tokens=3000, reserve_output_tokens=500, safety_margin_tokens=100)
     middleware = ContextBudgetMiddleware(limits, summarization_enabled=False)
     called = []
@@ -78,6 +76,7 @@ async def test_disabled_compaction_reports_why_and_blocks_over_budget_input():
 @pytest.mark.asyncio
 async def test_memory_disabled_real_model_loop_compacts_on_the_same_budget(monkeypatch):
     from langchain.agents import create_agent
+
     from deerflow.agents.context_budget import ContextBudgetMiddleware, bind_input_budget
     limits = SimpleNamespace(max_input_tokens=7000, reserve_output_tokens=256, safety_margin_tokens=0)
     lead = OfflineModel(responses=[AIMessage("当前问题已回答")])

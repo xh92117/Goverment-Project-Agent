@@ -6,7 +6,7 @@ import pytest
 from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, ToolMessage
 from test_ndt_auto_delegation import request
-from test_ndt_contract_local_dispatch import intake, route
+from test_ndt_contract_local_dispatch import intake, route, route_goals
 from test_ndt_execution_plan import accepted_delivery
 from test_ndt_result_refs import complete_submission
 from test_ndt_task_contract import controller
@@ -286,10 +286,14 @@ async def test_dependency_recovery_requires_a_reusable_result_for_the_unfinished
 def test_explicit_subject_first_workers_require_distinct_plan_roots(instruction, count):
     from app.ndt.delivery_goals import local_answer_component
 
-    roots = [UserGoal(f"g{index + 1}", f"核对第{index + 1}组给定记录", "self_contained", output="answer",
-                      operation="read", execution_methods=(instruction,)) for index in range(count)]
-    goals = [*roots, UserGoal(f"g{count + 1}", "汇总各组核对成果", "self_contained", output="answer",
-                             operation="compose", depends_on=tuple(goal.id for goal in roots))]
+    positions = list(range(1, count + 1))
+    tasks = [f"核对第{i}组给定记录" for i in positions]
+    summary = "汇总各组核对成果"
+    routes = [route(task, work_order="separate") for task in tasks]
+    routes.extend([route(summary, operation="compose", depends_on=positions, work_order="final"),
+                   {"role": "execution_method", "task": instruction, "for_goals": positions}])
+    goals = assess_request("；".join([instruction, *tasks, summary]), route_goals(routes), coordination_version=1)
+    roots = goals[:-1]
     assert not local_answer_component(goals)
     with pytest.raises(ValueError, match=f"at least {count} independent initial workers"):
         bind_dispatch(goals, {"operation": "delegate_temporary", "role": "reader", "tools": [],
@@ -333,9 +337,10 @@ def test_independent_worker_mentions_do_not_change_direct_dispatch_or_saved_cont
     assert bound["task"] == text and bound["user_goal_ids"] == ["g1"] and not bound["tools"]
 
 
-def shared_input_routes(context, *, method=None, method_owners=(1, 2), modifier_role="execution_method"):
+def shared_input_routes(context, *, method=None, method_owners=(1, 2), modifier_role="execution_method", independent=False):
     first, second, summary = "检查仓储登记", "检查领用登记", "等两份检查成果就绪后合并差异说明"
-    routes = [route(task, need="provided_material", operation="read", context=[context], input_refs=[ref])
+    routes = [route(task, need="provided_material", operation="read", context=[context], input_refs=[ref],
+                    work_order="separate" if independent else None)
               for task, ref in ((first, "input-stock"), (second, "input-usage"))]
     routes.append(route(summary, operation="compose", depends_on=[1, 2]))
     if method is not None:
@@ -351,10 +356,10 @@ def test_shared_complete_context_and_method_cover_one_authored_span(separator, m
     instruction = "请分别安排两个独立子任务核对各自输入"
     context = instruction if method_has_separator else instruction + separator
     method = instruction + separator if method_has_separator else instruction
-    question, routes = shared_input_routes(context, method=method)
+    question, routes = shared_input_routes(context, method=method, independent=True)
     if method_has_separator:
         question = question.replace(context, method, 1)
-    parsed = LeadDelivery.model_validate({"kind": "route", "routes": routes}).routes
+    parsed = route_goals(routes)
     goals = assess_request(question, parsed, coordination_version=1)
     assert [goal.input_refs for goal in goals] == [("input-stock",), ("input-usage",), ()]
     assert [goal.depends_on for goal in goals] == [(), (), ("g1", "g2")]
@@ -415,9 +420,8 @@ def test_context_method_normalization_keeps_overlap_ownership_and_original_bound
 def test_worker_visible_context_preserves_independent_dispatch_and_quoted_boundaries(context, independent):
     from app.ndt.delivery_goals import local_answer_component
 
-    question, routes = shared_input_routes(context)
-    goals = assess_request(question, LeadDelivery.model_validate({"kind": "route", "routes": routes}).routes,
-                           coordination_version=1)
+    question, routes = shared_input_routes(context, independent=independent)
+    goals = assess_request(question, route_goals(routes), coordination_version=1)
     assert all(not goal.execution_methods for goal in goals)
     assert local_answer_component(goals) is not independent
     action = {"operation": "delegate_temporary", "role": "reader", "tools": ["read_conversation_file"],

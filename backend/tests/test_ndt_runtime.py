@@ -110,22 +110,22 @@ def test_modes_and_server_delegation_switch(ndt, monkeypatch, enabled, mode):
     monkeypatch.setattr(agent, "create_chat_model", lambda **kwargs: "model")
     summary_model = FakeMessagesListChatModel(responses=[])
     monkeypatch.setattr(shared_runtime, "create_chat_model", lambda **kwargs: summary_model)
-    monkeypatch.setattr(agent, "create_agent", lambda **kwargs: kwargs)
+    monkeypatch.setattr(agent, "build_ndt_orchestrator", lambda **kwargs: kwargs)
     app_config = _make_app_config([_make_model("test", supports_thinking=False)])
     app_config.subagents.enabled = enabled
     graph = agent.make_ndt_agent({"context": {"project_id": "ndt-project", "thread_id": "thread-a", "ndt_mode": mode, "subagent_enabled": True}}, app_config=app_config)
     assert "按本轮用户请求和会话中可核验的材料选择处理路径" in graph["system_prompt"]
     assert "当前为项目对话" in graph["system_prompt"]
-    routing = next(item for item in graph["middleware"] if isinstance(item, agent.OrchestrationBridge))
+    assert 0 < len(graph["middleware"]) <= 10
     # Project intake follows the request, not the legacy display-mode selector.
-    assert routing.mode == "general" and routing.operations is not None
-    assert routing.project_intake is enabled and routing.delegation_enabled is enabled
+    assert graph["mode"] == "general" and graph["operations"] is not None
+    assert graph["project_intake"] is enabled and graph["delegation_enabled"] is enabled
     assert ("ndt-plan-engineer" in graph["system_prompt"]) is enabled
     assert {tool.name for tool in graph["tools"]} == {"ndt_action", "ask_clarification", "read_knowledge_handoff"}
     summary = next(item for item in graph["middleware"] if isinstance(item, AgentBaseSummarizationMiddleware))
-    research = next(item for item in graph["middleware"] if isinstance(item, ResearchMiddleware))
+    assert not any(isinstance(item, ResearchMiddleware) for item in graph["middleware"])
     assert summary._summary_model.bound is summary_model
-    assert summary._async_model_call.__self__ is research.run
+    assert summary._async_model_call.__self__ is graph["research_run"]
     assert callable(summary.input_budget_check)
     scope = next(item for item in graph["middleware"] if isinstance(item, agent.NdtScopeMiddleware))
     assert scope.may_summarize is summary.input_budget_check

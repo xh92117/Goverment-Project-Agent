@@ -8,8 +8,8 @@ from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import AIMessage
 from test_lead_agent_model_resolution import _make_app_config, _make_model
 from test_ndt_context_budget_regression import OfflineModel
-from test_ndt_stage7 import ndt as ndt
 from test_ndt_stage4 import gateway as gateway
+from test_ndt_stage7 import ndt as ndt
 
 from app.gateway.routers import memory_engineering as routes
 from app.ndt import agent
@@ -80,7 +80,7 @@ def test_real_lead_uses_personal_switch(ndt, gateway, monkeypatch, project, enab
     monkeypatch.setattr(agent, "load_agent_config", lambda *a, **k: AgentConfig(name="ndt"))
     monkeypatch.setattr(agent, "create_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(runtime, "create_chat_model", lambda **kwargs: model)
-    monkeypatch.setattr(agent, "create_agent", lambda **kwargs: kwargs)
+    monkeypatch.setattr(agent, "build_ndt_orchestrator", lambda **kwargs: kwargs)
     config = _make_app_config([_make_model("test", supports_thinking=False)])
     config.memory.enabled = False
     config.subagents.enabled = False

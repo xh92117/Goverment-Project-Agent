@@ -18,9 +18,10 @@ from test_ndt_execution_plan import accepted_delivery
 from test_ndt_goal_contract import dispatch, review, route
 from test_ndt_review_20260917 import CaptureModel
 
-from app.ndt.agent import FormalDraftDelegationMiddleware, LeadDelivery
-from app.ndt.delivery_goals import UserGoal, assess_request, bind_dispatch
+from app.ndt.agent import FormalDraftDelegationMiddleware
+from app.ndt.delivery_goals import UserGoal, assess_request, bind_dispatch, shared_catalog_context
 from app.ndt.integrations import search_scoped_web_tools
+from app.ndt.orchestrator.protocols import IntakeRouteDecision
 from app.ndt.research import ResearchMiddleware, ResearchRun
 from deerflow.config.subagents_config import ResearchBudgetConfig
 
@@ -341,7 +342,9 @@ def test_coordinated_catalog_fields_complete_after_interrupted_worker_only_with_
             assert batch.stop_reason == "invalid_progress"
         batch.close()
         ref, goals = batch.result(""), {"g1": goal}
-        run.goal_review_handoff(ref, "turn", goals, ["g1"])
+        fields = ["implementation_date"] if only_date else ["title", "implementation_date"]
+        run.goal_review_handoff(ref, "turn", goals, ["g1"], standard_lookup=available == "clause_required",
+                                catalog_fields={"g1": fields})
         result = await run.review_tool((ref["research_id"], 1)).ainvoke({
             "decisions": [catalog_decision(i) for i in range(len(excerpts))], "goal_evidence": [catalog_fact(key, 0)]})
         assert result["status"] == "recorded" and not result.get("rejected_goal_evidence")
@@ -362,14 +365,27 @@ def test_coordinated_catalog_field_inherits_the_unique_public_record_identifier(
     identifier = "SYN 101-2035"
     first = f"联网核对 {identifier} 的名称"
     question = first + "和实施日期"
-    routes = LeadDelivery.model_validate(route(first, field, need="public_source").tool_calls[0]["args"]).routes
-    goals = assess_request(question, routes)
+
+    def catalog_route(task, context=""):
+        # Whichever span includes the conjunction, the complete request must be covered.
+        title_task = question.removesuffix(task) if context else first
+        return IntakeRouteDecision.model_validate({"mode": "delegate", "goals": [
+            {"role": "outcome", "task": title_task, "need": "public_source", "operation": "read", "output": "answer",
+             "constraints": {"catalog_fields": ["title"]}, "outcome_basis": "核实标准名称"},
+            {"role": "outcome", "task": task, "need": "public_source", "operation": "read", "output": "answer",
+             "constraints": {"catalog_fields": ["implementation_date"]}, "source_context": context,
+             "outcome_basis": "核实实施日期"}]}).goals
+
+    goals = assess_request(question, catalog_route(field, identifier))
     assert goals[1].source_context == identifier and goals[1].text == field
+    assert identifier in shared_catalog_context(goals)
     bound = bind_dispatch(goals, dispatch(field, "g2", "date")["args"]["action"], routed=True)
     assert identifier in bound["task"] and bound["user_goal_ids"] == ["g2"]
-    separate = assess_request(first + "。另核实实施日期", LeadDelivery.model_validate(
-        route(first, "另核实实施日期", need="public_source").tool_calls[0]["args"]).routes)
+    separate = assess_request(first + "。另核实实施日期", catalog_route("另核实实施日期"))
     assert separate[1].source_context == ""
+    assert shared_catalog_context(separate) is None
+    with pytest.raises(ValueError, match="source_context"):
+        assess_request(question, catalog_route(field, "SYN 102-2035"))
 
 
 @pytest.mark.parametrize("enriched_title", [False, True])
@@ -391,7 +407,7 @@ def test_shared_catalog_review_binds_excerpts_to_leading_goals_not_repeated_sour
         goals = {"g1": title_goal + ("\n交付要求（citation）：附原文" if enriched_title else ""),
                  "g2": f"{date_goal}\n共同主体或来源：{title_goal}\n交付要求（source）：用国家标准官方详情页"}
         assigned = ["g2", "g1"]
-        run.goal_review_handoff(ref, "turn", goals, assigned)
+        run.goal_review_handoff(ref, "turn", goals, assigned, catalog_fields={"g1": ["title"], "g2": ["implementation_date"]})
         result = await run.review_tool((ref["research_id"], 1)).ainvoke({
             "decisions": [catalog_decision(i, statement=quote) for i, quote in enumerate((title, date))],
             "goal_evidence": [catalog_fact(key, 0, goal="g1"), catalog_fact(key, date, goal="g2"),
@@ -433,7 +449,7 @@ def test_reviewed_split_catalog_field_can_settle_only_the_work_order_placeholder
             "gaps": ["需要第二方正式确认" if variant == "substantive_gap" else worker_goal]})
         batch.close()
         ref, goals = batch.result(""), {"g2": parent_goal}
-        run.goal_review_handoff(ref, "turn", goals, ["g2"])
+        run.goal_review_handoff(ref, "turn", goals, ["g2"], catalog_fields={"g2": ["implementation_date"]})
         await run.review_tool((ref["research_id"], 1)).ainvoke({
             "decisions": [catalog_decision(statement=f"详情页列出{quote}。")],
             "goal_evidence": [catalog_fact(key, 0, goal="g2")]})
@@ -454,15 +470,16 @@ def test_independent_catalog_goal_completes_and_body_goal_retains_reviewed_gap(t
         targets = {"g1": "核实示例规程的实施日期", "g2": "核实该规程全文第九节原文"}
         table_requirement = "用同一张两行表格展示两项结果，各行附来源链接和原文引文"
         question = "；".join(targets.values())
-        routed = route(*targets.values(), need="public_source")
+        parts = [{"role": "outcome", "task": task, "need": "public_source", "output": "answer", "operation": "read",
+                  "outcome_basis": "核实指定规程的独立字段或正文。"} for task in targets.values()]
         if table_route != "absent":
             question += "；" + table_requirement
-            parts = routed.tool_calls[0]["args"]["routes"]
-            if table_route == "requirement":
-                parts.append({"role": "output_requirement", "task": table_requirement, "for_goals": [1, 2]})
-            else:
-                parts.append({"role": "outcome", "need": "self_contained", "output": "answer", "operation": "compose",
-                              "task": table_requirement, "outcome_basis": "将已经核对的结果按用户要求呈现", "depends_on": [1, 2]})
+            for part in parts:
+                part["constraints"] = {"table": "shared"}
+            # Bind the shared format once or attach it explicitly to each outcome.
+            for owners in ([[1, 2]] if table_route == "requirement" else [[1], [2]]):
+                parts.append({"role": "output_requirement", "task": table_requirement, "for_goals": owners})
+        routed = tool_call("route_request", {"mode": "delegate", "goals": parts}, "route")
         gap = "指定详情页仅提供目录信息，未提供第九节正文。"
         key = hashlib.sha256((URL + hashlib.sha256(CATALOG_DATE.encode()).hexdigest()).encode()).hexdigest()[:24]
 

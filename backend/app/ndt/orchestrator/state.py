@@ -1,25 +1,50 @@
-"""Serializable state owned by the outer agent checkpoint and one-call graph."""
+"""Checkpoint metadata and the short-lived context for a single graph node."""
 
+import copy
 from dataclasses import asdict, dataclass, field
-from functools import cached_property
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
-from langchain.agents.middleware.types import ModelRequest, ModelResponse
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain.agents.middleware import AgentMiddleware, hook_config
+from langchain.agents.middleware.types import ExtendedModelResponse, ModelRequest, ModelResponse
+from langchain_core.messages import AIMessage, RemoveMessage
+from langgraph.graph.message import REMOVE_ALL_MESSAGES
+from langgraph.types import Command
 
+from app.ndt.conversation_inputs import validate_inputs
+from app.ndt.document_previews import ReportPreviewSource, load_report_preview_source
+from app.ndt.message_inspect import _has_parallel_handoffs
+from app.ndt.model_call import ServerResponse
+from app.ndt.orchestrator.protocols import PLAN_SEMANTIC_REVIEW_TOOL, ROUTE_TOOL, SUBMIT_TOOL
+from app.ndt.tools import EvidenceContextInvalid
 from deerflow.agents.thread_state import ThreadState
 
 Stage = Literal["intake", "clarify", "direct_answer", "dispatch", "review", "delivery", "done"]
 
 
+class VerifiedBranch(TypedDict):
+    call_id: str
+    node_id: str | None
+    message_id: str
+    digest: str
+    state: Literal["completed", "pending", "blocked"]
+    research: dict | None
+    result_ref: dict | None
+    expert_id: str | None
+    pages: list[dict]
+
+
 class BranchOutcome(TypedDict):
-    receipt_ids: list[str]
+    receipts: list[VerifiedBranch]
     gaps: list[str]
+    questions: NotRequired[list[str]]
+    blocked: NotRequired[bool]
 
 
 class ReviewQueueItem(TypedDict):
-    kind: Literal["knowledge_handoff", "research_review", "plan_semantic_review", "report_review"]
+    kind: Literal["plan_question", "plan_input_review", "knowledge_handoff", "research_review", "plan_semantic_review", "report_review"]
     tool: str
+    call_id: str
+    binding: dict
 
 
 class DispatchBinding(TypedDict):
@@ -60,81 +85,30 @@ class NdtOrchestratorState(ThreadState, total=False):
     ndt_continue: bool
     ndt_invalidated_actions: list[str]
 
-
-@dataclass
-class ReceiptIndex:
-    """Rebuilt from authenticated tool outputs on each admission; never persisted as evidence."""
-
-    completed_calls: set = field(default_factory=set)
-    formal_calls: set = field(default_factory=set)
-    ordinary_drafts: dict = field(default_factory=dict)
-    documents: dict = field(default_factory=dict)
-    preview_branches: dict = field(default_factory=dict)
-    saved_documents: dict = field(default_factory=dict)
-    document_kinds: dict = field(default_factory=dict)
-    trusted_calls: set = field(default_factory=set)
-    reviewed_research_calls: set = field(default_factory=set)
-    partial_web_goals: dict = field(default_factory=dict)
-    research_continuations: dict = field(default_factory=dict)
-    research_roles: dict = field(default_factory=dict)
-    limited_jobs: dict = field(default_factory=dict)
-    research_by_goal_call: dict = field(default_factory=dict)
-    web_diagnostics: dict = field(default_factory=dict)
-    reviewed_web_gaps: dict = field(default_factory=dict)
-    review_pages: dict = field(default_factory=dict)
-    review_receipts: set = field(default_factory=set)
-    goal_evidence: dict = field(default_factory=dict)
-    composition_sources: dict = field(default_factory=dict)
-    failed_public_jobs: dict = field(default_factory=dict)
-    partial_only_calls: set = field(default_factory=set)
-    plan_calls_with_results: set = field(default_factory=set)
-    plans_in_turn: dict = field(default_factory=dict)
-    adopted_plans: dict = field(default_factory=dict)
-    plan_questions: dict = field(default_factory=dict)
-    plan_input_review_candidates: dict = field(default_factory=dict)
-    plan_reviews: dict = field(default_factory=dict)
-    plan_review_text: dict = field(default_factory=dict)
-    attempted_plan_inspects: set = field(default_factory=set)
-    attempted_plan_reviews: set = field(default_factory=set)
-    resumed_plan_completions: dict = field(default_factory=dict)
-    inspected_nodes: dict = field(default_factory=dict)
-    blockers: list = field(default_factory=list)
-    searched_standard: set = field(default_factory=set)
-    local_standard_tools: dict = field(default_factory=dict)
-    standard_search_phases: dict = field(default_factory=dict)
-    standard_gaps: dict = field(default_factory=dict)
-    own_web_attempts: set = field(default_factory=set)
-    clause_sources: dict = field(default_factory=dict)
-    completed_candidate_catalogs: set = field(default_factory=set)
-    expert_handoffs: dict = field(default_factory=dict)
-    analysis_checklists: dict = field(default_factory=dict)
-    unsettled_goals: set = field(default_factory=set)
-    evidence_review_calls: set = field(default_factory=set)
-    unavailable_reviews: set = field(default_factory=set)
-    evidence_reviewed: bool = False
-    pending_evidence: bool = False
-    goal_branches: list = field(default_factory=list)
-    summary_plans: set = field(default_factory=set)
-    reviewed_plan_bodies: dict = field(default_factory=dict)
-    result_references: dict = field(default_factory=dict)
-    document_gaps: dict = field(default_factory=dict)
-    plan_gaps: dict = field(default_factory=dict)
-    direct_input_gaps: dict = field(default_factory=dict)
-    capability_gaps: dict = field(default_factory=dict)
-    report_source_reads: dict = field(default_factory=dict)
-    pinned_report_plan_failed: bool = False
-    report_actions: list = field(default_factory=list)
-    report_calls: dict = field(default_factory=dict)
-    report_goal_calls: dict = field(default_factory=dict)
+    ndt_memory_epoch: int
+    ndt_memory_refs: list
+    ndt_context_budget: dict
 
 
 @dataclass
 class TurnContext:
-    """Request-local services and projections. Never checkpoint a handler, store, or evidence body."""
-
-    lead: Any
     request: ModelRequest
     invoke: Any
+    research_run: Any = None
+    operations: Any = None
+    approval_middleware: Any = None
+    plan_store: Any = None
+    knowledge_handoffs: Any = None
+    preview_source: Any = None
+    mode: str = "general"
+    web_search_enabled: bool = False
+    project_intake: bool = False
+    delegation_enabled: bool = True
+    standard_web_available: bool = True
+    route_tool: Any = field(default_factory=lambda: ROUTE_TOOL)
+    delivery_tool: Any = field(default_factory=lambda: SUBMIT_TOOL)
+    plan_tool: Any = field(default_factory=lambda: PLAN_SEMANTIC_REVIEW_TOOL)
+    outcomes: dict[str, BranchOutcome] = field(default_factory=dict)
     response: ModelResponse | None = None
     message: AIMessage | None = None
     checkpoint: dict = field(default_factory=dict)
@@ -148,28 +122,12 @@ class TurnContext:
     intake_ids: list[str] = field(default_factory=list)
     queue: list[ReviewQueueItem] = field(default_factory=list)
     next_stage: Stage | None = None
-    tool_message: ToolMessage | None = None
-    tool_result: dict | None = None
-    reply: ModelResponse | None = None
-    scoped_plan_review: dict | None = None
-    semantic_node: dict | None = None
+    report_rows: dict = field(default_factory=dict)
     clarification: str | None = None
     dispatch_decision: Any = None
     adoption: tuple | None = None
     direct: tuple | None = None
-    stream_direct: bool = False
-    invalid_submission: bool = False
     coordination_feedback: str = ""
-
-    @cached_property
-    def receipts(self):
-        return ReceiptIndex()
-
-    @property
-    def stream_guard(self):
-        context = getattr(self.request.runtime, "context", None)
-        guard = context.get("__research_stream_guard") if isinstance(context, dict) else None
-        return guard if isinstance(guard, dict) else {}
 
     def resume(self, checkpoint):
         self.checkpoint = checkpoint
@@ -177,14 +135,20 @@ class TurnContext:
         self.retry_counts = dict(checkpoint.get("ndt_retry_counts", {}))
         self.feedback = dict(checkpoint.get("ndt_feedback", {}))
         self.intake_ids = list(checkpoint.get("ndt_intake_calls", ()))
+        self.queue = copy.deepcopy(checkpoint.get("ndt_pending_reviews", []))
+        self.outcomes = copy.deepcopy(checkpoint.get("ndt_branch_outcomes", {}))
+
+    def branches(self, goal_id=None, *, completed=False):
+        for gid, outcome in self.outcomes.items():
+            if goal_id is None or gid == goal_id:
+                for branch in outcome["receipts"]:
+                    if not completed or branch["state"] == "completed":
+                        yield branch
 
     def record_dispatch(self, message):
-        bindings = dispatch_bindings(message)
-        if bindings:
-            self.dispatches.update(bindings)
-        if not self.lead.legacy:
-            private = {"ndt_dispatch_scope", "ndt_plan_takeovers", "ndt_public_composition", "ndt_standard_web_goal", "ndt_lookup_followup"}
-            message.additional_kwargs = {k: v for k, v in message.additional_kwargs.items() if k not in private}
+        self.dispatches.update(dispatch_bindings(message))
+        private = {"ndt_dispatch_scope", "ndt_plan_takeovers", "ndt_public_composition", "ndt_standard_web_goal", "ndt_lookup_followup"}
+        message.additional_kwargs = {k: v for k, v in message.additional_kwargs.items() if k not in private}
 
     def retry(self, stage, message, reason=True):
         if self.retry_counts.get(stage, 0) >= 1:
@@ -204,6 +168,81 @@ class TurnContext:
             "ndt_goals": goals, "ndt_stage": stage, "ndt_continue": resume,
             "ndt_dispatches": dict(self.dispatches),
             "ndt_progress": self.progress, "ndt_intake_calls": list(self.intake_ids),
-            "ndt_pending_reviews": list(self.queue), "ndt_retry_counts": dict(self.retry_counts),
+            "ndt_branch_outcomes": self.outcomes, "ndt_pending_reviews": list(self.queue), "ndt_retry_counts": dict(self.retry_counts),
             "ndt_feedback": dict(self.feedback),
         }
+
+
+class HandoffContextMiddleware(AgentMiddleware):
+    def __init__(self, result_refs=None):
+        self.result_refs = result_refs
+
+    async def awrap_model_call(self, request, handler):
+        from app.ndt.delegation import project_handoff_messages
+        return await handler(request.override(messages=project_handoff_messages(request.messages, result_refs=self.result_refs)))
+
+
+class NdtScopeMiddleware(AgentMiddleware):
+    state_schema = NdtOrchestratorState
+
+    def __init__(self, tools, *, recover_context=True, may_summarize=None, preview_source: ReportPreviewSource | None = None):
+        self.operations = tools
+        self.recover_context = recover_context
+        self.may_summarize = may_summarize
+        self.preview_source = preview_source
+
+    async def abefore_agent(self, state, runtime):
+        await self.operations.bind(has_history=any(isinstance(message, AIMessage) for message in state.get("messages", [])))
+        if self.operations.conversation_inputs:
+            await validate_inputs(self.operations.datasets, self.operations.project_id, self.operations.conversation_inputs)
+        if self.preview_source:
+            await load_report_preview_source(self.operations.datasets.projects, self.operations.project_id, self.preview_source)
+        if self.recover_context:
+            self.operations.invalidated_actions.clear()
+        self.operations.invalidated_actions.update(state.get("ndt_invalidated_actions", []))
+        return None
+
+    def _reset_context(self, error):
+        if not self.recover_context:
+            raise error
+        invalidated = self.operations.invalidated_actions | set(error.action_ids)
+        notice = AIMessage(content="历史标准证据的状态、核验信息、许可或文件需要重新核验。本轮已停止继续调用模型，旧消息和摘要已从模型上下文移除，运行审计记录仍保留。请重新发送问题，可以继续使用此会话；后续引用将重新核验。")
+        return {
+            "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), notice], "ndt_invalidated_actions": sorted(invalidated),
+            "todos": [], "viewed_images": {}, "ndt_stage": "done", "ndt_continue": False,
+            "ndt_turn_id": "", "ndt_contract_id": None, "ndt_progress": None, "ndt_retry_counts": {},
+            "ndt_feedback": {}, "ndt_intake_calls": [], "ndt_dispatches": {}, "ndt_goals": [],
+            "ndt_pending_reviews": [], "ndt_branch_outcomes": {},
+        }
+
+    async def awrap_model_call(self, request, handler):
+        try:
+            await self.operations.revalidate_evidence()
+        except EvidenceContextInvalid as exc:
+            reset = self._reset_context(exc)
+            return ExtendedModelResponse(model_response=ServerResponse(result=[reset["messages"][-1]]), command=Command(update=reset))
+        return await handler(request)
+
+    @hook_config(can_jump_to=["end"])
+    async def abefore_model(self, state, runtime):
+        messages = state.get("messages", [])
+        # The model wrapper always revalidates. Only an actual summary path
+        # can transmit evidence earlier and needs its own separate check.
+        if self.may_summarize is None or self.may_summarize(messages):
+            try:
+                await self.operations.revalidate_evidence()
+            except EvidenceContextInvalid as exc:
+                return {**self._reset_context(exc), "jump_to": "end"}
+        delivery = await self.operations.report_delivery_from_messages(messages)
+        if (delivery is not None and delivery["write_attempted"] and delivery["status"] == "needs_revision"
+                and not delivery["recovery"]["automatic_repair_allowed"] and not _has_parallel_handoffs(messages)):
+            # This stop skips model callbacks. Persist the lead's explanation
+            # through the same message journal used by the conversation UI.
+            context = runtime.context if isinstance(runtime.context, dict) else {}
+            journal = context.get("__run_journal") if self.recover_context else None
+            if journal is not None:
+                journal.record_assistant_message(delivery["summary"], caller="middleware:report_recovery")
+            return {"messages": [AIMessage(content=delivery["summary"], additional_kwargs={
+                "ndt_report_recovery_stopped": True, "ndt_report_recovery_recorded": journal is not None,
+                "report_recovery": delivery["recovery"]})], "jump_to": "end"}
+        return None

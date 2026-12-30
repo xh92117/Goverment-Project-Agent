@@ -102,7 +102,7 @@ async def test_public_projection_rejects_changed_scope_or_source(change):
     elif change == "unreviewed":
         batch.task.review = None
     else:
-        from test_ndt_shared_goal_evidence import start, URL
+        from test_ndt_shared_goal_evidence import URL, start
         peer = start(run, actor="peer")
         if change == "withdrawn":
             peer.withdraw_source(URL)
@@ -114,9 +114,11 @@ async def test_public_projection_rejects_changed_scope_or_source(change):
 
 async def public_delivery_setup(tmp_path, *, shared=True, failed_first=False, mixed=False, split_sources=False):
     import json
+
     from langchain_core.messages import ToolMessage
-    from test_ndt_task_contract import controller
     from test_ndt_execution_plan import accepted_delivery
+    from test_ndt_task_contract import controller
+
     from app.ndt.agent import FormalDraftDelegationMiddleware
     from app.ndt.approvals import ApprovalMiddleware
     from app.ndt.research import goal_review_questions
@@ -130,6 +132,9 @@ async def public_delivery_setup(tmp_path, *, shared=True, failed_first=False, mi
                     worker_context=(requirement,), delivery_requirements=(("output", requirement),), delivery_target={"kind": "message"}),
              UserGoal("g2", second, need="self_contained" if mixed else "public_source", output="answer", operation="read",
                     worker_context=(requirement,), delivery_requirements=(("output", requirement),))]
+    if shared or mixed:
+        from dataclasses import replace
+        goals = [replace(goal, constraints={"table": "shared"}) for goal in goals]
     await control.bind_task_goals(goals)
     control.research.resume_clock()
     scope = digest([human.id, [(g.id, g.text) for g in goals]])
@@ -178,6 +183,7 @@ async def public_delivery_setup(tmp_path, *, shared=True, failed_first=False, mi
 @pytest.mark.asyncio
 async def test_mixed_goal_shared_table_keeps_both_verified_rows(tmp_path):
     import json
+
     from langchain.agents.middleware.types import ModelResponse
     from langchain_core.messages import ToolMessage
     from test_ndt_auto_delegation import request
@@ -218,6 +224,7 @@ async def test_mixed_goal_shared_table_keeps_both_verified_rows(tmp_path):
 
 async def persist_composed_result(store, control, messages, dispatched, body):
     import json
+
     from langchain_core.messages import ToolMessage
     from test_ndt_execution_plan import accepted_delivery
     from test_ndt_result_refs import complete_submission
@@ -240,8 +247,8 @@ async def persist_composed_result(store, control, messages, dispatched, body):
 @pytest.mark.parametrize("failed_first", [False, True])
 @pytest.mark.parametrize("with_source,split_sources", [(False, False), (True, False), (True, True)])
 async def test_lead_dispatches_one_composition_then_preserves_reviewed_whole_body(tmp_path, shared, failed_first, with_source, split_sources):
-    from test_ndt_auto_delegation import request
     from langchain.agents.middleware.types import ModelResponse
+    from test_ndt_auto_delegation import request
 
     engine, store, control, goals, messages, middleware, batches = await public_delivery_setup(
         tmp_path, shared=shared, failed_first=failed_first, split_sources=split_sources)
@@ -280,8 +287,8 @@ async def test_lead_dispatches_one_composition_then_preserves_reviewed_whole_bod
 
 @pytest.mark.asyncio
 async def test_composition_correction_reuses_original_facts_and_one_scope_allowance(tmp_path):
-    from test_ndt_auto_delegation import request
     from langchain.agents.middleware.types import ModelResponse
+    from test_ndt_auto_delegation import request
 
     engine, store, control, goals, messages, middleware, batches = await public_delivery_setup(tmp_path)
     try:
@@ -306,6 +313,7 @@ async def test_composition_correction_reuses_original_facts_and_one_scope_allowa
         assert control.research.recovery_attempts[scope]["attempts"] == [second.tool_calls[0]["id"]]
         body = "| 事项 | 值 |\n| --- | --- |\n| 截止 | 8月17日 |\n| 样本 | 七份 |"
         second_ref = await persist_composed_result(store, control, messages, second, body)
+        assert first_ref.ref_id != second_ref.ref_id
         repeated = (await middleware.awrap_model_call(request(messages), reject)).result[-1]
         assert not repeated.tool_calls
         assert all(row["status"] != "completed" for row in repeated.additional_kwargs["ndt_delivery"]["goals"])
@@ -320,8 +328,8 @@ async def test_composition_correction_reuses_original_facts_and_one_scope_allowa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", ["source_changed", "sibling_receipt", "unread", "unreviewed_source"])
 async def test_composition_cannot_publish_stale_forged_or_unread_original(tmp_path, invalid):
-    from test_ndt_auto_delegation import request
     from langchain.agents.middleware.types import ModelResponse
+    from test_ndt_auto_delegation import request
 
     engine, store, control, goals, messages, middleware, batches = await public_delivery_setup(tmp_path, failed_first=invalid == "unreviewed_source")
     try:
@@ -357,11 +365,13 @@ async def test_composition_cannot_publish_stale_forged_or_unread_original(tmp_pa
 async def test_real_composition_worker_has_only_stage_tool_and_bound_result(tmp_path, monkeypatch):
     import importlib
     import sys
+
+    from langchain_core.tools import StructuredTool
     from test_lead_agent_model_resolution import _make_app_config, _make_model
     from test_ndt_auto_delegation import request
     from test_ndt_phase_approvals import approval_reviewer
     from test_ndt_review_20260917 import CaptureModel
-    from langchain_core.tools import StructuredTool
+
     from app.ndt import agent, experts
     from app.ndt.approvals import current_approval_runtime
 
@@ -414,8 +424,8 @@ async def test_real_composition_worker_has_only_stage_tool_and_bound_result(tmp_
 
 @pytest.mark.asyncio
 async def test_shared_composition_cannot_be_signed_by_only_one_of_its_outcomes(tmp_path):
-    from test_ndt_auto_delegation import request
     from langchain.agents.middleware.types import ModelResponse
+    from test_ndt_auto_delegation import request
 
     engine, store, control, goals, messages, middleware, batches = await public_delivery_setup(tmp_path)
     try:
@@ -439,8 +449,10 @@ async def test_shared_composition_cannot_be_signed_by_only_one_of_its_outcomes(t
 @pytest.mark.asyncio
 async def test_rejected_composition_drafts_do_not_become_retry_examples():
     import json
+
     from langchain_core.messages import HumanMessage, ToolMessage
     from test_ndt_auto_delegation import request
+
     from app.ndt.experts import _PublicCompositionGuard
 
     messages = [HumanMessage(content="已复核的来源材料")]
@@ -488,9 +500,11 @@ async def test_composition_guard_rechecks_source_before_each_model_and_tool(tmp_
 @pytest.mark.asyncio
 async def test_two_web_nodes_in_one_plan_keep_both_composition_sources(tmp_path):
     import json
+
     from langchain_core.messages import ToolMessage
     from test_ndt_auto_delegation import request
     from test_ndt_execution_plan import accepted_delivery
+
     from app.ndt.research import goal_review_questions
 
     engine, store, control, goals, messages, middleware, old_batches = await public_delivery_setup(tmp_path)

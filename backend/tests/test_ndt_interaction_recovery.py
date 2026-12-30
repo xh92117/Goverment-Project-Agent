@@ -5,19 +5,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain.agents.middleware.types import ModelResponse
-from test_ndt_orchestration import config
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from test_ndt_auto_delegation import declaration, record_handoffs, request
+from test_ndt_orchestration import config
+from test_ndt_orchestrator_graph import build
 from test_ndt_web_switch import public_tools
 
 from app.ndt.agent import (
     FormalDraftDelegationMiddleware,
     _bind_plan_resume_inputs,
     _completed_read_only_plan_answer,
-    _only_clarification_field,
     _plan_clarification_reply,
-    _resume_after_clarification,
 )
 from app.ndt.delivery_goals import CurrentRouteGoal, assess_request
 from app.ndt.json_utils import canonical_json_hash
@@ -25,8 +24,8 @@ from app.ndt.kb.handoff import knowledge_search_stop, record_knowledge_result
 from app.ndt.research import ResearchRun
 from app.ndt.tools import NdtTools, PlanInput
 from app.ndt.web_access import WEB_SEARCH_DISABLED_NOTICE, LeadWebAccess, research_question
-from deerflow.runtime.execution_trace import ExecutionTrace
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
+from deerflow.runtime.execution_trace import ExecutionTrace
 from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
 from deerflow.tools.builtins import ask_clarification_tool
 
@@ -181,30 +180,36 @@ def test_adopted_plan_review_uses_scoped_tool_and_safe_pause(completed_page, dec
         return (await middleware.awrap_model_call(request(history), handler)).result[-1]
 
     reply = asyncio.run(exercise())
+    if not completed_page:
+        # Page continuation is entirely server-bound. A provider must never
+        # get the chance to replace the node, revision, offset or digest.
+        handler.assert_not_awaited()
+        assert [call["name"] for call in reply.tool_calls] == ["ndt_action"]
+        assert reply.tool_calls[0]["args"]["action"] == {"operation": "plan", "inspect_plan_id": plan_id,
+            "inspect_node_id": "prepare", "expected_revision": 8, "inspect_offset": 4000, "inspect_answer_sha256": answer_hash}
+        assert not reply.text
+        return
     reviewed_request = handler.call_args.args[0]
-    tool_name = "ndt_plan_review" if completed_page else "ndt_action"
+    tool_name = "ndt_plan_review"
     assert reviewed_request.tool_choice == tool_name
     assert [tool.name for tool in reviewed_request.tools] == [tool_name]
     review_prompt = next(message for message in reviewed_request.messages if message.name == "plan_review_scope")
     review, = json.loads(review_prompt.text.rpartition("\n")[2])
     assert review["plan_id"] == plan_id and review["revision"] == 8
     assert review["nodes"]["prepare"] == {"node_id": "prepare", "reason": "lead_review_required",
-        "answer_sha256": answer_hash, "next_offset": None if completed_page else 4000, "complete_text_read": completed_page, "task": task}
-    if completed_page:
-        semantic_prompt = next(message for message in reviewed_request.messages if message.name == "plan_semantic_review")
-        assert json.loads(semantic_prompt.text.rpartition("\n")[2]) == {"task": task, "delivery": body}
+        "answer_sha256": answer_hash, "next_offset": None, "complete_text_read": True, "task": task}
+    semantic_prompt = next(message for message in reviewed_request.messages if message.name == "plan_semantic_review")
+    assert json.loads(semantic_prompt.text.rpartition("\n")[2]) == {"task": task, "delivery": body}
     if decision == "accept":
         assert reply.tool_calls[0]["args"]["action"] == {"operation": "plan", "resume_plan_id": plan_id, "expected_revision": 8,
             "reviewed_nodes": [{"node_id": "prepare", "answer_sha256": answer_hash, "note": note}]}
         assert reply.additional_kwargs["ndt_plan_takeovers"]["semantic-review"]["plan_id"] == plan_id
-    elif completed_page:
+    else:
         assert not reply.tool_calls
         assert reply.additional_kwargs["ndt_delivery"]["goals"][0]["status"] == "gap"
         assert reply.additional_kwargs["ndt_plan_review_pending"] == plan_id
         assert plan_id in reply.text and "复核" in reply.text
-    else:
-        assert reply.tool_calls[0]["args"]["action"] == {"operation": "plan", "inspect_plan_id": plan_id,
-            "inspect_node_id": "prepare", "expected_revision": 8, "inspect_offset": 4000, "inspect_answer_sha256": answer_hash}
+
 
 
 def test_explicit_reply_to_plan_pause_establishes_scope_from_fresh_inspect():
@@ -236,47 +241,60 @@ def test_routing_keeps_an_independent_purpose_with_the_result():
     purpose = "为了整理下周的交接资料"
     task = "请核对项目中已保存的成果版本。"
     route = CurrentRouteGoal(role="outcome", task=task, need="project", output="answer", operation="read",
-                             outcome_basis="需要核实当前项目成果的已保存版本")
+                             context=[purpose], outcome_basis="需要核实当前项目成果的已保存版本")
     goal, = assess_request(f"{purpose}，{task}", [route])
     assert goal.text == task and goal.context == (purpose,)
 
 
-def test_answered_clarification_retires_only_the_matching_prerequisite():
+def test_answered_clarification_binds_reply_and_retains_unanswered_prerequisites():
     lookup = "核对当前项目中已归档的检测方案版本。"
     first = "我尚未告诉你方案名称。请先问我方案名称，等我回复后再核对。"
     second = "先问我版次，等我回答后再查。"
     limit = "禁止修改项目资料。"
     original = lookup + first + second + limit
-    assert _resume_after_clarification(original, ()) == original
-    assert _resume_after_clarification(original, ("请提供该方案名称。",)) == lookup + second + limit
+    route = CurrentRouteGoal(role="outcome", task=lookup, context=[first, second, limit], clarification_inputs=[1],
+        need="project", output="answer", operation="read", outcome_basis="核对已归档方案版本")
+    goal, = assess_request(original, [route], supplements=["甲方案"], clarification_prompts=["请提供该方案名称。"])
+    assert goal.clarification_inputs == (1,) and second in goal.worker_context and limit in goal.worker_context
+    with pytest.raises(ValueError, match="answered field"):
+        assess_request(original, [route])
 
 
 def test_answered_single_field_clarification_retains_followup_action():
     original = "我还没告诉你楼层。请先只问我楼层，等我回复后再写申请。不要保存。"
-    assert _resume_after_clarification(original, ("请告诉我楼层。",)) == "写申请。不要保存。"
-    assert _only_clarification_field(f"逐字抄写这段说明：「注意。{original}」") == ""
+    route = CurrentRouteGoal(role="outcome", task=original, need="self_contained", output="answer", operation="compose",
+        outcome_basis="写申请", clarification_inputs=[1])
+    goal, = assess_request(original, [route], supplements=["三楼"], clarification_prompts=["请告诉我楼层。"])
+    assert goal.text == original and goal.clarification_inputs == (1,)
+    quoted = f"逐字抄写这段说明：「注意。{original}」"
+    copied, = assess_request(quoted, [route.model_copy(update={"task": quoted, "clarification_inputs": []})])
+    assert copied.text == quoted and not copied.clarification_inputs
 
 
 def test_missing_clarified_plan_title_is_checked_in_the_current_project():
     goal = "核对当前项目的已归档方案版本。"
     method = "不要修改成果。"
     question = "请提供方案名称。"
-    history = [HumanMessage(content=goal + "先问我方案名称，等我回答后再查。" + method, id="original"),
-        AIMessage(content="", tool_calls=[{"name": "ask_clarification", "id": "ask", "args": {"question": question}}]),
-        ToolMessage(content=question, name="ask_clarification", tool_call_id="ask"),
-        AIMessage(content=question, name="ask_clarification"),
-        HumanMessage(content="方案名称为《月度核验方案》。", id="reply")]
+    user = HumanMessage(content=goal + "先问我方案名称，等我回答后再查。" + method, id="original")
+    ask = AIMessage(content="", tool_calls=[{"name": "route_request", "id": "ask", "args": {
+        "mode": "clarify", "question": question, "clarification_field": "plan_title"}}])
+    _, graph = build([ask], [], project=True)
+    history = asyncio.run(graph.ainvoke({"messages": [user]}))["messages"]
+    assert history[-3].tool_calls[0]["args"]["question"] == question
+    history.append(HumanMessage(content="方案名称为《月度核验方案》。", id="reply"))
     handler = AsyncMock()
     heads = AsyncMock(return_value=[SimpleNamespace(deliverable_type="report", title="月度核验方案"),
                                     SimpleNamespace(deliverable_type="plan", title="其他检测方案")])
     operations = object.__new__(NdtTools)
     operations.project_id = "active-project"
+    operations.authorize = AsyncMock()
     operations.preview_only = False
     operations.datasets = SimpleNamespace(projects=SimpleNamespace(list_deliverable_heads=heads))
     middleware = FormalDraftDelegationMiddleware(operations=operations, project_intake=True)
 
     result = asyncio.run(middleware.awrap_model_call(request(history), handler)).result[-1]
 
+    operations.authorize.assert_awaited_once()
     heads.assert_awaited_once_with("active-project")
     handler.assert_not_awaited()
     assert "未找到标题为「月度核验方案」" in result.text
@@ -294,22 +312,28 @@ def test_switch_acknowledgements_keep_original_goal_and_routing():
     messages = [HumanMessage(content='检索 DL/T 5901-2025'), AIMessage(content='请开启联网搜索', additional_kwargs={'web_search_disabled': True}),
                 HumanMessage(content='已开启'), HumanMessage(content='继续')]
     assert research_question(messages) == '检索 DL/T 5901-2025'
-    handler = AsyncMock(return_value=ModelResponse(result=[AIMessage(content='no source')]))
-    asyncio.run(FormalDraftDelegationMiddleware(mode='plan').awrap_model_call(request(messages), handler))
-    assert handler.call_args.args[0].messages[-1].name == 'explicit_lookup_route'
+    lead, graph = build([AIMessage(content="no source")], [], mode="plan", web_search_enabled=True)
+    final = asyncio.run(graph.ainvoke({"messages": messages}))["messages"][-1]
+    assert lead.bindings == [["route_request"]]
+    prompt = lead.captured[0][-1]
+    assert prompt.name == "goal_intake" and prompt.text.endswith("检索 DL/T 5901-2025")
+    assert final.additional_kwargs["ndt_delivery_failed"] and "no source" not in final.text
     messages.append(HumanMessage(content='现在生成方案'))
     assert research_question(messages) == '现在生成方案'
 
 
 def test_document_navigation_does_not_delegate_or_bypass_engineering():
-    handler = AsyncMock(return_value=ModelResponse(result=[AIMessage(content='未经核实合格')]))
-    middleware = FormalDraftDelegationMiddleware(mode='plan')
-    messages = [AIMessage(content=':::ndt-document{kind="plan"}\n# 方案\n待补充\n:::'), HumanMessage(content='查看正文在哪？')]
-    answer = asyncio.run(middleware.awrap_model_call(request(messages), handler)).result[-1]
-    assert '回答末尾' in answer.text and answer.additional_kwargs['ndt_ui_help']
-    handler.assert_not_awaited()
-    messages[-1] = HumanMessage(content='查看正文在哪？另外判断电杆是否合格')
-    answer = asyncio.run(middleware.awrap_model_call(request(messages), handler)).result[-1]
+    help_route = AIMessage(content="", tool_calls=[{"name": "route_request", "id": "help",
+        "args": {"mode": "document_help"}}])
+    seen = []
+    lead, graph = build([help_route, AIMessage(content="未经核实合格")], seen, mode="plan")
+    messages = [AIMessage(content=':::ndt-document{kind="plan"}\n# 方案\n待补充\n:::'),
+                HumanMessage(content="查看正文在哪？")]
+    answer = asyncio.run(graph.ainvoke({"messages": messages}))["messages"][-1]
+    assert "回答末尾" in answer.text and answer.additional_kwargs["ndt_ui_help"]
+    assert not seen and lead.bindings == [["route_request"]]
+    messages[-1] = HumanMessage(content="查看正文在哪？另外判断电杆是否合格")
+    answer = asyncio.run(graph.ainvoke({"messages": messages}))["messages"][-1]
     assert '未经核实合格' not in answer.text
     assert answer.additional_kwargs['delegation_delivery_gated']
 
@@ -390,9 +414,10 @@ def test_empty_searches_stop_duplicates_without_blocking_new_questions_or_strate
 
 
 def test_standard_searches_converge_through_persisted_tool_receipts(tmp_path, monkeypatch):
+    from test_ndt_phase_approvals import setup
+
     from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime
     from app.ndt.kb import runtime as knowledge_runtime
-    from test_ndt_phase_approvals import setup
 
     revisions = {'public': 'public-1', 'private': 'private-1'}
     monkeypatch.setattr(knowledge_runtime, 'standard_search_revision', lambda owner, scope: revisions[scope])

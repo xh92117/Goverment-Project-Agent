@@ -39,9 +39,9 @@ def test_redundant_source_annotation_only_reuses_the_same_bound_inputs():
 
 
 def test_explicit_parallel_worker_requirement_prevents_local_coalescing():
-    first = UserGoal("g1", "请安排两个独立的子智能体分别核对温度", "self_contained", output="answer", operation="read")
-    second = UserGoal("g2", "以及核对湿度", "self_contained", output="answer", operation="read")
-    final = UserGoal("g3", "依据两项核对结果汇总", "self_contained", output="answer", operation="compose", depends_on=("g1", "g2"))
+    first = UserGoal("g1", "请安排两个独立的子智能体分别核对温度", "self_contained", output="answer", operation="read", work_order="separate")
+    second = UserGoal("g2", "以及核对湿度", "self_contained", output="answer", operation="read", work_order="separate")
+    final = UserGoal("g3", "依据两项核对结果汇总", "self_contained", output="answer", operation="compose", work_order="final", depends_on=("g1", "g2"))
     goals = (first, second, final)
     assert not local_answer_component(goals)
     with pytest.raises(ValueError, match="independent"):

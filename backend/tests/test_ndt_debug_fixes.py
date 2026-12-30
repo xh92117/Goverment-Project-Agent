@@ -217,7 +217,7 @@ def test_business_soul_and_summarization_are_effective(ndt, monkeypatch):
     monkeypatch.setattr(agent, "load_agent_soul", lambda *a, **k: "edited business prompt")
     monkeypatch.setattr(agent, "create_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(lead, "create_chat_model", lambda **kwargs: model)
-    monkeypatch.setattr(agent, "create_agent", lambda **kwargs: kwargs)
+    monkeypatch.setattr(agent, "build_ndt_orchestrator", lambda **kwargs: kwargs)
     config = _make_app_config([_make_model("test", supports_thinking=False)])
     config.summarization.enabled = True
     config.summarization.trigger = ContextSize(type="messages", value=4)

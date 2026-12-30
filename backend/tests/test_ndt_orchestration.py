@@ -293,7 +293,7 @@ def test_parent_gets_worker_delivery_but_not_source_or_worker_messages(ndt, monk
     result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=user_request)]}, context={"project_id": "spoofed"}))
     assert worker.captured, result["messages"]
     assert result["messages"][-1].content == "DELIVERED_RESULT"
-    assert main.bound_names == ["ndt_action", "ask_clarification", "submit_delivery"]
+    assert main.bound_names == ["submit_delivery"]
     assert worker.bound_names == ["source_lookup"]
     assert "RAW_SOURCE_ONLY_IN_WORKER" in str(worker.captured)
     assert "RAW_SOURCE_ONLY_IN_WORKER" not in str(main.captured)
@@ -338,7 +338,7 @@ def test_standalone_uses_same_orchestration_without_project_access(ndt, monkeypa
     result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="edit")]}))
     assert child.captured, result["messages"]
     assert result["messages"][-1].content == "standalone delivery"
-    assert set(parent.bound_names) == {"ndt_action", "ask_clarification", "submit_delivery"}
+    assert parent.bound_names == ["submit_delivery"]
     assert child.bound_names == selected_tools
     assert searches == ([(ndt.owner, knowledge_scope, "synthetic topic")] if knowledge_scope else [])
     if knowledge_scope:

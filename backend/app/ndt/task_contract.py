@@ -63,6 +63,8 @@ def validate_task_contract(value, policy):
 def _contract_goal(goal):
     # Keep the issued representation of pre-assignment contracts unchanged.
     row = asdict(goal)
+    if not row["constraints"]:
+        del row["constraints"]
     if row["work_order"] is None:
         del row["work_order"]
     return json.loads(json.dumps(row, ensure_ascii=False))
@@ -108,6 +110,7 @@ def uses_only_conversation_inputs(contract, goal_ids):
 
 
 def project_read_scope(contract, goal_ids):
+    """None means no project-read task. An empty grant permits no project operations."""
     from app.ndt.delivery_goals import project_read_ceiling, project_read_operations
 
     if not contract or contract["state"] != "ready" or not goal_ids:
@@ -115,7 +118,7 @@ def project_read_scope(contract, goal_ids):
     ids = set(goal_ids)
     goals = [goal for goal in contract["goals"] if goal["id"] in ids]
     if len(goals) != len(ids):
-        return None
+        return set()
     scope = set()
     for goal in goals:
         if goal["operation"] not in {"read", "compute", "compose"}:
@@ -127,12 +130,16 @@ def project_read_scope(contract, goal_ids):
         if goal["need"] != "project" or goal["output"] not in {"answer", "analysis"}:
             return None
         text, context = goal["text"], goal.get("worker_context", ())
-        if goal["output"] == "analysis":
-            reads = project_read_ceiling(text, context, analysis=True) if goal["operation"] == "compute" else None
-        else:
-            reads = project_read_operations(text, context) or project_read_ceiling(text, context)
+        ceiling = project_read_ceiling(text, context)
+        reads = project_read_operations(goal.get("constraints", {}))
+        if ceiling and reads - ceiling:
+            raise PermissionError("The requested project operations exceed the user's access limit")
         if not reads:
-            return None
+            # A source ceiling cannot grant its whole catalogue. Only an
+            # explicit registry-only instruction names a single operation.
+            if ceiling != {"project"}:
+                return set()
+            reads = ceiling
         scope.update(reads)
     return scope or None
 

@@ -38,6 +38,7 @@ async def result_review_context(control, references, goals=()):
             "只有summary或保存声明不足以验收。长文先用read_result读至next_offset=null。"
             "满足要求时在goal_results填写goal_id、status=completed、对应source_call_ids、原样result_ref和具体review_note；"
             "answer可留空，服务端交付已核验原文。需要实质改写、计算或汇编时委派原目标的子智能体完成。"
+            "partial引用成果时也须读完原文并提供对应引用和review_note，answer只说明已核实的部分和缺口，不签收全文。"
             "复核对象是整份实际正文而非摘要或其中一节；筛选、排序、数量和格式要求必须在全文成立，"
             "有计算时从有效输入独立复算，核对单位、取整方向与合计。区分分类与示例，核对每条结论的原始依据。"
             "逐行比对实际顺序和用户规定的顺序。来源获准与正文范围分别核对，排除项即使来自获准资料也不得出现在对照、引文、过程表或备注。"
@@ -104,7 +105,9 @@ async def resolve_result_review(control, declaration, references, goals):
                 raise ValueError("Result reference lacks this goal's completed delegation receipt")
             rows.append(row)
             continue
-        if row.status != "completed":
+        # Both complete and partial sections publish content. Only a gap
+        # omits the original and cannot confer acceptance of a result.
+        if row.status == "gap":
             rows.append(row)
             continue
         ref = row.result_ref
@@ -119,6 +122,10 @@ async def resolve_result_review(control, declaration, references, goals):
             body = await control.result_refs.review_body(ref.ref_id, ref.content_hash)
         except PermissionError as exc:
             raise ValueError(str(exc)) from exc
+        if row.status == "partial":
+            # The review describes the shortfall. It does not release the full result.
+            rows.append(row)
+            continue
         if filename:
             assigned = issued["binding"]["contract"]["goal_ids"]
             sections = (g for g in goals if g.id in assigned and g.delivery_target == goal.delivery_target)

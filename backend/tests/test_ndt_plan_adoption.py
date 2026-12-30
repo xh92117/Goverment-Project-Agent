@@ -216,8 +216,8 @@ async def test_original_uploads_are_reissued_for_reply_and_kept_per_node_after_r
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("question", ["继续之前的计划", "继续最近的计划"])
-async def test_real_intake_adopts_single_requested_plan_before_sealing_inputs(tmp_path, monkeypatch, question):
+@pytest.mark.parametrize(("question", "selection"), [("继续之前的计划", "unique"), ("继续最近的计划", "latest")])
+async def test_real_intake_adopts_single_requested_plan_before_sealing_inputs(tmp_path, monkeypatch, question, selection):
     engine, approval_store, control, human = await controller(tmp_path, question)
     paths = Paths(str(tmp_path / "uploads"))
     monkeypatch.setattr(files, "get_paths", lambda: paths)
@@ -232,13 +232,13 @@ async def test_real_intake_adopts_single_requested_plan_before_sealing_inputs(tm
         async def route(_):
             return ModelResponse(result=[AIMessage(content="", tool_calls=[{"name": "ndt_delivery", "id": "route", "args": {
                 "kind": "route", "routes": [{"role": "outcome", "task": question, "outcome_basis": question,
-                    "need": "project", "output": "answer", "operation": "execute_plan"}]}}])])
+                    "need": "project", "output": "answer", "operation": "execute_plan", "constraints": {"plan_selection": selection}}]}}])])
         response = await middleware.awrap_model_call(request([human]), route)
         action = response.result[-1].tool_calls[0]["args"]["action"]
         assert action["inspect_plan_id"] == saved.plan_id and action["expected_revision"] == saved.revision
         snapshot = await approval_store.snapshot()
         adoption = snapshot["runtime"]["plan_adoptions"][saved.plan_id]
-        assert adoption["selection"] == ("latest" if "最近" in question else "unique")
+        assert adoption["selection"] == selection
         assert len(snapshot["runtime"]["task_contract"]["goals"][0]["input_refs"]) == 1
         assert (await store.read(saved.plan_id)).revision == saved.revision
     finally:
@@ -325,7 +325,7 @@ async def test_adopted_completed_independent_original_is_read_without_rerun(tmp_
         await store.save(old.plan_id, expected_revision=old.revision, status="blocked", results=[
             {"node_id": "left", "worker": "temporary", "state": "failed", "reason": "worker_failed", "attempts": [], "data": None}, independent])
         saved = await store.read(old.plan_id)
-        goal = UserGoal("g9", human.text, output="answer", operation="execute_plan")
+        goal = UserGoal("g9", human.text, need="project", output="answer", operation="execute_plan", constraints={"plan_selection": "unique"})
         goal = await bind_plan_adoption(control, store, saved, goal, selection="unique")
         page = await store.inspect(saved.plan_id, node_id="right")
         reference = await store.accepted_delivery_reference(saved.plan_id, "right")

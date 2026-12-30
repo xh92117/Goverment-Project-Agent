@@ -70,21 +70,21 @@ def test_no_controller_cannot_silently_omit_unreachable_candidates(service):
 
 @pytest.mark.parametrize("read_number", ["7", "6"])
 def test_linked_catalog_and_exact_clause_share_one_paginated_standard_assignment(ndt, service, read_number):
-    from langchain.agents import create_agent
     from langchain_core.messages import AIMessage, HumanMessage
     from langchain_core.tools import StructuredTool
     from test_ndt_execution_plan import accepted_delivery
     from test_ndt_review_20260917 import CaptureModel
 
-    from app.ndt.agent import FormalDraftDelegationMiddleware
     from app.ndt.delivery_goals import UserGoal, bind_dispatch, standard_candidate_group
     from app.ndt.kb.search_results import complete_candidate_references
+    from app.ndt.orchestrator.graph import build_ndt_orchestrator
 
     many_clauses(service)
     catalog = "仅在公共知识库中列出 SYNTHETIC-IE-2026 的全部候选条款编号与标题。"
     original = "并单独从已取齐的候选中读取第7条原文，给出页码。"
-    goals = (UserGoal("g1", catalog, "standard", output="answer", operation="read"),
-             UserGoal("g2", original, "standard", output="answer", operation="read", depends_on=("g1",)))
+    goals = (UserGoal("g1", catalog, "standard", output="answer", operation="read", constraints={"library": "public"}),
+             UserGoal("g2", original, "standard", output="answer", operation="read", depends_on=("g1",),
+                      constraints={"library": "public", "location": ["page"]}))
     group = standard_candidate_group(goals)
     assert group and group.clause.standard == "SYNTHETIC-IE-2026"
     with pytest.raises(ValueError, match="execution plan"):
@@ -94,7 +94,7 @@ def test_linked_catalog_and_exact_clause_share_one_paginated_standard_assignment
         bind_dispatch(goals, {"operation": "delegate", "expert": "ndt-standards-expert", "task": catalog + original,
                               "user_goal_ids": ["g1", "g2"], "allow_web": True}, routed=True)
     assert standard_candidate_group([goals[0], UserGoal("g2", "从私人知识库读取第7条原文。", "standard",
-        output="standard_evidence", operation="read", depends_on=("g1",))]) is None
+        output="standard_evidence", operation="read", depends_on=("g1",), constraints={"library": "private"})]) is None
 
     async def run():
         control = await controller(ndt)
@@ -131,14 +131,15 @@ def test_linked_catalog_and_exact_clause_share_one_paginated_standard_assignment
             return {"state": "succeeded", "data": packet}
 
         routes = [{"role": "outcome", "task": goal.text, "need": "standard", "output": goal.output, "operation": "read",
-                   "outcome_basis": "这一项是用户所需的独立结果。", **({"depends_on": [1]} if goal.depends_on else {})} for goal in goals]
-        route = AIMessage(content="", tool_calls=[{"id": "worker", "name": "ndt_delivery", "args": {"kind": "route", "routes": routes}}])
-        review = AIMessage(content="", tool_calls=[{"id": "review", "name": "ndt_delivery", "args": {"kind": "professional",
+                   "outcome_basis": "这一项是用户所需的独立结果。", "constraints": goal.constraints,
+                   **({"depends_on": [1]} if goal.depends_on else {})} for goal in goals]
+        route = AIMessage(content="", tool_calls=[{"id": "worker", "name": "route_request", "args": {"mode": "delegate", "goals": routes}}])
+        review = AIMessage(content="", tool_calls=[{"id": "review", "name": "submit_delivery", "args": {"kind": "professional",
             "goal_results": [{"goal_id": "g1", "answer": "共12条候选。", "source_call_ids": ["worker"]},
                              {"goal_id": "g2", "answer": "合成正文 7。", "source_call_ids": ["worker"]}]}}])
-        graph = create_agent(CaptureModel(responses=[route, review, review]),
+        graph = build_ndt_orchestrator(model=CaptureModel(responses=[route, review, review]),
             tools=[StructuredTool.from_function(coroutine=execute, name="ndt_action", description="Execute validated work")],
-            middleware=[FormalDraftDelegationMiddleware(operations=ndt, project_intake=True)])
+            operations=ndt, project_intake=True)
         delivered = (await graph.ainvoke({"messages": [HumanMessage(content=catalog + original)]}))["messages"][-1]
         assert len(seen) == 1
         result = delivered.additional_kwargs["ndt_delivery"]["goals"]

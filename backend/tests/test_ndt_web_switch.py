@@ -197,15 +197,17 @@ def test_unsearched_url_returns_the_scope_notice_instead_of_a_json_error():
 
 
 def test_closed_switch_can_deliver_the_turn_on_instruction_without_lookup_claims():
-    async def exercise():
-        tool = StructuredTool.from_function(lambda action: action, name="ndt_action", description="Delegate")
-        request = ModelRequest(model=None, messages=[HumanMessage(content="请联网查询公开信息")], tools=[tool])
-        handler = AsyncMock(return_value=ModelResponse(result=[AIMessage(content="需要实时信息，请开启联网搜索。")]))
-        result = await agent.FormalDraftDelegationMiddleware().awrap_model_call(request, handler)
-        assert result.result[0].additional_kwargs["web_search_disabled"]
-        assert "上传按钮旁" in result.result[0].content
-        assert "再发送问题" in result.result[0].content
-    asyncio.run(exercise())
+    from test_ndt_orchestrator_graph import build, route_request
+
+    seen = []
+    request = HumanMessage(content="请联网查询公开信息")
+    lead, graph = build([route_request(request.text, "public_source")], seen)
+    result = asyncio.run(graph.ainvoke({"messages": [request]}))["messages"][-1]
+    assert lead.bindings == [["route_request"]]
+    assert not seen and not result.tool_calls
+    assert result.additional_kwargs["web_search_disabled"]
+    assert "上传按钮旁" in result.content
+    assert "再发送问题" in result.content
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -299,7 +301,8 @@ def test_compiled_weather_lookup_delegates_web_and_keeps_lead_review(ndt, monkey
 
 @pytest.mark.parametrize("mode", ["body", "catalog", "candidate_only", "local_body", "mixed_catalog", "off", "local_only"])
 def test_standard_lookup_switches_source_only_when_local_read_evidence_is_insufficient(ndt, monkeypatch, tmp_path, mode):
-    from test_ndt_library import activate, build, request as build_request
+    from test_ndt_library import activate, build
+    from test_ndt_library import request as build_request
     from test_ndt_library_audit_fixes import standard
     from test_ndt_phase_approvals import setup
 

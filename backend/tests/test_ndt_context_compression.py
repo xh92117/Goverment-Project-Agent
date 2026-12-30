@@ -252,7 +252,7 @@ def test_ndt_main_graphs_wire_compression_with_correct_memory_scope(monkeypatch,
     monkeypatch.setattr(agent, "load_agent_soul", lambda *args, **kwargs: "Offline NDT orchestrator")
     monkeypatch.setattr(agent, "create_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(shared_runtime, "create_chat_model", lambda **kwargs: model)
-    monkeypatch.setattr(agent, "create_agent", lambda **kwargs: kwargs)
+    monkeypatch.setattr(agent, "build_ndt_orchestrator", lambda **kwargs: kwargs)
     graph = agent.make_ndt_agent(
         {
             "context": {

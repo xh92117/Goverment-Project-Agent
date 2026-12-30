@@ -23,7 +23,6 @@ from app.ndt.models import NdtActionRow
 from app.ndt.planning import execute_plan
 from app.ndt.tools import ActionInput, NdtTools, PlanNode, recover_running_actions
 
-
 DRAFT = {"operation": "draft_create", "draft": {"kind": "plan", "title": "Synthetic draft", "content": "Synthetic text"},
          "idempotency_key": "synthetic-draft"}
 
@@ -81,8 +80,9 @@ def test_recovery_preserves_terminal_and_waiting_records_and_is_idempotent(ndt):
 
 def test_actual_gateway_runtime_recovers_actions_and_plans_before_yield(ndt, gateway, monkeypatch):
     from fastapi import FastAPI
-    from app.gateway import deps
+
     import deerflow.runtime as runtime
+    from app.gateway import deps
     from deerflow.persistence import engine
     from deerflow.runtime.checkpointer import async_provider
     from deerflow.runtime.events import store as event_store
@@ -491,9 +491,10 @@ def test_plan_does_not_retry_an_interrupted_mutation_with_approvals_disabled(sta
 
 def test_agent_factory_shares_mutation_state_between_lead_and_delegation(ndt, monkeypatch):
     from test_lead_agent_model_resolution import _make_app_config, _make_model
+
+    import deerflow.agents.runtime as runtime
     from app.ndt import agent
     from deerflow.config.agents_config import AgentConfig
-    import deerflow.agents.runtime as runtime
 
     captured = []
     model = CaptureModel(responses=[AIMessage("offline")])
@@ -508,7 +509,7 @@ def test_agent_factory_shares_mutation_state_between_lead_and_delegation(ndt, mo
     monkeypatch.setattr(agent, "create_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(runtime, "create_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(agent, "make_delegate", make_delegate)
-    monkeypatch.setattr(agent, "create_agent", lambda **kwargs: kwargs)
+    monkeypatch.setattr(agent, "build_ndt_orchestrator", lambda **kwargs: kwargs)
     config = _make_app_config([_make_model("test", supports_thinking=False)])
     config.subagents.enabled = True
     config.memory.enabled = False

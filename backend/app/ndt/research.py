@@ -23,7 +23,11 @@ from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.ndt.delivery_goals import (
-    catalog_record_identifier, catalog_record_identifies, quoted_catalog_fields, samr_detail_heading_fields, standard_catalog_fields,
+    catalog_record_identifier,
+    catalog_record_identifies,
+    quoted_catalog_fields,
+    samr_detail_heading_fields,
+    standard_catalog_fields,
 )
 from app.ndt.model_call import ServerResponse, bind_tool_schema, lock_tool, locked_tool, response_body, select_tools, unsent_response
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
@@ -344,12 +348,12 @@ def _original_access_gap(item, question):
     return f"未核实所问原文。已读页面说明「{item['quote']}」。[来源]({url})"
 
 
-def _catalog_fields_answered(question, goal_id, facts, sources):
+def _catalog_fields_answered(question, goal_id, facts, sources, fields):
     text, _, constraints = question.partition("\n")
     subject = _catalog_subject(constraints)
     for url in _explicit_web_urls(subject):
         subject = subject.replace(url, "")
-    requested = standard_catalog_fields(text, inherited_identifier=catalog_record_identifier(subject))
+    requested = standard_catalog_fields(text, inherited_identifier=catalog_record_identifier(subject), fields=fields)
     if requested is None:
         return False
     specified_urls = _explicit_web_urls(constraints)
@@ -397,7 +401,8 @@ class ResearchProgress(BaseModel):
     summary: str = Field(min_length=1, max_length=6000, description="Brief findings and uncertainty, preferably within 200 Chinese characters; do not repeat source lists or the search history.")
     claims: list[EvidenceClaim] | None = Field(default=None, max_length=16, description="Exact continuous excerpts. Omit/null reuses this batch's last valid subset; a full corrected list replaces it, and [] clears it.")
     gaps: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(default_factory=list, max_length=8, description="Unanswered REQUIRED questions from the original goals only. Extra work belongs in optional_followups.")
-    optional_followups: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(default_factory=list, max_length=8, description="Optional extra work not executed in this task and never a goal or required gap. Does not prevent completion; the lead may offer at most one short question after answering the original request.")
+    optional_followups: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(default_factory=list, max_length=8,
+        description="Optional extra work not executed in this task and never a goal or required gap. Does not prevent completion; the lead may offer at most one short question after answering the original request.")
     next_strategy: str = Field(default="", max_length=1500)
 
 
@@ -1231,7 +1236,8 @@ class ResearchRun:
             return {"status": "granted", **entry, "next_step": "使用原 research_id 续派，按已说明的新策略取证。"}
 
         return StructuredTool(name="research_extend", args_schema=ResearchExtension, coroutine=extend,
-            description="Lead only. If a required answer is missing after the request-wide native tool limit is spent, grant at most max_extra calls to that same research task. Cite your reason. Each tool can receive one bounded extension per request.")
+            description="Lead only. If a required answer is missing after the request-wide native tool limit is spent, grant at most max_extra calls "
+                        "to that same research task. Cite your reason. Each tool can receive one bounded extension per request.")
 
     def _continuing_task(self, research_id, binding, goals):
         task = self.tasks.get(research_id)
@@ -1498,7 +1504,7 @@ class ResearchRun:
                     del current[key]
         return current
 
-    def goal_review_handoff(self, reference, scope_key, goals, assigned, *, standard_lookup=False, reviewed_gaps=None):
+    def goal_review_handoff(self, reference, scope_key, goals, assigned, *, standard_lookup=False, reviewed_gaps=None, catalog_fields=None):
         """Authorize only the parent reviewer to compare these goals with a receipted read."""
         with self.lock:
             task = self.tasks.get(reference.get("research_id"))
@@ -1514,7 +1520,7 @@ class ResearchRun:
                 if scope_key is None:
                     return [], []
                 task.goal_review_scope = {"key": scope_key, "batch": task.batches, "goals": dict(goals), "assigned": list(assigned),
-                                          "standard_lookup": standard_lookup}
+                                          "standard_lookup": standard_lookup, "catalog_fields": dict(catalog_fields or {})}
                 return list(reversed(current.values())), []
             review = task.review
             if review.get("batch") != task.batches or review.get("status") != "model_reviewed":
@@ -1522,6 +1528,7 @@ class ResearchRun:
             scoped = scope_key is not None and review.get("scope_key") == scope_key
             scope = task.goal_review_scope
             assigned_ids = set(assigned)
+            standard_lookup = standard_lookup or scope.get("standard_lookup", False)
             gaps = {}
             scope_is_current = (scoped and scope.get("key") == scope_key and scope.get("batch") == task.batches
                                 and assigned_ids == set(scope.get("assigned", ())))
@@ -1579,7 +1586,7 @@ class ResearchRun:
                 # An interrupted checkpoint lists the whole assignment as a gap.
                 # Accepted fields from one official record can settle it in the lead review.
                 completed.update(gid for gid in (assigned_ids & catalog_covered) - gaps.keys() - held
-                                 if _catalog_fields_answered(goals[gid], gid, facts, current))
+                                 if _catalog_fields_answered(goals[gid], gid, facts, current, scope.get("catalog_fields", {}).get(gid)))
             if not standard_lookup:
                 for fact in facts:
                     if fact["goal_id"] in completed:
@@ -2029,7 +2036,7 @@ class ResearchRun:
             task = self.tasks.get(reference.get("research_id"))
             if task is None or task.active or reference.get("batch") != task.batches or not task.report:
                 return None, None
-            if task.diagnostic_only():
+            if task.diagnostic_only() and not (task.goal_review_scope.get("batch") == task.batches and self._current_goal_sources(task)):
                 return "diagnostic", task.blocked_diagnostic()
             if not task.review or task.review.get("status") != "model_reviewed" or task.review.get("batch") != task.batches:
                 return None, None

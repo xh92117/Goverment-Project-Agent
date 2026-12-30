@@ -11,6 +11,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from test_ndt_execution_plan import accepted_delivery
 from test_ndt_goal_contract import dispatch, route
+from test_ndt_orchestrator_graph import route_request
 from test_ndt_review_20260917 import CaptureModel
 
 from app.ndt.agent import FormalDraftDelegationMiddleware, _confirmed_empty_standard_search
@@ -45,21 +46,24 @@ def _handoff(text, anchor):
     return {"state": "succeeded", "data": data}
 
 
-@pytest.mark.parametrize("condition, expects_request", [
-    ("如果没有收录这版这条，只说明没有找到。", False),
-    ("若未检索到该条款，仅回复未找到。", False),
-    ("引用说明“如果没有收录这版这条，只说明没有找到”。", True),
-    ("", True),
+@pytest.mark.parametrize("condition, on_miss, expects_request", [
+    ("如果没有收录这版这条，只说明没有找到。", "stop", False),
+    ("若未检索到该条款，仅回复未找到。", "stop", False),
+    ("引用说明“如果没有收录这版这条，只说明没有找到”。", "continue", True),
+    ("", None, True),
 ])
-def test_local_lookup_gap_respects_authored_terminal_response(condition, expects_request):
+def test_local_lookup_gap_respects_authored_terminal_response(condition, on_miss, expects_request):
     question = "仅查本地知识库，请给 GB/T 1234-2023 第8条的原文。" + condition
 
     def delegate(action: dict):
         data = accepted_delivery("这轮没有取得原文。", actions=[{"state": "succeeded", "operation": "search_public_standards"}])
         return {"state": "succeeded", "data": data}
 
+    intake = route_request(question, "standard")
+    if on_miss:
+        intake.tool_calls[0]["args"]["goals"][0]["constraints"] = {"on_miss": on_miss}
     work = AIMessage(content="", tool_calls=[dispatch(question, "g1", "local")])
-    graph = create_agent(CaptureModel(responses=[work]), tools=[
+    graph = create_agent(CaptureModel(responses=[intake, work]), tools=[
         StructuredTool.from_function(delegate, name="ndt_action", description="Read standards")],
         middleware=[FormalDraftDelegationMiddleware(mode="qa", web_search_enabled=True)])
     result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=question)]}))
@@ -79,7 +83,8 @@ def test_local_lookup_gap_respects_authored_terminal_response(condition, expects
 def test_only_current_exact_healthy_empty_search_supports_not_found(monkeypatch, edition, source_revision, sources, expected):
     monkeypatch.setattr("app.ndt.kb.runtime.standard_search_revision", lambda owner, scope: "current")
     observation = {"budget_goal_ids": ["g1"]}
-    goal = UserGoal(id="g1", text="只查公共知识库中的 GB/T 1234 2023版第8条。")
+    goal = UserGoal(id="g1", text="只查公共知识库中的 GB/T 1234 2023版第8条。", need="standard",
+                    constraints={"library": "public", "on_miss": "stop"})
     call = {"name": "search_public_standards", "id": "lookup", "args": {"search_request": {
         "standard_number": "GB/T 1234", "edition": edition, "clause_number": "8"}}}
     record_knowledge_result(observation, call, ToolMessage(content=json.dumps({"results": [], "source_statuses": sources}),

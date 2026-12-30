@@ -5,54 +5,31 @@ from functools import partial
 
 from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langgraph.runtime import Runtime
 from pydantic import ValidationError
 
+from app.ndt.delegation import delegation_effect_unknown
 from app.ndt.delivery_goals import (
-    SUPPLIED,
     USER_SUPPLEMENT,
-    UserGoal,
     assess_request,
     clarification_owners,
     clause_goals,
-    declared_goal_count,
-    explicit_official_catalog_lookup,
-    formal_draft_request,
-    leading_greeting,
     local_sources_only,
     resolve_registered_project_specimens,
     standard_candidate_group,
     takeover_reference,
+    worker_scope,
 )
+from app.ndt.document_acceptance import DOCUMENT_BLOCK
 from app.ndt.json_utils import canonical_json_hash
-from app.ndt.kb.retrieval import normalize_number
 from app.ndt.message_inspect import extract_turn_tool_calls
-from app.ndt.model_call import locked_tool, select_tools
-from app.ndt.orchestrator.documents import _DOCUMENT_CLAIM, _DRAFT_OPERATIONS, _SAVED_DOCUMENT, _SENT_DRAFT, _document_goal_kind
-from app.ndt.orchestrator.history import legacy_progress, recover_turn, restore_goals
-from app.ndt.orchestrator.inputs import (
-    _ASK_FIRST,
-    _DOCUMENT_HELP,
-    _ENGINEERING_CONTENT,
-    _EXPLICIT_LOOKUP,
-    _NO_ASK,
-    _NO_STANDARD_LOOKUP,
-    _NUMBER_DASHES,
-    _REPORT_PUBLICATION_NEEDED,
-    _STANDARD_NUMBER,
-    _clarified_plan_lookup,
-    _resume_after_clarification,
-    needs_receipt,
-    project_acknowledgement,
-    standard_lookup,
-)
-from app.ndt.orchestrator.plans import _PLAN_REVIEW_PENDING, _plan_clarification_reply
-from app.ndt.orchestrator.protocols import FinalDeliveryVerdict
-from app.ndt.orchestrator.state import TurnContext
-from app.ndt.planning import PlanConflictError, PlanNotFoundError
+from app.ndt.model_call import select_tools
+from app.ndt.orchestrator.history import recover_turn, replay_handoffs, restore_goals
+from app.ndt.orchestrator.protocols import IntakeRouteDecision
+from app.ndt.plan_handoff import PlanMissingInput, PlanResumeInput
+from app.ndt.planning import PlanConflictError, PlanNotFoundError, bind_plan_reply
 from app.ndt.schemas import project_registered_inputs
 from app.ndt.tools import NdtTools
-from app.ndt.web_access import WEB_SEARCH_DISABLED_NOTICE, active_input_fields
+from app.ndt.web_access import WEB_SEARCH_DISABLED_NOTICE, active_input_fields, answers_clarification, issued_clarification
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
 
 
@@ -60,14 +37,112 @@ async def bind_registered_specimens(ctx, goals, pinned=None):
     if not any(g.registered_specimen_scope for g in goals):
         return goals
     rows = None
-    if isinstance(ctx.lead.operations, NdtTools):
-        project = await ctx.lead.operations.authorize()
+    if isinstance(ctx.operations, NdtTools):
+        project = await ctx.operations.authorize()
         rows = project_registered_inputs(project.metadata)["specimen_ids"]["values"]
     return resolve_registered_project_specimens(goals, rows, previously_bound=pinned)
 
 
 def dispatch_scope(ctx, goals):
     return canonical_json_hash([ctx.user_turn_id, [(g.id, g.text) for g in goals]])
+
+
+_PLAN_CLARIFICATION = "ndt_plan_clarification"
+_PLAN_REVIEW_PENDING = "ndt_plan_review_pending"
+
+
+def _plan_clarification_reply(messages, user_index):
+    reply = messages[user_index]
+    if not reply.id:
+        return None
+    previous = next((i for i in range(user_index - 1, -1, -1)
+                     if isinstance(messages[i], HumanMessage) and not messages[i].name), None)
+    if previous is None or (issued := issued_clarification(messages[previous + 1:user_index])) is None:
+        return None
+    issuer, call, shown = issued
+    mark = issuer.additional_kwargs.get(_PLAN_CLARIFICATION)
+    if (not isinstance(mark, dict) or mark.get("turn") != messages[previous].id
+            or not isinstance(mark.get("plan_id"), str) or not re.fullmatch(r"[a-f0-9]{32}", mark["plan_id"])
+            or type(mark.get("revision")) is not int or mark["revision"] < 1
+            or not call.get("id") or mark.get("call_id") != call["id"] or shown.id != f"clarification:{call['id']}:assistant"
+            or mark.get("question") != call["args"].get("question")
+            or not answers_clarification(call["args"].get("question", ""), reply.text, call["args"].get("options", ()))):
+        return None
+    if "coordination_version" in mark:
+        if (type(mark["coordination_version"]) is not int or mark["coordination_version"] != 1
+                or not isinstance(mark.get("review_id"), str) or not re.fullmatch(r"[a-f0-9]{64}", mark["review_id"])
+                or not isinstance(mark.get("recipient_fields"), list) or not mark["recipient_fields"]):
+            return mark, None
+        from app.ndt.task_authorization import request_reference
+        try:
+            reference = request_reference(reply)
+        except (TypeError, ValueError):
+            return mark, None
+        value = worker_scope(reply.text)
+        if not value.strip() or len(value) > 2000:
+            return mark, None
+        return mark, {"value": value, "source_message_id": reference["message_id"],
+                      "source_message_sha256": reference["sha256"], "question_message_id": shown.id}
+    try:
+        answer = PlanResumeInput(node_id=mark.get("node_id"), field=mark.get("field"),
+                                 value=worker_scope(reply.text), source_message_id=reply.id)
+    except ValidationError:
+        return mark, None
+    return mark, answer
+
+
+def _pending_plan_inputs(result):
+    if result.get("state") != "blocked" or delegation_effect_unknown(result):
+        return ()
+    handoff = result.get("handoff") or {}
+    return tuple(PlanMissingInput.model_validate(row) for row in handoff.get("missing_inputs", ())
+                 if row.get("kind") == "user_input")
+
+
+def _bind_plan_resume_inputs(action, reply, *, record=None):
+    if reply is None or reply[1] is None:
+        raise ValueError("Use the authenticated question and its actual user reply before supplying a plan input")
+    mark, answer = reply
+    if mark.get("coordination_version") == 1:
+        if record is None or action.get("resume_plan_id") != mark["plan_id"] or action.get("expected_revision") != mark["revision"]:
+            raise ValueError("The coordinated reply must be bound to its saved plan revision")
+        answers = bind_plan_reply(record, mark, **answer)
+        provided = [PlanResumeInput.model_validate(item) for item in action.get("resume_inputs", ())]
+        if provided and {(item.node_id, item.field, item.value) for item in provided} != {(item.node_id, item.field, item.value) for item in answers}:
+            raise ValueError("The supplied recipients or values do not match the actual shared reply")
+        return {**action, "resume_inputs": [item.model_dump(mode="json") for item in answers],
+                "expected_revision": record.revision,
+                "retry_nodes": list(dict.fromkeys(item.node_id for item in answers))}
+    provided = [PlanResumeInput.model_validate(item) for item in action.get("resume_inputs", ())]
+    if (action.get("resume_plan_id") != mark["plan_id"] or action.get("expected_revision") != mark["revision"]
+            or len(provided) != 1 or any(item.node_id != answer.node_id or item.field != answer.field or item.value != answer.value
+                                        for item in provided)):
+        raise ValueError("The supplied plan input must match the authenticated field and exact user reply")
+    return {**action, "resume_inputs": [answer.model_dump(mode="json")]}
+
+
+async def check_plan_title(ctx):
+    """Only a server-issued plan-title field can trigger this project read."""
+    if not (ctx.project_intake and isinstance(ctx.operations, NdtTools) and ctx.clarification_prompts):
+        return
+    issued = issued_clarification(ctx.request.messages[:ctx.user_index])
+    if not issued:
+        return
+    issuer, call, _ = issued
+    mark = issuer.additional_kwargs.get("ndt_plan_title_request")
+    if not call.get("id") or mark != call["id"]:
+        return
+    titles = re.findall(r"《([^《》\n]+)》", ctx.active_inputs[-1])
+    if len(titles) != 1:
+        return
+    title, = titles
+    await ctx.operations.authorize()
+    heads = await ctx.operations.datasets.projects.list_deliverable_heads(ctx.operations.project_id)
+    if not any(row.deliverable_type == "plan" and row.title == title for row in heads):
+        answer = f"当前项目未找到标题为「{title}」的已保存检测方案，因此没有可核对的方案版本。"
+        return ModelResponse(result=[AIMessage(content=answer, additional_kwargs={"ndt_delivery": {
+            "kind": "professional", "engineering_approval": False, "source_call_ids": [], "goals": [
+                {"goal_id": "g1", "task": ctx.original_goal, "answer": answer, "status": "gap", "web": False, "source_call_ids": []}]}})])
 
 
 async def read_turn(ctx):
@@ -78,90 +153,41 @@ async def read_turn(ctx):
     )
     if ctx.user_index is None:
         return await ctx.invoke(ctx.request)
-    ctx.control = ctx.lead.approval_middleware.control if ctx.lead.approval_middleware is not None else None
+    ctx.control = ctx.approval_middleware.control if ctx.approval_middleware is not None else None
     ctx.task_contract = ctx.control.task_contract if ctx.control is not None else None
     ctx.coordination_version = ctx.task_contract["version"] if ctx.task_contract is not None else None
     fields = active_input_fields(ctx.request.messages[:ctx.user_index + 1])
     ctx.active_inputs = tuple(value for _, value in fields)
     ctx.clarification_prompts = tuple(prompt for prompt, _ in fields[1:])
-    ctx.original_goal = _resume_after_clarification(ctx.active_inputs[0], ctx.clarification_prompts) if ctx.clarification_prompts else ctx.active_inputs[0]
+    ctx.original_goal = ctx.active_inputs[0]
     ctx.user_text = USER_SUPPLEMENT.join(ctx.active_inputs)
     ctx.latest_text = ctx.request.messages[ctx.user_index].text
     ctx.plan_input_reply = _plan_clarification_reply(ctx.request.messages, ctx.user_index)
-    if (not ctx.plan_input_reply and ctx.clarification_prompts and ctx.lead.project_intake and isinstance(ctx.lead.operations, NdtTools)
-            and not ctx.lead.operations.preview_only):
-        if lookup := _clarified_plan_lookup(ctx.original_goal, fields):
-            task, title = lookup
-            heads = await ctx.lead.operations.datasets.projects.list_deliverable_heads(ctx.lead.operations.project_id)
-            if not any(row.deliverable_type == "plan" and row.title == title for row in heads):
-                answer = f"当前项目未找到标题为「{title}」的已保存检测方案，因此没有可核对的方案版本。"
-                return ModelResponse(result=[AIMessage(content=answer, additional_kwargs={"ndt_delivery": {
-                    "kind": "professional", "goals": [{"goal_id": "g1", "task": task, "answer": answer, "status": "gap",
-                                                       "web": False, "source_call_ids": []}],
-                    "source_call_ids": [], "engineering_approval": False}})])
-    if ctx.lead.project_intake and fields == (("", ctx.latest_text),) and project_acknowledgement(ctx.latest_text):
-        # A bare acknowledgement neither identifies a new deliverable nor approves a tool.
-        # Respect structured clarification and the existing web continuation above.
-        history = ctx.request.messages[:ctx.user_index]
-        previous = next((i for i in range(len(history) - 1, -1, -1)
-                         if isinstance(history[i], HumanMessage) and not history[i].name
-                         and not project_acknowledgement(history[i].text)), None)
-        if previous is not None:
-            prior_turn = []
-            for prior in history[previous + 1:]:
-                if isinstance(prior, HumanMessage) and not prior.name:
-                    break
-                prior_turn.append(prior)
-            final = next((m for m in reversed(prior_turn) if isinstance(m, AIMessage) and m.text.strip()), None)
-            previous_state = recover_turn(ctx.request.state, prior_turn, history[previous].id)
-            goals = previous_state.get("ndt_goals") or (previous_state.get("ndt_progress") or {}).get("goals", [])
-            if final and (
-                final.additional_kwargs.get("ndt_delivery_failed") or final.text == _REPORT_PUBLICATION_NEEDED
-            ) and any(g.get("output") == "report" for g in goals):
-                return ModelResponse(result=[AIMessage(content=
-                    "如果要接着生成这份报告，请先确认要引用的分析结果是否已发布到当前项目，再发送具体请求。"
-                    "如「根据刚发布的结果生成报告草稿」。")])
-        return ModelResponse(result=[AIMessage(content=
-            "请告诉我接下来要完成的具体请求，例如继续解读结果、起草报告或核对标准。")])
-
-    # UI navigation is not a new engineering conclusion. Keep this response
-    # server-authored and narrowly matched; arbitrary professional text still
-    # needs the exact current-turn receipts below.
-    if _DOCUMENT_HELP.fullmatch(ctx.user_text):
-        available = any(isinstance(m, AIMessage) and not m.tool_calls
-            and re.search(r'^:::ndt-document\{kind="(?:plan|report)"(?: preview="[a-f0-9]{32,64}")?\}', m.text, re.M)
-            for m in ctx.request.messages[:ctx.user_index])
-        return ModelResponse(result=[AIMessage(content=(
-            "在上一条包含正文的回答末尾点击「查看正文」，即可预览或编辑。对话草稿不等于已保存成果；需要保存时在正文窗口操作。"
-            if available else "在包含正文的回答末尾点击「查看正文」。当前会话未找到可打开的正文；仅有生成说明不等于已经生成草稿。"),
-            additional_kwargs={"ndt_ui_help": True})])
-    draft_match = formal_draft_request(ctx.user_text)
-    ctx.formal_draft = bool(draft_match)
-    ctx.document_kind = draft_match["kind"] if draft_match else None
-    ctx.ask_first = bool(_ASK_FIRST.search(_NO_ASK.sub("", ctx.latest_text)))
-    ctx.no_questions = (bool(_NO_ASK.search(ctx.latest_text)) and not ctx.ask_first
-                    or bool(ctx.plan_input_reply and _NO_ASK.search(ctx.original_goal)))
-    ctx.turn = ctx.request.messages[ctx.user_index + 1:]
     ctx.user_turn_id = ctx.request.messages[ctx.user_index].id
+    ctx.turn = ctx.request.messages[ctx.user_index + 1:]
+    # An outer context filter may redact tool contents for the provider. Only
+    # authenticate the original checkpoint records from this same human turn.
+    original = (ctx.request.state or {}).get("messages", ())
+    if ctx.user_turn_id and original is not ctx.request.messages:
+        for index in range(len(original) - 1, -1, -1):
+            if isinstance(original[index], HumanMessage) and not original[index].name:
+                if original[index].id == ctx.user_turn_id:
+                    ctx.turn = original[index + 1:]
+                break
+    if not ctx.turn and (missing := await check_plan_title(ctx)):
+        return missing
     ctx.resume(recover_turn(ctx.request.state, ctx.turn, ctx.user_turn_id))
     ctx.delegated_calls = {
         c["id"]: c for c in extract_turn_tool_calls(ctx.turn)
         if c.get("name") == "ndt_action" and isinstance(c.get("id"), str)
         and isinstance(c.get("args"), dict) and isinstance(c["args"].get("action"), dict)
-        and c["args"]["action"].get("operation") in _DRAFT_OPERATIONS
+        and c["args"]["action"].get("operation") in {"delegate", "delegate_temporary", "plan"}
     }
     ctx.tool_history = any(isinstance(m, ToolMessage) for m in ctx.turn)
-    ctx.pending = next((m.additional_kwargs.get(_PLAN_REVIEW_PENDING) for m in reversed(ctx.request.messages[:ctx.user_index])
-                    if isinstance(m, AIMessage) and not m.tool_calls and m.text), None)
-    ctx.pending_goal = UserGoal("g1", ctx.original_goal)
-    ctx.explicit_pending = (isinstance(ctx.pending, str) and re.fullmatch(r"[a-f0-9]{32}", ctx.pending)
-                        and takeover_reference((ctx.pending_goal,), ctx.pending) == (ctx.pending_goal.id, "id"))
     restored = await restore_goals(
-        contract=ctx.task_contract, checkpoint=ctx.checkpoint, user_turn_id=ctx.user_turn_id, turn=ctx.turn,
+        contract=ctx.task_contract, checkpoint=ctx.checkpoint, user_turn_id=ctx.user_turn_id,
         original_goal=ctx.original_goal, active_inputs=ctx.active_inputs, clarification_prompts=ctx.clarification_prompts,
-        bind_registered_specimens=partial(bind_registered_specimens, ctx), dispatch_scope=partial(dispatch_scope, ctx),
-        delegated_calls=ctx.delegated_calls, project_intake=ctx.lead.project_intake,
-        tool_history=ctx.tool_history, pending_plan=bool(ctx.plan_input_reply or ctx.explicit_pending), legacy=ctx.lead.legacy,
+        bind_registered_specimens=partial(bind_registered_specimens, ctx), delegated_calls=ctx.delegated_calls,
     )
     ctx.goals, ctx.progress = restored.goals, restored.progress
     if restored.unavailable:
@@ -171,78 +197,53 @@ async def read_turn(ctx):
             additional_kwargs={"ndt_delivery": {"kind": "professional", "goals": rows, "source_call_ids": [],
                                                 "engineering_approval": False}})])
     ctx.scope_key = dispatch_scope(ctx, ctx.goals)
+    resolve_scope(ctx)
+    return await replay_handoffs(ctx)
 
 
-async def resolve_scope(ctx):
+def resolve_scope(ctx):
     ctx.supplement_owners = clarification_owners(ctx.goals, ctx.original_goal, ctx.clarification_prompts)
     bindings = {c["id"]: binding for c in extract_turn_tool_calls(ctx.turn)
                 if (binding := ctx.dispatches.get(c["id"])) and binding["scope"] == ctx.scope_key}
     ctx.bound_calls = set(bindings)
-    ctx.composition_marks = {key: item["composition"] for key, item in bindings.items() if item["composition"]}
-    ctx.valid_compositions = {}
-    ctx.standard_web_calls = {key: item["standard_web_goal"] for key, item in bindings.items()
-                              if key in ctx.delegated_calls and item["standard_web_goal"]}
-    ctx.standard_web_goals = set(ctx.standard_web_calls.values())
-    ctx.lookup_history = [item["lookup"] for item in bindings.values() if isinstance(item["lookup"], dict)]
     ctx.takeovers = {key: item["takeover"] for key, item in bindings.items() if item["takeover"]}
     ctx.current_fact = all(goal.web for goal in ctx.goals)
     ctx.mixed_web = not ctx.current_fact and any(goal.web for goal in ctx.goals)
     ctx.direct_request = all(goal.direct for goal in ctx.goals)
-    ctx.local_text = "\n".join(g.text for g in ctx.goals if not g.web) if ctx.mixed_web else ctx.user_text
-    ctx.targets = clause_goals(ctx.user_text)
-    ctx.standard_numbers = {target.standard for target in ctx.targets if target.standard} or {
-        normalize_number(code.translate(_NUMBER_DASHES)) for code in _STANDARD_NUMBER.findall(ctx.user_text) if any(c.isdigit() for c in code)}
-    standard_request = _NO_STANDARD_LOOKUP.sub("", ctx.user_text)
-    ctx.standard = any(g.need == "standard" for g in ctx.goals) or bool(
-        standard_lookup(standard_request, ctx.targets or ctx.standard_numbers) and not SUPPLIED.search(ctx.local_text))
     ctx.local_only = local_sources_only(ctx.user_text)
-    ctx.explicit_lookup = bool(not ctx.direct_request and _EXPLICIT_LOOKUP.search(ctx.local_text.removeprefix(leading_greeting(ctx.local_text))) or ctx.current_fact or ctx.standard
-                           or (ctx.mixed_web and ctx.lead.web_search_enabled)) and not ctx.formal_draft
-    ctx.candidate_group = standard_candidate_group(ctx.goals) if isinstance(ctx.lead.operations, NdtTools) and not ctx.lead.operations.preview_only else None
+    ctx.candidate_group = standard_candidate_group(ctx.goals) if isinstance(ctx.operations, NdtTools) and not ctx.operations.preview_only else None
     ctx.goal_clauses = {
-        g.id: ctx.targets if len(ctx.goals) == 1 else clause_goals(USER_SUPPLEMENT.join(
-            [g.text, *g.worker_context, *(value for value, owners in zip(ctx.active_inputs[1:], ctx.supplement_owners) if g.id in owners)]))
-        for g in ctx.goals if ctx.standard or _document_goal_kind(g)
-    }
+        g.id: clause_goals(USER_SUPPLEMENT.join([g.text, *g.worker_context, *(value for value, owners in
+            zip(ctx.active_inputs[1:], ctx.supplement_owners) if g.id in owners)]), location=g.constraints.get("location", ()))
+        for g in ctx.goals if g.need == "standard" or g.output in {"plan", "report"}}
     if ctx.candidate_group:
         ctx.goal_clauses[ctx.candidate_group.clause_id] = (ctx.candidate_group.clause,)
-    ctx.check_clause_sources = ctx.standard or any(ctx.goal_clauses.values())
-    ctx.multiple_goals = len(ctx.goals) > 1 or not ctx.progress and declared_goal_count(ctx.original_goal, include_references=True) > 1
-    ctx.intake = (not ctx.delegated_calls and not ctx.progress and not ctx.ask_first and ctx.request.tool_choice != "research_review"
-               and not ctx.tool_history and (not ctx.lead.legacy or ctx.lead.project_intake or ctx.multiple_goals or explicit_official_catalog_lookup(ctx.original_goal) or not (
-                  ctx.formal_draft or ctx.standard or ctx.lead.mode in {"qa", "plan", "analysis", "report"} and _ENGINEERING_CONTENT.search(ctx.user_text))))
-    if ctx.task_contract is not None and ctx.task_contract["state"] == "pending_intake" and not ctx.ask_first and not ctx.plan_input_reply:
-        ctx.intake = ctx.request.tool_choice != "research_review"
+    ctx.targets = tuple(target for targets in ctx.goal_clauses.values() for target in targets)
+    ctx.standard = any(g.need == "standard" for g in ctx.goals)
+    ctx.formal_draft = any(g.output in {"plan", "report"} and g.operation in {"create", "update", "preview"} for g in ctx.goals)
+    ctx.document_kind = next((g.output for g in ctx.goals if g.output in {"plan", "report"}), None)
+    ctx.explicit_lookup = any(g.need in {"standard", "project", "public_source"} for g in ctx.goals)
+    ctx.intake = not (ctx.progress or ctx.tool_history or ctx.delegated_calls or ctx.plan_input_reply)
     ctx.intake_retry = ctx.feedback.get("intake", False)
     ctx.review_retry = ctx.feedback.get("review")
-    ctx.prior_review = FinalDeliveryVerdict.model_validate(ctx.review_retry["accepted"]) if isinstance(ctx.review_retry, dict) and "accepted" in ctx.review_retry else None
-    if ctx.lookup_history and ctx.prior_review is None and ctx.lookup_history[-1].get("completed"):
-        ctx.prior_review = FinalDeliveryVerdict(kind="professional", goal_results=ctx.lookup_history[-1]["completed"])
-    ctx.carried_ids = {row.goal_id for row in ctx.prior_review.goal_results} if ctx.prior_review else set()
     ctx.dispatch_feedback = ctx.feedback.get("dispatch") if isinstance(ctx.feedback.get("dispatch"), str) else None
     if ctx.dispatch_feedback:
         ctx.request = ctx.request.override(messages=[*ctx.request.messages, HumanMessage(name="dispatch_feedback", content=ctx.dispatch_feedback)])
-        ctx.intake = ctx.intake or not ctx.progress and not ctx.delegated_calls
-    ctx.intake = ctx.intake and not locked_tool(ctx.request)
-    ctx.corrected = bool(ctx.retry_counts.get("dispatch"))
     available = {getattr(t, "name", None) for t in ctx.request.tools}
-    ctx.action_available = ctx.lead.delegation_enabled and "ndt_action" in available
-    ctx.clarification_allowed = not ctx.no_questions and "ask_clarification" in available
+    ctx.action_available = ctx.delegation_enabled and "ndt_action" in available
+    ctx.clarification_allowed = "ask_clarification" in available
 
 
 async def prepare_intake(ctx):
-    if ctx.lead.legacy:
-        ctx.request = ctx.lead.intake_request(ctx.request, ctx.lead.project_intake)
-        return
-    approval, ledger = ctx.lead.approval_middleware, ctx.lead.research_run
-    ctx.stream_direct = (callable(ctx.stream_guard.get("publish_text"))
-                         and (not approval or approval.can_additional_model_call())
-                         and (not ledger or ledger.can_continue_work()))
-    answer = "只填目标，留空 answer，下一步直答。" if ctx.stream_direct else "同时填写 answer。"
-    ctx.request = select_tools(ctx.request, tools=[ctx.lead.route_tool], tool_choice=ctx.lead.route_tool.name,
+    approval = ctx.approval_middleware
+    can_continue = ((not approval or approval.can_additional_model_call()
+                     and approval.phase_info()["model_calls"] + 1 < ctx.control.app_config.subagents.approvals.max_model_calls_per_phase)
+                    and (not ctx.research_run or ctx.research_run.can_continue_work()))
+    answer = "可留空 answer 进入无工具直答。" if can_continue else "请在本次提交中填写 answer。"
+    ctx.request = select_tools(ctx.request, tools=[ctx.route_tool], tool_choice=ctx.route_tool.name,
         messages=[*ctx.request.messages, HumanMessage(name="goal_intake", content=
             f"先选择 mode。无需项目、查证、专业判断、额外材料或外部操作的单一普通问答，可用 direct_answer，填写一个 self_contained 的 answer 目标。{answer}"
-            "仅在必要信息缺失时用 clarify 并只填 question。其他请求用 delegate，只填 goals。"
+            "必要信息缺失时用 clarify 并填 question。仅询问既有文稿入口时用 document_help。其他请求用 delegate，只填 goals。"
             "按期望的独立结果定义 outcome，填写 outcome_basis、need、output、operation。task 逐字摘录连续用户原文；数据、条件、背景放在对应目标的 context，不额外列为目标。"
             "来源、引文、输出要求和查法用 source_requirement、citation_requirement、output_requirement、execution_method，只填 role、task、for_goals。"
             "for_goals、depends_on 引用 goals 中从 1 开始的位置。完整覆盖原文，保留独立分工与依赖。指定资料使用已授权 input_refs，写入仅限用户明确要求，预览用 preview。"
@@ -251,19 +252,21 @@ async def prepare_intake(ctx):
             + (f"\n上次校验未通过，请修正后完整重交。{ctx.intake_retry}" if ctx.intake_retry else ""))])
 
 
-async def prepare_clarification(ctx):
-    ctx.request = select_tools(ctx.request, tools=[t for t in ctx.request.tools if t.name == "ask_clarification"],
-        tool_choice="ask_clarification", messages=[*ctx.request.messages, HumanMessage(name="clarification_route",
-            content="用户要求先提问。本轮只询问完成原任务所缺的必要信息，等待用户回复。")])
-
-
 async def accept_route(ctx):
     route_error = ""
     decision = None
     if (ctx.intake and isinstance(ctx.message, AIMessage) and not ctx.message.invalid_tool_calls and len(ctx.message.tool_calls) == 1
-            and ctx.message.tool_calls[0]["name"] == ctx.lead.route_tool.name):
+            and ctx.message.tool_calls[0]["name"] == ctx.route_tool.name):
         try:
-            decision = ctx.lead.decode_route(ctx.message.tool_calls[0]["args"])
+            decision = IntakeRouteDecision.model_validate(ctx.message.tool_calls[0]["args"])
+            if decision.clarification_field and (decision.mode != "clarify" or not ctx.project_intake):
+                raise ValueError("Only a project clarification can request a plan title")
+            if decision.mode == "document_help":
+                if (decision.answer or decision.question or decision.goals or not any(
+                        isinstance(m, AIMessage) and DOCUMENT_BLOCK.search(m.text) for m in ctx.request.messages[:ctx.user_index])):
+                    raise ValueError("Document navigation requires an existing document and no additional task")
+                return ModelResponse(result=[AIMessage(content="请在对应回答末尾点击“查看正文”打开文稿。",
+                    additional_kwargs={"ndt_ui_help": True})])
             if decision.mode == "clarify":
                 if not ctx.clarification_allowed or decision.goals or decision.answer or not decision.question:
                     raise ValueError("澄清只允许提交一个必要问题。")
@@ -271,11 +274,15 @@ async def accept_route(ctx):
                 return None
             if not decision.goals or decision.question or decision.mode == "delegate" and decision.answer:
                 raise ValueError("委派或直答需明确目标，委派不能同时提交答复。")
-            if (ctx.lead.project_intake or ctx.coordination_version == 1) and any(r.role == "outcome" and (not r.output or not r.operation) for r in decision.goals):
+            if (ctx.project_intake or ctx.coordination_version == 1) and any(r.role == "outcome" and (not r.output or not r.operation) for r in decision.goals):
                 raise ValueError("Each project goal must declare its expected output and operation")
             assessed = assess_request(ctx.original_goal, decision.goals, supplements=ctx.active_inputs[1:],
-                                      clarification_prompts=ctx.clarification_prompts, honor_registered_scope=ctx.lead.project_intake,
+                                      clarification_prompts=ctx.clarification_prompts, honor_registered_scope=ctx.project_intake,
                                       coordination_version=ctx.coordination_version)
+            if any(goal.constraints.get("formal_document") and (
+                    len(assessed) != 1 or not goal.direct or goal.output != "answer" or goal.operation != "compose")
+                    for goal in assessed):
+                raise ValueError("Formal text requires one self-contained composition")
             selected = await bind_registered_specimens(ctx, assessed)
             if ctx.coordination_version == 1 and not ctx.control.store.project_id:
                 selected = tuple(replace(goal, need="unavailable",
@@ -285,20 +292,20 @@ async def accept_route(ctx):
                 check_direct_answer(ctx, selected, decision.answer)
             adopted_at_intake = None
             if (ctx.control is not None and ctx.task_contract is not None and ctx.task_contract["state"] == "pending_intake"
-                    and ctx.lead.plan_store is not None and len(selected) == 1):
+                    and ctx.plan_store is not None and len(selected) == 1):
                 from app.ndt.delivery_goals import _PLAN_ID
                 from app.ndt.task_contract import bind_plan_adoption
                 explicit_ids = {item.lower() for item in _PLAN_ID.findall(selected[0].text)}
                 candidate_id = next(iter(explicit_ids)) if len(explicit_ids) == 1 else None
                 if not explicit_ids and takeover_reference(selected, "0" * 32)[0]:
-                    recent, _ = await ctx.lead.plan_store.list(limit=1, offset=0)
+                    recent, _ = await ctx.plan_store.list(limit=1, offset=0)
                     candidate_id = recent[0].plan_id if recent else None
                 if candidate_id and (selection := takeover_reference(selected, candidate_id)[1]):
                     try:
-                        candidate = await ctx.lead.plan_store.read(candidate_id)
+                        candidate = await ctx.plan_store.read(candidate_id)
                     except (PlanNotFoundError, PlanConflictError, PermissionError) as exc:
                         raise ValueError("无法核对当前请求指明的计划，请确认原计划范围。") from exc
-                    adopted_goal = await bind_plan_adoption(ctx.control, ctx.lead.plan_store, candidate, selected[0], selection=selection)
+                    adopted_goal = await bind_plan_adoption(ctx.control, ctx.plan_store, candidate, selected[0], selection=selection)
                     selected = (adopted_goal,)
                     adopted_at_intake = candidate, selection
             if ctx.control is not None and ctx.task_contract is not None:
@@ -307,23 +314,22 @@ async def accept_route(ctx):
             ctx.goals = selected
             if decision.mode == "direct_answer":
                 if not decision.answer:
-                    # A second admission must pass the same model/phase reservations.
                     ctx.next_stage = "direct_answer"
                     ctx.progress = {"turn": ctx.user_turn_id}
-                    return ModelResponse(result=[AIMessage(content="", id=ctx.message.id, usage_metadata=ctx.message.usage_metadata)])
+                    return None
                 ctx.direct = (selected[0], decision.answer)
                 return None
-            possible = any(g.need != "unavailable" and (not g.web or ctx.lead.web_search_enabled) for g in selected)
+            possible = any(g.need != "unavailable" and (not g.web or ctx.web_search_enabled) for g in selected)
             if not possible or not ctx.action_available:
                 rows = [{"goal_id": g.id, "task": g.text, "answer": g.gap if g.need == "unavailable" else
-                         WEB_SEARCH_DISABLED_NOTICE if g.web and not ctx.lead.web_search_enabled else "本轮委派不可用，当前任务尚未执行。",
+                         WEB_SEARCH_DISABLED_NOTICE if g.web and not ctx.web_search_enabled else "本轮委派不可用，当前任务尚未执行。",
                          "status": "gap", "web": g.web, "source_call_ids": []} for g in selected]
                 return ModelResponse(result=[AIMessage(content="\n\n".join(dict.fromkeys(r["answer"] for r in rows)),
                     usage_metadata=ctx.message.usage_metadata, additional_kwargs={"ndt_delivery": {
                         "kind": "general", "goals": rows, "source_call_ids": [], "engineering_approval": False},
                          **({"delegation_delivery_gated": True, "ndt_delivery_failed": True} if possible else {}),
-                         **({"web_search_disabled": True} if all(g.web for g in selected) and not ctx.lead.web_search_enabled else {})})])
-            mark = legacy_progress(ctx, assessed) if ctx.lead.legacy else {"turn": ctx.user_turn_id}
+                         **({"web_search_disabled": True} if all(g.web for g in selected) and not ctx.web_search_enabled else {})})])
+            mark = {"turn": ctx.user_turn_id}
             if any(g.registered_specimen_scope for g in selected):
                 mark["registered_specimen_rows"] = {g.id: list(g.required_rows) for g in selected if g.registered_specimen_scope}
             ctx.progress = mark
@@ -349,68 +355,35 @@ async def accept_route(ctx):
                 ctx.control.state.setdefault("coordination_audit", []).append({"kind": "route_rejected",
                     "call_id": ctx.message.tool_calls[0].get("id"), "reason": route_error})
             await ctx.control.persist()
-    if ctx.intake and (ctx.coordination_version == 1 or not ctx.corrected or ctx.multiple_goals or ctx.lead.project_intake) and isinstance(ctx.message, AIMessage) and (
-            not ctx.lead.legacy or any(c["name"] == ctx.lead.route_tool.name for c in ctx.message.tool_calls)
-            or ctx.lead.project_intake and not any(c["name"] == "ask_clarification" for c in ctx.message.tool_calls)
-            or (ctx.multiple_goals or ctx.lead.project_intake) and any(c["name"] == "ndt_action" for c in ctx.message.tool_calls)):
-        # An unclassified answer cannot stand in for this turn's source assessment.
-        if not ctx.intake_retry and (ctx.lead.legacy or any(c["name"] == ctx.lead.route_tool.name for c in ctx.message.tool_calls)):
-            if route_error and decision is not None and ctx.coordination_version == 1:
-                # The failed tool call is suppressed. Return only bounded, user-authored
-                # excerpts and their ownership, never free-form model explanations.
-                previous = []
-                for index, route in enumerate(decision.goals, 1):
-                    entry = {"position": index, "role": route.role,
-                             "task": route.task[:120] if route.task in ctx.original_goal else None}
-                    if route.role == "outcome":
-                        entry["depends_on"] = route.depends_on
-                        entry["work_order"] = route.work_order
-                        entry["context"] = [part[:120] for part in route.context[:4] if part in ctx.original_goal]
-                    else:
-                        entry["for_goals"] = route.for_goals
-                    previous.append(entry)
-                route_error += ("\n上次未通过的分工草稿（仅供定位，task 只显示原文开头，空值表示未找到连续原文）。"
-                                "保留正确岗位和依赖。范围、条件或已知事实保留为相关岗位的 context，不另建岗位。调整顺序后重算位置引用。\n"
-                                + json.dumps(previous, ensure_ascii=False))
-            return ctx.retry("intake", ctx.message, route_error or True)
-        return ModelResponse(result=[AIMessage(content="未能把本轮所需能力与原请求对应起来，当前答复未通过核验。",
-            usage_metadata=ctx.message.usage_metadata,
-            additional_kwargs={"delegation_delivery_gated": True, "ndt_delivery_failed": True})])
+    if not any(c["name"] == ctx.route_tool.name for c in ctx.message.tool_calls):
+        return ModelResponse(result=[AIMessage(content="未通过本轮路由核验。", usage_metadata=ctx.message.usage_metadata, additional_kwargs={
+            "ndt_delivery_failed": True, "delegation_delivery_gated": True})])
+    return ctx.retry("intake", ctx.message, route_error or "请调用 route_request，仅提交一次结构化路由。")
 
 
 def allowed_text(answer):
-    return (0 < len(answer) <= 4000 and bool(answer.strip()) and not needs_receipt(answer)
-            and not any(pattern.search(answer) for pattern in (_DOCUMENT_CLAIM, _SAVED_DOCUMENT, _SENT_DRAFT))
-            and ":::ndt-" not in answer)
+    return 0 < len(answer) <= 4000 and bool(answer.strip()) and ":::ndt-" not in answer
 
 
 def check_direct_answer(ctx, goals, answer=None):
     contract = ctx.task_contract or {}
-    if (len(goals) != 1 or ctx.multiple_goals or ctx.formal_draft or ctx.standard
-            or needs_receipt(ctx.user_text) or ctx.standard_numbers
-            or ctx.explicit_lookup or ctx.targets or ctx.plan_input_reply or ctx.delegated_calls or ctx.tool_history
-            or ctx.lead.preview_source or getattr(ctx.lead.operations, "preview_only", False)
-            or contract.get("inputs") or contract.get("input_gaps") or getattr(ctx.lead.operations, "conversation_inputs", None)
-            or ctx.lead.mode in {"plan", "analysis", "report"} or ctx.active_inputs[1:]
-            or answer is not None and not (allowed_text(answer) or not answer and ctx.stream_direct)):
+    if (len(goals) != 1 or ctx.plan_input_reply or ctx.delegated_calls or ctx.tool_history
+            or ctx.preview_source or getattr(ctx.operations, "preview_only", False)
+            or contract.get("inputs") or contract.get("input_gaps") or getattr(ctx.operations, "conversation_inputs", None)
+            or ctx.mode in {"plan", "analysis", "report"} or ctx.active_inputs[1:]
+            or answer and not allowed_text(answer)):
         raise ValueError("该请求需要委派或核验证据。")
     goal = goals[0]
     if (not goal.direct or goal.output != "answer" or goal.operation not in {"read", "compose", "compute"}
-            or goal.input_refs or goal.depends_on or goal.delivery_target or goal.execution_methods or goal.delivery_requirements
+            or goal.constraints or goal.input_refs or goal.depends_on or goal.delivery_target or goal.execution_methods or goal.delivery_requirements
             or goal.source_context or goal.required_rows or goal.registered_specimen_scope or goal.work_order):
         raise ValueError("直答只适用于单个纯问答目标。")
 
-async def intake_node(state, runtime: Runtime[TurnContext]):
-    await prepare_intake(runtime.context)
-    return {"ndt_stage": "intake"}
 
-
-async def clarify_node(state, runtime: Runtime[TurnContext]):
-    ctx = runtime.context
-    if ctx.clarification:
-        call = {"name": "ask_clarification", "args": {"question": ctx.clarification, "clarification_type": "missing_info"},
-                "id": ctx.message.tool_calls[0]["id"]}
-        ctx.reply = ModelResponse(result=[clone_ai_message_with_tool_calls(ctx.message, [call], content="")])
-    else:
-        await prepare_clarification(ctx)
-    return {"ndt_stage": "clarify"}
+def clarification(ctx):
+    call = {"name": "ask_clarification", "args": {"question": ctx.clarification, "clarification_type": "missing_info"},
+            "id": ctx.message.tool_calls[0]["id"]}
+    message = clone_ai_message_with_tool_calls(ctx.message, [call], content="")
+    if ctx.message.tool_calls[0]["args"].get("clarification_field") == "plan_title":
+        message.additional_kwargs["ndt_plan_title_request"] = call["id"]
+    return ModelResponse(result=[message])

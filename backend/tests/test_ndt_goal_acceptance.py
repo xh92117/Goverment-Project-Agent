@@ -5,19 +5,19 @@ from types import SimpleNamespace
 import pytest
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-
-from app.ndt.agent import FormalDraftDelegationMiddleware, LeadDelivery
-from app.ndt.delivery_goals import GoalResult, RouteGoal, assemble_goals, assess_request, clause_goals, ground_clauses, user_goals
-from app.ndt.research import ResearchMiddleware, ResearchRun
-from app.ndt.web_access import research_question
-from deerflow.config.subagents_config import ResearchBudgetConfig
-from test_ndt_auto_delegation import TOOL, declaration, intake_decision, text_worker
+from test_ndt_auto_delegation import declaration, intake_decision, text_worker
 from test_ndt_collaboration_fixes import call, deliver, exchange
 from test_ndt_execution_plan import accepted_delivery
 from test_ndt_report_validation import receipt
 from test_ndt_review_20260917 import CaptureModel
 from test_ndt_stage4 import gateway as gateway
 from test_ndt_stage7 import ndt as ndt
+
+from app.ndt.agent import FormalDraftDelegationMiddleware, LeadDelivery
+from app.ndt.delivery_goals import GoalResult, RouteGoal, assemble_goals, assess_request, clause_goals, ground_clauses
+from app.ndt.research import ResearchMiddleware, ResearchRun
+from app.ndt.web_access import research_question
+from deerflow.config.subagents_config import ResearchBudgetConfig
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -46,7 +46,8 @@ def test_save_binds_current_or_legacy_receipt_to_its_own_body(ndt, legacy):
 
 
 def test_foreign_receipt_and_unusable_section_leave_completed_sibling():
-    goals = user_goals("核对项目资料，再查询材料清单，然后生成检测方案。")
+    goals = assess_request("核对项目资料，再查询材料清单，然后生成检测方案。", [
+        RouteGoal(task=task, need="expert") for task in ("核对项目资料", "再查询材料清单", "然后生成检测方案")])
     assert len(goals) == 3
     rows = [GoalResult(goal_id="g1", answer="已核对项目资料。", source_call_ids=["project"]),
             GoalResult(goal_id="g2", answer="借用项目回执作答。", source_call_ids=["project"]),
@@ -63,7 +64,8 @@ def test_foreign_receipt_and_unusable_section_leave_completed_sibling():
 
 
 def test_one_shared_verified_result_is_rendered_once_with_both_goal_statuses():
-    goals = user_goals("核对申请条件，另外确认办理期限。")
+    goals = assess_request("核对申请条件，另外确认办理期限。", [
+        RouteGoal(task=task, need="expert") for task in ("核对申请条件", "另外确认办理期限")])
     answer = "已核实申请条件，办理期限暂无依据。"
     candidate = LeadDelivery(kind="professional", goal_results=[
         GoalResult(goal_id=g.id, answer=answer, status="partial", source_call_ids=["lookup"]) for g in goals])
@@ -75,8 +77,8 @@ def test_one_shared_verified_result_is_rendered_once_with_both_goal_statuses():
 
 def test_local_preparation_only_sees_the_assigned_task():
     request_text = "请分别完成两件事。把我给的名单按姓氏排序，另外核实图书馆是否接受邮寄退书。"
-    goals = assess_request(request_text, [RouteGoal(task="把我给的名单按姓氏排序", need="expert"),
-        RouteGoal(task="核实图书馆是否接受邮寄退书", need="public_source")])
+    goals = assess_request(request_text, [RouteGoal(task="把我给的名单按姓氏排序", need="expert", context=["请分别完成两件事。"]),
+        RouteGoal(task="核实图书馆是否接受邮寄退书", need="public_source", context=["另外"])])
     assert [g.web for g in goals] == [False, True]
     assert goals[0].text == "把我给的名单按姓氏排序"
 
@@ -108,7 +110,8 @@ def test_an_explicitly_independent_request_cannot_disappear_at_intake():
     prompt = f"请分别完成两件事。{first}，再{second}。"
     with pytest.raises(ValueError, match="separately requested"):
         assess_request(prompt, [RouteGoal(task=first, need="self_contained")])
-    goals = assess_request(prompt, [RouteGoal(task=first, need="self_contained"), RouteGoal(task=second, need="project")])
+    goals = assess_request(prompt, [RouteGoal(task=first, need="self_contained", context=["请分别完成两件事。"]),
+                                      RouteGoal(task=second, need="project", context=["再"])])
     assert [g.need for g in goals] == ["self_contained", "project"]
 
 
@@ -162,7 +165,8 @@ def test_result_limits_bind_objects_across_reviews_without_dropping_fields_or_ot
 
 def test_registered_method_comes_from_project_receipt_when_standard_is_missing():
     question = "请分别核对当前项目登记的检测方法，以及演练规程 AUDIT-01 第8.6条。"
-    first, second = user_goals(question)
+    first, second = assess_request(question, [RouteGoal(task="请分别核对当前项目登记的检测方法", need="project"),
+        RouteGoal(task="以及演练规程 AUDIT-01 第8.6条。", need="standard")])
     value = accepted_delivery("项目已核对。", actions=[
         {"state": "succeeded", "operation": "project", "output_refs": {"registered_method": "impact_echo"}}])
     messages = exchange(question, value, {"operation": "delegate", "task": first.text, "user_goal_ids": ["g1"]})

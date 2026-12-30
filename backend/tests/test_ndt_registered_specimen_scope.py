@@ -21,7 +21,8 @@ from app.ndt.delivery_goals import RouteGoal, assess_request, bind_dispatch, res
     "Draft a plan for all specimens currently registered in this project",
 ])
 def test_explicit_full_scope_uses_authorized_rows(task):
-    goals = assess_request(task, [RouteGoal(task=task, need="project", output="plan", operation="preview")])
+    goals = assess_request(task, [RouteGoal(task=task, need="project", output="plan", operation="preview",
+        constraints={"all_registered": True})])
     resolved, = resolve_registered_project_specimens(goals, ["P-2", "P-1"])
     assert resolved.registered_specimen_scope
     assert resolved.required_rows == ("P-2", "P-1")
@@ -57,7 +58,7 @@ def test_explicit_subset_uses_its_own_rows(task):
 def test_scope_is_project_supplied_and_only_used_for_the_assigned_document():
     task, context, sibling = "起草检测方案", "检测范围：本项目登记的全部试件", "回顾现场数据格式"
     goals = assess_request(f"{task}。\n{context}。\n{sibling}", [
-        RouteGoal(task=task, context=[context], need="self_contained", output="plan", operation="preview"),
+        RouteGoal(task=task, context=[context], need="self_contained", output="plan", operation="preview", constraints={"all_registered": True}),
         RouteGoal(task=sibling, need="project", output="answer", operation="read"),
     ])
     first, other = resolve_registered_project_specimens(goals, ["C-1", "C-2"])
@@ -71,7 +72,7 @@ def test_scope_conflict_missing_registration_and_stale_scope_are_blocked():
     draft = "对本项目登记的全部试件起草方案，必须列明 P-3"
     data, standard = "据此处理数据", "查标准"
     goals = assess_request(f"{draft}。\n{data}。\n{standard}", [
-        RouteGoal(task=draft, need="project", output="plan", operation="preview", required_rows=["P-3"]),
+        RouteGoal(task=draft, need="project", output="plan", operation="preview", required_rows=["P-3"], constraints={"all_registered": True}),
         RouteGoal(task=data, need="project", output="analysis", operation="compute", depends_on=[1]),
         RouteGoal(task=standard, need="standard", output="standard_evidence", operation="read"),
     ])
@@ -80,7 +81,7 @@ def test_scope_conflict_missing_registration_and_stale_scope_are_blocked():
     assert "与本项目登记清单不一致" in resolved[0].reason
 
     draft = "为本项目登记的全部试件起草方案"
-    route = RouteGoal(task=draft, need="project", output="plan", operation="preview")
+    route = RouteGoal(task=draft, need="project", output="plan", operation="preview", constraints={"all_registered": True})
     goals = assess_request(draft, [route])
     missing, = resolve_registered_project_specimens(goals, None)
     assert missing.need == "unavailable" and "尚未登记" in missing.reason
@@ -98,12 +99,15 @@ def test_project_intake_uses_and_rechecks_server_registration(gateway, ndt):
     assert registered.status_code == 200, registered.text
     task = "请为本项目登记的全部试件起草检测方案"
     user = HumanMessage(content=task, id="registered-scope-turn")
+    # Keep this replay fixture on the historical envelope; the server binds the rows.
     proposed = AIMessage(content="", tool_calls=[{"id": "route", "name": "ndt_delivery", "args": {
-        "kind": "route", "routes": [{"role": "outcome", "outcome_basis": "需要回答本项问题或制作请求的成果", "task": task, "need": "project", "output": "plan", "operation": "preview"}],
+        "kind": "route", "routes": [{"role": "outcome", "outcome_basis": "起草覆盖登记范围的方案", "task": task,
+            "need": "project", "output": "plan", "operation": "preview", "constraints": {"all_registered": True}}],
     }}])
     middleware = FormalDraftDelegationMiddleware(operations=ndt, project_intake=True)
 
-    async def classify(_request):
+    async def classify(model_request):
+        assert proposed.tool_calls[0]["name"] in {t.name for t in model_request.tools}
         return ModelResponse(result=[proposed])
 
     progress = asyncio.run(middleware.awrap_model_call(request([user]), classify)).result[-1]

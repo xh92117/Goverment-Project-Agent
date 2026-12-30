@@ -190,13 +190,13 @@ def test_factory_routing_and_fixed_tools(ndt, monkeypatch):
     monkeypatch.setattr(agent, "load_agent_config", lambda *a, **k: AgentConfig(name="ndt", tool_groups=["bash"], skills=["bootstrap"]))
     monkeypatch.setattr(agent, "create_chat_model", lambda **kwargs: "model")
     monkeypatch.setattr("deerflow.agents.runtime.create_chat_model", lambda **kwargs: CaptureModel(responses=[]))
-    monkeypatch.setattr(agent, "create_agent", lambda **kwargs: kwargs)
+    monkeypatch.setattr(agent, "build_ndt_orchestrator", lambda **kwargs: kwargs)
     config = _make_app_config([_make_model("test", supports_thinking=False)])
     graph = agent.make_ndt_agent({"context": {"project_id": "ndt-project", "thread_id": "thread-a", "subagent_enabled": True, "is_bootstrap": True}}, app_config=config)
     assert {tool.name for tool in graph["tools"]} == {"ndt_action", "ask_clarification", "read_knowledge_handoff"}
     assert all(type(m).__name__ not in {"UploadsMiddleware", "ViewImageMiddleware"} for m in graph["middleware"])
     assert any(type(m).__name__ == "MemoryMiddleware" for m in graph["middleware"])
-    assert any(type(m).__name__ == "OrchestrationBridge" for m in graph["middleware"])
+    assert graph["project_intake"] is config.subagents.enabled and all(type(m).__name__ != "OrchestrationBridge" for m in graph["middleware"])
     assert "ndt-prompt-v4" in graph["system_prompt"]
 
 

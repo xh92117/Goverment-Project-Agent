@@ -8,17 +8,17 @@ from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-
-from app.ndt.agent import FormalDraftDelegationMiddleware
-from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime, DeliveryOnlyMiddleware
-from app.ndt.roles import ORCHESTRATOR_OPERATIONS
-from app.ndt.tools import NdtTools
 from test_ndt_auto_delegation import declaration
 from test_ndt_delegation_boundaries import app_config, call, control_for
 from test_ndt_goal_contract import dispatch, review, route
 from test_ndt_review_20260917 import CaptureModel, real_delegate
 from test_ndt_stage4 import gateway as gateway
 from test_ndt_stage7 import ndt as ndt
+
+from app.ndt.agent import FormalDraftDelegationMiddleware
+from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime, DeliveryOnlyMiddleware
+from app.ndt.roles import ORCHESTRATOR_OPERATIONS
+from app.ndt.tools import NdtTools
 
 
 @pytest.mark.parametrize("proposal", ["汇总本周用量", "汇总本周用量，注明计量单位。请另写排班表。"])
@@ -92,7 +92,12 @@ def test_take_over_in_another_chat_then_restart_only_the_failed_final_node(ndt, 
                                 "answer_sha256": page["answer_sha256"], "note": "已阅读原始交付并核对数量。"}]}}, "accept")
                     return super()._generate(messages, *args, **kwargs)
 
-            lead = ReceivingLead(responses=[route(*goals, need="project"), inspect, AIMessage(content="")])
+            assignments = [{"role": "outcome", "need": "project", "task": text, "outcome_basis": text,
+                            "output": "answer", "operation": "read"} for text in goals]
+            assignments[-1].update(operation="execute_plan", constraints={"plan_selection": "unique"})
+            # The receiving chat restores an old message-only checkpoint.
+            intake = call("ndt_delivery", {"kind": "route", "routes": assignments}, "route")
+            lead = ReceivingLead(responses=[intake, inspect, AIMessage(content="")])
             graph = receiving_graph(lead, control, saver)
             with pytest.raises(RuntimeError, match="final provider interrupted"):
                 await graph.ainvoke(await control.prepare_input(graph, config, {"messages": [HumanMessage(content="；".join(goals))]}), config)
@@ -166,8 +171,9 @@ def test_rebuilt_lead_defers_extra_jobs_to_the_next_turn(ndt, monkeypatch, initi
 
 @pytest.mark.parametrize("read_project", [True, False])
 def test_mixed_worker_needs_local_evidence_for_a_project_goal(ndt, monkeypatch, read_project):
-    from app.ndt.research import ResearchMiddleware, ResearchRun
     from test_ndt_adaptive_research import BODY, URL, ReviewingCaptureModel, batch
+
+    from app.ndt.research import ResearchMiddleware, ResearchRun
 
     goal = "核对本项目的登记资料，并用公开目录核对适用范围"
     ledger = ResearchRun(app_config().subagents.research)

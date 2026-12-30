@@ -84,16 +84,23 @@ _STAGE_DELIVERY_PROMPT = (
 class StageProgress(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     outcome: Literal["complete", "partial", "blocked"] = Field(
-        description="complete: original request answered, including verified absence of requested evidence; remaining must be empty. partial: necessary original-task work is still executable with assigned tools and available data. blocked: required external data/confirmation is missing; hand off verified results and gaps without another execution stage. Never claim unsupported conclusions.")
+        description=("complete: original request answered, including verified absence of requested evidence; remaining must be "
+                     "empty. partial: necessary original-task work is still executable with assigned tools and available data. "
+                     "blocked: required external data/confirmation is missing; hand off verified results and gaps without "
+                     "another execution stage. Never claim unsupported conclusions."))
     summary: str = Field(min_length=1, max_length=4000, description="Verified delivery, source limitations and uncertainties. Limitations of the source are not automatically unfinished work.")
     result_body: Annotated[str, StringConstraints(strip_whitespace=False)] | None = Field(default=None,
         description="完整可交付正文，保留用户要求的格式；summary只作有界交接。新合同的纯文本complete必须填写本字段，不能用摘要代替正文。")
     remaining: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(max_length=16,
-        description="Only unfinished obligations of the original user request. Use [] when the requested explanation and its limitations have been delivered. Put optional follow-ups, absent source thresholds, and conditions for future engineering use in summary unless the original request requires resolving them.")
+        description=("Only unfinished obligations of the original user request. Use [] when the requested explanation and its "
+                     "limitations have been delivered. Put optional follow-ups, absent source thresholds, and conditions for "
+                     "future engineering use in summary unless the original request requires resolving them."))
     missing_inputs: list[PlanMissingInput] = Field(default_factory=list, max_length=8,
         description="仅受阻工单填写必要缺项。每项使用唯一字段键、可直接回答的具体问题及正确的缺项类型。")
     knowledge_claims: list[KnowledgeClaim] = Field(default_factory=list, max_length=64,
-        description="使用知识库时围绕原任务逐项提交关键结论、读取结果正文提供的 source_call_id（如 source_1）、连续原文 quote 和限制。同一片段的一项事实用一条陈述，不把整段逐句拆分或加入无关事实。不猜测调用编号。只可绑定成功读取的原文，不能绑定生成 Wiki 页。显式 Graph 检索命中关系路径时，至少一条关键结论必须填写 graph_search_call_id（复制搜索结果正文的 search_编号）及 graph_hit_index；所有路径出处须已读。未涉及知识库则为空。")
+        description=("使用知识库时围绕原任务逐项提交关键结论、读取结果正文提供的 source_call_id（如 source_1）、连续原文 quote "
+                     "和限制。同一片段的一项事实用一条陈述，不把整段逐句拆分或加入无关事实。不猜测调用编号。只可绑定成功读取的原文，不能绑定生成 Wiki 页。显式 Graph 检索命中关系路径时，至少一条关键结论必须填写 "
+                     "graph_search_call_id（复制搜索结果正文的 search_编号）及 graph_hit_index；所有路径出处须已读。未涉及知识库则为空。"))
     wiki_navigation: list[WikiNavigation] = Field(default_factory=list, max_length=8,
         description="关联阅读须提交实际读取的主题页和其 wiki.links 中关联页的 source_call_id。每个已打开的主题页及关联页均须原样读取其自身 wiki.sources 中至少一条出处；其他页面的出处不能代替。出处原文不能冒充关联页。")
     wiki_navigation_not_needed_reason: str = Field(default="", max_length=500,
@@ -122,6 +129,11 @@ class QualityStageProgress(StageProgress):
 class DocumentStageProgress(StageProgress):
     document_body: Annotated[str, StringConstraints(strip_whitespace=False)] = Field(max_length=15000,
         description="本次起草的完整 Markdown 业务正文，不含交接说明或 :::ndt-document 显示边界。不能仅在summary声称已输出；原任务不要求起草或无法起草时填空字符串并说明原因。结果无来源时保留待补充，不编造数值或工程结论。")
+
+
+class PlainTextStageProgress(StageProgress):
+    """Unscoped text workers can return a whole draft without guessing from their assignment."""
+    document_body: Annotated[str, StringConstraints(strip_whitespace=False)] | None = Field(default=None, min_length=1, max_length=15000)
 
 
 class CompleteDocumentStageProgress(DocumentStageProgress):
@@ -1147,9 +1159,10 @@ class ChildExecution:
 class ApprovalMiddleware(AgentMiddleware):
     """Checks every operation, without asking a model to approve every step."""
 
-    def __init__(self, runtime, *, child=None, delivery_tool=None):
+    def __init__(self, runtime, *, child=None, delivery_tool=None, graph_managed=False):
         self.control, self.child = runtime, child
         self.delivery_tool = delivery_tool
+        self.graph_managed = graph_managed
         self.first_step = None
         child_operations = getattr(child, "operations", None)
         self.document_preview = bool(child and child.info.get("document_preview") is True
@@ -1169,7 +1182,11 @@ class ApprovalMiddleware(AgentMiddleware):
                                      wiki_navigation_not_needed_reason: str = "", document_body: str | None = None,
                                      preview_sources: DocumentPreviewSources | None = None,
                                      findings: list[Finding] | None = None):
-                """Report actual stage delivery for lead review. complete: all original-task obligations are answered, including an explicit finding that requested evidence is absent; document source limitations in summary, not as invented unfinished work. partial: necessary work remains executable with the assigned tools and available data. blocked: required external data, permission or user input is missing; hand off verified results and gaps without requesting another execution stage. Never mark unsupported claims as complete."""
+                """Report actual stage delivery for lead review. complete: all original-task obligations are answered, including an explicit
+                finding that requested evidence is absent; document source limitations in summary, not as invented unfinished work. partial:
+                necessary work remains executable with the assigned tools and available data. blocked: required external data, permission or
+                user input is missing; hand off verified results and gaps without requesting another execution stage. Never mark unsupported
+                claims as complete."""
                 scoped_work_order = runtime.task_contract_ref is not None and bool(child.info.get("budget_goal_ids"))
                 if missing_inputs and not ((child.info.get("review_scope") or {}).get("node_id") or scoped_work_order):
                     return json.dumps({"status": "rejected", "reason": "invalid_stage_report",
@@ -1197,10 +1214,12 @@ class ApprovalMiddleware(AgentMiddleware):
                           "summary": summary[:4000], "remaining": gaps[:16], "knowledge_claims": checked["claims"],
                           "knowledge_access": checked["access_checks"]}
                 result_refs = getattr(runtime, "result_refs", None)
+                if self.ordinary_text_draft and document_body is not None and (not document_body.strip() or result_body is not None):
+                    return json.dumps({"status": "rejected", "reason": "invalid_document_body"})
                 if result_body is not None and result_refs is None:
                     return json.dumps({"status": "rejected", "reason": "result_contract_unavailable"})
                 if result_refs is not None and not self.document_kind and findings is None:
-                    body = document_body if self.ordinary_text_draft else result_body
+                    body = document_body if self.ordinary_text_draft and document_body else result_body
                     if outcome == "complete" and (not isinstance(body, str) or not body.strip()):
                         return json.dumps({"status": "rejected", "reason": "missing_result_body",
                             "message": "完整正文尚未提交；请在正文栏提供实际成果，summary不能代替。"}, ensure_ascii=False)
@@ -1241,7 +1260,9 @@ class ApprovalMiddleware(AgentMiddleware):
                     "max_knowledge_claims": 64, "note": "按原任务保留最少充分结论，合并同一片段不必要的逐句拆分；超过上限的必答内容须分批，不静默丢弃。只修订指出的问题，不重贴整份错误清单。"}, ensure_ascii=False)
 
             self.tools = [StructuredTool.from_function(coroutine=stage_progress,
-                args_schema=PreviewStageProgress if self.document_preview else CompleteDocumentStageProgress if self.ordinary_text_draft
+                args_schema=PreviewStageProgress if self.document_preview
+                else PlainTextStageProgress if self.ordinary_text_draft and runtime.task_contract is None
+                else CompleteDocumentStageProgress if self.ordinary_text_draft
                 else DocumentStageProgress if self.document_kind
                 else QualityStageProgress if child.info.get("expert_role") == "ndt-quality-reviewer" else StageProgress,
                 handle_validation_error=validation_feedback)]
@@ -1473,10 +1494,14 @@ class ApprovalMiddleware(AgentMiddleware):
         if handoff := self._single_step_handoff():
             # Web evidence may need its structured review before the final handoff.
             marker = "single_step_review_used" if handoff in {"research_progress", "research_review"} else "single_step_summary_used"
-            final_tools = [tool for tool in request.tools if getattr(tool, "name", None) == handoff]
-            if self.delivery_tool is not None and handoff == self.delivery_tool.name:
-                final_tools = [self.delivery_tool]
-            request = lock_tool(request, handoff, final_tools)
+            if self.graph_managed:
+                if request.tool_choice != handoff or [tool.name for tool in request.tools] != [handoff]:
+                    raise ApprovalConflict("当前阶段只允许完成已授权的复核或交付。")
+            else:
+                final_tools = [tool for tool in request.tools if getattr(tool, "name", None) == handoff]
+                if self.delivery_tool is not None and handoff == self.delivery_tool.name:
+                    final_tools = [self.delivery_tool]
+                request = lock_tool(request, handoff, final_tools)
         elif self.child and self.child.info.get("report_requested") and not self.child.info.get("stage_report"):
             report_tool = next(tool for tool in request.tools if getattr(tool, "name", None) == "stage_progress")
             request = lock_tool(request, "stage_progress", [report_tool], choice={"type": "function", "function": {"name": "stage_progress"}})
@@ -1800,10 +1825,11 @@ class ApprovalMiddleware(AgentMiddleware):
                         "message": "仅可读取本工单指定的原始网址，未执行搜索或访问其他页面。"}, ensure_ascii=False),
                         tool_call_id=call["id"], name=call["name"], status="error")
             reads = project_read_scope(contract, goal_ids)
-            if reads and operation not in reads:
+            if reads is not None and operation not in reads:
                 return ToolMessage(content=json.dumps({"state": "failed", "error_code": "permission_denied",
                     "reason": "project_registration_only" if reads == {"project"} else "project_source_scope",
-                    "effect_status": "not_started", "message": "本工单仅允许读取：" + ", ".join(sorted(reads))},
+                    "effect_status": "not_started", "message": ("本工单仅允许读取：" + ", ".join(sorted(reads))
+                        if reads else "当前工单未绑定项目读取范围，未执行操作。请重新确认所需的项目来源。")},
                     ensure_ascii=False), tool_call_id=call["id"], name=call["name"], status="error")
             if uses_only_conversation_inputs(contract, goal_ids):
                 return ToolMessage(content=json.dumps({"state": "failed", "error_code": "permission_denied",

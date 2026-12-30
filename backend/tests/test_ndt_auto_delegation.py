@@ -6,17 +6,18 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain.agents import create_agent
+from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
+from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import Field
 
 from app.ndt.agent import FormalDraftDelegationMiddleware
 from app.ndt.experts import standalone_delegate_tool
+from app.ndt.orchestrator.graph import build_ndt_orchestrator
 from deerflow.runtime.runs.worker import FinalResponseError
-
 
 PROMPT = "请编写一段面向内部员工的正式通知，提醒提交月度工作总结，并给出简短标题；不要使用外部资料。"
 TOOL = StructuredTool.from_function(lambda action: action, name="ndt_action", description="NDT action")
@@ -66,13 +67,29 @@ def run(messages, answer, tools=None, *, trusted=True, web=False):
     return captured[0], result.result[-1]
 
 
+class DraftLead(FakeMessagesListChatModel):
+    choices: list = Field(default_factory=list)
+
+    def bind_tools(self, tools, **kwargs):
+        self.choices.append(kwargs["tool_choice"])
+        assert [t.name for t in tools] == [kwargs["tool_choice"]]
+        assert kwargs["stream"] is False
+        return self
+
+
+def draft_route():
+    return AIMessage(content="提前写出的通知正文", tool_calls=[{"name": "route_request", "id": "draft", "args": {
+        "mode": "delegate", "goals": [{"role": "outcome", "task": PROMPT, "outcome_basis": "起草正式通知",
+            "need": "self_contained", "output": "answer", "operation": "compose", "constraints": {"formal_document": True}}]}}])
+
+
 @pytest.mark.parametrize("prompt", [PROMPT, "请写一段说明本月安排的正式通知。"])
 def test_formal_draft_forces_delegation_and_blocks_direct_model_text(prompt):
     original = AIMessage(content="关于提交月度工作总结的通知：请于周五提交。", usage_metadata={"input_tokens": 7, "output_tokens": 8, "total_tokens": 15})
-    routed, answer = run([HumanMessage(content=prompt)], original)
-    assert routed.tool_choice == "ndt_action"
-    assert [tool.name for tool in routed.tools] == ["ndt_action"]
-    assert routed.model_settings["stream"] is False
+    lead = DraftLead(responses=[original])
+    graph = build_ndt_orchestrator(model=lead, tools=[TOOL])
+    answer = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=prompt)]}))["messages"][-1]
+    assert lead.choices == ["route_request"]
     assert "周五" not in answer.content
     assert answer.additional_kwargs["delegation_delivery_gated"] is True
     assert answer.usage_metadata == original.usage_metadata
@@ -80,20 +97,21 @@ def test_formal_draft_forces_delegation_and_blocks_direct_model_text(prompt):
 
 @pytest.mark.parametrize("kind", ["formal_document", "general", "professional"])
 def test_valid_delegation_call_and_completed_receipt_allow_reviewed_delivery(kind):
-    call = {"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "role": "通知起草人", "task": PROMPT}}, "id": "draft"}
-    first = AIMessage(content="提前写出的通知正文", tool_calls=[call])
-    routed, answer = run([HumanMessage(content=PROMPT)], first)
-    assert routed.tool_choice == "ndt_action"
-    assert answer.tool_calls[0]["args"]["action"] == {**call["args"]["action"], "user_goal_ids": ["g1"]}
-    assert answer.content == ""
+    from test_ndt_orchestrator_graph import submit_delivery
 
-    receipt = ToolMessage(name="ndt_action", tool_call_id="draft", content=json.dumps({"state": "succeeded", "data": {"execution_status": "completed", "answer": "通知草稿", "delegation_receipt": {"schema_version": "ndt-delegation-receipt-v1"}}}))
+    seen = []
     text = "关于提交月度工作总结的通知：提交时间待确认。"
-    final = declaration(kind, text, "draft")
-    routed, answer = run([HumanMessage(content=PROMPT), answer, receipt], final)
-    assert routed.tool_choice == "ndt_delivery"
-    assert [tool.name for tool in routed.tools] == ["ndt_delivery"]
+    lead = DraftLead(responses=[draft_route(), submit_delivery(kind, text, "draft")])
+    graph = build_ndt_orchestrator(model=lead, tools=[text_worker("通知草稿", seen)])
+    messages = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=PROMPT)]}))["messages"]
+    assert lead.choices == ["route_request", "submit_delivery"]
+    assert seen == [{"operation": "delegate_temporary", "role": "临时任务执行者", "task": PROMPT, "tools": [], "user_goal_ids": ["g1"]}]
+    order, = [m for m in messages if isinstance(m, AIMessage) and m.tool_calls]
+    assert order.tool_calls[0]["args"]["action"] == seen[0] and order.content == ""
+    assert all("提前写出的通知正文" not in m.text for m in messages)
+    answer = messages[-1]
     assert answer.additional_kwargs["ndt_delivery"]["kind"] == "formal_document"
+    assert answer.additional_kwargs["ndt_delivery"]["source_call_ids"] == ["draft"]
     assert answer.content == text
 
 
@@ -146,9 +164,10 @@ def test_intake_routes_a_simple_goal_without_publishing_legacy_answer():
 
 
 def test_compiled_simple_answers_require_a_worker_then_lead_review():
+    from test_ndt_review_20260917 import CaptureModel
+
     from app.ndt.research import ResearchMiddleware, ResearchRun
     from deerflow.config.subagents_config import ResearchBudgetConfig
-    from test_ndt_review_20260917 import CaptureModel
 
     async def exercise():
         for question, answer in [("2 加 2 等于多少？", "等于 4。"), ("什么是工作清单？", "工作清单是待完成事项的列表。"),
@@ -169,8 +188,9 @@ def test_compiled_simple_answers_require_a_worker_then_lead_review():
 
 
 def test_repeated_failure_blocks_same_arguments_but_allows_a_different_route():
-    from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
     from test_ndt_review_20260917 import CaptureModel
+
+    from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
 
     async def exercise():
         queried = []
@@ -379,45 +399,43 @@ def test_web_worker_receives_only_its_assigned_scope_on_every_turn():
 
 
 def test_missing_delegation_tool_fails_closed():
-    routed, answer = run([HumanMessage(content=PROMPT)], AIMessage(content="虚构通知正文"), tools=[])
-    assert routed.tool_choice is None
-    assert routed.model_settings["stream"] is False
-    assert "虚构" not in answer.content
+    lead = DraftLead(responses=[draft_route()])
+    graph = build_ndt_orchestrator(model=lead, tools=[])
+    answer = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=PROMPT)]}))["messages"][-1]
+    assert lead.choices == ["route_request"]
+    assert not answer.tool_calls and answer.additional_kwargs["ndt_delivery_failed"]
+    assert "提前写出" not in answer.content
 
 
 @pytest.mark.parametrize("retry", [False, True])
 def test_compiled_agent_executes_delegation_before_formal_delivery(retry):
-    class ScriptedModel(FakeMessagesListChatModel):
-        choices: list = Field(default_factory=list)
+    from test_ndt_orchestrator_graph import submit_delivery
 
-        def bind_tools(self, tools, **kwargs):
-            self.choices.append(kwargs.get("tool_choice"))
-            return self
-
-    model = ScriptedModel(responses=[
-        AIMessage(content="", tool_calls=[{"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "task": PROMPT}}, "id": "draft"}]),
+    model = DraftLead(responses=[draft_route(),
         *([AIMessage(content="没有交付声明的草稿")] if retry else []),
-        declaration("formal_document", "已复核：提交时间待确认。", "draft"),
-    ])
-    tool = StructuredTool.from_function(
-        lambda action: json.dumps({"state": "succeeded", "data": {"execution_status": "completed", "answer": "通知草稿", "delegation_receipt": {"schema_version": "ndt-delegation-receipt-v1"}}}),
-        name="ndt_action", description="NDT action",
-    )
-    graph = create_agent(model, tools=[tool], middleware=[FormalDraftDelegationMiddleware()])
-    result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=PROMPT)]}))
-    assert model.choices == ["ndt_action"] + ["ndt_delivery"] * (2 if retry else 1)
+        submit_delivery("formal_document", "已复核：提交时间待确认。", "draft")])
+    seen = []
+    graph = build_ndt_orchestrator(model=model, tools=[text_worker("通知草稿", seen)], checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "notice"}}
+
+    async def exercise():
+        start = {"messages": [HumanMessage(content=PROMPT)]}
+        if retry:
+            with pytest.raises(FinalResponseError):
+                await graph.ainvoke(start, config)
+            start = None
+        return await graph.ainvoke(start, config)
+
+    result = asyncio.run(exercise())
+    assert model.choices == ["route_request"] + ["submit_delivery"] * (2 if retry else 1)
     assert result["messages"][-1].content == "已复核：提交时间待确认。"
-    assert sum(isinstance(message, ToolMessage) for message in result["messages"]) == 1
+    assert len(seen) == sum(isinstance(message, ToolMessage) for message in result["messages"]) == 1
+    assert "没有交付声明的草稿" not in str(result["messages"])
 
 
 @pytest.mark.parametrize("worker_result", ["draft", "status_only", "sent_claim", "read_artifact", "ambiguous"])
 def test_standalone_notice_delivers_only_a_unique_complete_text_only_receipt(worker_result):
-    class ScriptedModel(FakeMessagesListChatModel):
-        choices: list = Field(default_factory=list)
-
-        def bind_tools(self, tools, **kwargs):
-            self.choices.append(kwargs.get("tool_choice"))
-            return self
+    from test_ndt_orchestrator_graph import route_request, submit_delivery
 
     bodies = {"draft": "会议通知\n\n| 事项 | 安排 |\n| --- | --- |\n| 时间和地点 | 待确认 |",
               "status_only": "已完成会议通知。", "sent_claim": "会议通知\n已经成功发送通知。",
@@ -425,8 +443,6 @@ def test_standalone_notice_delivers_only_a_unique_complete_text_only_receipt(wor
     body = bodies[worker_result]
     call = {"name": "ndt_action", "args": {"action": {"operation": "delegate_temporary", "task": PROMPT, "tools": []}}, "id": "draft"}
     calls = [call, {**call, "id": "other"}] if worker_result == "ambiguous" else [call]
-    model = ScriptedModel(responses=[AIMessage(content="", tool_calls=calls),
-                                     declaration("formal_document", "复核后的答复。", "draft")])
     receipt = {"schema_version": "ndt-delegation-receipt-v1", "expert": "temporary",
                "tool_results": {"by_name": {"stage_progress": 1}}}
     if worker_result == "read_artifact":
@@ -435,60 +451,96 @@ def test_standalone_notice_delivers_only_a_unique_complete_text_only_receipt(wor
         "execution_status": "completed", "stage_outcome": "complete", "stage_remaining": [],
         "answer": body, "delegation_receipt": receipt,
         **({"document_body": body} if worker_result != "status_only" else {})}}, name="ndt_action", description="Draft notice")
-    graph = create_agent(model, tools=[tool], middleware=[FormalDraftDelegationMiddleware()])
-    messages = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=PROMPT)]}))["messages"]
-    assert sum(isinstance(message, ToolMessage) for message in messages) == len(calls)
-    assert messages[-1].additional_kwargs["ndt_delivery"]["source_call_ids"] == ["draft"]
-    assert model.choices == (["ndt_action"] if worker_result == "draft" else ["ndt_action", "ndt_delivery"])
-    assert messages[-1].text == (body if worker_result == "draft" else "复核后的答复。")
+
+    def reviewed(text):
+        model = DraftLead(responses=[route_request(PROMPT, "expert"), AIMessage(content="", tool_calls=calls),
+                                     submit_delivery("formal_document", text, "draft")])
+        graph = build_ndt_orchestrator(model=model, tools=[tool])
+        messages = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=PROMPT)]}))["messages"]
+        assert sum(isinstance(message, ToolMessage) for message in messages) == len(calls)
+        assert messages[-1].additional_kwargs["ndt_delivery"]["source_call_ids"] == ["draft"]
+        assert model.choices == ["route_request", "ndt_action", "submit_delivery"]
+        assert all(not m.text for m in messages[:-1] if isinstance(m, AIMessage))
+        return messages[-1].text
+
+    # No raw worker text can replace a reviewed response, even with a single draft.
+    assert reviewed("复核后的答复。") == "复核后的答复。"
+    if worker_result == "draft":
+        assert reviewed(body) == body
 
 
 def test_query_plan_can_review_research_then_resume_before_delivery():
+    from test_ndt_execution_plan import accepted_delivery
+
     from app.ndt.research import ResearchMiddleware, ResearchRun
+    from app.ndt.tools import PlanInput
     from deerflow.config.subagents_config import ResearchBudgetConfig
 
+    question, citation = "请查询最新政策适用范围", "附上来源"
+    url = "https://example.com/policy"
+    plan_id = uuid4().hex
+    start = {"operation": "plan", "nodes": [{"node_id": "policy", "worker": "temporary", "role": "政策核验",
+             "acceptance": "tool_executed", "required_tools": ["web_fetch"],
+             "user_goal_ids": ["g1"], "task": question, "tools": ["web_fetch"], "research_goals": [question]}]}
+    resume = {"operation": "plan", "resume_plan_id": plan_id, "expected_revision": 1}
     research_run = ResearchRun(ResearchBudgetConfig())
-    batch = research_run.begin(research_id=None, binding=("owner", "task"), goals=["政策适用范围"],
-                               assignment="查询政策", limits={"web_fetch": 1})
+    batch = research_run.begin(research_id=None, binding=("owner", "task"), goals=[question],
+                               assignment=question, limits={"web_fetch": 1})
     body = "该政策适用于本地区公开检测业务。"
-    evidence_id = batch.source("https://example.com/policy", body)
+    evidence_id = batch.source(url, body)
+    ref = {"research_id": batch.task.research_id, "batch": 1}
+    claim = {"goal_id": "g1", "evidence_id": evidence_id, "quote": body}
+    node = {"node_id": "policy", "worker": "temporary", "execution_task": question, "user_goal_ids": ["g1"]}
 
     async def plan(action: dict):
-        if action.get("resume_plan_id"):
-            assert batch.task.review is not None
-            return {"state": "succeeded", "data": {"status": "completed", "reviewed_nodes": ["policy"],
-                "nodes": [{"node_id": "policy", "state": "completed", "execution_task": "请查询最新政策适用范围", "user_goal_ids": ["g1"], "data": {"execution_status": "completed", "answer": body, "delegation_receipt": {
-                    "schema_version": "ndt-delegation-receipt-v1", "tool_results": {"by_name": {"web_fetch": 1}}}}}]}}
-        await batch.progress_tool().ainvoke({"outcome": "complete", "summary": body,
-                                            "claims": [{"goal_id": "g1", "evidence_id": evidence_id, "quote": body}]})
+        order = PlanInput.model_validate(action)
+        if order.resume_plan_id:
+            assert order.resume_plan_id == plan_id and order.expected_revision == 1
+            assert batch.task.review is not None and batch.task.review["batch"] == 1
+            assert research_run.reviewed_handoff(ref)[0] == "complete"
+            return {"state": "succeeded", "data": {"plan_id": plan_id, "revision": 2, "status": "completed",
+                    "reviewed_nodes": ["policy"], "nodes": [{**node, "state": "completed"}]}}
+        worker, = order.nodes
+        assert worker.node_id == "policy" and worker.user_goal_ids == ["g1"] and "web_fetch" in worker.tools
+        await batch.progress_tool().ainvoke({"outcome": "complete", "summary": body, "claims": [claim]})
         batch.close()
-        return {"state": "blocked", "data": {"status": "review_required"}}
+        node["data"] = accepted_delivery(body, research=batch.result(body), tool_calls=1)
+        node["data"]["delegation_receipt"]["tool_results"] = {"by_name": {"web_fetch": 1}}
+        assert research_run.reviewed_handoff(ref)[0] is None
+        # Historical plan replies predate answer_sha256. The saved node still needs a full research review.
+        return {"state": "blocked", "data": {"plan_id": plan_id, "revision": 1, "status": "review_required",
+                "nodes": [{**node, "state": "review_required"}]}}
 
-    review = {"reviews": [{"research_id": batch.task.research_id, "batch": 1, "decisions": [{
-        "claim_index": 0, "verdict": "supported", "statement": body, "source_kind": "document",
-        "support_level": "body", "reason": "原文直接说明适用范围。",
-    }]}]}
+    support = {"statement": body, "source_kind": "document", "support_level": "body", "reason": "原文直接说明适用范围。"}
+    review = {"decisions": [{"claim_index": 0, "verdict": "supported", **support}], "goal_evidence": [{**claim, **support}]}
+    route = intake_decision(question, "public_source")
+    route.tool_calls[0]["args"]["routes"].append({"role": "citation_requirement", "task": citation, "for_goals": [1]})
 
     class ScriptedModel(FakeMessagesListChatModel):
         def bind_tools(self, tools, **kwargs):
             return self
 
     model = ScriptedModel(responses=[
-        AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": "plan", "args": {"action": {"operation": "plan"}}}]),
+        route,
+        AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": "plan", "args": {"action": start}}]),
         AIMessage(content="不得提前交付", tool_calls=[{"name": "research_review", "id": "review", "args": review}]),
-        AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": "resume", "args": {"action": {"operation": "plan", "resume_plan_id": "saved"}}}]),
-        declaration("professional", body + " https://example.com/policy", "resume"),
+        AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": "resume", "args": {"action": resume}}]),
+        declaration("professional", body + " " + url, "resume"),
     ])
     tool = StructuredTool.from_function(coroutine=plan, name="ndt_action", description="Execute or resume plan")
-    graph = create_agent(model, tools=[tool], middleware=[ResearchMiddleware(research_run, lead=True), FormalDraftDelegationMiddleware()])
+    graph = create_agent(model, tools=[tool], middleware=[ResearchMiddleware(research_run, lead=True),
+                         FormalDraftDelegationMiddleware(research_run, web_search_enabled=True)])
     try:
-        result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="请查询最新政策适用范围")]}))
-        assert result["messages"][-1].text == body + " https://example.com/policy"
+        result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=question + "，" + citation)]}))
+        final = result["messages"][-1]
+        assert final.text == f"{body} 原文「{body}」[来源]({url})"
+        delivery = final.additional_kwargs["ndt_delivery"]
+        assert delivery["source_call_ids"] == ["resume"] and delivery["research_ids"] == [ref["research_id"]]
         assert not research_run.pending_reviews()
         review_message = next(message for message in result["messages"] if isinstance(message, AIMessage)
                               and any(call["name"] == "research_review" for call in message.tool_calls))
         assert review_message.content == ""
-        assert any(isinstance(message, ToolMessage) and message.tool_call_id == "resume" for message in result["messages"])
+        assert [m.tool_call_id for m in result["messages"] if isinstance(m, ToolMessage)] == ["plan", "review", "resume"]
     finally:
         batch.close()
 

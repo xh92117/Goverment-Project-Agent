@@ -5,22 +5,14 @@ import re
 
 from app.ndt.goal_clauses import standard_candidate_group
 from app.ndt.goal_scope import (
-    _ACCESS_LIMIT,
-    _CONVERSATION_REPLY,
     _DOCUMENT_OUTPUTS,
     _DOCUMENT_WRITE_BY_INTENT,
-    _FINAL_PRESENTATION,
     _INDEPENDENT_WORKER_QUOTES,
-    _INDEPENDENT_WORKERS,
-    _PROJECT_REGISTRY,
-    _REGISTERED_ITEMS,
-    _REGISTRATION,
     _SOURCE_CONTEXT,
     _WORK_STEP,
     USER_SUPPLEMENT,
     _has_scope,
     _lead_only_boundary,
-    _ordinal_number,
     worker_scope,
 )
 from app.ndt.goal_tables import shared_table_requirements
@@ -218,34 +210,38 @@ def bind_dispatch(goals, action, *, supplements=(), supplement_owners=(), contin
             task = task.removesuffix(dependencies) + dependencies
         if len(task) > 12000:
             raise ValueError("The bounded delegation is too long; split the work")
-        if failed_research and not node.get("write_operations") and not node.get("required_operations") and set(node.get("tools") or ()) <= {"web_search", "web_fetch"}:
-            for rid, (failed_ids, failed_task) in failed_research.items():
-                if set(ids) != failed_ids:
-                    continue
-                if operation != "plan" and untried_public:
-                    raise ValueError(f"先派发尚未尝试的公开目标 {', '.join(sorted(untried_public))}，再根据已读正文决定是否续查。")
-                new_plan_step = classified_plan and (node.get("depends_on") or _WORK_STEP in task and task != failed_task)
-                if not new_plan_step and (not node.get("research_id") or node.get("research_id") == rid and task == failed_task):
-                    raise ValueError(f"此项目标已有失败回执 {rid}。先处理其他目标并复核已读正文；确有新路径时沿用该 research_id，写明不同的步骤。")
-        if operation in {"plan", "delegate"}:
-            producers = [g for g in selected if _is_document_producer(g, node, direct=operation == "delegate")]
-            if len(producers) > 1:
-                raise ValueError("Separate document deliveries into distinct assignments")
-            worker = node.get("worker" if operation == "plan" else "expert")
-            document_kind = EXPERT_DRAFT_KINDS.get(worker) if isinstance(worker, str) else None
-            writes = node.get("required_operations" if operation == "plan" else "write_operations") or ()
-            draft_writes = {name for name in _DOCUMENT_WRITE_BY_INTENT.values() if name in writes}
-            if draft_writes and any(_document_delivery(g) and g.output == document_kind for g in selected):
-                if not producers or draft_writes != {_DOCUMENT_WRITE_BY_INTENT.get(producers[0].operation)}:
-                    raise ValueError("Draft write differs from the user's requested document operation")
-            if producers:
-                g = producers[0]
-                node["document_acceptance"] = {"kind": g.output, "intent": g.operation, "required_rows": list(g.required_rows)}
-                if getattr(g, "registered_specimen_scope", False):
-                    node["document_acceptance"]["registered_specimen_scope"] = True
+        _check_node(node, selected, operation, failed_research, untried_public, ids, classified_plan, task)
         bound.append({**node, "user_goal_ids": [g.id for g in selected], "task": task})
     _verify_dispatch_dependencies(by_id, bound, operation=operation, candidate_group=candidate_group)
     return {**action, "nodes": bound} if operation == "plan" else bound[0]
+
+
+def _check_node(node, selected, operation, failed_research, untried_public, ids, classified_plan, task):
+    if failed_research and not node.get("write_operations") and not node.get("required_operations") and set(node.get("tools") or ()) <= {"web_search", "web_fetch"}:
+        for rid, (failed_ids, failed_task) in failed_research.items():
+            if set(ids) != failed_ids:
+                continue
+            if operation != "plan" and untried_public:
+                raise ValueError(f"先派发尚未尝试的公开目标 {', '.join(sorted(untried_public))}，再根据已读正文决定是否续查。")
+            new_plan_step = classified_plan and (node.get("depends_on") or _WORK_STEP in task and task != failed_task)
+            if not new_plan_step and (not node.get("research_id") or node.get("research_id") == rid and task == failed_task):
+                raise ValueError(f"此项目标已有失败回执 {rid}。先处理其他目标并复核已读正文；确有新路径时沿用该 research_id，写明不同的步骤。")
+    if operation in {"plan", "delegate"}:
+        producers = [g for g in selected if _is_document_producer(g, node, direct=operation == "delegate")]
+        if len(producers) > 1:
+            raise ValueError("Separate document deliveries into distinct assignments")
+        worker = node.get("worker" if operation == "plan" else "expert")
+        document_kind = EXPERT_DRAFT_KINDS.get(worker) if isinstance(worker, str) else None
+        writes = node.get("required_operations" if operation == "plan" else "write_operations") or ()
+        draft_writes = {name for name in _DOCUMENT_WRITE_BY_INTENT.values() if name in writes}
+        if draft_writes and any(_document_delivery(g) and g.output == document_kind for g in selected):
+            if not producers or draft_writes != {_DOCUMENT_WRITE_BY_INTENT.get(producers[0].operation)}:
+                raise ValueError("Draft write differs from the user's requested document operation")
+        if producers:
+            g = producers[0]
+            node["document_acceptance"] = {"kind": g.output, "intent": g.operation, "required_rows": list(g.required_rows)}
+            if getattr(g, "registered_specimen_scope", False):
+                node["document_acceptance"]["registered_specimen_scope"] = True
 
 
 def _document_delivery(goal):
@@ -266,24 +262,8 @@ def _is_document_producer(goal, node, *, direct=False):
     return _DOCUMENT_WRITE_BY_INTENT[goal.operation] in (node.get("write_operations" if direct else "required_operations") or [])
 
 
-def _independent_worker_count(goals):
-    """Keep an explicit worker-count instruction in the authored assignment."""
-    instructions = (text for goal in goals for text in (goal.text, *goal.execution_methods, *goal.worker_context))
-    return max((_ordinal_number(next(value for value in m.groups() if value)) for text in instructions
-                for m in _INDEPENDENT_WORKERS.finditer(_INDEPENDENT_WORKER_QUOTES.sub(" ", worker_scope(text)))), default=0)
-
-
-def _parallel_stage(goals, count):
-    """Independent workers may start after a common predecessor."""
-    groups = {}
-    for goal in goals:
-        key = frozenset(goal.depends_on)
-        groups[key] = groups.get(key, 0) + 1
-    return max(groups.values(), default=0) >= count
-
-
 def _separate_workers(goals):
-    return _independent_worker_count(goals) >= 2 or len(goals) > 1 and any(g.work_order for g in goals)
+    return len(goals) > 1 and any(g.work_order for g in goals)
 
 
 def local_answer_component(goals):
@@ -293,48 +273,26 @@ def local_answer_component(goals):
         and goal.operation in {"read", "compose", "compute"} and set(goal.depends_on) <= ids for goal in goals)
 
 
-def _requested_project_sources(value):
-    visible = _INDEPENDENT_WORKER_QUOTES.sub(" ", worker_scope(value))
-    return "\n".join(clause for clause in re.split(r"[，,。；;！？\n]", visible)
-                     if not re.match(r"\s*(?:并且?|也)?(?:请)?(?:不要|禁止|不得|无需|勿|不能|不允许|不[查读取访用])", clause))
+_PROJECT_READ_LIMIT = re.compile(r"(?:仅|只|限)[^。；;\n]{0,12}(?:本|当前)(?:项目|工程)\s*(?P<registry>(?:试件)?登记(?=\s*(?:[，,。；;]|$)))?")
 
 
-def project_read_ceiling(text, context=(), *, analysis=False):
-    """User-authored source limits are ceilings, not required operations in the plan."""
-    if analysis:
-        visible = "\n".join(_INDEPENDENT_WORKER_QUOTES.sub(" ", worker_scope(part)) for part in (text, *context))
-        for clause in re.split(r"[。；;，,\n]", visible):
-            if (_ACCESS_LIMIT.fullmatch(clause.strip())
-                    and re.search(r"SDK|插件|驱动|软件|分析能力", clause, re.I)):
-                return {"capabilities"}
-        return None
-    visible = "\n".join(map(_requested_project_sources, (text, *context)))
-    if (re.search(r"(?:仅|只|限)[^\n]{0,12}(?:本|当前)(?:项目|工程)", visible)
-            and not re.search(r"软件|SDK|执行环境|分析能力|知识库|标准库|公开网页", visible, re.I)):
-        return {"project", "datasets", "dataset", "analyses", "status", "result", "published_results",
-                "deliverables", "draft_read", "materials_search", "materials_read"}
-    return None
+def project_read_ceiling(text, context=()):
+    """An explicit read restriction can only narrow a work order, including on replay."""
+    ceiling = None
+    for part in (text, *context):
+        for limit in _PROJECT_READ_LIMIT.finditer(_INDEPENDENT_WORKER_QUOTES.sub(" ", worker_scope(part))):
+            if limit["registry"]:
+                return {"project"}
+            ceiling = {"project", "datasets", "dataset", "analyses", "status", "result", "published_results",
+                       "deliverables", "draft_read", "materials_search", "materials_read"}
+    return ceiling
 
 
-def project_read_operations(text, context=()):
-    """Narrow a project lookup to the sources assigned to this worker."""
-    task = _requested_project_sources(text)
-    shared = "\n".join(map(_requested_project_sources, context))
-    visible = task + "\n" + shared
-    published = r"已发布(?:的)?(?:分析)?(?:结果|成果|记录|条目)"
-    if re.search(r"数据集|原始数据|分析记录|分析结果|成果列表|草稿|知识库|标准库|软件|SDK|执行环境|分析能力", re.sub(published, "", visible), re.I):
-        return None
-    registry = rf"(?:{_PROJECT_REGISTRY}|项目)\s*(?:{_REGISTERED_ITEMS})?{_REGISTRATION}|{_REGISTRATION}(?:的)?(?:{_REGISTERED_ITEMS}|编号|件)"
-    sources = {"project": registry, "published_results": published}
-    scope = {key for key, pattern in sources.items() if re.search(pattern, visible)}
-    if re.search(registry, shared) and re.search(published, shared):
-        # A shared list of permitted sources is a ceiling, not a second assignment.
-        own = {key for key, pattern in sources.items() if re.search(pattern, task)}
-        if not own and re.search(_REGISTRATION, task):
-            own.add("project")
-        if own:
-            return own
-    return scope or None
+def project_read_operations(constraints):
+    reads = set(constraints.get("project_reads", ()))
+    if reads - READ_ONLY_OPERATIONS:
+        raise ValueError("Project scope permits only read operations")
+    return reads
 
 
 def independent_answer_plan(goals):
@@ -355,7 +313,7 @@ def independent_answer_plan(goals):
         inherited = {ref for key in goal.depends_on for ref in by_id[key].input_refs}
         direct = set(goal.input_refs) - inherited
         if (goal.need == "project" and not goal.input_refs
-                and (reads := project_read_operations(goal.text, goal.worker_context))):
+                and (reads := project_read_operations(goal.constraints))):
             node.update(tools=["ndt_action"], required_operations=sorted(reads), acceptance="ndt_action_verified")
         elif goal.need in {"self_contained", "provided_material"}:
             if direct:
@@ -381,48 +339,27 @@ def final_summary_goal(goals):
     for goal in goals:
         if (goal.output != "answer" or goal.need not in {"self_contained", "provided_material", "project"}
                 or goal.operation not in {"read", "compute", "compose"}
-                or (goal.delivery_target or {}).get("kind") == "conversation_file"):
+                or (goal.delivery_target or {}).get("kind") == "conversation_file"
+                or any(kind in {"citation", "output"} and (kind, text) not in summary.delivery_requirements
+                       for kind, text in goal.delivery_requirements)):
             return None
-        text = _INDEPENDENT_WORKER_QUOTES.sub(" ", "\n".join((worker_scope(goal.text), *goal.worker_context)))
-        if goal is summary:
-            if (goal.work_order != "final" and not _FINAL_PRESENTATION.search(text)
-                    and not _CONVERSATION_REPLY.search(text)):
-                return None
-        else:
-            task = _INDEPENDENT_WORKER_QUOTES.sub(" ", worker_scope(goal.text))
-            if (any(item[0] != "source" and item not in summary.delivery_requirements for item in goal.delivery_requirements)
-                    or re.search(r"交付|展示|输出|返回|呈现|另附|提供|附上", task)):
-                return None
-            # An explicitly assigned contributor can list inputs for the final
-            # worker. Keep standalone or directly addressed answers separate.
-            if re.search(r"列出|给出", task) and (
-                    summary.work_order != "final" or goal.work_order != "separate" or goal.id not in summary.depends_on
-                    or re.search(r"单独|另行|另外|另(?:列出|给出)|分别|对话|会话|回复|用户|[向给为对]我", task)):
-                return None
-    return summary
+    return summary if summary.work_order == "final" else None
 
 
 def _verify_dispatch_dependencies(goals, nodes, *, operation, candidate_group=None):
     """A dependent goal may start only through a plan with its required upstream goals."""
-    count = _independent_worker_count(goals.values())
-    if count >= 2:
-        stages = {}
-        for node in nodes:
-            dependencies = node.get("depends_on") or []
-            if not isinstance(dependencies, list) or not all(isinstance(key, str) for key in dependencies):
-                raise ValueError("Expected a list of plan node dependencies")
-            stages.setdefault(frozenset(dependencies), []).append(set(node["user_goal_ids"]))
-        if operation != "plan" or not any(len(group) >= count and len(set().union(*group)) == sum(map(len, group))
-                                          for group in stages.values()):
-            raise ValueError(f"Use an execution plan with at least {count} independent initial workers in the requested stage")
-    assigned = {key for key, goal in goals.items() if goal.work_order}
-    if assigned and len(goals) > 1 and (operation != "plan" or any(
-            len(node["user_goal_ids"]) != 1 for node in nodes if assigned.intersection(node["user_goal_ids"]))):
-        raise ValueError("Use separate plan nodes for the user's assigned workers")
+    assigned = {key for key, goal in goals.items() if goal.work_order and goal.need != "unavailable"}
+    single = {node["user_goal_ids"][0] for node in nodes if len(node["user_goal_ids"]) == 1}
+    if assigned and len(goals) > 1 and (operation != "plan" or assigned - single or any(
+            len(node["user_goal_ids"]) != 1 and assigned.intersection(node["user_goal_ids"]) for node in nodes)):
+        roots = sum(not goals[gid].depends_on for gid in assigned)
+        raise ValueError(f"Use separate plan nodes for at least {roots} independent initial workers and each dependent assignment")
     by_node = {node["node_id"]: node for node in nodes if isinstance(node.get("node_id"), str)}
     for node in nodes:
         required = {upstream for goal_id in node["user_goal_ids"] for upstream in goals[goal_id].depends_on}
         if not required:
+            if assigned.intersection(node["user_goal_ids"]) and node.get("depends_on"):
+                raise ValueError("The original independent work orders must remain independent")
             continue
         if operation != "plan":
             if candidate_group and candidate_group.permits(node, node["user_goal_ids"]):

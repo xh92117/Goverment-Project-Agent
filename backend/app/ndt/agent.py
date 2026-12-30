@@ -4,8 +4,6 @@ import json
 from datetime import date
 from functools import partial
 
-from langchain.agents import create_agent
-
 from app.gateway.project_store import make_project_store
 from app.ndt.conversation_inputs import ConversationInputs
 from app.ndt.datasets import DatasetService
@@ -19,50 +17,38 @@ from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS, StandaloneKnowledgeGuard
 from app.ndt.memory.middleware import MemoryContextMiddleware
 from app.ndt.memory.service import MemoryService
 from app.ndt.message_inspect import _public_standards_replies
-from app.ndt.orchestrator.bridge import HistoricalTurnAdapter as FormalDraftDelegationMiddleware
-from app.ndt.orchestrator.bridge import OrchestrationBridge
-from app.ndt.orchestrator.documents import _document_clause_notes as _document_clause_notes
-from app.ndt.orchestrator.documents import _document_goal_kind as _document_goal_kind
-from app.ndt.orchestrator.documents import _ground_document as _ground_document
+from app.ndt.orchestrator.delivery import _completed_read_only_plan_answer as _completed_read_only_plan_answer
+from app.ndt.orchestrator.delivery import _document_clause_notes as _document_clause_notes
+from app.ndt.orchestrator.delivery import _document_goal_kind as _document_goal_kind
+from app.ndt.orchestrator.delivery import _ground_document as _ground_document
+from app.ndt.orchestrator.dispatch import _dispatches_worker
 from app.ndt.orchestrator.graph import build_ndt_orchestrator
-from app.ndt.orchestrator.inputs import (
-    _confirmed_empty_standard_search as _confirmed_empty_standard_search,
-)
-from app.ndt.orchestrator.inputs import (
-    _dispatches_worker,
-)
-from app.ndt.orchestrator.inputs import (
-    _observed_lookup as _observed_lookup,
-)
-from app.ndt.orchestrator.inputs import (
-    _only_clarification_field as _only_clarification_field,
-)
-from app.ndt.orchestrator.inputs import (
-    _resume_after_clarification as _resume_after_clarification,
-)
-from app.ndt.orchestrator.plans import (
+from app.ndt.orchestrator.history import FormalDraftDelegationMiddleware
+from app.ndt.orchestrator.intake import (
     _bind_plan_resume_inputs as _bind_plan_resume_inputs,
 )
-from app.ndt.orchestrator.plans import (
-    _completed_read_only_plan_answer as _completed_read_only_plan_answer,
-)
-from app.ndt.orchestrator.plans import (
+from app.ndt.orchestrator.intake import (
     _plan_clarification_reply as _plan_clarification_reply,
 )
 from app.ndt.orchestrator.protocols import LEAD_REVIEW_TOOL as LEAD_REVIEW_TOOL
 from app.ndt.orchestrator.protocols import SUBMIT_TOOL
 from app.ndt.orchestrator.protocols import LeadDelivery as LeadDelivery
 from app.ndt.orchestrator.protocols import LeadReview as LeadReview
-from app.ndt.orchestrator.scope import HandoffContextMiddleware, NdtScopeMiddleware
+from app.ndt.orchestrator.review import (
+    _confirmed_empty_standard_search as _confirmed_empty_standard_search,
+)
+from app.ndt.orchestrator.review import (
+    _observed_lookup as _observed_lookup,
+)
+from app.ndt.orchestrator.state import HandoffContextMiddleware, NdtScopeMiddleware
 from app.ndt.orchestrator.state import NdtOrchestratorState as NdtState
 from app.ndt.planning import PlanStore
 from app.ndt.repositories import NdtRepository
-from app.ndt.research import RESEARCH_POLICY, ResearchMiddleware, ResearchRun
+from app.ndt.research import RESEARCH_POLICY, ResearchRun
 from app.ndt.roles import COMMON_POLICY, ORCHESTRATOR_OPERATIONS
 from app.ndt.services import NdtProjectService
 from app.ndt.tools import NdtTools
 from deerflow.agents.context_budget import ContextBudgetMiddleware, bind_input_budget
-from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
 from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
 from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
 from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware, RepeatedToolFailureMiddleware
@@ -272,7 +258,6 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
             prompt += "\n历史资料只作背景。需要主动查找或读取已授权记忆时，给临时子智能体选择 memory_search 或 memory_get；按任务需要选择两者。"
     from app.ndt.kb.handoff import (
         KnowledgeHandoffStore,
-        KnowledgeReviewMiddleware,
         project_lead_context_messages,
     )
     knowledge_handoffs = KnowledgeHandoffStore(owner, thread_id, project_id,
@@ -332,27 +317,26 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
     if result_refs is not None:
         lead_tools.append(result_refs.reader_tool())
 
-    approval = ApprovalMiddleware(approval_runtime, delivery_tool=SUBMIT_TOOL) if approval_runtime is not None else None
-    bridge = OrchestrationBridge(research_run, operations, mode="general" if project_id else mode, approval_middleware=approval, plan_store=plan_store,
+    approval = ApprovalMiddleware(approval_runtime, delivery_tool=SUBMIT_TOOL, graph_managed=True) if approval_runtime is not None else None
+    services = dict(research_run=research_run, operations=operations, mode="general" if project_id else mode,
+        approval_middleware=approval, plan_store=plan_store or getattr(operations, "plan_store", None),
         web_search_enabled=web_search_enabled, knowledge_handoffs=knowledge_handoffs, delegation_enabled=delegation_enabled,
-        project_intake=bool(project_id), preview_source=preview_source, standard_web_available=standard_web_available)
+        project_intake=bool(project_id) and delegation_enabled, preview_source=preview_source, standard_web_available=standard_web_available)
     middlewares = [dispatch_limit, LLMErrorHandlingMiddleware(app_config=app_config, propagate_errors=True, max_attempts=2)]
     if approval:
         middlewares.append(approval)
     middlewares.append(guard)
-    if not project_id:
-        middlewares.append(UploadsMiddleware(delegate_only=True))
-    middlewares.append(TokenUsageMiddleware())
-    if memory_context and not project_id:
-        middlewares.append(memory_context)
-    middlewares.extend([ResearchMiddleware(research_run, lead=True, knowledge_first=True), bridge])
     if project_id:
         date_config = app_config.model_copy(update={"memory": app_config.memory.model_copy(update={"injection_enabled": False})}) if memory_context else app_config
-        middlewares.append(DynamicContextMiddleware(agent_name="ndt", app_config=date_config, memory_scope=memory_scope))
-        if memory_context:
-            middlewares.append(memory_context)
-        elif app_config.memory.enabled:
-            middlewares.append(MemoryMiddleware(agent_name="ndt", memory_config=app_config.memory, memory_scope=memory_scope))
+        context = DynamicContextMiddleware(agent_name="ndt", app_config=date_config, memory_scope=memory_scope)
+    else:
+        context = UploadsMiddleware(delegate_only=True)
+    middlewares.extend([context, TokenUsageMiddleware()])
+    memory = memory_context
+    if not memory and project_id and app_config.memory.enabled:
+        memory = MemoryMiddleware(agent_name="ndt", memory_config=app_config.memory, memory_scope=memory_scope)
+    if memory:
+        middlewares.append(memory)
     summarization = _create_summarization_middleware(
         app_config=app_config, memory_scope=memory_scope, preserve_current_turn=True, memory_enabled=bool(project_id) and memory_context is None,
         archive_before_summarization=memory_context.archive_before_compaction if memory_context else None,
@@ -363,8 +347,7 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
         else:
             summarization.summary_prompt += "\n保留用户目标、约束、委派交付、来源及未决事项；不把未复核内容当成已核实事实。"
         middlewares.append(summarization)
-    middlewares.extend([loop_guard, ClarificationMiddleware(),
-        KnowledgeReviewMiddleware(knowledge_handoffs, result_refs=result_refs, project_handoffs=True)])
+    middlewares.append(loop_guard)
     lead_model = create_chat_model(
         name=model_name, thinking_enabled=bool(cfg.get("thinking_enabled", True) and app_config.get_model_config(model_name).supports_thinking),
         reasoning_effort=cfg.get("reasoning_effort"), app_config=app_config, attach_tracing=False, managed_retries=True,
@@ -379,14 +362,6 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
         middlewares.append(ContextBudgetMiddleware(app_config.memory.engineering, summarization_enabled=summarization is not None))
     if project_id:
         guard.may_summarize = summarization.input_budget_check if summarization is not None else lambda _: False
-    if approval_runtime is not None and approval_runtime.state.get("delivery_only"):
-        from app.ndt.approvals import DeliveryOnlyMiddleware
-        middlewares.append(DeliveryOnlyMiddleware())
     if context_only:
         return lead_model, prompt, lead_tools
-    return build_ndt_orchestrator(create_agent,
-        model=lead_model,
-        tools=lead_tools,
-        middleware=middlewares,
-        system_prompt=prompt,
-    )
+    return build_ndt_orchestrator(model=lead_model, tools=lead_tools, middleware=middlewares, system_prompt=prompt, **services)

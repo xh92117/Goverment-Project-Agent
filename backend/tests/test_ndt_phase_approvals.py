@@ -113,7 +113,10 @@ async def test_invalid_evidence_reset_refunds_unsent_calls_and_preserves_command
 @pytest.mark.asyncio
 @pytest.mark.parametrize("policy", [None, 1])
 async def test_server_reply_keeps_phase_and_request_budget_on_resume(tmp_path, policy, monkeypatch):
-    from app.ndt.agent import FormalDraftDelegationMiddleware
+    from unittest.mock import AsyncMock
+
+    from app.ndt.agent import NdtScopeMiddleware, NdtState
+    from app.ndt.tools import EvidenceContextInvalid
     from deerflow.config.subagents_config import ResearchBudgetConfig
     from deerflow.runtime import diagnostics
 
@@ -126,10 +129,13 @@ async def test_server_reply_keeps_phase_and_request_budget_on_resume(tmp_path, p
             run.begin_closing()
         approval = ApprovalMiddleware(control)
         model = CaptureModel(responses=[])
-        graph = create_agent(model=model, middleware=[approval, ResearchMiddleware(run, lead=True),
-            FormalDraftDelegationMiddleware(run, approval_middleware=approval)])
-        result = await graph.ainvoke({"messages": [HumanMessage(content="查看正文在哪？")]})
-        assert result["messages"][-1].additional_kwargs == {"ndt_ui_help": True}
+        ops = SimpleNamespace(bind=AsyncMock(), conversation_inputs=None, invalidated_actions=set(),
+            report_delivery_from_messages=AsyncMock(return_value=None),
+            revalidate_evidence=AsyncMock(side_effect=EvidenceContextInvalid(["revoked"])))
+        graph = create_agent(model=model, state_schema=NdtState, middleware=[approval, ResearchMiddleware(run, lead=True),
+            NdtScopeMiddleware(ops, may_summarize=lambda _: False)])
+        result = await graph.ainvoke({"messages": [HumanMessage(content="继续核验")]})
+        assert result["ndt_invalidated_actions"] == ["revoked"] and len(result["messages"]) == 1
         assert not model.captured
         saved = (await store.snapshot())["runtime"]
         restored = ResearchRun.restore(config, saved["research"], persist_budget=control.persist, budget_policy_version=policy)
@@ -320,8 +326,9 @@ def test_concurrent_receipt_writes_are_atomic_and_scope_bound(tmp_path):
 
 
 def test_parallel_run_snapshots_keep_revisions_and_scope(tmp_path):
-    from app.ndt.models import NdtExecutionSnapshotRow
     from sqlalchemy import select
+
+    from app.ndt.models import NdtExecutionSnapshotRow
 
     async def run():
         engine, store, _ = await setup(tmp_path)
@@ -405,8 +412,9 @@ def test_blocked_stage_returns_gaps_without_asking_to_continue_or_claiming_compl
 
 @pytest.mark.parametrize("plan", [False, True], ids=["direct", "plan_node"])
 def test_only_blocked_plan_nodes_can_record_structured_missing_inputs(tmp_path, plan):
-    from app.ndt.approvals import StageProgress
     from pydantic import ValidationError
+
+    from app.ndt.approvals import StageProgress
 
     missing = {"field": "sample_label", "kind": "user_input", "question": "请提供受检件标记。"}
     args = {"outcome": "blocked", "summary": "缺少识别信息。", "missing_inputs": [missing]}
@@ -565,11 +573,12 @@ def test_temporary_worker_returns_actual_stage_delivery(tmp_path, monkeypatch, p
     import sys
     from importlib import import_module
 
+    from pydantic import ValidationError
+    from test_lead_agent_model_resolution import _make_model
+
     from app.ndt import agent, experts
     from app.ndt.approvals import CompleteDocumentStageProgress, plan_node_acceptance
     from deerflow.config.runtime_paths import project_root
-    from pydantic import ValidationError
-    from test_lead_agent_model_resolution import _make_model
 
     body = "内部通知\n\n| 事项 | 说明 |\n| --- | --- |\n| 时间 | 待确认 |"
     summary = "已完成内部通知正文。"
@@ -716,9 +725,10 @@ def test_write_pause_restart_and_exact_once(tmp_path):
 
 
 def test_real_parent_child_empty_search_hands_back_without_approval(ndt, tmp_path, monkeypatch):
-    from app.ndt import agent
     from test_ndt_orchestration import config as app_config
     from test_ndt_review_20260917 import real_delegate
+
+    from app.ndt import agent
     from deerflow.config.agents_config import AgentConfig
     searches = []
     def search(query: str):
@@ -918,7 +928,9 @@ def test_phase_write_grant_expires_at_next_stage(tmp_path):
 
 def test_pause_journal_and_cumulative_usage():
     from uuid import uuid4
+
     from langgraph.errors import GraphInterrupt
+
     from deerflow.runtime.events.store.memory import MemoryRunEventStore
     from deerflow.runtime.journal import RunJournal
     async def run():
@@ -940,9 +952,10 @@ def test_pause_journal_and_cumulative_usage():
 
 def test_plan_pause_does_not_consume_retry_or_start_downstream():
     from langgraph.errors import GraphInterrupt
+    from test_ndt_execution_plan import accepted_delivery
+
     from app.ndt.planning import execute_plan
     from app.ndt.tools import PlanNode
-    from test_ndt_execution_plan import accepted_delivery
     async def run():
         nodes = [PlanNode(node_id="one", worker="temporary", role="reader", task="Read"),
                  PlanNode(node_id="two", worker="temporary", role="writer", task="Write", depends_on=["one"])]
@@ -965,9 +978,10 @@ def test_plan_pause_does_not_consume_retry_or_start_downstream():
 
 def test_reviewed_stock_evidence_survives_executor_safety_failure():
     from langchain_core.messages import ToolMessage
+    from test_ndt_auto_delegation import declaration, record_handoffs
+
     from app.ndt.agent import FormalDraftDelegationMiddleware
     from deerflow.subagents.executor import _tool_result_succeeded
-    from test_ndt_auto_delegation import declaration, record_handoffs
 
     async def run():
         from deerflow.config.subagents_config import ResearchBudgetConfig
@@ -1004,9 +1018,10 @@ def test_reviewed_stock_evidence_survives_executor_safety_failure():
 
 def test_startup_only_resumes_persisted_decisions(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
+
     from app.gateway import approval_service
     from deerflow.runtime.runs.manager import RunManager, RunRecord
-    from deerflow.runtime.runs.schemas import RunStatus, DisconnectMode
+    from deerflow.runtime.runs.schemas import DisconnectMode, RunStatus
     async def run():
         engine, store, control = await setup(tmp_path)
         child = await control.child(key="reader", assignment="继续原任务", tools=[])
@@ -1085,6 +1100,7 @@ def test_prior_verified_evidence_survives_stage_renewal():
 
 def test_concurrent_decisions_and_expired_resource_replacement(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
+
     from app.gateway.approval_service import validate_pending_proposal
     from deerflow.runtime.runs.manager import RunRecord
     from deerflow.runtime.runs.schemas import DisconnectMode, RunStatus
@@ -1182,4 +1198,5 @@ def test_public_lookup_delivery_requires_a_server_receipt_and_no_follow_up_actio
     assert client.artifact is None
     assert _public_standards_replies([request, call, client]) is None
     mixed = HumanMessage(content="请检索公共标准库，然后把结论保存到项目报告草稿。")
-    assert _public_standards_replies([mixed, call, receipt]) is None
+    write = AIMessage(content="", tool_calls=[{"name": "ndt_action", "id": "write", "args": {"action": {"operation": "draft_create"}}}])
+    assert _public_standards_replies([mixed, call, receipt, write]) is None

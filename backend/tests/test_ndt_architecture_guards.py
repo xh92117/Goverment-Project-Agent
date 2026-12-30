@@ -15,7 +15,7 @@ def parse(path):
 
 @pytest.mark.parametrize("module", [
     "approvals", "message_inspect", "model_call", "experts", "planning", "research", "delivery_goals", "report_review",
-    "goal_scope", "goal_dispatch", "goal_routes", "goal_tables", "goal_types", "goal_clauses",
+    "goal_scope", "goal_dispatch", "goal_tables", "goal_types", "goal_clauses",
 ])
 def test_support_modules_do_not_import_orchestration(module):
     tree = parse(NDT / f"{module}.py")
@@ -73,16 +73,15 @@ def test_orchestration_complexity_cannot_grow():
     # Count the whole dependency boundary so moving a rule cannot evade the cap.
     assert len((NDT / "agent.py").read_text(encoding="utf-8").splitlines()) < 400
     assert len((NDT / "delivery_goals.py").read_text(encoding="utf-8").splitlines()) < 900
-    limits = {"agent": 200, "goal_dispatch": 218, "delivery_goals": 208, "dispatch": 205}
     paths = [NDT / f"{name}.py" for name in ("agent", "delivery_goals", "message_inspect", "model_call")]
     regexes = 0
     for path in [*paths, *NDT.glob("goal_*.py"), *(NDT / "orchestrator").rglob("*.py")]:
         for node in ast.walk(parse(path)):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                assert node.end_lineno - node.lineno + 1 <= limits.get(path.stem, 200), (path, node.name)
+                assert node.end_lineno - node.lineno + 1 <= 200, (path, node.name)
             if isinstance(node, ast.Call) and ast.unparse(node.func) == "re.compile":
                 regexes += 1
-    assert regexes <= 86
+    assert regexes <= 25
 
 
 def test_middleware_registration_budget():
@@ -91,7 +90,7 @@ def test_middleware_registration_budget():
     assert not any(isinstance(node, ast.ClassDef) and node.name == "FormalDraftDelegationMiddleware"
                    for node in ast.walk(parse(NDT / "agent.py")))
     assert any(isinstance(node, ast.Call) and ast.unparse(node.func) == "build_ndt_orchestrator" for node in ast.walk(factory))
-    name, limit = "middlewares", 18
+    name, limit = "middlewares", 10
     slots = 0
     for node in ast.walk(factory):
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
@@ -103,7 +102,7 @@ def test_middleware_registration_budget():
 
 
 def test_control_signals_are_checkpoint_fields_in_current_nodes():
-    for module in ("intake", "dispatch", "review", "delivery", "retries"):
+    for module in ("intake", "dispatch", "review", "delivery", "state"):
         tree = parse(NDT / "orchestrator" / f"{module}.py")
         literals = {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
         assert not literals.intersection({"ndt_intake_retry", "ndt_route_retry", "ndt_review_retry", "ndt_goal_progress",
@@ -117,3 +116,25 @@ def test_worker_contract_context_does_not_expand():
         if path.exists():
             calls = (node for node in ast.walk(parse(path)) if isinstance(node, ast.Call))
             assert sum(ast.unparse(call.func).split(".")[-1] == "ContextVar" for call in calls) <= limit, name
+
+def test_intake_and_graph_boundaries():
+    core = NDT / "orchestrator"
+    assert {p.stem for p in core.glob("*.py")} == {
+        "state", "intake", "dispatch", "review", "delivery", "graph", "protocols", "history"}
+    for node in ast.walk(parse(core / "intake.py")):
+        if isinstance(node, (ast.ImportFrom, ast.Import)):
+            assert not any(s in ast.unparse(node) for s in ("goal_scope", "goal_routes"))
+    for path in [NDT / "agent.py", *core.glob("*.py")]:
+        code = path.read_text(encoding="utf-8")
+        assert not any(s in code for s in ("admission_graph", "OrchestrationBridge", "ReceiptIndex", "DirectText", "create_agent("))
+        if path.stem != "history":
+            assert "HistoricalTurnAdapter" not in code and "authorization-v1" not in code
+
+
+def test_explicit_read_prohibition_cannot_be_widened_by_route():
+    from app.ndt.task_contract import project_read_scope
+
+    goal = {"id": "g1", "operation": "read", "output": "answer", "need": "project", "text": "列出编号",
+            "worker_context": ["仅查当前项目试件登记"], "constraints": {"project_reads": ["project", "datasets"]}}
+    with pytest.raises(PermissionError):
+        project_read_scope({"state": "ready", "goals": [goal]}, ["g1"])

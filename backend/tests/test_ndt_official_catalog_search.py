@@ -128,6 +128,9 @@ def test_route_dispatches_shared_catalog_fields_as_distinct_goals_in_one_worker(
     routes = [{"role": "outcome", "task": task, "need": "public_source", "output": "answer", "operation": "read",
                "outcome_basis": "核实用户明确提出的独立目录字段", **extra}
               for task, extra in ((first, {}), (second, {"source_context": STANDARD}))]
+    routes[0]["constraints"] = {"catalog_fields": ["publication_date" if direct else "title"]}
+    routes[1]["constraints"] = {"catalog_fields": ["implementation_date"]}
+    routes[0]["context"] = routes[1]["context"] = ["和"]
     if direct:
         routes.extend([{"role": "source_requirement", "task": source, "for_goals": [1, 2]},
                        {"role": "execution_method", "task": DETAIL, "for_goals": [1, 2]}])
@@ -145,8 +148,8 @@ def test_route_dispatches_shared_catalog_fields_as_distinct_goals_in_one_worker(
 
 def test_shared_catalog_keeps_different_editions_and_authorized_sources_separate():
     other = "https://std.samr.gov.cn/gb/search/gbDetailed?id=second"
-    first = UserGoal("g1", f"核实 {STANDARD} 的发布日期", "public_source", worker_context=(DETAIL,))
-    second = UserGoal("g2", "实施日期", "public_source", source_context=STANDARD, worker_context=(DETAIL,))
+    first = UserGoal("g1", f"核实 {STANDARD} 的发布日期", "public_source", worker_context=(DETAIL,), constraints={"catalog_fields": ["publication_date"]})
+    second = UserGoal("g2", "实施日期", "public_source", source_context=STANDARD, worker_context=(DETAIL,), constraints={"catalog_fields": ["implementation_date"]})
     assert shared_catalog_tools(shared_catalog_context((first, second))) == ["web_fetch"]
     assert shared_catalog_context((first, replace(second, source_context="GB/T 40567.2-2012"))) is None
     assert shared_catalog_context((first, replace(second, worker_context=(other,)))) is None

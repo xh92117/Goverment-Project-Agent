@@ -18,7 +18,8 @@ from test_ndt_stage4 import gateway as gateway
 from test_ndt_stage7 import ndt as ndt
 from test_ndt_task_authorization import policy_for
 
-from app.ndt import agent, conversation_files as files, experts
+from app.ndt import agent, experts
+from app.ndt import conversation_files as files
 from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime, plan_node_acceptance
 from app.ndt.delivery_goals import UserGoal
 from app.ndt.task_contract import build_task_contract, project_read_scope
@@ -109,6 +110,7 @@ async def test_new_worker_cannot_recreate_a_named_task_output_after_an_interrupt
     ("ndt-data-analyst", "bound"),
     ("ndt-data-analyst", "unbound"),
     ("ndt-data-analyst", "project_with_bound_attachment"),
+    ("ndt-data-analyst", "project_without_read_grant"),
     ("temporary", "bound"),
     ("temporary", "unbound"),
     ("temporary", "private_library_selected"),
@@ -142,9 +144,11 @@ def test_direct_worker_gets_reader_only_for_task_bound_inputs(tmp_path, ndt, mon
         try:
             await control.initialize()
             need = "provided_material" if selected_refs else "other_deliverable"
-            if selection == "project_with_bound_attachment":
+            if selection in {"project_with_bound_attachment", "project_without_read_grant"}:
                 need = "project"
-            await control.bind_task_goals([UserGoal(id="goal", text="核对既有信息", need=need,
+            grants = ({"project_reads": ["search_private_knowledge", "read_private_evidence"]}
+                      if selection == "project_with_bound_attachment" else {})
+            await control.bind_task_goals([UserGoal(id="goal", text="核对既有信息", need=need, constraints=grants,
                 output="answer", operation="read" if selected_refs else "compose", input_refs=selected_refs,
                 delivery_target={"kind": "message"})])
             control.research.resume_clock()
@@ -174,6 +178,8 @@ def test_direct_worker_gets_reader_only_for_task_bound_inputs(tmp_path, ndt, mon
                 assert library_tools == {"search_private_knowledge", "read_private_evidence"}
             elif expected_reader:
                 assert not library_tools
+            if selection in {"project_with_bound_attachment", "project_without_read_grant"}:
+                assert "ndt_action" not in child["allowed_tools"]
             receipts = await store.effect_receipts()
             reads = [r for r in receipts if r["tool_name"] == "read_conversation_file"]
             assert bool(reads) is expected_reader
@@ -192,24 +198,27 @@ def test_project_read_scope_follows_user_sources_across_mixed_assignments():
                "operation": "compute", "input_refs": ["attachment"], "outcome_basis": "再检查软件目录"}
     note = dict(project, id="g2", need="provided_material")
     contract = {"state": "ready", "goals": [project, note]}
+    assert project_read_scope(contract, ["g1", "g2"]) == set()
+    project["constraints"] = {"project_reads": ["project"]}
     assert project_read_scope(contract, ["g1", "g2"]) == {"project"}
     project.update(text="统计数据集数量", worker_context=["仅可查询本工程和所附清单"])
+    project["constraints"] = {"project_reads": ["datasets"]}
     bound = project_read_scope(contract, ["g1"])
     assert "datasets" in bound and not bound.intersection({"software_catalog", "capabilities"})
-    project.update(text="请列出本工程可用的软件目录", worker_context=[])
-    assert project_read_scope(contract, ["g1"]) is None
+    project.update(text="请列出本工程可用的软件目录", worker_context=[], constraints={})
+    assert project_read_scope(contract, ["g1"]) == set()
     project.update(output="analysis", text="运行提交的信号分析", worker_context=["本地数据没有时间列"])
-    assert project_read_scope(contract, ["g1"]) is None
-    project.update(worker_context=["当前系统缺少检测插件"])
+    assert project_read_scope(contract, ["g1"]) == set()
+    project.update(worker_context=["当前系统缺少检测插件"], constraints={"project_reads": ["capabilities"]})
     assert project_read_scope(contract, ["g1"]) == {"capabilities"}
-    project.update(worker_context=["解释“当前系统缺少检测插件”的报错"])
-    assert project_read_scope(contract, ["g1"]) is None
+    project.update(worker_context=["解释“当前系统缺少检测插件”的报错"], constraints={})
+    assert project_read_scope(contract, ["g1"]) == set()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["search_private_knowledge", "alias", "datasets", "analyses", "deliverables", "published_results",
                                       "capabilities", "software_catalog", "sdk_before_project", "sdk_before_datasets",
-                                      "web_search", "web_fetch", "project"])
+                                      "web_search", "web_fetch", "project", "unscoped_project", "unscoped_capabilities", "unscoped_software_catalog"])
 async def test_scoped_source_rejects_other_queries_from_saved_worker_grant(tmp_path, ndt, monkeypatch, operation):
     web = operation in {"web_search", "web_fetch"}
     tool_name = operation if web or operation == "search_private_knowledge" else "ndt_action"
@@ -244,9 +253,13 @@ async def test_scoped_source_rejects_other_queries_from_saved_worker_grant(tmp_p
         elif operation in {"search_private_knowledge", "alias"}:
             question, reason = "Summarize the attached file.", "attachment_source_only"
             goals = [UserGoal("goal", question, need="provided_material", output="answer", operation="read", input_refs=(source["input_ref"],))]
-        elif operation in {"capabilities", "software_catalog"}:
-            question, reason = "读取在册件并与上传的清单比对", "project_registration_only"
-            goals = [UserGoal("goal", question, need="project", output="answer", operation="read", input_refs=(source["input_ref"],))]
+        elif operation in {"capabilities", "software_catalog"} or operation.startswith("unscoped_"):
+            scoped = not operation.startswith("unscoped_")
+            operation = operation.removeprefix("unscoped_")
+            question = "读取在册件并与上传的清单比对"
+            reason = "project_registration_only" if scoped else "project_source_scope"
+            goals = [UserGoal("goal", question, need="project", output="answer", operation="read", input_refs=(source["input_ref"],),
+                              constraints={"project_reads": ["project"]} if scoped else {})]
         elif operation.startswith("sdk_before_"):
             question, reason = "计算回波特征。当前平台未配置声学 SDK。", "project_source_scope"
             operation = operation.removeprefix("sdk_before_")
@@ -256,9 +269,10 @@ async def test_scoped_source_rejects_other_queries_from_saved_worker_grant(tmp_p
             registration, publication = "登记员检查在册试件的编号", "审阅人统计已发布成果"
             question = publication if operation == "project" else registration
             reason = "project_source_scope" if operation == "project" else "project_registration_only"
-            goals = [UserGoal("goal", question, need="project", output="answer", operation="read", worker_context=common),
-                     UserGoal("other", registration if operation == "project" else publication, need="project",
-                              output="answer", operation="read", worker_context=common)]
+            goals = [UserGoal(gid, text, need="project", output="answer", operation="read", worker_context=common,
+                              constraints={"project_reads": [read]}) for gid, text, read in (
+                ("goal" if operation == "project" else "other", publication, "published_results"),
+                ("other" if operation == "project" else "goal", registration, "project"))]
         await scope.bind_task_goals(goals)
         child = await scope.child(key="saved-worker", assignment=question, tools=[tool_name])
         child.info["budget_goal_ids"] = ["goal"]

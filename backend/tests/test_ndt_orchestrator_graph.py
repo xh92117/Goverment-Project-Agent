@@ -3,23 +3,18 @@
 import asyncio
 
 import pytest
-from langchain.agents import create_agent
-from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
-from langchain_core.outputs import ChatGenerationChunk
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.runtime import Runtime
 from pydantic import Field, ValidationError
 from test_ndt_auto_delegation import text_worker
 from test_ndt_final_delivery import execute
 from test_ndt_review_20260917 import CaptureModel
 
-from app.ndt.orchestrator.bridge import OrchestrationBridge
-from app.ndt.orchestrator.graph import admission_graph, build_ndt_orchestrator
+from app.ndt.orchestrator.graph import build_ndt_orchestrator
 from app.ndt.orchestrator.history import adapt_legacy_turn_state, recover_turn
 from app.ndt.orchestrator.protocols import FinalDeliveryVerdict, IntakeRouteDecision
-from app.ndt.orchestrator.state import NdtOrchestratorState, ReceiptIndex
-from deerflow.runtime.runs.worker import _delivery_tail, _guard_research_stream_chunk
+from app.ndt.orchestrator.state import NdtOrchestratorState
+from deerflow.runtime.runs.worker import _guard_research_stream_chunk
 from deerflow.runtime.serialization import serialize_channel_values, serialize_lc_object
 from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
 from deerflow.tools.builtins import ask_clarification_tool
@@ -47,13 +42,13 @@ class Lead(CaptureModel):
 
 def build(responses, seen, *, project=False, **options):
     model = Lead(responses=responses)
-    graph = build_ndt_orchestrator(create_agent, model=model, tools=[text_worker("有依据的答案", seen), ask_clarification_tool],
-                                   middleware=[OrchestrationBridge(project_intake=project)], **options)
+    graph = build_ndt_orchestrator(model=model, tools=[text_worker("有依据的答案", seen), ask_clarification_tool],
+                                   project_intake=project, **options)
     return model, graph
 
 
 def test_graph_has_distinct_routing_and_delivery_contracts():
-    assert set(admission_graph().nodes) >= {"intake", "direct_answer", "clarify", "dispatch", "review", "delivery", "done"}
+    assert set(build([], [])[1].nodes) >= {"intake", "direct_answer", "clarify", "dispatch", "review", "delivery", "done"}
     assert "routes" not in FinalDeliveryVerdict.model_fields
     with pytest.raises(ValidationError):
         FinalDeliveryVerdict.model_validate({"kind": "route"})
@@ -63,7 +58,10 @@ def test_graph_has_distinct_routing_and_delivery_contracts():
 
 @pytest.mark.parametrize("project", [False, True])
 def test_one_call_direct_answer_has_no_tool_roundtrip_or_private_state_in_public_events(monkeypatch, project):
-    monkeypatch.setattr("app.ndt.orchestrator.state.ReceiptIndex", lambda: pytest.fail("no worker receipts on intake"))
+    async def no_receipts(*args, **kwargs):
+        pytest.fail("no worker receipts on intake")
+
+    monkeypatch.setattr("app.ndt.orchestrator.graph.record_outputs", no_receipts)
     question, answer = "什么是会议纪要？", "会议纪要记录讨论和决定。" * 60
     seen = []
     model, graph = build([route_request(question, answer=answer)], seen, project=project)
@@ -75,12 +73,12 @@ def test_one_call_direct_answer_has_no_tool_roundtrip_or_private_state_in_public
     assert set(final.additional_kwargs) == {"ndt_delivery"}
     assert not any(key.startswith("ndt_") for key in serialize_channel_values(result))
     assert not any(key.startswith("ndt_") for key in serialize_lc_object(result))
-    assert _delivery_tail((final, {}), {}) == (final, {})
+    assert _guard_research_stream_chunk("messages", (final, {}), {"suppress": True, "message_ids": set()}) == (final, {})
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unsafe", [False, True])
-async def test_real_stream_reaches_gateway_before_provider_finishes(monkeypatch, unsafe):
+async def test_gateway_publishes_only_once_after_provider_finishes(monkeypatch, unsafe):
     question = "如何组织会议？"
     route = route_request(question)
     route.tool_calls[0]["args"]["mode"] = "direct_answer"
@@ -95,25 +93,18 @@ async def test_real_stream_reaches_gateway_before_provider_finishes(monkeypatch,
     monkeypatch.setattr(MemoryStreamBridge, "publish", record)
 
     class Provider(Lead):
-        def bind_tools(self, tools, **kwargs):
-            self.bindings.append([t.name for t in tools])
-            return self.bind(stream=False)
+        async def _agenerate(self, messages, **kwargs):
+            assert kwargs.get("stream") is not True
+            observed.append(list(events))
+            return await super()._agenerate(messages, **kwargs)
 
-        async def _astream(self, messages, **kwargs):
-            for text in ("先明确", "会议目标。", "再确定参会人。"):
-                if text.startswith("再"):
-                    observed.append("".join(event["content"] for event in events))
-                yield ChatGenerationChunk(message=AIMessageChunk(content=text))
-            if unsafe:
-                for text in ("已成", "功保存报告。"):
-                    yield ChatGenerationChunk(message=AIMessageChunk(content=text))
-
-    model = Provider(responses=[route])
-    graph = build_ndt_orchestrator(create_agent, model=model, tools=[ask_clarification_tool], middleware=[OrchestrationBridge()])
+    text = "先明确会议目标。再确定参会人。"
+    model = Provider(responses=[route, AIMessage(content=":::ndt-document" if unsafe else text)])
+    graph = build_ndt_orchestrator(model=model, tools=[ask_clarification_tool], middleware=[])
     status, _ = await execute(graph, messages=[HumanMessage(content=question)], modes=["messages"])
-    assert observed == ["先明确会议目标。"]
+    assert observed == [[], []]
     assert model.bindings == [["route_request"]]
-    assert len({event["id"] for event in events}) == 1
+    assert len(events) <= 1
     assert "保存报告" not in str(events) and "route_request" not in str(events)
     if unsafe:
         assert not any(m.get("additional_kwargs", {}).get("ndt_delivery") for m in events)
@@ -142,7 +133,7 @@ def test_direct_answer_does_not_treat_a_noun_as_an_operation(question, answer):
 ])
 def test_no_direct_answer_for_work_requiring_a_receipt(question):
     seen = []
-    model, graph = build([route_request(question, answer="未经核验的结论")], seen)
+    model, graph = build([route_request(question, need="expert", answer="未经核验的结论")], seen)
     state = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=question, id="t")]}))
     assert not seen and len(model.captured) == 2 and state["ndt_retry_counts"] == {"intake": 1}
     assert state["messages"][-1].additional_kwargs["ndt_delivery_failed"]
@@ -165,7 +156,7 @@ def test_persisted_dispatch_pause_resume_and_verified_delivery():
 
     state = asyncio.run(run())
     assert len(seen) == 1 and state["messages"][-1].text == "有依据的答案"
-    assert state["ndt_branch_outcomes"]["g1"]["receipt_ids"] == ["intake"]
+    assert [b["call_id"] for b in state["ndt_branch_outcomes"]["g1"]["receipts"] if b["state"] == "completed"] == ["intake"]
     assert state["ndt_stage"] == "done" and not state["ndt_continue"]
     assert model.bindings[0] == ["route_request"] and "submit_delivery" in model.bindings[-1]
     assert "route_request" not in model.bindings[-1]
@@ -208,19 +199,12 @@ def test_unvalidated_chunks_and_forged_state_do_not_pass():
 
 def test_provider_cannot_set_retry_or_publish_control_fields():
     question = "什么是纪要？"
-    guarded = {"suppress": False, "message_ids": set()}
-    request = ModelRequest(model=None, messages=[HumanMessage(content=question, id="turn")],
-                           runtime=Runtime(context={"__research_stream_guard": guarded}))
-
-    async def handler(req):
-        assert req.model_settings["stream"] is False
-        reply = route_request(question, answer="记录讨论要点。")
-        reply.additional_kwargs.update(ndt_intake_retry=True, ndt_continue=True, ndt_goal_progress={"turn": "turn"})
-        return ModelResponse(result=[reply])
-
-    result = asyncio.run(OrchestrationBridge().awrap_model_call(request, handler))
-    assert set(result.model_response.result[-1].additional_kwargs) == {"ndt_delivery"}
-    assert not result.command.update["ndt_continue"] and not result.command.update["ndt_retry_counts"]
+    reply = route_request(question, answer="记录讨论要点。")
+    reply.additional_kwargs.update(ndt_intake_retry=True, ndt_continue=True, ndt_goal_progress={"turn": "turn"})
+    _, graph = build([reply], [])
+    result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=question, id="turn")]}))
+    assert set(result["messages"][-1].additional_kwargs) == {"ndt_delivery"}
+    assert not result["ndt_continue"] and not result["ndt_retry_counts"]
 
 
 @pytest.mark.asyncio
@@ -235,8 +219,8 @@ async def test_validated_v1_contract_is_bound_before_direct_delivery_and_survive
     try:
         admission = ApprovalMiddleware(control, delivery_tool=SUBMIT_TOOL)
         lead = Lead(responses=[route_request(question, answer="会议纪要记录会议决定。")])
-        graph = build_ndt_orchestrator(create_agent, model=lead, tools=[ask_clarification_tool],
-            middleware=[admission, OrchestrationBridge(approval_middleware=admission)])
+        graph = build_ndt_orchestrator(model=lead, tools=[ask_clarification_tool],
+            middleware=[admission], approval_middleware=admission)
         state = await graph.ainvoke({"messages": [human]}, config={"configurable": {"thread_id": store.thread_id}})
         assert state["messages"][-1].text == "会议纪要记录会议决定。"
         assert control.task_contract["state"] == "ready" and control.task_contract["version"] == 1
@@ -266,8 +250,8 @@ async def test_direct_answer_reserves_each_call_and_obeys_phase_limit(tmp_path, 
         if calls == 2:
             route.tool_calls[0]["args"]["answer"] = ""
         model = Lead(responses=[route, AIMessage(content=answer)])
-        graph = build_ndt_orchestrator(create_agent, model=model, tools=[ask_clarification_tool],
-            middleware=[admission, OrchestrationBridge(approval_middleware=admission)])
+        graph = build_ndt_orchestrator(model=model, tools=[ask_clarification_tool],
+            middleware=[admission], approval_middleware=admission)
         async def publish(*_):
             pass
         state = await graph.ainvoke({"messages": [human]}, config={"configurable": {"thread_id": store.thread_id}},
@@ -284,13 +268,16 @@ async def test_direct_answer_reserves_each_call_and_obeys_phase_limit(tmp_path, 
 def test_plan_recency_must_describe_the_plan():
     from app.ndt.delivery_goals import UserGoal, takeover_reference
 
-    def selection(text):
-        return takeover_reference([UserGoal("g1", text)], "0" * 32)
+    def selection(text, scope=None):
+        constraints = {"plan_selection": scope} if scope else {}
+        goal = UserGoal("g1", text, need="project", operation="execute_plan", constraints=constraints)
+        return takeover_reference([goal], "0" * 32)
 
-    assert selection("继续之前的计划，然后提供最新进展。") == ("g1", "unique")
-    assert selection("请核对最新进展，继续原计划。") == ("g1", "unique")
-    assert selection("继续最近的计划。") == ("g1", "latest")
-    assert selection("Continue the latest plan.") == ("g1", "latest")
+    assert selection("继续之前的计划，然后提供最新进展。", "unique") == ("g1", "unique")
+    assert selection("请核对最新进展，继续原计划。") == (None, None)
+    assert selection("继续最近的计划。", "latest") == ("g1", "latest")
+    assert selection("Continue the latest plan.", "latest") == ("g1", "latest")
+    assert selection("Continue " + "a" * 32, "latest") == (None, None)
 
 
 @pytest.mark.asyncio
@@ -304,7 +291,7 @@ async def test_resume_between_routing_and_answer_does_not_repeat_intake():
     config = {"configurable": {"thread_id": "direct-restart"}}
     checkpoint = InMemorySaver()
     seen = []
-    first, graph = build([route], seen, checkpointer=checkpoint, interrupt_after=["model"])
+    first, graph = build([route], seen, checkpointer=checkpoint, interrupt_after=["intake"])
     pause = await graph.ainvoke({"messages": [HumanMessage(content=question, id="turn")]}, config,
         context={"__research_stream_guard": {"suppress": False, "message_ids": set(), "publish_text": publish}})
     assert pause["ndt_stage"] == "direct_answer" and pause["ndt_continue"]
@@ -329,8 +316,8 @@ def test_structured_submission_never_streams_unverified_tool_arguments():
             return super().bind_tools(tools, **kwargs)
 
     model = Recorder(responses=[route_request(question), submit_delivery("general", "有依据的答案", "intake")])
-    graph = build_ndt_orchestrator(create_agent, model=model, tools=[text_worker("有依据的答案", seen)],
-                                   middleware=[OrchestrationBridge()])
+    graph = build_ndt_orchestrator(model=model, tools=[text_worker("有依据的答案", seen)],
+                                   middleware=[])
     guard = {"suppress": False, "message_ids": set()}
     result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=question)]}, context={"__research_stream_guard": guard}))
     assert result["messages"][-1].text == "有依据的答案" and guard["suppress"]
@@ -355,15 +342,14 @@ def test_review_queue_retains_priority_and_serves_one_tool():
     from types import SimpleNamespace
 
     from app.ndt.kb.handoff import pending_knowledge_pages
-    from app.ndt.orchestrator.review import pending_reviews
-
-    ctx = SimpleNamespace(
-        request=SimpleNamespace(tool_choice="read_knowledge_handoff", tools=[SimpleNamespace(name="ndt_action")]),
-        lead=SimpleNamespace(research_run=SimpleNamespace(pending_reviews=lambda: ["pending"]),
-                             plan_tool=SimpleNamespace(name="submit_plan_review")),
-        receipts=ReceiptIndex(plan_reviews={"plan": {}}, report_goal_calls={"g1": ["call"]}),
-        ask_first=False, review_retry=None, lookup_review=False, report_delivery={"status": "passed"})
-    queue = pending_reviews(ctx)
+    from app.ndt.orchestrator.review import record_outputs, review
+    queue = [{"kind": kind, "tool": tool, "call_id": "a", "binding": {}} for kind, tool in (
+        ("report_review", "report_source_review"), ("plan_semantic_review", "submit_plan_review"),
+        ("research_review", "research_review"), ("knowledge_handoff", "read_knowledge_handoff"))]
+    ctx = SimpleNamespace(queue=queue, operations=None)
+    asyncio.run(record_outputs(ctx, []))
+    reply = asyncio.run(review(ctx))
+    assert [call["name"] for call in reply.result[-1].tool_calls] == ["read_knowledge_handoff"]
     assert [item["kind"] for item in queue] == ["knowledge_handoff", "research_review", "plan_semantic_review", "report_review"]
     calls = [{"name": "ndt_action", "id": "a", "args": {"action": {"operation": "delegate"}}},
              {"name": "read_knowledge_handoff", "id": "b", "args": {}}]
@@ -372,3 +358,88 @@ def test_review_queue_retains_priority_and_serves_one_tool():
     assert pending_knowledge_pages(messages)
     messages.append(ToolMessage(name="read_knowledge_handoff", tool_call_id="b", content='{"handoff_id":"h","manifest_sha256":"s","page":0}'))
     assert not pending_knowledge_pages(messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before_summary", [True, False])
+async def test_root_graph_invalid_evidence_clears_checkpoint_and_refunds_unsent_call(tmp_path, before_summary):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from test_ndt_task_contract import controller
+
+    from app.ndt.approvals import ApprovalMiddleware
+    from app.ndt.orchestrator.state import NdtScopeMiddleware
+    from app.ndt.tools import EvidenceContextInvalid
+
+    engine, _, control, human = await controller(tmp_path, "核对记录。")
+    try:
+        operations = SimpleNamespace(bind=AsyncMock(), conversation_inputs=None, invalidated_actions=set(),
+            report_delivery_from_messages=AsyncMock(return_value=None),
+            revalidate_evidence=AsyncMock(side_effect=EvidenceContextInvalid(["revoked"])))
+        guard = NdtScopeMiddleware(operations, may_summarize=lambda _: before_summary)
+        approval = ApprovalMiddleware(control)
+        lead, graph = build([], [], middleware=[approval, guard], approval_middleware=approval, research_run=control.research)
+        result = await graph.ainvoke({"messages": [HumanMessage(content="失效资料"), AIMessage(content="旧结论"), human],
+                                    "ndt_progress": {"turn": "obsolete"}, "ndt_retry_counts": {"intake": 1}})
+        assert len(result["messages"]) == 1 and "旧结论" not in result["messages"][0].text
+        assert result["ndt_invalidated_actions"] == ["revoked"] and result["ndt_stage"] == "done"
+        assert not result["ndt_progress"] and not result["ndt_retry_counts"] and not lead.captured
+        assert approval.phase_info().get("model_calls", 0) == 0
+    finally:
+        await engine.dispose()
+
+
+def test_new_turn_supersedes_a_suspended_delivery():
+    question = "什么是会议记录？"
+    model, graph = build([route_request(question, answer="会议讨论与决定的记录。")], [])
+    result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content=question, id="second")],
+        "ndt_turn_id": "first", "ndt_stage": "delivery", "ndt_continue": True,
+        "ndt_pending_reviews": [{"kind": "research_review", "tool": "research_review", "call_id": "old", "binding": {}}]}))
+    assert model.bindings == [["route_request"]]
+    assert result["ndt_turn_id"] == "second" and result["ndt_pending_reviews"] == []
+    assert result["messages"][-1].additional_kwargs["ndt_delivery"]
+
+
+@pytest.mark.asyncio
+async def test_research_queue_survives_read_and_retry_until_the_bound_batch_is_reviewed():
+    from langchain.agents.middleware.types import ModelRequest, ModelResponse
+    from test_ndt_shared_goal_evidence import CATALOG_GOAL, catalog_batch, catalog_decision, catalog_fact
+
+    from app.ndt.delivery_goals import UserGoal
+    from app.ndt.orchestrator.review import record_outputs, review
+    from app.ndt.orchestrator.state import TurnContext
+    from app.ndt.research import ResearchRun
+    from deerflow.config.subagents_config import ResearchBudgetConfig
+
+    run = ResearchRun(ResearchBudgetConfig())
+    batch, key = await catalog_batch(run)
+    ref = batch.result("")
+    binding = {key: ref[key] for key in ("research_id", "batch")}
+    replies = iter([None, {"read_source": {"evidence_id": key, "offset": 0}},
+                    {"decisions": [catalog_decision(0), catalog_decision(1)], "goal_evidence": [catalog_fact(key, 0)]}])
+
+    async def send(request):
+        assert request.tool_choice == "research_review"
+        args = next(replies)
+        calls = [] if args is None else [{"name": "research_review", "args": args, "id": "review"}]
+        return ModelResponse(result=[AIMessage(content="", tool_calls=calls)])
+
+    req = ModelRequest(model=Lead(responses=[]), messages=[], tools=[], state={})
+    ctx = TurnContext(req, send, research_run=run, goals=(UserGoal("g1", CATALOG_GOAL, "public_source",
+                      constraints={"catalog_fields": ["title", "implementation_date"]}),))
+    ctx.scope_key = "turn"
+    ctx.queue = [{"kind": "research_review", "tool": "research_review", "call_id": "work", "binding": binding}]
+    branch = {"state": "pending", "research": ref}
+    ctx.outcomes = {"g1": {"receipts": [branch], "gaps": []}}
+    first = await review(ctx)
+    assert run.is_review_retry(first.result[-1]) and ctx.next_stage == "review"
+    assert batch.task.goal_review_scope["catalog_fields"] == {"g1": ["title", "implementation_date"]}
+    for expected in ("pending", "completed"):
+        ctx.next_stage = None
+        reply = await review(ctx)
+        call, = reply.result[-1].tool_calls
+        result = await run.review_tool().ainvoke(call)
+        await record_outputs(ctx, [result], authenticated=True)
+        assert branch["state"] == expected
+        assert bool(ctx.queue) == (expected == "pending")

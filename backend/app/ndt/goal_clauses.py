@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
-from app.ndt.goal_scope import _DASHES, _QUOTED, _STANDARD, worker_scope
+from app.ndt.goal_scope import _DASHES, _STANDARD, worker_scope
 from app.ndt.kb.retrieval import normalize_number, normalize_standard_edition, standard_number_aliases
 
 _LOCATOR_PART = r"(?:[\dA-Za-zＡ-Ｚａ-ｚ零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟廿卅甲乙丙丁某×?？]+|待定|未知|若干)"
@@ -20,11 +20,6 @@ _NAMED_STANDARD = re.compile(r"《([^》\n]+)》")
 _EXPLICIT_CODE = re.compile(r"(?:标准(?:编号|号)|标准\s+)\s*[为是：:\s]*([A-Za-z][A-Za-z0-9@_/.－—–:+-]*(?:\s+[A-Z]*\d[\w./－—–:-]*)?)")
 _HAN_DIGITS = str.maketrans("零〇一二两三四五六七八九壹贰叁肆伍陆柒捌玖拾佰仟", "001223456789123456789十百千")
 _HAN_ORDINAL = re.compile(r"(?:([1-9])千)?(?:0?([1-9])百)?(?:0?([1-9]?)十)?(?:0?([1-9]))?")
-_EDITION_FIELD = r"版本|版次|版号|哪(?:一|个)?版"
-_PAGE_FIELD = r"页码|页号|第几页|所在页|哪(?:一|几)?页"
-_LOCATION_FIELD = rf"(?:{_EDITION_FIELD}|{_PAGE_FIELD})"
-_OMITTED_LOCATION = re.compile(rf"(?:无需|不用|不必|不需要|不要|省略)(?:注明|标注|列出|提供|写明|附上)?"
-                               rf"{_LOCATION_FIELD}(?:\s*(?:{_CLAUSE_LIST.pattern})\s*{_LOCATION_FIELD})*")
 
 
 def normalize_clause_number(value):
@@ -126,12 +121,10 @@ class ClauseGoal:
         return matches if len(identities) <= 1 and len(records) <= 1 else []
 
 
-def clause_goals(text):
+def clause_goals(text, *, location=()):
+    want_edition, want_page = "edition" in location, "page" in location
     standards = [m for m in _STANDARD.finditer(text) if any(ch.isdigit() for ch in m[0])]
     names = list(_NAMED_STANDARD.finditer(text))
-    location_request = _OMITTED_LOCATION.sub("", text)
-    want_edition = bool(re.search(_EDITION_FIELD, location_request))
-    want_page = bool(re.search(_PAGE_FIELD, location_request))
     goals = []
     for clause in _CLAUSE.finditer(text):
         ref = next((m for m in reversed(standards) if m.start() < clause.start()), None)
@@ -139,7 +132,7 @@ def clause_goals(text):
             ref = standards[0]
         scope = text[ref.end():clause.start()] if ref else text[:clause.start()]
         if ref and ref.start() >= clause.start():
-            scope = re.split(r"[，。；;\n]", text[ref.end():], maxsplit=1)[0]
+            scope = text[ref.end():]
         editions = _EDITION.findall(scope)
         if ref and (year := re.match(r"\s*[:：]\s*(\d{4})(?!\d)", scope)):
             editions.insert(0, year[1])
@@ -161,9 +154,6 @@ def clause_goals(text):
     return tuple(dict.fromkeys(goals))
 
 
-_PUBLIC_STANDARD_SCOPE = re.compile(r"(?:只|仅)\s*(?:查(?:阅)?|检索|查询|读取|用|使用)\s*公共(?:标准库|知识库)")
-
-
 def public_clause_reads(goals):
     """Keep independent, explicitly scoped standard excerpts in individual work orders."""
     if len(goals) < 2:
@@ -173,7 +163,7 @@ def public_clause_reads(goals):
         scope = "\n".join((worker_scope(goal.text), *goal.worker_context))
         if (goal.need != "standard" or goal.output not in {None, "answer", "standard_evidence"}
                 or goal.operation not in {None, "read"} or goal.depends_on
-                or not _PUBLIC_STANDARD_SCOPE.search(_QUOTED.sub("", scope))):
+                or goal.constraints.get("library") != "public"):
             return False
         clauses = clause_goals(scope)
         if len(clauses) != 1 or not all((clauses[0].standard, clauses[0].edition, clauses[0].clause)):
@@ -211,11 +201,6 @@ class StandardCandidateGroup:
                                                           "research_id", "research_goals", "web_research_depth", "local_check_action_id")))
 
 
-_CANDIDATE_LIBRARY = re.compile(r"(公共|私人)(?:标准库|知识库)")
-_CANDIDATE_SELECTION = re.compile(r"(?:从|在)(?:已(?:全部)?取齐的|已取得的|上述|所列|本次|这些)?\s*"
-                                  r"(?:候选(?:结果|条款|清单)?|检索结果)(?:之?中|内)\s*(?:读取|查看|核验|摘录|选读|引用|查阅)")
-
-
 def standard_candidate_group(goals):
     """Only a named local directory and an explicit read from that directory can share this dependency."""
     if len(goals) != 2:
@@ -224,17 +209,13 @@ def standard_candidate_group(goals):
     if (catalog.depends_on or original.depends_on != (catalog.id,)
             or any(g.need != "standard" or g.operation != "read" or g.output not in {"answer", "standard_evidence"} for g in goals)):
         return None
-    if not (_CANDIDATE_SELECTION.search(original.text) and re.search(r"列出|列明|清单|目录", catalog.text)):
-        return None
     catalog_scope = "\n".join((worker_scope(catalog.text), *catalog.worker_context))
-    local = _CANDIDATE_LIBRARY.search(catalog_scope)
-    scopes = {match[1] for goal in goals for text in (worker_scope(goal.text), *goal.worker_context)
-              for match in _CANDIDATE_LIBRARY.finditer(text)}
-    if not local or scopes != {local[1]}:
+    scope = catalog.constraints.get("library")
+    if not scope or scope != original.constraints.get("library"):
         return None
     names = {normalize_number(match[0].translate(_DASHES)) for match in _STANDARD.finditer(catalog_scope)
              if any(ch.isdigit() for ch in match[0])}
-    clauses = clause_goals(original.text)
+    clauses = clause_goals(original.text, location=original.constraints.get("location", ()))
     if len(names) != 1 or len(clauses) != 1:
         return None
     standard, = names
@@ -249,7 +230,6 @@ def standard_candidate_group(goals):
     if ((clause.edition and normalize_standard_edition(clause.edition) != edition)
             or (clause.standard and clause.standard not in standard_number_aliases(standard, edition))):
         return None
-    scope = "public" if local[1] == "公共" else "private"
     return StandardCandidateGroup(catalog.id, original.id, scope, replace(clause, standard=standard, edition=edition))
 
 
@@ -258,45 +238,11 @@ def ground_clauses(answer, goals, sources):
     if not goals:
         return answer
     covered = {goal: goal.sources(sources) for goal in goals}
-    unknown = {goal.clause for goal, rows in covered.items() if not rows}
-    explicit = clause_goals(answer)
-    mentioned = {goal.clause for goal in explicit}
-    requested = {g.clause for g in goals}
-    unexpected = mentioned - requested - {
-        str((s.get("metadata") or {}).get("number")) for s in sources}
-    # A bare locator cannot distinguish two editions or standards sharing that locator.
-    all_addressed = len(goals) == 1 or (requested <= mentioned and (
-        len(requested) == len(goals) or all(g in explicit for g in goals)))
-    mismatched_reference = any((ref.standard or ref.edition or ref.title) and not any(ref.matches(s) for s in sources)
-                               for ref in explicit if ref.clause not in unknown)
-    # A matching locator establishes identity only. Keep concise wording if its
-    # substantive text is present in the original for that very same locator.
-    sentences = [s.strip() for s in re.split(r"[。！？；;\n]+", answer) if s.strip()]
-    def accounted(sentence):
-        refs = clause_goals(sentence)
-        if len(refs) != 1:
-            return False
-        ref = refs[0]
-        if ref.clause in unknown:
-            return bool(re.fullmatch(r"第\s*\d+(?:\.\d+)*\s*条\s*(?:未取得|未查到|未找到|缺少)(?:可核验的?)?原文", sentence))
-        match = _CLAUSE.match(sentence)
-        if not match:
-            return False
-        statement = re.sub(r"^(?:要求|规定|指出)?[：:\s]*", "", sentence[match.end():]).strip()
-        for target, rows in covered.items():
-            if target.clause != ref.clause:
-                continue
-            for source in rows:
-                if not ref.matches(source):
-                    continue
-                original = str(source.get("content") or "").strip().rstrip("。！？；;")
-                if original and original in {sentence, statement}:
-                    return True
-        return False
-    if (not any(g.want_edition or g.want_page or g.spelling != g.clause and g.label not in answer for g in goals)
-            and not unexpected and not mismatched_reference and all_addressed and len(requested) == len(goals)
-            and unknown <= mentioned and sentences and all(accounted(sentence) for sentence in sentences)):
-        return answer
+    # Prefer verbatim verified text. Format locations from the source metadata.
+    if len(goals) == 1:
+        goal, = goals
+        if not goal.want_page and not goal.want_edition and any(answer == s["content"] for s in covered[goal]):
+            return answer
     lines = []
     for goal, rows in covered.items():
         label = " ".join(filter(None, [goal.standard or goal.title, goal.edition + "版" if goal.edition else "", goal.label]))

@@ -17,6 +17,11 @@ from app.ndt.agent import FormalDraftDelegationMiddleware, LeadDelivery
 from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime, current_tool_execution_id
 from app.ndt.delivery_goals import assess_request, bind_dispatch, final_summary_goal, independent_answer_plan, local_answer_component, summary_format_issue, worker_scope
 from app.ndt.json_utils import canonical_json_hash
+from app.ndt.orchestrator.dispatch import dispatch
+from app.ndt.orchestrator.history import legacy_progress, legacy_result
+from app.ndt.orchestrator.intake import accept_route, prepare_intake, read_turn
+from app.ndt.orchestrator.protocols import IntakeRouteDecision
+from app.ndt.orchestrator.state import TurnContext
 from app.ndt.repositories import content_hash
 from app.ndt.task_contract import assigned_web_urls, build_task_contract, project_read_scope
 from app.ndt.tools import PlanInput
@@ -28,21 +33,32 @@ def route(task, *, need="self_contained", operation="read", output="answer", **e
             "need": need, "output": output, "operation": operation, **extra}
 
 
+def route_goals(routes):
+    return IntakeRouteDecision(mode="delegate", goals=routes).goals
+
+
 async def intake(control, human, routes, **extra):
     calls = []
-    middleware = FormalDraftDelegationMiddleware(
-        web_search_enabled=True, approval_middleware=ApprovalMiddleware(control))
 
     async def classify(model_request):
         calls.append(model_request)
         assert any(message.name == "goal_intake" for message in model_request.messages)
-        assert {tool.name for tool in model_request.tools} <= {"ndt_action", "ndt_delivery", "ask_clarification"}
+        assert [tool.name for tool in model_request.tools] == [model_request.tool_choice] == ["route_request"]
         return ModelResponse(result=[AIMessage(content="", tool_calls=[{
-            "name": "ndt_delivery", "id": "semantic-route", "args": {"kind": "route", "routes": routes, **extra}}])])
+            "name": "route_request", "id": "semantic-route", "args": {"mode": "delegate", "goals": routes, **extra}}])])
 
-    result = await middleware.awrap_model_call(request([human]), classify)
+    ctx = TurnContext(request([human]), classify, web_search_enabled=True, approval_middleware=ApprovalMiddleware(control))
+    assert await read_turn(ctx) is None
+    await prepare_intake(ctx)
+    ctx.response = await ctx.invoke(ctx.request)
+    ctx.message = ctx.response.result[-1]
+    result = await accept_route(ctx)
+    if ctx.dispatch_decision:
+        ctx.progress = legacy_progress(ctx)
+        result = await dispatch(ctx)
     assert len(calls) == 1
-    return result.result[-1]
+    # The saved-message replay tests below consume the prior checkpoint encoding.
+    return legacy_result(ctx, result).result[-1]
 
 
 async def assert_saved_contract(control, store, expected_texts):
@@ -69,8 +85,9 @@ async def test_merged_independent_routes_retry_before_sealing(tmp_path, instruct
     text = f"{instruction}：甲组算借出量，乙组算归还量。等两组完成后再汇总。"
     engine, store, control, human = await controller(tmp_path, text)
     try:
-        reply = await intake(control, human, [route(text, operation="compute")])
+        reply = await intake(control, human, [route(text, operation="compute", work_order="separate")])
         assert not reply.tool_calls and reply.additional_kwargs["ndt_intake_retry"]
+        assert "独立执行" in reply.additional_kwargs["ndt_intake_retry"]
         assert control.task_contract["state"] == "pending_intake"
         assert not await store.effect_receipts()
     finally:
@@ -94,8 +111,10 @@ async def test_independent_inputs_dispatch_reviewed_plan_from_contract(tmp_path,
             request_ref=control.task_policy["request_ref"], files=[{"filename": name} for name in names])
         control.state["task_contract"] = build_task_contract(control.task_policy, inputs=sources)
         refs = [item["input_ref"] for item in sources]
-        routes = [route(task, need="provided_material", input_refs=[ref]) for task, ref in zip((first, second), refs)]
-        routes.append(route(summary, need="provided_material", operation="compute", depends_on=[1, 2], input_refs=refs))
+        routes = [route(task, need="provided_material", input_refs=[ref], work_order="separate",
+                        context=[] if explicit_header else [header]) for task, ref in zip((first, second), refs)]
+        routes.append(route(summary, need="provided_material", operation="compute", depends_on=[1, 2],
+                            work_order="final", input_refs=refs))
         if explicit_header:
             routes.append({"role": "execution_method", "task": header, "for_goals": [1, 2]})
         reply = await intake(control, human, routes)
@@ -127,7 +146,10 @@ async def test_final_format_uses_only_the_reviewed_join_without_hiding_separate_
     common = "不得修改库存。" if variant == "shared" else ""
     engine, store, control, human = await controller(tmp_path, f"{header}：{first}，{second}。{final}。{common}")
     try:
-        routes = [route(first, context=[header]), route(second, context=[header]), route(final, depends_on=[1, 2], operation="compose")]
+        routes = [route(first, context=[header], work_order="separate"), route(second, context=[header], work_order="separate"),
+                  route(final, depends_on=[1, 2], operation="compose", work_order=None if variant == "ordinary" else "final")]
+        if variant == "separate":
+            routes.append({"role": "output_requirement", "task": "单独交付", "for_goals": [1]})
         if common:
             routes.append({"role": "output_requirement", "task": common, "for_goals": [1, 2, 3]})
         proposal = await intake(control, human, routes)
@@ -262,8 +284,11 @@ async def test_bounded_summary_can_repair_extra_paragraphs_before_review(tmp_pat
         summary += f"，统一以一份表格和{length}句说明呈现"
     engine, store, control, human = await controller(tmp_path, f"请分两路独立核对：{first}，{second}。{summary}。")
     try:
-        final = route(summary, depends_on=[1, 2], operation="compose", work_order="final" if length == "fields" else None)
-        await intake(control, human, [route(first), route(second), final])
+        constraints = ({"fields_only": ["借阅人", "数量"]} if length == "fields" else
+                       {"table_sentences": {"一": 1, "两": 2}[length]} if length else {})
+        final = route(summary, depends_on=[1, 2], operation="compose", work_order="final", constraints=constraints)
+        await intake(control, human, [route(t, work_order="separate", context=["请分两路独立核对"]) for t in (first, second)] + [final])
+        assert control.task_contract["state"] == "ready"
         child = await control.child(key="summary", assignment=summary, tools=["read_dependency", "stage_progress"])
         child.info.update(require_stage_report=True, budget_goal_ids=["g3"], review_scope={"node_id": "g3"})
         tool = ApprovalMiddleware(control, child=child).tools[0]
@@ -288,15 +313,15 @@ def test_parallel_stage_after_receiving_input_cannot_be_a_single_local_worker():
     first, left, right, last = "先查仓库编号", "甲统计库存", "乙核对发货数量", "汇总后在对话中只列出余量"
     method = "两位库管员收到仓库编号后再并行核对"
     text = "。".join([first, method, left, right, last])
-    routes = [route(first), route(left, depends_on=[1]), route(right, depends_on=[1]),
-              route(last, depends_on=[2, 3], operation="compute"),
+    routes = [route(first), route(left, depends_on=[1], work_order="separate"), route(right, depends_on=[1], work_order="separate"),
+              route(last, depends_on=[2, 3], operation="compute", work_order="final"),
               {"role": "execution_method", "task": method, "for_goals": [2, 3]}]
-    goals = assess_request(text, LeadDelivery(kind="route", routes=routes).routes, coordination_version=1)
+    goals = assess_request(text, route_goals(routes), coordination_version=1)
     assert not local_answer_component(goals)
     assert [n["depends_on"] for n in independent_answer_plan(goals)["nodes"]] == [[], ["g1"], ["g1"], ["g2", "g3"]]
     assert final_summary_goal(goals) == goals[-1]
     with pytest.raises(ValueError, match="独立执行"):
-        assess_request(text, LeadDelivery(kind="route", routes=[route(text)]).routes, coordination_version=1)
+        assess_request(text, route_goals([route(text, work_order="separate")]), coordination_version=1)
 
 
 @pytest.mark.asyncio
@@ -304,7 +329,9 @@ async def test_reconcile_integer_summary_before_sealing(tmp_path):
     left, right, last = "需配送二十箱", "一车放六箱", "汇总计算空位"
     engine, store, control, human = await controller(tmp_path, f"请分两路独立核对：{left}，{right}。{last}。")
     try:
-        await intake(control, human, [route(left), route(right), route(last, depends_on=[1, 2], operation="compute")])
+        roots = [route(t, work_order="separate", context=["请分两路独立核对"]) for t in (left, right)]
+        await intake(control, human, [*roots, route(last, depends_on=[1, 2], operation="compute", work_order="final")])
+        assert control.task_contract["state"] == "ready"
         child = await control.child(key="summary", assignment=last, tools=["read_dependency", "stage_progress"])
         child.info.update(require_stage_report=True, budget_goal_ids=["g3"], review_scope={"node_id": "g3"})
         tool = ApprovalMiddleware(control, child=child).tools[0]
@@ -343,37 +370,40 @@ def test_project_summary_returns_unrequested_service_details_for_revision(intern
     assert summary_format_issue(goals, ["g3"], answer + internal, project_id="proj-9c763bab") is None
 
 
-@pytest.mark.parametrize("request_text,body", [
-    ("附上项目 ID", "项目 ID 为 proj-9c763bab"),
-    ("需要项目编号", "project_id=proj-9c763bab"),
-    ("请逐字保留接口字段名", "登记字段 metadata.method"),
-    ("请说明 published_results", "published_results 返回成功"),
+@pytest.mark.parametrize("request_text,body,field", [
+    ("附上项目 ID", "项目 ID 为 proj-9c763bab", "show_project_id"),
+    ("需要项目编号", "project_id=proj-9c763bab", "show_project_id"),
+    ("请逐字保留接口字段名", "登记字段 metadata.method", "show_field_names"),
+    ("请说明 published_results", "published_results 返回成功", None),
 ])
-def test_explicit_project_identifiers_and_fields_are_not_suppressed(request_text, body):
+def test_explicit_project_identifiers_and_fields_are_not_suppressed(request_text, body, field):
     first = {"id": "g1", "need": "project", "text": "核对项目登记"}
     final = {"id": "g3", "work_order": "final", "output": "answer",
-             "text": "汇总两份核对结果，" + request_text, "depends_on": ["g1", "g2"]}
+             "text": "汇总两份核对结果，" + request_text, "depends_on": ["g1", "g2"],
+             "constraints": {field: request_text} if field else {}}
     assert summary_format_issue([first, final], ["g3"], body, project_id="proj-9c763bab") is None
     if "字段名" not in request_text:
         assert summary_format_issue([first, final], ["g3"], body + "，另有 analysis_id", project_id="proj-9c763bab")
 
 
-@pytest.mark.parametrize("request_text,context,expect_issue", [
-    ("只给出部门、人数和总额", ["禁止修改原件。"], True),
-    ("核对后，请仅列出部门、人数及总额。", [], True),
-    ("请列出部门、人数和总额", [], False),
-    ("不要只给出部门、人数和总额", [], False),
-    ("删去“只给出部门、人数和总额”", [], False),
-    ("只给出部门、人数和总额，表后要解释差异", [], False),
-    ("只给出部门、人数和总额", ["另附说明"], False),
-    ("只给出部门、人数和总额", ["需要注明原始出处"], False),
-    ("只给出部门、人数和总额及其计算过程", [], False),
+@pytest.mark.parametrize("request_text,context,fields,expect_issue", [
+    ("只给出部门、人数和总额", ["禁止修改原件。"], ["部门", "人数", "总额"], True),
+    ("核对后，请仅列出部门、人数及总额。", [], ["部门", "人数", "总额"], True),
+    ("请列出部门、人数和总额", [], [], False),
+    ("不要只给出部门、人数和总额", [], [], False),
+    ("删去“只给出部门、人数和总额”", [], [], False),
+    ("只给出部门、人数和总额，表后要解释差异", [], [], False),
+    ("只给出部门、人数和总额", ["另附说明"], [], False),
+    ("只给出部门、人数和总额", ["需要注明原始出处"], [], False),
+    ("只给出部门、人数和总额及其计算过程", [], [], False),
 ])
-def test_only_explicitly_bounded_table_fields_reject_outside_prose(request_text, context, expect_issue):
+def test_only_explicitly_bounded_table_fields_reject_outside_prose(request_text, context, fields, expect_issue):
     goal = {"id": "g3", "work_order": "final", "output": "answer", "text": request_text,
-            "worker_context": context, "depends_on": ["g1", "g2"]}
+            "worker_context": context, "depends_on": ["g1", "g2"],
+            "constraints": {"fields_only": fields}}
     table = "| 部门 | 人数 | 总额 |\n|---|---|---|\n| 甲 | 2 | 80 |"
     assert bool(summary_format_issue([goal], ["g3"], table + "\n\n另附计算过程。")) is expect_issue
+    assert bool(summary_format_issue([goal], ["g3"], table.replace("总额", "备注"))) is expect_issue
     assert summary_format_issue([goal], ["g3"], table) is None
     assert summary_format_issue([goal], ["g3"], "部门甲，人数 2，总额 80。") is None
 
@@ -383,7 +413,7 @@ async def test_single_worker_must_correct_a_miscount_before_sealing_the_answer(t
     task = "列出三类可回收物"
     engine, store, control, human = await controller(tmp_path, task)
     try:
-        await intake(control, human, [route(task)])
+        await intake(control, human, [route(task, constraints={"list_count": 3})])
         child = await control.child(key="compose", assignment=task, tools=["stage_progress"])
         child.info.update(require_stage_report=True, budget_goal_ids=["g1"])
         tool = ApprovalMiddleware(control, child=child).tools[0]
@@ -407,7 +437,9 @@ async def test_single_worker_must_correct_a_miscount_before_sealing_the_answer(t
 @pytest.mark.parametrize("items", ["1、甲\n2、乙", "1）甲\n2）乙", "1.甲\n2.乙"])
 def test_compact_numbered_answer_must_match_the_declared_size(items):
     goal = {"id": "g1", "text": "列出三项建议", "output": "answer", "depends_on": []}
-    assert summary_format_issue([goal], ["g1"], "三项建议如下：\n" + items)
+    counted = {**goal, "constraints": {"list_count": 3}}
+    assert summary_format_issue([counted], ["g1"], "三项建议如下：\n" + items)
+    assert summary_format_issue([counted], ["g1"], items + "\n3.丙\n1.25 元\n2.30 元") is None
     assert summary_format_issue([goal], ["g1"], "三项建议如下：\n1.25 元\n2.30 元") is None
 
 
@@ -429,18 +461,21 @@ def test_wait_clause_belongs_to_the_dependent_outcome_only(wait_form):
     prefix = f"{wait}{connector}{method}"
     question = f"{header}：{first}，{second}。{prefix}，{final}。"
     summary = f"{method}，{final}" if wait_form in {"omitted", "wrong_count", "context_missing_edge", "method_missing_edge"} else f"{prefix}，{final}"
-    proposed = [route(first, context=[header]), route(second, context=[header]),
-        route(summary, depends_on=[1] if wait_form.endswith("missing_edge") else [1, 2])]
+    deps = [1] if wait_form.endswith("missing_edge") else [1, 2]
+    proposed = [route(first, context=[header], work_order="separate"), route(second, context=[header], work_order="separate"),
+                route(final if wait_form in {"repeated", "missing_edge"} else summary, work_order="final", depends_on=deps)]
     if wait_form == "method_missing_edge":
         proposed.append({"role": "execution_method", "task": wait, "for_goals": [3]})
-    if wait_form == "context_missing_edge":
+    if wait_form in {"omitted", "repeated", "context_missing_edge"}:
         proposed[2]["context"] = [wait]
     if wait_form in {"repeated", "wrong_owner", "missing_edge"}:
         proposed.append({"role": "execution_method", "task": prefix,
                          "for_goals": [2, 3] if wait_form == "wrong_owner" else [3]})
-    routes = LeadDelivery.model_validate({"kind": "route", "routes": proposed}).routes
+    routes = route_goals(proposed)
     if wait_form in {"wrong_owner", "wrong_count"} or wait_form.endswith("missing_edge"):
-        with pytest.raises(ValueError):
+        # The two-branch route may neither drop a conflicting wait instruction nor omit an upstream edge.
+        reason = {"wrong_owner": "nonoverlapping", "wrong_count": "尚未覆盖"}.get(wait_form, "depends_on")
+        with pytest.raises(ValueError, match=reason):
             assess_request(question, routes, coordination_version=1)
         return
     goals = assess_request(question, routes, coordination_version=1)
@@ -467,21 +502,24 @@ def test_shared_work_order_context_never_passes_sibling_tasks_to_workers(variant
     extra = "，跳过重复项" if variant == "extra_constraint" else ""
     block = f"{header}：{first}，{second}{extra}。"
     final = "待两份成果就绪后，比较清点结果"
-    routes = [route(first, need="provided_material", input_refs=["source"], context=[block]),
-              route(second, need="provided_material", input_refs=["other" if variant == "different_inputs" else "source"], context=[block]),
-              route(final, depends_on=[1, 2]),
+    routes = [route(first, need="provided_material", input_refs=["source"], context=[block], work_order="separate"),
+              route(second, need="provided_material", input_refs=["other" if variant == "different_inputs" else "source"],
+                    context=[block], work_order="separate"),
+              route(final, depends_on=[1, 2], work_order="final"),
               {"role": "execution_method", "task": header, "for_goals": [1] if variant == "different_owners" else [1, 2]}]
     if variant == "method_copy":
         routes[0]["context"] = routes[1]["context"] = [header]
         routes[-1]["task"] = block
     if variant == "downstream":
         routes[-1]["for_goals"].append(3)
-    parsed = LeadDelivery(kind="route", routes=routes).routes
+    with pytest.raises(ValueError):
+        assess_request(block + final, route_goals(routes), coordination_version=1)
     if variant not in {"same", "method_copy"}:
-        with pytest.raises(ValueError):
-            assess_request(block + final, parsed, coordination_version=1)
         return
-    goals = assess_request(block + final, parsed, coordination_version=1)
+    # Repair the over-broad assignment by declaring only the shared method, never its sibling tasks.
+    routes[0]["context"] = routes[1]["context"] = [header] if variant == "same" else []
+    routes[-1]["task"] = header
+    goals = assess_request(block + final, route_goals(routes), coordination_version=1)
     assert goals[0].worker_context == goals[1].worker_context == (header,)
     assert goals[0].execution_methods == goals[1].execution_methods == (header,)
     assert all(g.input_refs == ("source",) for g in goals[:2])
@@ -491,9 +529,10 @@ def test_shared_work_order_context_never_passes_sibling_tasks_to_workers(variant
 def test_registration_and_upload_use_separate_proofs_and_no_project_lists():
     header, first, second, summary = "请安排两支独立工作", "核查当前项目试件登记", "读取清单", "比较相同项"
     question = f"{header}：{first}，{second}。{summary}。"
-    routes = [route(first, need="project", context=[header]), route(second, need="provided_material", input_refs=["upload"]),
-              route(summary, depends_on=[1, 2])]
-    goals = assess_request(question, LeadDelivery(kind="route", routes=routes).routes, coordination_version=1)
+    routes = [route(first, need="project", context=[header], work_order="separate", constraints={"project_reads": ["project"]}),
+              route(second, need="provided_material", input_refs=["upload"], work_order="separate"),
+              route(summary, depends_on=[1, 2], work_order="final")]
+    goals = assess_request(question, route_goals(routes), coordination_version=1)
     plan = PlanInput.model_validate(independent_answer_plan(goals))
     project, upload, compare = plan.nodes
     assert project.required_operations == ["project"] and project.tools == ["ndt_action"]
@@ -508,9 +547,10 @@ def test_registration_and_upload_use_separate_proofs_and_no_project_lists():
 def test_common_constraints_do_not_widen_either_project_worker(sources):
     common = ["请安排两个独立工单", *sources]
     first, second, join = "登记员核算样本量", "核对已发布成果的数量", "汇总两项统计"
-    routes = [route(text, need="project", context=common) for text in (first, second)]
-    routes.append(route(join, depends_on=[1, 2]))
-    goals = assess_request("。".join((*common, first, second, join)), LeadDelivery(kind="route", routes=routes).routes, coordination_version=1)
+    routes = [route(text, need="project", context=common, work_order="separate", constraints={"project_reads": [operation]})
+              for text, operation in ((first, "project"), (second, "published_results"))]
+    routes.append(route(join, depends_on=[1, 2], work_order="final"))
+    goals = assess_request("。".join((*common, first, second, join)), route_goals(routes), coordination_version=1)
     plan = PlanInput.model_validate(independent_answer_plan(goals))
     assert [row.required_operations for row in plan.nodes] == [["project"], ["published_results"], []]
 
@@ -534,10 +574,11 @@ def test_unused_null_metadata_does_not_discard_an_otherwise_bound_request():
 ])
 def test_stated_access_limit_attaches_to_the_only_requested_result(need, condition):
     task = "请核对公告中的开放时间"
-    routes = [route(task, need="public_source"), route(condition, need=need)]
+    routes = [route(task, need="public_source", context=[condition])]
     question = f"{task}；{condition}。"
-    goals = assess_request(question, LeadDelivery(kind="route", routes=routes).routes, coordination_version=1)
+    goals = assess_request(question, route_goals(routes), coordination_version=1)
     assert len(goals) == 1 and goals[0].text == task
+    assert goals[0].need == "public_source" and goals[0].need != need
     assert goals[0].worker_context == (condition,)
 
 
@@ -595,7 +636,7 @@ async def test_full_request_local_route_persists_and_executes_only_original_text
 
 
 @pytest.mark.parametrize("question, changes", [
-    ("分两路独立核对：甲核对早班，乙核对晚班。等两组完成后再汇总。", {}),
+    ("分两路独立核对：甲核对早班，乙核对晚班。等两组完成后再汇总。", {"work_order": "separate"}),
     ("汇总日报", {"need": "provided_material"}),
     ("查阅项目材料", {"need": "project"}),
     ("核实公布时间", {"need": "public_source"}),
@@ -624,43 +665,49 @@ def test_modifier_rationale_is_not_execution_text_or_authority():
         LeadDelivery(kind="route", routes=[{**outcome, "role_note": "修改"}, modifier])
 
 
-@pytest.mark.parametrize("assignment, unified", [("列出库存", True), ("另向我列出库存", False)])
-def test_explicit_parallel_inputs_keep_worker_roles_when_only_final_is_labelled(assignment, unified):
+@pytest.mark.parametrize("assignment, obligation, unified", [("列出库存", "", True), ("另向我列出库存", "另向我", False)])
+def test_explicit_parallel_inputs_keep_worker_roles_when_only_final_is_labelled(assignment, obligation, unified):
     method, second, last = "安排两位核算员并行处理", "核对销量", "负责人汇总两份结果"
-    routes = [route(assignment), route(second), route(last, depends_on=[1, 2], work_order="final"),
+    routes = [route(assignment.removeprefix(obligation), work_order="separate"), route(second, work_order="separate"),
+              route(last, depends_on=[1, 2], work_order="final"),
               {"role": "execution_method", "task": method, "for_goals": [1, 2]}]
+    if obligation:
+        routes.append({"role": "output_requirement", "task": obligation, "for_goals": [1]})
     question = "。".join((method, assignment, second, last))
-    goals = assess_request(question, LeadDelivery(kind="route", routes=routes).routes, coordination_version=1)
+    goals = assess_request(question, route_goals(routes), coordination_version=1)
     assert [g.work_order for g in goals] == ["separate", "separate", "final"]
     assert (final_summary_goal(goals) is goals[-1]) is unified
 
 
-@pytest.mark.parametrize("assignment, unified", [
-    ("核对并列出各班出勤人数", True), ("给出月度合计", True),
-    ("向我列出各班出勤人数", False), ("另给出月度合计", False),
-    ("单独列出各班出勤人数", False), ("在对话中给出月度合计", False),
-    ("列出各班出勤人数并另附明细", False), ("单独交付统计表", False),
+@pytest.mark.parametrize("assignment, obligation, unified", [
+    ("核对并列出各班出勤人数", "", True), ("给出月度合计", "", True),
+    ("向我列出各班出勤人数", "向我", False), ("另给出月度合计", "另", False),
+    ("单独列出各班出勤人数", "单独", False), ("在对话中给出月度合计", "在对话中", False),
+    ("列出各班出勤人数并另附明细", "另附明细", False), ("单独交付统计表", "单独交付", False),
 ])
-def test_final_worker_can_use_intermediate_lists_but_not_hide_separate_deliveries(assignment, unified):
+def test_final_worker_can_use_intermediate_lists_but_not_hide_separate_deliveries(assignment, obligation, unified):
     second, last = "核对请假登记", "主管汇总两表并统一回复"
     question = "。".join((assignment, second, last))
-    routes = [route(assignment, work_order="separate"), route(second, work_order="separate"),
+    routes = [route(assignment.removeprefix(obligation), work_order="separate"), route(second, work_order="separate"),
               route(last, depends_on=[1, 2], work_order="final")]
-    goals = assess_request(question, LeadDelivery(kind="route", routes=routes).routes, coordination_version=1)
+    if obligation:
+        routes.append({"role": "output_requirement", "task": obligation, "for_goals": [1]})
+    goals = assess_request(question, route_goals(routes), coordination_version=1)
     assert (final_summary_goal(goals) is goals[-1]) is unified
 
 
-@pytest.mark.parametrize("first, final, unified", [
-    ("核对并列出本周到货", "最后由组长汇总两人结果，在对话中给出差额", True),
-    ("核对并另向我列出本周到货", "最后由组长汇总两人结果，在对话中给出差额", False),
-    ("核对并列出本周到货", "最后由组长汇总两人结果", False),
+@pytest.mark.parametrize("first, final, roles, unified", [
+    ("核对并列出本周到货", "最后由组长汇总两人结果，在对话中给出差额", ("separate", "separate", "final"), True),
+    ("核对并另向我列出本周到货", "最后由组长汇总两人结果，在对话中给出差额", (None, None, None), False),
+    ("核对并列出本周到货", "最后由组长汇总两人结果", (None, None, None), False),
 ])
-def test_parallel_conversation_summary_with_omitted_roles(first, final, unified):
+def test_parallel_conversation_summary_with_omitted_roles(first, final, roles, unified):
     method, second = "安排两位核算员并行处理", "核对本周发货"
-    routes = [route(first), route(second), route(final, depends_on=[1, 2]),
+    routes = [route(first, work_order=roles[0]), route(second, work_order=roles[1]),
+              route(final, depends_on=[1, 2], work_order=roles[2]),
               {"role": "execution_method", "task": method, "for_goals": [1, 2]}]
     question = "。".join((method, first, second, final))
-    goals = assess_request(question, LeadDelivery(kind="route", routes=routes).routes, coordination_version=1)
+    goals = assess_request(question, route_goals(routes), coordination_version=1)
     assert (final_summary_goal(goals) is goals[-1]) is unified
     assert [g.work_order for g in goals] == (["separate", "separate", "final"] if unified else [None] * 3)
 
@@ -688,9 +735,10 @@ def test_only_an_owners_output_suffix_may_continue_into_a_prohibition(tail, owne
 
 
 def test_numbered_empty_category_is_not_an_item():
-    goal = {"id": "g1", "output": "answer", "text": "列出三类房间", "depends_on": []}
+    goal = {"id": "g1", "output": "answer", "text": "列出三类房间", "depends_on": [], "constraints": {"list_count": 3}}
     intro = "三类房间：\n1. 展厅\n2. 办公室\n3. "
-    assert summary_format_issue([goal], ["g1"], intro + "无其他类别")
+    assert summary_format_issue([goal], ["g1"], intro + "—\n无其他类别")
+    assert summary_format_issue([goal], ["g1"], intro)
     assert not summary_format_issue([goal], ["g1"], intro + "会议室")
 
 
@@ -813,20 +861,29 @@ def test_parallel_workers_can_share_a_predecessor_and_must_feed_the_final_worker
     first, second, third = "先由编辑选定稿件", "校对员核对人名", "审稿员核对日期"
     parallel, last = "两人并行", "最后交给主编比对两份意见并回复"
     question = "。".join((first, second, third, parallel, last))
-    routes = [route(first), route(second, depends_on=[1], context=[parallel]), route(third, depends_on=[1], context=[parallel]),
+    routes = [route(first), route(second, depends_on=[1], context=[parallel], work_order="separate"),
+              route(third, depends_on=[1], context=[parallel], work_order="separate"),
               route(last, depends_on=[2, 3])]
     if explicit:
-        for item in routes[:-1]:
-            item["work_order"] = "separate"
+        routes[0]["work_order"] = "separate"
         routes[-1]["work_order"] = "final"
-    goals = assess_request(question, LeadDelivery(kind="route", routes=routes).routes, coordination_version=1)
+    goals = assess_request(question, route_goals(routes), coordination_version=1)
     assert not local_answer_component(goals)
     plan = PlanInput.model_validate(independent_answer_plan(goals))
     assert [row.required_dependency_reads for row in plan.nodes] == [[], ["g1"], ["g1"], ["g2", "g3"]]
     assert [row.role for row in plan.nodes] == ["独立核对", "独立核对", "独立核对", "汇总复核"]
-    bind_dispatch(goals, independent_answer_plan(goals), routed=True)
-    with pytest.raises(ValueError):
-        assess_request(question, LeadDelivery(kind="route", routes=[route(first), route(question[len(first)+1:], depends_on=[1])]).routes, coordination_version=1)
+    order = independent_answer_plan(goals)
+    bind_dispatch(goals, order, routed=True)
+    source, proofreader, reviewer, summary = order["nodes"]
+    merged = {**proofreader, "task": question[len(first)+1:], "user_goal_ids": ["g2", "g3", "g4"]}
+    with pytest.raises(ValueError, match="separate plan nodes"):
+        bind_dispatch(goals, {**order, "nodes": [source, merged]}, routed=True)
+    missing = {**summary, "depends_on": [proofreader["node_id"]], "required_dependency_reads": [proofreader["node_id"]]}
+    with pytest.raises(ValueError, match="required upstream"):
+        bind_dispatch(goals, {**order, "nodes": [source, proofreader, reviewer, missing]}, routed=True)
+    with pytest.raises(ValueError, match="depends_on"):
+        assess_request(question, route_goals([*routes[:-1], route(last, work_order="final", depends_on=[2])]),
+                       coordination_version=1)
 
 
 @pytest.mark.asyncio

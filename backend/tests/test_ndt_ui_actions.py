@@ -1,15 +1,17 @@
 import asyncio
 from types import SimpleNamespace
+
 import pytest
 from fastapi import HTTPException, Request
-from test_ndt_stage4 import gateway
-from test_ndt_stage7 import ndt
-from test_ndt_review_20260917 import CaptureModel
-from test_lead_agent_model_resolution import _make_app_config, _make_model
 from langchain_core.messages import AIMessage
+from test_lead_agent_model_resolution import _make_app_config, _make_model
+from test_ndt_review_20260917 import CaptureModel
+from test_ndt_stage4 import gateway as gateway
+from test_ndt_stage7 import ndt as ndt
+
 from app.ndt import agent
 from deerflow.config.agents_config import AgentConfig
-from deerflow.config.memory_config import MemoryConfig, set_user_memory_enabled, user_memory_config
+from deerflow.config.memory_config import MemoryConfig
 
 
 def test_delete_resources_is_owner_scoped_and_preserves_versions(gateway):
@@ -37,8 +39,7 @@ def test_delete_resources_is_owner_scoped_and_preserves_versions(gateway):
 
 
 def test_personal_memory_switch_never_changes_global_or_other_user(gateway,monkeypatch):
-    from app.gateway.routers import memory
-    from app.gateway.routers import memory_engineering
+    from app.gateway.routers import memory, memory_engineering
     monkeypatch.setattr('deerflow.config.paths.get_paths',lambda:gateway.paths)
     monkeypatch.setattr(memory,'get_effective_user_id',lambda:gateway.current_owner['id'])
     base=MemoryConfig(enabled=True)
@@ -61,7 +62,8 @@ def test_personal_memory_switch_never_changes_global_or_other_user(gateway,monke
 def test_public_library_read_and_auto_scope_are_admin_only():
     from app.gateway.routers.knowledge import _authorize_public_read, _effective_read_scope
     request=Request({'type':'http','state':{'user':SimpleNamespace(system_role='user')}})
-    with pytest.raises(HTTPException) as error:asyncio.run(_authorize_public_read('public',request))
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(_authorize_public_read('public',request))
     assert error.value.status_code==403
     assert asyncio.run(_effective_read_scope('auto',request))=='private'
     request.state.user=SimpleNamespace(system_role='admin')
@@ -76,13 +78,13 @@ def test_all_conversation_modes_allow_explicit_standalone(ndt,monkeypatch,mode):
     monkeypatch.setattr(agent,'load_agent_config',lambda *a,**k:AgentConfig(name='ndt'))
     monkeypatch.setattr(agent,'create_chat_model',lambda **k:CaptureModel(responses=[AIMessage(content='answer')]))
     monkeypatch.setattr(runtime,'create_chat_model',lambda **k:CaptureModel(responses=[AIMessage(content='summary')]))
-    monkeypatch.setattr(agent,'create_agent',lambda **k:k)
+    monkeypatch.setattr(agent,'build_ndt_orchestrator',lambda **k:k)
     cfg=_make_app_config([_make_model('test',supports_thinking=False)])
     result=agent.make_ndt_agent({'context':{'project_id':'','thread_id':'solo','ndt_mode':mode}},app_config=cfg)
     assert '按本轮用户请求和会话中可核验的材料选择处理路径' in result['system_prompt']
     assert '当前为独立对话，没有项目绑定、固定项目专家或项目记忆' in result['system_prompt']
-    routing=next(item for item in result['middleware'] if isinstance(item,agent.OrchestrationBridge))
-    assert routing.mode==mode and routing.operations is None and routing.project_intake is False
-    assert routing.delegation_enabled is cfg.subagents.enabled
+    assert 0 < len(result['middleware']) <= 10
+    assert result['mode'] == mode and result['operations'] is None and not result['project_intake']
+    assert result['delegation_enabled'] is cfg.subagents.enabled
     assert {t.name for t in result['tools']}==({'ndt_action','ask_clarification','read_knowledge_handoff'}
         if cfg.subagents.enabled else {'ask_clarification','read_knowledge_handoff'})

@@ -15,13 +15,13 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.errors import GraphBubbleUp
 
-from app.ndt.delegation import DelegationExecutionError, DelegationRegistry, DelegationTrace, InvalidToolSelection, build_delegation_receipt, delegation_fingerprint
 from app.ndt.analysis_requirements import analysis_input_requirements, asks_for_analysis_inputs
-from app.ndt.delivery_goals import formal_draft_request, local_sources_only, plan_worker_task
+from app.ndt.delegation import DelegationExecutionError, DelegationRegistry, DelegationTrace, InvalidToolSelection, build_delegation_receipt, delegation_fingerprint
+from app.ndt.delivery_goals import local_sources_only, plan_worker_task
 from app.ndt.expert_handoff import QualitySubmission, WorkerSubmission, build_expert_handoff, review_text
 from app.ndt.integrations import SANDBOX_TOOL_NAMES, WEB_TOOL_NAMES, WebLookupUnavailable, search_scoped_web_tools, temporary_tools, web_tools
 from app.ndt.kb.access_sop import STANDARD_READ_OPERATIONS, STANDARD_SEARCH_AUDIT_VERSION, STANDARD_SEARCH_OPERATIONS
-from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS, StandaloneKnowledgeGuard, standalone_tools
+from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS, LEGACY_KNOWLEDGE_OPERATIONS, StandaloneKnowledgeGuard, standalone_tools
 from app.ndt.planning import dependency_read_progress, dependency_reader
 from app.ndt.report_sources import ReportAnalysisSource
 from app.ndt.research import WEB_RESEARCH_LIMITS, ResearchGoalsChanged, ResearchMiddleware, ResearchRun
@@ -342,7 +342,8 @@ class _ExpertQueueTimeout(TimeoutError):
     pass
 
 
-def make_delegate(operations, *, prompts, app_config, model_name, middleware, integrations=(), owner=None, thread_id=None, research_run=None, execution_mode="standard", approval_runtime=None, memory_context=None, knowledge_handoffs=None, web_search_enabled=False, available_skills=None, preview_source=None):
+def make_delegate(operations, *, prompts, app_config, model_name, middleware, integrations=(), owner=None, thread_id=None,
+                  research_run=None, execution_mode="standard", approval_runtime=None, memory_context=None, knowledge_handoffs=None, web_search_enabled=False, available_skills=None, preview_source=None):
     preview_only = bool(getattr(operations, "preview_only", False))
     if preview_only:
         web_search_enabled = False
@@ -479,7 +480,7 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                     )
                     worker_operations.invalidated_actions = operations.invalidated_actions
                     worker_operations._delegation_state = operations._delegation_state
-                    if project_reads:
+                    if project_reads is not None:
                         worker_operations.permitted_operations &= project_reads
                     worker_operations.assigned_analysis_id = (node_contract or {}).get("analysis_id")
                     if (node_contract or {}).get("dataset"):
@@ -524,9 +525,10 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                 if set(tool_names) - available_tools:
                     raise InvalidToolSelection(available_tools)
                 selected_tools = [catalog[name] for name in dict.fromkeys(tool_names) if name in catalog]
-                if project_reads and worker_operations is not None and "ndt_action" in tool_names:
-                    selected_tools = [worker_operations.tool(allowed_operations=project_reads) if tool.name == "ndt_action" else tool
-                                      for tool in selected_tools]
+                if project_reads is not None and worker_operations is not None and "ndt_action" in tool_names:
+                    selected_tools = [tool for tool in selected_tools if tool.name != "ndt_action"]
+                    if project_reads - KNOWLEDGE_OPERATIONS - LEGACY_KNOWLEDGE_OPERATIONS:
+                        selected_tools.append(worker_operations.tool(allowed_operations=project_reads))
                 if web_allowed and set(tool_names) & WEB_TOOL_NAMES:
                     selected_tools.extend(t for t in integrations if t.name in WEB_TOOL_NAMES and not is_mcp_tool(t)
                         and t.name not in {chosen.name for chosen in selected_tools})
@@ -598,9 +600,12 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                     research_depth = web_research_depth or "standard"
                     if research_depth not in WEB_RESEARCH_LIMITS:
                         raise ValueError("Unknown web research depth")
-                selected_tools = [worker_operations.tool(allowed_operations=role_operations, draft_kind=EXPERT_DRAFT_KINDS.get(expert)),
-                                  *([] if input_checklist else worker_operations.knowledge_tools()),
-                                  *(tool for tool in integrations if web_enabled and tool.name in WEB_TOOL_NAMES)]
+                selected_tools = []
+                if role_operations - KNOWLEDGE_OPERATIONS - LEGACY_KNOWLEDGE_OPERATIONS:
+                    selected_tools.append(worker_operations.tool(allowed_operations=role_operations, draft_kind=EXPERT_DRAFT_KINDS.get(expert)))
+                if not input_checklist:
+                    selected_tools.extend(tool for tool in worker_operations.knowledge_tools() if tool.name in role_operations)
+                selected_tools.extend(tool for tool in integrations if web_enabled and tool.name in WEB_TOOL_NAMES)
                 if expert == "ndt-standards-expert" and allow_web:
                     task += (
                         "\n主智能体已根据本地检索结果决定本轮查询官方公开目录。"
@@ -671,8 +676,8 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                     config = replace(config, system_prompt=config.system_prompt +
                         "\n本工单只可用 web_fetch 读取用户指定的以下原始网址，不要搜索或跟随其他链接。读取失败时报告证据缺口。\n"
                         + json.dumps(sorted(urls), ensure_ascii=False))
-                if attachment_only or project_reads:
-                    excluded = KNOWLEDGE_OPERATIONS | ({"ndt_action"} if attachment_only else set())
+                if attachment_only or project_reads is not None:
+                    excluded = KNOWLEDGE_OPERATIONS | {"ndt_action"} if attachment_only else KNOWLEDGE_OPERATIONS - project_reads
                     selected_tools = [tool for tool in selected_tools if tool.name not in excluded]
                     config = replace(config, tools=[name for name in config.tools or () if name not in excluded])
                 if (inputs and node_contract is None and (attachment_only or expert != "temporary")
@@ -788,10 +793,10 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                 if child.info["acceptance"].get("report_source") != source_scope:
                     raise PermissionError("原委派绑定的分析结果已变化。")
                 if not web_enabled:
-                    ordinary_draft = (operations is None and expert == "temporary" and node_contract is None
-                                      and not selected_tools and not output_read_tools and (draft := formal_draft_request(assignment))
-                                      and draft["kind"] not in {"方案", "报告"})
-                    if ordinary_draft:
+                    plain_text = operations is None and expert == "temporary" and node_contract is None and not selected_tools and not output_read_tools
+                    ordinary_draft = (plain_text and not approval_runtime.result_refs and any(
+                        g["id"] in (input_goal_ids or ()) and g["operation"] == "compose" for g in (contract or {}).get("goals", ())))
+                    if plain_text and not contract or ordinary_draft:
                         child.info["ordinary_text_draft"] = True
                     child.info["require_stage_report"] = True
                     config = replace(config, system_prompt=config.system_prompt +
@@ -931,7 +936,8 @@ def make_delegate(operations, *, prompts, app_config, model_name, middleware, in
                 if (read_progress := dependency_read_progress.get()) is not None:
                     validate_inputs = None
                     if (node_contract or {}).get("dependency_input_refs"):
-                        validate_inputs = lambda: _selected_task_inputs(approval_runtime, input_goal_ids, owner, thread_id)
+                        def validate_inputs():
+                            return _selected_task_inputs(approval_runtime, input_goal_ids, owner, thread_id)
                     extra_middlewares.insert(0, _RequiredDependencyReadGuard(read_progress, validate_inputs=validate_inputs))
                 scoped_outputs = None
                 if mcp_enabled:

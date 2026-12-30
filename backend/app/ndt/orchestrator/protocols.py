@@ -1,11 +1,18 @@
 from typing import Literal
+from uuid import uuid4
 
+from langchain.agents.middleware.types import ModelResponse
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.ndt.delivery_goals import CurrentRoute, GoalResult, bind_dispatch, worker_scope
 from app.ndt.integrations import WEB_TOOL_NAMES
-from app.ndt.orchestrator.inputs import _STANDARD_WEB_INSTRUCTION
+from app.ndt.kb.access_sop import STANDARD_READ_OPERATIONS, STANDARD_SEARCH_OPERATIONS
+
+_STANDARD_WEB_INSTRUCTION = (
+    "优先核对发布机关、官方目录和可核验的公开正文。目录可以支持标准编号、版本、状态和实施日期。"
+    "技术限值和适用条件须有对应版本的条款原文。仅找到部分依据时，逐项交付已核实信息与缺口。")
 
 
 class LookupFollowup(BaseModel):
@@ -14,6 +21,78 @@ class LookupFollowup(BaseModel):
     gap: str = Field(min_length=1, max_length=500, description="指出仍会改变原问题答案的具体缺项。")
     query: str = Field(min_length=1, max_length=500, description="围绕缺项提出新的查证方向。联网时从用户原目标原样摘录查询范围。")
     source: Literal["local", "web"]
+
+
+def _web_allowed(ctx, goal):
+    return (ctx.web_search_enabled and not ctx.local_only and ctx.standard_web_available
+            and not goal.constraints.get("library") and goal.constraints.get("on_miss") != "stop"
+            and ctx.delegation_enabled and ctx.action_available and ctx.research_run is not None
+            and ctx.research_run.can_continue_work()
+            and not any(ctx.dispatches[key].get("standard_web_goal") == goal.id for key in ctx.bound_calls))
+
+
+def _lookup_order(ctx, action, **metadata):
+    return ModelResponse(result=[AIMessage(content="", tool_calls=[
+        {"name": "ndt_action", "id": uuid4().hex, "args": {"action": action}}],
+        additional_kwargs={"ndt_delivery_validated": True, "ndt_dispatch_scope": ctx.scope_key, **metadata})])
+
+
+def standard_web_order(ctx, goal):
+    scope = worker_scope(goal.text)
+    if not _web_allowed(ctx, goal) or not scope or len(scope) + len(_STANDARD_WEB_INSTRUCTION) + 1 > 12000:
+        return None
+    return _lookup_order(ctx, {"operation": "delegate_temporary", "role": "公开标准资料核验",
+        "task": scope + "\n" + _STANDARD_WEB_INSTRUCTION, "tools": sorted(WEB_TOOL_NAMES),
+        "user_goal_ids": [goal.id]}, ndt_standard_web_goal=goal.id)
+
+
+def standard_observations(data):
+    """Knowledge tools and business actions record their audited reads in separate fields."""
+    receipt = data.get("delegation_receipt", {})
+    if receipt.get("schema_version") != "ndt-delegation-receipt-v1":
+        return set()
+    tools = receipt.get("tool_results") or {}
+    observed = ({a.get("operation") for a in receipt.get("actions", []) if a.get("state") == "succeeded"}
+                | set(tools.get("by_name", {})) | set(tools.get("failed_by_name", {})))
+    return observed & (STANDARD_READ_OPERATIONS | STANDARD_SEARCH_OPERATIONS)
+
+
+def lookup_followup(ctx, verdict, rows):
+    """Continue a real gap once. Do not repeat the completed siblings or export the review notes."""
+    from app.ndt.orchestrator.delivery import branch_value
+
+    if not ctx.action_available or ctx.formal_draft or ctx.review_retry:
+        return None
+    history = [m for key in ctx.bound_calls if (m := ctx.dispatches[key].get("lookup"))]
+    for mark in history:
+        for row in rows:
+            saved = mark.get("completed", {}).get(row.goal_id)
+            current = {b["call_id"]: b["digest"] for b in ctx.branches(row.goal_id, completed=True)}
+            if saved and saved.get("digests") and all(current.get(k) == v for k, v in saved["digests"].items()):
+                row.answer, row.source_call_ids, row.status = saved["answer"], list(saved["digests"]), "completed"
+            if row.goal_id == mark["goal_id"] and row.status == "partial":
+                row.answer += "\n补查后仍有部分依据待核实，相关结论仍待核验。"
+    followup = verdict.lookup_followup
+    if not followup or any(m["goal_id"] == followup.goal_id for m in history):
+        return None
+    gid = followup.goal_id
+    goal = next((g for g in ctx.goals if g.id == gid and g.need in {"standard", "unclassified"}), None)
+    if (not goal or goal.constraints.get("on_miss") == "stop"
+            or not all(any(r.goal_id == gid and r.status != "completed" for r in group) for group in (rows, verdict.goal_results))):
+        return None
+    records = {(m.id, m.tool_call_id): m for m in ctx.turn if isinstance(m, ToolMessage)}
+    searches = {op for b in ctx.branches(gid) if b["call_id"] in ctx.bound_calls
+                for op in standard_observations(branch_value(b, records)) if op in STANDARD_SEARCH_OPERATIONS}
+    if not searches:
+        return None
+    action = _lookup_followup_action(goal, followup, goals=ctx.goals, local_searches=searches, web_allowed=_web_allowed(ctx, goal),
+                                     supplements=ctx.active_inputs[1:], supplement_owners=ctx.supplement_owners)
+    if action:
+        completed = {r.goal_id: {"answer": r.answer, "digests": {
+            b["call_id"]: b["digest"] for b in ctx.branches(r.goal_id, completed=True) if b["call_id"] in r.source_call_ids}}
+            for r in rows if r.status == "completed" and r.source_call_ids}
+        return _lookup_order(ctx, action, ndt_lookup_followup={"goal_id": gid, "completed": completed},
+                             ndt_standard_web_goal=gid if followup.source == "web" else None)
 
 
 def _lookup_followup_action(goal, followup, *, goals, local_searches, web_allowed, supplements, supplement_owners):
@@ -87,7 +166,9 @@ class IntakeRouteDecision(BaseModel):
     """One routing declaration. The server checks task scope before any direct answer."""
 
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
-    mode: Literal["direct_answer", "clarify", "delegate"]
+    mode: Literal["direct_answer", "clarify", "delegate", "document_help"]
+    clarification_field: Literal["plan_title"] | None = Field(default=None,
+        description="仅在询问当前项目中要查阅的已存方案名称时使用。")
     goals: list[CurrentRoute] = Field(default_factory=list, max_length=32)
     answer: str = Field(default="", max_length=4000)
     question: str = Field(default="", max_length=1000)
@@ -97,7 +178,6 @@ ROUTE_TOOL = StructuredTool.from_function(_lead_delivery_only, name="route_reque
     description="识别本轮目标。仅自足普通问答可填 answer，澄清只填 question，委派填写 goals。")
 SUBMIT_TOOL = StructuredTool.from_function(_lead_delivery_only, name="submit_delivery", args_schema=FinalDeliveryVerdict,
     description="核对真实回执，按目标提交交付、引用与缺口。")
-
 
 
 LEGACY_PLAN_REVIEW_TOOL = PLAN_SEMANTIC_REVIEW_TOOL.model_copy(update={"name": "ndt_plan_review"})

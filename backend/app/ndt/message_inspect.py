@@ -1,13 +1,10 @@
 """Read-only inspection of NDT messages and historical tool receipts."""
 
 import json
-import re
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from app.ndt.delivery_goals import formal_draft_request
 from app.ndt.roles import PUBLIC_STANDARDS_LOOKUP
-from app.ndt.web_access import research_question
 
 
 def extract_turn_tool_calls(turn):
@@ -45,21 +42,11 @@ def _is_public_standards_lookup(call):
     return call.get("name") == "ndt_action" and isinstance(action, dict) and action.get("operation") == PUBLIC_STANDARDS_LOOKUP
 
 
-_PROJECT_FOLLOW_UP = re.compile(
-    r"(?:^|[，。！？；,;!?]|再|然后|随后|最后|并(?:且)?|还要|同时|顺便)\s*"
-    r"(?:(?:请|帮我)\s*)?(?:(?:把|将)[^，。！？；,;!?]{1,24})?"
-    r"(?:起草|撰写|编写|编制|生成|保存|提交|运行|重试|执行|发布|删除|修改|编辑|导出|上传|更新|联网)"
-)
-
-
 def _public_standards_replies(messages):
     """Identify an old, exclusively public lookup for the pending-handoff notice."""
     index = next((i for i in range(len(messages) - 1, -1, -1)
                   if isinstance(messages[i], HumanMessage) and not messages[i].name), None)
     if index is None:
-        return None
-    question = research_question(messages[:index + 1])
-    if formal_draft_request(question) or _PROJECT_FOLLOW_UP.search(question):
         return None
     turn = messages[index + 1:]
     calls = extract_turn_tool_calls(turn)

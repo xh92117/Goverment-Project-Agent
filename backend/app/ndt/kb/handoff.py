@@ -963,8 +963,8 @@ class KnowledgeReviewMiddleware(AgentMiddleware):
                 for packet in verified:
                     if not await asyncio.to_thread(self.store.verify_complete, packet):
                         return stopped("原文证据复核尚未完成，已保留执行记录。", sent=True)
-            # These reserved fields are derived here, never accepted from a
-            # provider response. The outer delivery gate consumes them.
+            # A model can forge message metadata, never this in-process receipt.
+            response._verified_knowledge_calls = frozenset(metadata["knowledge_available_call_ids"])
             for message in response.result:
                 if isinstance(message, AIMessage):
                     message.additional_kwargs = {**{key: value for key, value in message.additional_kwargs.items()

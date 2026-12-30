@@ -1,529 +1,649 @@
 import json
-from uuid import uuid4
+import re
+from collections import defaultdict
+from urllib.parse import quote as url_quote
 
 from langchain.agents.middleware.types import ModelResponse
-from langchain_core.callbacks import AsyncCallbackHandler
-from langchain_core.messages import AIMessage, HumanMessage
-from langgraph.runtime import Runtime
-from pydantic import ValidationError
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from app.ndt.delivery_goals import GoalResult, local_answer_component, shared_table_requirements
+from app.ndt.contract_delivery import resolve_result_review, result_review_context
+from app.ndt.delegation import delegation_rejection, read_only_handoff
+from app.ndt.delivery_goals import GoalResult, assemble_goals, final_summary_goal, ground_clauses, local_answer_component, shared_goal_table
+from app.ndt.document_acceptance import DOCUMENT_BLOCK as _DOCUMENT_BLOCK
+from app.ndt.document_acceptance import document_row_issue
+from app.ndt.document_previews import DEMO_TABLE_MARKER, DocumentPreviewSources, assemble_preview, bind_report_preview_base, record_preview
+from app.ndt.expert_handoff import ExpertHandoff, review_text, verify_review_coverage
+from app.ndt.integrations import _public_urls
 from app.ndt.json_utils import canonical_json_hash
-from app.ndt.model_call import ServerResponse, locked_tool, select_tools
-from app.ndt.orchestrator.composition import dispatch_composition
-from app.ndt.orchestrator.documents import _VERSION_GAP, _document_goal_kind
-from app.ndt.orchestrator.inputs import _DELEGATION_UNAVAILABLE, _ENGINEERING_CONTENT, _LOOKUP_UNAVAILABLE, _REPORT_PUBLICATION_NEEDED
+from app.ndt.model_call import ServerResponse, select_tools
 from app.ndt.orchestrator.intake import allowed_text, check_direct_answer
-from app.ndt.orchestrator.outcomes import apply_quality, bind_composition_citations, finish_goals, goal_records, reviewed_reply
-from app.ndt.orchestrator.plans import _completed_read_only_plan_answer
-from app.ndt.orchestrator.protocols import FinalDeliveryVerdict, _lookup_followup_action
-from app.ndt.orchestrator.retries import can_retry_review, fail_final_response, retry_coordination, retry_review
-from app.ndt.orchestrator.state import TurnContext
+from app.ndt.orchestrator.protocols import FinalDeliveryVerdict, lookup_followup
+from app.ndt.plan_handoff import PlanResumeInput
+from app.ndt.planning import PlanConflictError, PlanNotFoundError
+from app.ndt.repositories import content_hash
 from app.ndt.tools import NdtTools
 from app.ndt.web_access import WEB_SEARCH_DISABLED_NOTICE
 
 
-async def prepare_delivery(ctx):
-    ctx.shared_table = shared_table_requirements(ctx.goals)
-    completed_public = {gid for (gid, _, _), facts in ctx.receipts.goal_evidence.items()
-                        if any(f["status"] == "completed" for f in facts)} - ctx.receipts.reviewed_web_gaps.keys()
-    ctx.composition_targets = [g for g in ctx.goals if g.id in completed_public and g.web and g.output == "answer"
-        and (g.delivery_target or {}).get("kind", "message") == "message" and not (g.input_refs or g.depends_on)]
-    ctx.composition_required = {gid for descriptor in ctx.composition_marks.values() for gid in descriptor.get("goal_ids", [])}
-    ctx.composition_required.update(g.id for g in ctx.goals if g.web and any(
-        kind == "output" and ctx.shared_table.get(text, text) for kind, text in g.delivery_requirements))
-    ctx.composition_ids = [g.id for g in ctx.composition_targets]
-    ctx.composition_projection = None
-    # A projected subset cannot deliver a table that also contains other goals.
-    if (ctx.task_contract is not None and ctx.lead.research_run is not None and ctx.composition_targets
-            and (not ctx.shared_table or len(ctx.composition_targets) == len(ctx.goals))
-            and not (ctx.ask_first or ctx.receipts.pending_evidence or ctx.receipts.unsettled_goals) and ctx.request.tool_choice != "research_review"):
-        source_calls = {(key, node) for gid, key, node in ctx.receipts.goal_evidence if gid in ctx.composition_ids}
-        references = list({canonical_json_hash(ctx.receipts.composition_sources[key]): ctx.receipts.composition_sources[key]
-                           for key in sorted(source_calls, key=lambda pair: (pair[0], pair[1] or "")) if key in ctx.receipts.composition_sources}.values())
-        try:
-            identity = tuple(ctx.task_contract["scope"].get(k) for k in ("owner", "thread_id", "project_id"))
-            ctx.composition_projection = ctx.lead.research_run.composition_projection(
-                identity, ctx.scope_key, ctx.goals, references, ctx.composition_ids)
-        except PermissionError:
-            pass
-
-    ctx.composition_action_available = ctx.lead.delegation_enabled and any(
-        getattr(t, "name", None) == "ndt_action" for t in ctx.request.tools)
-    if ctx.composition_projection is not None and not ctx.composition_marks:
-        if composed := await dispatch_composition(ctx):
-            return composed
-
-    ctx.report_delivery = None
-    if ctx.lead.operations is not None and ctx.wrote_document:
-        reviewed = await ctx.lead.operations.review_report_delivery({"delegation_receipt": {"actions": ctx.receipts.report_actions}})
-        ctx.report_delivery = reviewed.get("report_delivery")
-    ctx.needs_expert = (not ctx.direct_request and (ctx.lead.mode in {"plan", "analysis", "report"}
-                    or bool(_ENGINEERING_CONTENT.search(ctx.local_text)) or any(g.need in {"standard", "project", "expert"} for g in ctx.goals)))
-    ctx.budget_handoffs = bool(ctx.receipts.limited_jobs) or any(not task.active and task.needs_budget_decision()
-        for ref in ctx.receipts.research_continuations if ctx.lead.research_run is not None and (task := ctx.lead.research_run.tasks.get(ref)))
-    ctx.structured_delivery = ctx.report_delivery is None and not ctx.ask_first and (
-        ctx.delivered or ctx.budget_handoffs or ctx.receipts.partial_only_calls or ctx.lookup_history or (ctx.progress and ctx.delegated_calls) or (ctx.explicit_lookup and ctx.receipts.plan_calls_with_results) or
-        (not ctx.formal_draft and not ctx.explicit_lookup and not ctx.needs_expert and not ctx.corrected))
-    ctx.completed_goal_ids = {gid for gid, key, _, _ in ctx.receipts.goal_branches if key in ctx.receipts.completed_calls and key in ctx.bound_calls}
-    ctx.reusable_results = [{"source_call_id": key, "result_ref": ref,
-                         "user_goal_ids": list(ctx.delegated_calls[key]["args"]["action"].get("user_goal_ids", []))}
-                        for key, ref in ctx.receipts.result_references.items() if key in ctx.receipts.completed_calls and key in ctx.bound_calls]
-    reusable_goal_ids = {gid for result in ctx.reusable_results for gid in result["user_goal_ids"]}
-    ctx.pending_coordination = (ctx.coordination_version == 1 and any(
-        goal.need != "unavailable" and (not goal.web or ctx.lead.web_search_enabled)
-        and goal.id not in ctx.completed_goal_ids and reusable_goal_ids.intersection(goal.depends_on) for goal in ctx.goals))
-    if ctx.pending_coordination:
-        # A final-format correction cannot prohibit the unfinished business
-        # handoff. Its separate persisted recovery scope remains bounded.
-        ctx.review_retry = None
-    ctx.lookup_review = (ctx.standard and bool(ctx.receipts.searched_standard) and ctx.structured_delivery and not ctx.formal_draft
-                     and not ctx.receipts.pending_evidence and not ctx.receipts.unsettled_goals and ctx.lead.delegation_enabled
-                     and getattr(ctx.lead.operations, "preview_only", False) is not True
-                     and all(g.id in ctx.receipts.searched_standard or g.id in ctx.standard_web_goals or g.need == "unavailable"
-                             or any(g.id == gid for gid, *_ in ctx.receipts.goal_branches) for g in ctx.goals))
-    ctx.expected_kind = ctx.target_kind or ("report" if getattr(ctx.lead.operations, "preview_only", False) is True else None)
-
-    ctx.project_documents = None
-    if ctx.receipts.saved_documents and isinstance(ctx.lead.operations, NdtTools):
-        ctx.project_documents = await ctx.lead.operations.datasets.projects.list_deliverable_heads(ctx.lead.operations.project_id)
-
-    ctx.review_labels = (await ctx.lead.operations.quality_dataset_labels(ctx.receipts.expert_handoffs.values())
-                     if ctx.receipts.expert_handoffs and isinstance(ctx.lead.operations, NdtTools) else {})
+def failed(reason="本轮回答未通过来源或交付核验，不能作为可靠结论。已保留执行记录和资料缺口。"):
+    return ModelResponse(result=[AIMessage(content=reason, additional_kwargs={
+        "ndt_delivery_failed": True, "delegation_delivery_gated": True})])
 
 
-async def resolve_ready_results(ctx):
-    if (ctx.receipts.capability_gaps.keys() == {g.id for g in ctx.goals} and not ctx.receipts.completed_calls and not ctx.receipts.unsettled_goals
-            and not ctx.receipts.goal_evidence and not ctx.receipts.pending_evidence and ctx.request.tool_choice != "research_review"):
-        answer, rows = finish_goals(ctx, ctx.goals, FinalDeliveryVerdict(kind="professional"), [])
-        return await reviewed_reply(ctx, AIMessage(content="", usage_metadata={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}),
-                                    "professional", answer, rows)
+async def interrupted_delivery(ctx, response):
+    from deerflow.runtime.runs.worker import FinalResponseError
 
-    ctx.coordination_feedback = (
-        "仍有依赖目标尚未执行。已完成的原工单不得重新执行。先复核已读完整原成果，"
-        "用同一 plan 的 adopt_completed 引用 source_call_id、原样 result_ref、node_id 和具体 review_note，"
-        "其余节点显式 depends_on 对应采用节点；不得复制正文或自填完成状态。已完成来源："
-        + json.dumps(ctx.reusable_results, ensure_ascii=False)) if ctx.pending_coordination else ""
-
-    ctx.resumed_plan_completed = ctx.receipts.resumed_plan_completions.keys() & ctx.receipts.completed_calls
-    if (ctx.summary_goal and not (ctx.formal_draft or ctx.standard or ctx.current_fact or ctx.receipts.evidence_review_calls or ctx.receipts.unsettled_goals
-                              or ctx.receipts.pending_evidence or ctx.receipts.plan_reviews or ctx.ask_first or ctx.review_retry)
-            and ctx.request.tool_choice != "research_review" and not getattr(ctx.lead.operations, "preview_only", False)):
-        for key in reversed(ctx.receipts.reviewed_plan_bodies):
-            if key not in ctx.receipts.completed_calls:
-                continue
-            action = ctx.delegated_calls[key]["args"]["action"]
-            originals = ctx.receipts.reviewed_plan_bodies[key]
-            if (action.get("resume_plan_id") not in ctx.receipts.summary_plans or not action.get("reviewed_nodes")
-                    or originals.keys() != {g.id for g in ctx.goals}):
-                continue
-            # Every branch, including the sole synthesis, has already
-            # received a hash-bound lead decision. Do not ask for a rewrite.
-            draft = FinalDeliveryVerdict(kind="professional", goal_results=[
-                GoalResult.model_construct(goal_id=g.id, answer=originals[g.id], source_call_ids=[key]) for g in ctx.goals])
-            answer, rows = finish_goals(ctx, ctx.goals, draft, ctx.receipts.goal_branches)
-            if answer == originals[ctx.summary_goal.id] and all(row.status == "completed" for row in rows):
-                return await reviewed_reply(ctx, AIMessage(content=""), "professional", answer, rows)
-    if (len(ctx.resumed_plan_completed) == 1 and len(ctx.goals) == 1 and ctx.lead.plan_store is not None
-            and not (ctx.formal_draft or ctx.standard or ctx.current_fact or ctx.receipts.evidence_review_calls or ctx.receipts.unsettled_goals or ctx.receipts.pending_evidence)
-            and ctx.request.tool_choice != "research_review" and getattr(ctx.lead.operations, "preview_only", False) is not True):
-        call_id = next(iter(ctx.resumed_plan_completed))
-        plan_id, revision = ctx.receipts.resumed_plan_completions[call_id]
-        supplied = ctx.plan_input_reply[1] if ctx.plan_input_reply and ctx.plan_input_reply[0]["plan_id"] == plan_id else None
-        answer = await _completed_read_only_plan_answer(ctx.lead.plan_store, plan_id, revision, supplied=supplied)
-        if answer:
-            # Accepted plan bodies were re-read and checked individually. Project registration
-            # versions do not describe saved documents from other parts of the request.
-            row = GoalResult(goal_id=ctx.goals[0].id, answer=answer, source_call_ids=[call_id])
-            return await reviewed_reply(ctx, AIMessage(content=""), "professional", answer, [row])
-
-    if (ctx.coordination_version is None and ctx.ordinary_draft_review and not ctx.ask_first and not ctx.receipts.unsettled_goals and ctx.request.tool_choice != "research_review"
-            and len(ctx.receipts.formal_calls) == 1 and (call_id := next(iter(ctx.receipts.formal_calls))) in ctx.receipts.ordinary_drafts):
-        # The authenticated text-only artifact is already the requested draft.
-        # Reuse the usual goal grounding before returning its exact body.
-        draft = FinalDeliveryVerdict(kind="formal_document", goal_results=[
-            GoalResult(goal_id=ctx.goals[0].id, answer=ctx.receipts.ordinary_drafts[call_id], source_call_ids=[call_id])])
-        answer, rows = finish_goals(ctx, ctx.goals, draft, ctx.receipts.goal_branches)
-        if rows[0].status == "completed" and answer == ctx.receipts.ordinary_drafts[call_id]:
-            return await reviewed_reply(ctx, AIMessage(content=""), "formal_document", answer, rows)
-
-    resolved_standard_web = any(fact["status"] == "completed" for facts in ctx.receipts.goal_evidence.values() for fact in facts)
-    if (len(ctx.goals) == 1 and (not ctx.lookup_history or resolved_standard_web)
-            and ctx.report_delivery is None and ctx.request.tool_choice != "research_review"
-            and not ctx.receipts.unsettled_goals and (ctx.receipts.standard_gaps or ctx.standard_web_goals and ctx.receipts.goal_evidence)):
-        answer, rows = finish_goals(ctx, ctx.goals, FinalDeliveryVerdict(kind="professional"), ctx.receipts.goal_branches)
-        reply = await reviewed_reply(ctx, AIMessage(content=""), "professional", answer, rows)
-        if not ctx.lead.web_search_enabled and not ctx.local_only and ctx.receipts.standard_gaps:
-            reply.result[-1].additional_kwargs["web_search_disabled"] = True
-        return reply
-    if len(ctx.goals) == 1 and ctx.report_delivery is None and ctx.request.tool_choice != "research_review":
-        goal = ctx.goals[0]
-        if ctx.receipts.pinned_report_plan_failed and not any(bodies.get("report") for bodies in ctx.receipts.documents.values()):
-            published = any(a.get("operation") == "result_publish" and a.get("state") == "succeeded"
-                            and (a.get("output_refs") or {}).get("published_result_id") for a in ctx.receipts.report_actions)
-            answer = ("本轮已确认发布分析结果，报告正文尚未完成。已保留发布和执行记录。"
-                      if published else "本轮未能完成绑定分析结果的报告流程。已保留执行记录。")
-            rows = [GoalResult(goal_id=goal.id, status="gap", answer=answer)]
-            return await reviewed_reply(ctx, AIMessage(content=""), "professional", answer, rows)
-        if (goal.output == "report" and goal.operation in {"preview", "create", "update"}
-                and ctx.receipts.report_source_reads.get(goal.id) is False and goal.id not in ctx.receipts.unsettled_goals
-                and not any(bodies.get("report") for bodies in ctx.receipts.documents.values())):
-            # An authenticated empty project read explains the missing document.
-            # Preserve verified bodies and all write-delivery/recovery checks above.
-            rows = [GoalResult(goal_id=goal.id, status="gap", answer=_REPORT_PUBLICATION_NEEDED)]
-            return await reviewed_reply(ctx, AIMessage(content=""), "professional", _REPORT_PUBLICATION_NEEDED, rows)
-
-    ctx.quality_goals = {gid for (gid, _, _), h in ctx.receipts.expert_handoffs.items() if h.quality_review}
-    if (ctx.quality_goals == {g.id for g in ctx.goals} and not ctx.receipts.evidence_review_calls and not ctx.receipts.pending_evidence and not ctx.receipts.unsettled_goals and ctx.report_delivery is None
-            and ctx.request.tool_choice != "research_review" and not ctx.formal_draft and not ctx.standard and not any(g.web for g in ctx.goals)):
-        rows = [GoalResult(goal_id=g.id, status="gap", answer=g.gap) for g in ctx.goals]
-        return await reviewed_reply(ctx, AIMessage(content=""), "professional", "", rows)
+    if ctx.research_run and ctx.research_run.has_active_model_admission():
+        await ctx.research_run.settle_current_model_response(response)
+    raise FinalResponseError("子任务交付已保留，但最终答复未通过核验。请接续最终回复，已完成工作不会重复执行。")
 
 
-async def prepare_submission(ctx):
-    shared_table_ready = bool(ctx.shared_table) and not (ctx.receipts.pending_evidence or ctx.receipts.unsettled_goals or ctx.receipts.evidence_review_calls) and {
-        gid for gid, key, node, _ in ctx.receipts.goal_branches if node is None and key in ctx.receipts.completed_calls and key in ctx.bound_calls
-        and ctx.delegated_calls[key]["args"]["action"]["operation"] == "delegate_temporary"
-    } == {g.id for g in ctx.goals}
-    professional_calls = ctx.receipts.completed_calls | ctx.receipts.reviewed_research_calls | ctx.receipts.partial_only_calls
-    review_sources = {"formal_document": sorted(ctx.receipts.formal_calls), "professional": sorted(professional_calls)}
-    if len(ctx.goals) > 1:
-        citations = ctx.receipts.formal_calls if ctx.formal_draft else professional_calls
-        review_sources = {goal.id: sorted({key for gid, key, _, _ in ctx.receipts.goal_branches if gid == goal.id and key in citations})
-                          for goal in ctx.goals if goal.id not in ctx.carried_ids}
-    pending = [{"goal_id": goal.id, "task": goal.text, "source_call_ids": review_sources[goal.id]}
-               for goal in ctx.goals if goal.id not in ctx.carried_ids] if ctx.prior_review else []
-    review_tools = [tool for tool in ctx.request.tools if (not ctx.review_retry or tool.name == "read_knowledge_handoff")
-                    and (not ctx.lookup_review or tool.name in {"ask_clarification", "read_knowledge_handoff"})]
-    resume_delivery_ready = bool(ctx.resumed_plan_completed) and not (ctx.lookup_review or ctx.receipts.unsettled_goals or ctx.receipts.pending_evidence)
-    local_revision = bool(ctx.receipts.result_references) and ctx.action_available and local_answer_component(ctx.goals)
-    delivery_only = ctx.review_retry or (ctx.ordinary_draft_review or shared_table_ready or resume_delivery_ready) and not local_revision
-    if (not ctx.lead.legacy and ctx.direct_request and len(ctx.goals) == 1 and ctx.completed_goal_ids
-            and not (ctx.receipts.result_references or ctx.receipts.unsettled_goals or ctx.receipts.pending_evidence or ctx.receipts.evidence_review_calls)):
-        delivery_only = True
-    if delivery_only:
-        review_tools = []
-    ctx.request = select_tools(ctx.request, tools=[*review_tools, ctx.lead.delivery_tool], tool_choice=ctx.lead.delivery_tool.name if delivery_only else "required")
-    ctx.request = ctx.request.override(messages=[*ctx.request.messages, HumanMessage(name="lead_delivery_contract", content=
-            "这是主审交付阶段。按当前目标逐项核对已完成的子任务结果，用当前交付工具提交复核。"
-            "多项目标使用 goal_results。可核验的目标填写 answer 并引用本项目标的回执；缺证据的目标写 gap，省略 answer，source_call_ids 留空。"
-            + ("每项 answer 只填该项目标的答案。各自引用下方实际交付的回执；服务端会将逐项复核后的答案呈现在同一张表中。"
-               if shared_table_ready else "")
-            + ("标准目标逐项核对已读原文是否直接支撑所问事项及适用条件。关键证据不足且有可行的授权来源时，"
-               "派发只针对该缺口的补查。缺的是用户才能提供的工程事实时，提出具体澄清。" if ctx.standard and not ctx.review_retry else "")
-            + ("一旦已读证据满足目标，立即提交该目标的 completed。需要补查时，用 goal_results 提交各目标当前结论，"
-               "并在 lookup_followup 指定一个 partial 或 gap 目标、具体缺口、查询和来源。"
-               "本地补查沿用已用过的库范围。公开联网查询只填写该目标原文中的片段。" if ctx.lookup_review and not ctx.review_retry else "")
-            + ("仅补交最终复核，直接使用已取得的回执。" if ctx.review_retry else "")
-            + ("上次复核未通过：" + str(ctx.review_retry.get("reason", ""))
-               if isinstance(ctx.review_retry, dict) and ctx.review_retry.get("reason") else "")
-             + ("必答目标遇到工具额度边界。根据已取得的证据选择补派、换来源或交付缺口。网页续派沿用原 research_id，"
-                "普通工具按原权限和每批上限委派清晰的新步骤。受限任务：" + json.dumps(ctx.receipts.limited_jobs, ensure_ascii=False)
-                if ctx.budget_handoffs and not ctx.review_retry else "")
-            + (f"补审使用 kind={ctx.prior_review.kind}，只提交下列待核对目标，使用每项列出的回执："
-               + json.dumps(pending, ensure_ascii=False) + "。" if ctx.prior_review else "")
-            + ("普通通知或信函直接用 answer 提交正文，并引用已完成的起草回执。使用 kind=formal_document。"
-               if ctx.ordinary_draft_review else "本轮正式文稿使用 kind=formal_document，正文沿用交接中的文档边界和原文。" if ctx.formal_draft else
-               "本轮使用 kind=professional。" if ctx.explicit_lookup or ctx.needs_expert else "")
-            + "source_call_ids 使用下面已匹配的工具调用编号，不能填写工具返回的 action_id："
-            + json.dumps(review_sources, ensure_ascii=False))])
-    if ctx.control is not None and ctx.control.result_refs is not None and ctx.receipts.result_references:
-        from app.ndt.contract_delivery import result_review_context
-        review_refs = {key: ref for key, ref in ctx.receipts.result_references.items() if key in ctx.receipts.completed_calls and key in ctx.bound_calls}
-        context = await result_review_context(ctx.control, review_refs, ctx.goals)
-        if local_revision and not delivery_only:
-            context = ("先根据原请求独立核对，再对照实际正文。把每条例外、后续变更与被替代的条件配对，"
-                        "按最终有效状态复算，检查边界值、同值排序、遗漏和互斥项。"
-                        "review_note 写明决定结论的条件和复算结果，不得把子任务摘要当成独立证据。"
-                        "发现正文错误时用 ndt_action 在原范围内修订，不要仅在复核说明或 answer 中改正。") + context
-        if ctx.valid_compositions:
-            context += "\n下列是同一组合工单的已核验事实，逐项核对正文与原交付格式、来源和引文。"
-            context += "若正文需要修正，用goal_results提交partial/gap并在review_note写具体修正，沿原额度修订。"
-            context += json.dumps(ctx.valid_compositions, ensure_ascii=False)
-        ctx.request = ctx.request.override(messages=[*ctx.request.messages, HumanMessage(name="result_review", content=context)])
-        reads = ctx.control.state.get("result_refs", {}).get("reads", {})
-        if any(reads.get(ref["ref_id"], 0) < ref["total_chars"] for ref in review_refs.values()):
-            tools = [tool for tool in ctx.request.tools if tool.name != "read_result"]
-            ctx.request = select_tools(ctx.request, tools=[*tools, ctx.control.result_refs.reader_tool()], tool_choice="required")
-
-
-async def accept_submission(ctx):
-    if (not ctx.mixed_web and not ctx.lead.web_search_enabled and not ctx.formal_draft and not ctx.delivered and not ctx.standard and not ctx.receipts.blockers and isinstance(ctx.message, AIMessage)
-            and not ctx.message.tool_calls and "联网搜索" in ctx.message.text and any(word in ctx.message.text for word in ("开启", "打开"))):
-        return ModelResponse(result=[ctx.message.model_copy(update={"content": WEB_SEARCH_DISABLED_NOTICE,
-            "additional_kwargs": {**ctx.message.additional_kwargs, "web_search_disabled": True}})])
-    if isinstance(ctx.message, AIMessage) and ctx.message.additional_kwargs.get("knowledge_review_stopped"):
-        return ctx.response
-    partial_calls = set()
-    if isinstance(ctx.message, AIMessage):
-        # The inner knowledge middleware owns these fields and never trusts
-        # provider-supplied metadata about source availability.
-        blocked = set(ctx.message.additional_kwargs.get("knowledge_unavailable_call_ids", []))
-        ctx.receipts.evidence_reviewed = True
-        ctx.receipts.unavailable_reviews.update((key, node) for _, key, node in ctx.receipts.expert_handoffs if key in blocked)
-        ctx.receipts.unavailable_reviews.update((reason.get("call_id"), reason.get("node_id"))
-                                   for reason in ctx.message.additional_kwargs.get("knowledge_unresolved", []))
-        partial_calls = ctx.receipts.plan_calls_with_results.intersection(ctx.message.additional_kwargs.get("knowledge_partial_call_ids", [])) - blocked
-        if blocked or partial_calls:
-            ctx.receipts.completed_calls.difference_update(blocked | partial_calls)
-            ctx.receipts.formal_calls.difference_update(blocked | partial_calls)
-            ctx.receipts.reviewed_research_calls.difference_update(blocked | partial_calls)
-    partial_calls.intersection_update(ctx.receipts.trusted_calls)
-    ctx.eligible_calls = ctx.receipts.formal_calls if ctx.formal_draft else ctx.receipts.completed_calls | ctx.receipts.reviewed_research_calls
-    allowed_nodes = ctx.message.additional_kwargs.get("knowledge_available_nodes", {}) if isinstance(ctx.message, AIMessage) else {}
-    def available_node(key, node):
-        return key not in partial_calls or node in allowed_nodes.get(key, ())
-    available_calls = ctx.receipts.completed_calls | ctx.receipts.reviewed_research_calls | partial_calls | ctx.receipts.partial_only_calls
-    ctx.available_branches = [b for b in ctx.receipts.goal_branches if b[1] in available_calls and available_node(b[1], b[2])]
-    if isinstance(ctx.message, AIMessage) and any(call.get("name") == ctx.lead.delivery_tool.name for call in ctx.message.tool_calls):
-        try:
-            if (len(ctx.message.tool_calls) != 1 or ctx.message.invalid_tool_calls or not ctx.structured_delivery
-                    or not ctx.lead.legacy and not any(t.name == ctx.lead.delivery_tool.name for t in ctx.request.tools)):
-                raise ValueError("Unexpected delivery declaration")
-            declaration = FinalDeliveryVerdict.model_validate(ctx.message.tool_calls[0]["args"])
-            if ctx.control is not None and ctx.control.result_refs is not None and ctx.receipts.result_references:
-                from app.ndt.contract_delivery import resolve_result_review
-                declaration = await resolve_result_review(ctx.control, declaration, ctx.receipts.result_references, ctx.goals)
-                if ctx.valid_compositions:
-                    declaration = declaration.model_copy(update={"goal_results": [
-                        bind_composition_citations(ctx, row) for row in declaration.goal_results]})
-            if ctx.ordinary_draft_review and ctx.eligible_calls:
-                declaration = declaration.model_copy(update={"kind": "formal_document"})
-            if declaration.goal_results:
-                if len(ctx.goals) == 1 and (len(declaration.goal_results) != 1 or declaration.goal_results[0].goal_id != ctx.goals[0].id):
-                    raise ValueError("Single goal delivery has unexpected sections")
-                ids = list(dict.fromkeys(key for item in declaration.goal_results for key in item.source_call_ids))
-                declaration = declaration.model_copy(update={"source_call_ids": ids,
-                    "answer": "\n\n".join(item.answer for item in declaration.goal_results)})
-            if ((ctx.prior_review is not None and declaration.kind != ctx.prior_review.kind)
-                    or (ctx.formal_draft and declaration.kind != "formal_document")
-                    or (ctx.explicit_lookup and declaration.kind != "professional")):
-                raise ValueError("Delivery kind does not match the current request")
-            available = ctx.receipts.formal_calls if declaration.kind == "formal_document" else available_calls
-            if declaration.kind == "general" and (ctx.needs_expert or ctx.explicit_lookup or ctx.formal_draft):
-                raise ValueError("Professional goals need a professional review")
-            if not declaration.goal_results and len(ctx.goals) == 1:
-                if not declaration.answer.strip() or not declaration.source_call_ids or not set(declaration.source_call_ids) <= available:
-                    raise ValueError("Review requires a completed delegation")
-                declaration = declaration.model_copy(update={"goal_results": [
-                    GoalResult(goal_id=ctx.goals[0].id, answer=declaration.answer, source_call_ids=declaration.source_call_ids)]})
-            branches = [b for b in ctx.available_branches if b[1] in available]
-            if ctx.prior_review is not None:
-                declaration = declaration.model_copy(update={"goal_results": [*ctx.prior_review.goal_results,
-                    *(row for row in declaration.goal_results if row.goal_id not in ctx.carried_ids)]})
-            rejected_composition = [row for row in declaration.goal_results
-                if row.goal_id in ctx.composition_ids and row.status != "completed"
-                and row.review_note.strip()]
-            if ctx.valid_compositions and rejected_composition and not ctx.review_retry:
-                feedback = "\n".join(f"{row.goal_id}: {row.review_note}" for row in rejected_composition)
-                if correction := await dispatch_composition(ctx, feedback):
-                    return correction
-            answer, statuses = finish_goals(ctx, ctx.goals, declaration, branches)
-            if ctx.pending_coordination and any(row.status == "gap" and row.goal_id not in ctx.completed_goal_ids for row in statuses):
-                correction = await retry_coordination(ctx, ctx.message, "缺少的依赖目标仍可沿原授权完成，请先修正协调方式。")
-                if correction is not None:
-                    return correction
-                await fail_final_response(ctx)
-            followup = declaration.lookup_followup
-            if followup is not None and ctx.lookup_review and not ctx.review_retry and ctx.action_available:
-                gid = followup.goal_id
-                row = next((item for item in statuses if item.goal_id == gid), None)
-                goal = next((item for item in ctx.goals if item.id == gid), None)
-                declared_gap = any(item.goal_id == gid and item.status in {"gap", "partial"}
-                                   for item in declaration.goal_results)
-                if (row is not None and goal is not None and row.status in {"gap", "partial"} and declared_gap
-                        and gid in ctx.receipts.searched_standard and gid not in ctx.carried_ids and not _document_goal_kind(goal)):
-                    revision = canonical_json_hash(sorted({
-                        canonical_json_hash(source["reference"])
-                        for goal_id, key, node, _ in branches if goal_id == gid and key in row.source_call_ids
-                        for source in ctx.receipts.clause_sources.get((key, node), ())
-                        if isinstance(source.get("reference"), dict)
-                    }))
-                    query = " ".join(followup.query.split()).casefold()
-                    repeated = any(item["goal_id"] == gid and item["source"] == followup.source
-                                   and (item["query"] == query or item["revision"] == revision)
-                                   for item in ctx.lookup_history)
-                    web_allowed = (followup.source == "web" and not ctx.local_only and ctx.lead.web_search_enabled
-                                   and ctx.lead.standard_web_available and gid not in ctx.standard_web_goals
-                                   and ctx.lead.research_run is not None and ctx.lead.research_run.can_continue_work())
-                    action = None if repeated else _lookup_followup_action(goal, followup, goals=ctx.goals,
-                        local_searches=ctx.receipts.local_standard_tools.get(gid, set()), web_allowed=web_allowed,
-                        supplements=ctx.active_inputs[1:], supplement_owners=ctx.supplement_owners)
-                    if action is not None and len(action["task"]) <= 12000:
-                        completed_ids = {item.goal_id for item in statuses if item.status == "completed"}
-                        return ModelResponse(result=[AIMessage(content="", id=ctx.message.id, usage_metadata=ctx.message.usage_metadata,
-                            tool_calls=[{"name": "ndt_action", "id": uuid4().hex, "args": {"action": action}}],
-                            additional_kwargs={"ndt_delivery_validated": True, "ndt_dispatch_scope": ctx.scope_key,
-                                "ndt_lookup_followup": {"goal_id": gid, "source": followup.source, "query": query,
-                                    "revision": revision, "completed": [item.model_dump() for item in declaration.goal_results
-                                                                         if item.goal_id in completed_ids]},
-                                **({"ndt_standard_web_goal": gid} if followup.source == "web" else {})})])
-                    row.answer = "\n\n".join(dict.fromkeys(filter(None, (row.answer, f"仍待核验：{followup.gap}"))))
-                    answer = "\n\n".join(dict.fromkeys(item.answer for item in statuses))
-            if ctx.receipts.failed_public_jobs and not ctx.dispatch_feedback and ctx.action_available and can_retry_review(ctx):
-                attempted = {gid for key in ctx.bound_calls if key in ctx.delegated_calls
-                             for action in [ctx.delegated_calls[key]["args"]["action"]]
-                             for order in (action.get("nodes") or [action]) for gid in order.get("user_goal_ids", [])}
-                untouched = [row.goal_id for row in statuses if row.status == "gap"
-                             and row.goal_id in ctx.public_goals and row.goal_id not in attempted]
-                if untouched:
-                    return ctx.retry("dispatch", ctx.message, "仍有可执行的独立目标尚未派工。请使用这些目标的检索约束和备用来源："
-                        + json.dumps({gid: ctx.public_goals[gid] for gid in untouched}, ensure_ascii=False))
-            explicitly_rejected = {row.goal_id for row in declaration.goal_results if row.status == "gap"}
-            explicitly_rejected.update(ctx.receipts.document_gaps)
-            explicitly_rejected.update(ctx.receipts.reviewed_web_gaps)
-            reviewable = {gid for gid, _, _, _ in branches} - explicitly_rejected
-            if len(ctx.goals) > 1 and any(row.status == "gap" and row.goal_id in reviewable for row in statuses):
-                settled_ids = {row.goal_id for row in statuses if row.status != "gap" or row.goal_id in explicitly_rejected}
-                settled = [row for row in declaration.goal_results if row.goal_id in settled_ids]
-                if settled and can_retry_review(ctx):
-                    return retry_review(ctx, ctx.message, FinalDeliveryVerdict(kind=declaration.kind, goal_results=settled))
-                if all(row.status == "gap" for row in statuses):
-                    raise ValueError("The review omitted the usable receipts")
-            if (len(ctx.goals) == 1 and statuses[0].status == "gap" and statuses[0].answer != _VERSION_GAP and not ctx.targets
-                    and ctx.goals[0].id not in explicitly_rejected):
-                raise ValueError("The review has no accepted receipt for this goal")
-            return await reviewed_reply(ctx, ctx.message, declaration.kind, answer, statuses, submission=declaration)
-        except (ValueError, ValidationError) as exc:
-            if ctx.control is not None and ctx.task_contract is not None:
-                issue = "复核字段格式不正确。" if isinstance(exc, ValidationError) else str(exc)[:1200]
-                with ctx.control.state_lock:
-                    ctx.control.state.setdefault("coordination_audit", []).append({"kind": "review_rejected", "reason": issue,
-                        "call_id": ctx.message.tool_calls[0].get("id") if ctx.message.tool_calls else None})
-                await ctx.control.persist()
-                ctx.message = ctx.message.model_copy(update={"additional_kwargs": {
-                    **ctx.message.additional_kwargs, "ndt_result_review_issue": issue}})
-            ctx.invalid_submission = isinstance(exc, ValidationError)
-            ctx.message = ctx.message.model_copy(update={"tool_calls": [], "invalid_tool_calls": []})
-
-
-async def finish_delivery(ctx):
-    if (ctx.structured_delivery and ctx.available_branches and ctx.request.tool_choice != "research_review"
-            and (ctx.lookup_review or ctx.ordinary_draft_review or ctx.resumed_plan_completed or ctx.receipts.result_references or len(ctx.goals) > 1
-                 or ctx.invalid_submission and not ctx.formal_draft and not ctx.targets)):
-        if ctx.pending_coordination:
-            correction = await retry_coordination(ctx, ctx.message, "当前提案未完成剩余依赖目标的协调，不能直接转为最终答复。")
-            if correction is not None:
-                return correction
-            await fail_final_response(ctx)
-        if can_retry_review(ctx):
-            return retry_review(ctx, ctx.message)
-        if ctx.prior_review is not None:
-            branches = [b for b in ctx.available_branches if ctx.prior_review.kind != "formal_document" or b[1] in ctx.receipts.formal_calls]
-            answer, statuses = finish_goals(ctx, ctx.goals, ctx.prior_review, branches)
-            if any(row.status != "gap" for row in statuses):
-                return await reviewed_reply(ctx, ctx.message, ctx.prior_review.kind, answer, statuses)
-        if getattr(ctx.lead.operations, "preview_only", False) is not True:
-            await fail_final_response(ctx)
-    if len(ctx.goals) > 1 and not ctx.ask_first and (ctx.delegated_calls or ctx.corrected or not ctx.action_available):
-        answer, rows = finish_goals(ctx, ctx.goals, FinalDeliveryVerdict(kind="professional"), ctx.available_branches)
-        if isinstance(ctx.lead.operations, NdtTools) and ctx.lead.operations.preview_only:
-            return await reviewed_reply(ctx, ctx.message, "professional", answer, rows)
-        if ctx.quality_goals:
-            apply_quality(ctx, rows)
-            answer = "\n\n".join(dict.fromkeys(row.answer for row in rows))
-        return ModelResponse(result=[AIMessage(content=answer, id=ctx.message.id, usage_metadata=ctx.message.usage_metadata, additional_kwargs={"ndt_delivery": {
-            "kind": "professional", "engineering_approval": False,
-            "source_call_ids": list(dict.fromkeys(key for row in rows for key in row.source_call_ids)),
-            "goals": goal_records(ctx, rows)}})])
-    if (len(ctx.goals) == 1 and not ctx.eligible_calls and (ctx.goals[0].id in ctx.receipts.document_gaps or ctx.goals[0].id in ctx.receipts.plan_gaps
-            or ctx.goals[0].id in ctx.receipts.reviewed_web_gaps and not ctx.receipts.unsettled_goals and not ctx.formal_draft)):
-        answer, rows = finish_goals(ctx, ctx.goals, FinalDeliveryVerdict(kind="professional"), ctx.available_branches)
-        return await reviewed_reply(ctx, ctx.message, "professional", answer, rows)
-    if ctx.eligible_calls and getattr(ctx.lead.operations, "preview_only", False) is not True:
-        await fail_final_response(ctx)
-    if not ctx.delegated_calls and not ctx.corrected and ctx.action_available and not ctx.receipts.blockers:
-        # Keep the rejected answer out of the stream. A graph jump charges the normal
-        # model budget and rechecks cancellation, approvals and evidence on the next call.
-        return ctx.retry("dispatch", ctx.message)
-    safe = AIMessage(
-        content=("正文预览的交付引用尚未通过核验，已保留读取记录；请重新生成预览。"
-                 if getattr(ctx.lead.operations, "preview_only", False) is True else
-                 _DELEGATION_UNAVAILABLE if ctx.formal_draft else
-                 "\n\n".join(dict.fromkeys(ctx.receipts.blockers)).strip() if ctx.receipts.blockers else _LOOKUP_UNAVAILABLE),
-        id=ctx.message.id,
-        usage_metadata=ctx.message.usage_metadata,
-        response_metadata=ctx.message.response_metadata,
-        additional_kwargs={"delegation_delivery_gated": True, "ndt_delivery_failed": not ctx.receipts.blockers},
-    )
-    return ModelResponse(result=[safe], structured_response=ctx.response.structured_response)
-
-async def delivery_node(state, runtime: Runtime[TurnContext]):
-    await prepare_submission(runtime.context)
-    return {"ndt_stage": "delivery"}
-
-
-class DirectText(AsyncCallbackHandler):
-    """Publish only complete, checked sentences from this tool-free invocation."""
-
-    run_inline = True
-
-    def __init__(self, guard, turn):
-        self.publish = guard.get("publish_text")
-        self.id = canonical_json_hash(["ndt_direct", turn])
-        self.text = ""
-        self.sent = guard.get("sent", {}).get(self.id, "")
-        self.blocked = False
-
-    async def on_llm_new_token(self, token, *, chunk=None, **kwargs):
-        message = getattr(chunk, "message", None)
-        if not self.publish or self.blocked or message is None:
-            return
-        if message.tool_call_chunks or message.invalid_tool_calls:
-            self.blocked = True
-            return
-        if not message.text:
-            return
-        self.text += message.text
-        if len(self.text) > 4000:
-            self.blocked = True
-            return
-        end = 1 + max(self.text.rfind(mark) for mark in "。！？!?\n")
-        if end <= len(self.sent) or not self.text[:end].strip():
-            return
-        complete = self.text[:end]
-        if not complete.startswith(self.sent) or not allowed_text(complete):
-            self.blocked = True
-            return
-        await self.publish(self.id, complete[len(self.sent):])
-        self.sent = complete
-
-
-async def direct_answer_node(state, runtime: Runtime[TurnContext]):
-    ctx = runtime.context
+async def direct_answer(ctx):
+    try:
+        check_direct_answer(ctx, ctx.goals)
+    except ValueError:
+        return failed()
+    goal = ctx.goals[0]
     if ctx.direct:
-        goal, answer = ctx.direct
-        message_id = ctx.message.id
+        _, answer = ctx.direct
     else:
-        stream = DirectText(ctx.stream_guard, ctx.user_turn_id)
-        message_id = stream.id
-        try:
-            check_direct_answer(ctx, ctx.goals)
-            if locked_tool(ctx.request) or ctx.request.tool_choice or ctx.lead.legacy:
-                raise ValueError("This step already has a tool lock")
-        except ValueError:
-            ctx.reply = ServerResponse(result=[AIMessage(content="当前目标需要重新核验，请重新提交请求。",
-                                                       additional_kwargs={"ndt_delivery_failed": True})])
-            return {"ndt_stage": "done"}
-        goal = ctx.goals[0]
-        ctx.stream_direct = callable(stream.publish)
         request = select_tools(ctx.request, tools=[], tool_choice=None, messages=[ctx.request.messages[ctx.user_index],
             HumanMessage(name="direct_answer", content="已核对本轮只需普通问答。直接用纯文本回答，不调用工具，不声明操作结果或专业结论。")])
-        if ctx.stream_direct:
-            request = request.override(model=request.model.with_config(callbacks=[stream]))
         result = await ctx.invoke(request)
         if isinstance(result, ServerResponse):
-            ctx.reply = result
-            return {"ndt_stage": "done"}
+            return result
         ctx.message = result.result[-1]
         answer = ctx.message.text
-        if (stream.blocked or ctx.message.tool_calls or ctx.message.invalid_tool_calls
-                or not answer.startswith(stream.sent) or not allowed_text(answer)):
-            ctx.reply = ModelResponse(result=[AIMessage(content=stream.sent + "本轮答复未通过核验。", id=message_id,
-                usage_metadata=ctx.message.usage_metadata, additional_kwargs={"ndt_delivery_failed": True, "delegation_delivery_gated": True})])
-            return {"ndt_stage": "done"}
+        if ctx.message.tool_calls or ctx.message.invalid_tool_calls or not allowed_text(answer):
+            return failed()
     record = {"goal_id": goal.id, "task": goal.text, "status": "completed", "answer": answer,
               "source_call_ids": [], "web": False}
-    ctx.reply = ModelResponse(result=[AIMessage(content=answer, id=message_id, usage_metadata=ctx.message.usage_metadata,
+    return ModelResponse(result=[AIMessage(content=answer, id=ctx.message.id, usage_metadata=ctx.message.usage_metadata,
         additional_kwargs={"ndt_delivery": {"kind": "general", "goals": [record], "source_call_ids": [], "engineering_approval": False}})])
-    return {"ndt_stage": "delivery"}
+
+
+_DOCUMENT_LABELS = {"plan": "方案", "report": "报告"}
+_SAVED_STATUS = "已保存"
+_VERSION_GAP = "本轮未核实所问成果的具体版本。"
+
+
+def _document_status(answer, versions, heads, question, document_subject):
+    """Render a document revision only from a unique cited version of the named artifact."""
+    refs = {ref["deliverable_id"]: ref for _, ref in versions if ref.get("deliverable_id") and ref.get("version_id")
+            and ref.get("deliverable_kind") in _DOCUMENT_LABELS}
+    if versions and not refs:
+        raise ValueError("A document status requires an immutable version receipt")
+    # Version identifiers are scoped to their field. A project registration revision
+    # is independent of a report or plan mentioned elsewhere in the answer.
+    for line in answer.replace("。", "\n").splitlines():
+        if line.lstrip().startswith(_SAVED_STATUS) and not refs:
+            return _VERSION_GAP
+        label, _, value = line.rpartition("版本")
+        if not value.lstrip("号为是vV：: ")[:1].isdecimal():
+            label, _, value = line.partition("第")
+            if not value.partition("版")[1] or not value.partition("版")[0].strip().isdecimal():
+                continue
+        kinds = {kind for kind, title in _DOCUMENT_LABELS.items() if title in label}
+        if not kinds and not document_subject and not versions:
+            continue
+        named = {row.deliverable_id for row in heads or () if row.deliverable_id in question or row.title and row.title in question}
+        selected = {key: ref for key, ref in refs.items() if ref.get("version") and
+                    (not named or key in named) and (not kinds or ref["deliverable_kind"] in kinds)}
+        if len(selected) != 1:
+            return _VERSION_GAP
+        key, ref = next(iter(selected.items()))
+        if heads is not None and not any(row.deliverable_id == key and row.revision == ref["version"]
+                and row.current_version_id == ref["version_id"] for row in heads):
+            return _VERSION_GAP
+        return f"《{ref.get('deliverable_title') or key}》{_SAVED_STATUS}{_DOCUMENT_LABELS[ref['deliverable_kind']]}，当前是第{ref['version']}版。"
+    return answer
+
+
+def _ground_document(answer, call_ids, documents, saved_documents, required_kind, question="", project_documents=None,
+                     *, document_subject=None):
+    """Document bodies, save status and versions come only from matched worker artifacts."""
+    originals = defaultdict(set)
+    versions = []
+    for key in call_ids:
+        for kind, bodies in documents.get(key, {}).items():
+            originals[kind].update(bodies)
+        versions.extend(saved_documents.get(key, ()))
+    blocks = [(kind, text.strip()) for kind, text in _DOCUMENT_BLOCK.findall(answer)]
+    kinds = {match[0] for match in blocks}
+    if required_kind:
+        kinds.add(required_kind)
+    if not kinds:
+        return _document_status(answer, versions, project_documents, question, document_subject)
+    sections = []
+    selected = []
+    for kind in sorted(kinds):
+        quoted = [body for label, body in blocks if label == kind]
+        if quoted and all(body in originals[kind] for body in quoted):
+            selected.extend((kind, body) for body in dict.fromkeys(quoted))
+        elif len(originals[kind]) == 1:
+            selected.append((kind, next(iter(originals[kind]))))
+        else:
+            raise ValueError("The cited worker must supply one unambiguous document")
+    for kind, body in selected:
+        block = f':::ndt-document{{kind="{kind}"}}\n{body}\n:::'
+        hashes = {content_hash(body), content_hash(block)}
+        matched = [ref for op, ref in versions if op in {"draft_create", "draft_update"} and ref.get("version_id") and ref.get("deliverable_id")
+                   and ref.get("deliverable_kind") == kind and ref.get("content_hash") in hashes]
+        if matched:
+            ref = matched[-1]
+            status = (f"{_SAVED_STATUS}《{ref.get('deliverable_title') or ref['deliverable_id']}》第{ref['version']}版。"
+                      if ref.get("version") else f"{_SAVED_STATUS}{_DOCUMENT_LABELS[kind]}。")
+            block = status + "\n" + block
+        elif blocks and (kind, body) not in blocks:
+            raise ValueError("The submitted document is not the worker's version")
+        elif len(selected) > 1 or versions:
+            block = "以下为专家交付的草稿，本轮未核实这份正文已写入项目。\n\n" + block
+        sections.append(block)
+    return "\n\n".join(sections)
+
+
+def _document_goal_kind(goal, expected_kind=None):
+    if expected_kind:
+        return expected_kind
+    if goal.output in {"plan", "report"} and goal.operation in {None, "preview", "create", "update"}:
+        return goal.output
+
+
+def _document_clause_notes(body, clauses, sources):
+    """Render clause review outside the verified Markdown body."""
+    if not clauses:
+        return body
+    if _DOCUMENT_BLOCK.search(body):
+        notes = ground_clauses("", clauses, sources)
+        return f"{body}\n\n{notes}" if notes else body
+    return ground_clauses(body, clauses, sources)
+
+
+async def _completed_read_only_plan_answer(store, plan_id, revision, *, supplied=None):
+    """Collect exact accepted text after a server-bound, read-only plan continuation."""
+    try:
+        saved = await store.read(plan_id)
+        if saved.status != "completed" or saved.revision != revision or not saved.results:
+            return None
+        resolved = [PlanResumeInput.model_validate(item) for row in saved.results
+                    for item in (row.get("handoff") or {}).get("resolved_inputs", ())
+                    if item.get("node_id") == row["node_id"] and item.get("source_message_id")]
+        if not resolved or supplied is not None and supplied not in resolved:
+            return None
+        definitions = {node["node_id"]: node for node in saved.nodes}
+        bodies = []
+        for row in saved.results:
+            if row.get("state") != "completed" or not (definition := definitions.get(row["node_id"])) or definition.get("worker") != "temporary":
+                return None
+            data = row.get("data") or {}
+            receipt = data.get("delegation_receipt") or {}
+            tools = set((receipt.get("tool_calls") or {}).get("by_name", {})) | set((receipt.get("tool_results") or {}).get("by_name", {}))
+            if (data.get("execution_status") != "completed" or data.get("stage_outcome") != "complete"
+                    or any(data.get(key) for key in ("knowledge_evidence", "research", "expert_handoff", "report_delivery"))
+                    or receipt.get("schema_version") != "ndt-delegation-receipt-v1" or receipt.get("expert") != "temporary"
+                    or tools - {"ndt_action", "read_dependency", "stage_progress"}
+                    or delegation_rejection(data, receipt) or not read_only_handoff(data, receipt)):
+                return None
+            if definition.get("acceptance") == "delivery":
+                if (not row.get("answer_sha256") or (row.get("lead_review") or {}).get("answer_sha256") != row["answer_sha256"]
+                        or receipt.get("actions")):
+                    return None
+            elif definition.get("acceptance") == "ndt_action_verified":
+                # The unreviewed part is limited to reporting audited project registration.
+                if definition.get("required_operations") != ["project"] or not any(
+                    action.get("operation") == "project" and action.get("state") == "succeeded" for action in receipt.get("actions", ())
+                ):
+                    return None
+            else:
+                return None
+            reference = data.get("delivery_ref")
+            if not isinstance(reference, dict) or type(reference.get("total_chars")) is not int or not 0 < reference["total_chars"] <= 4000:
+                return None
+            body = await store.completed_text(saved.plan_id, row["node_id"], reference)
+            if len(body) != reference["total_chars"] or content_hash(body) != reference.get("answer_sha256"):
+                return None
+            # These exact bodies have only read-only project receipts or semantic
+            # approval for plain text. None carries a saved document reference.
+            if not body or _DOCUMENT_BLOCK.search(body):
+                return None
+            bodies.append(body)
+        answer = "\n\n".join(dict.fromkeys(bodies))
+        return answer if len(answer) <= 12000 else None
+    except (KeyError, TypeError, ValueError, PlanConflictError, PlanNotFoundError, PermissionError):
+        return None
+
+
+def accepted_research(ctx, rows):
+    research = set()
+    for row in rows:
+        for b in ctx.branches(row.goal_id, completed=True):
+            if b["call_id"] in row.source_call_ids:
+                descriptor = ctx.dispatches.get(b["call_id"], {}).get("composition") or {}
+                research.update(ref["research_id"] for ref in descriptor.get("references", []))
+                if b["research"]:
+                    research.add(b["research"]["research_id"])
+    return sorted(research)
+
+
+def goal_records(ctx, rows):
+    return [{**row.model_dump(), "task": g.text, "web": g.web,
+             "expert_handoff_ids": list(dict.fromkeys(b["expert_id"] for b in ctx.branches(g.id, completed=True)
+                if b.get("expert_id") and b["call_id"] in row.source_call_ids))}
+            for g, row in zip(ctx.goals, rows, strict=True)]
+
+
+async def reviewed_reply(ctx, message, kind, answer, rows, *, submission=None, previews=None):
+    if isinstance(ctx.operations, NdtTools) and (ctx.operations.preview_only or previews):
+        # Only a server-accepted body with an unambiguous report-writer receipt can be saved as this preview.
+        expected_rows = {goal.id: goal.required_rows for goal in ctx.goals}
+        for block in list(_DOCUMENT_BLOCK.finditer(answer)):
+            if block[1] != "report":
+                continue
+            body = block[2].strip()
+            bound_rows = [row for row in rows if row.status in {"completed", "partial"} and block.group() in row.answer]
+            accepted_calls = {cid for row in bound_rows for cid in row.source_call_ids}
+            matches = [(delegation, selection, actions, template)
+                       for (cid, _), delegation, selection, actions, template in (previews or {}).get(body, ())
+                       if cid in accepted_calls]
+            if len(matches) != 1 and ctx.preview_source is None and not DEMO_TABLE_MARKER.search(body):
+                continue
+            try:
+                if len(matches) != 1:
+                    raise ValueError("报告缺少唯一、可核验的专家交接。")
+                delegation, selection, actions, template = matches[0]
+                body, references = await assemble_preview(ctx.operations.sf, owner=ctx.operations.owner,
+                    project=ctx.operations.project_id, body=body, selection=selection, actions=actions)
+                if template:
+                    references["template_source"] = template
+                    if template.get("reference"):
+                        references["template_reference"] = template["reference"]
+                references["base_report"] = await bind_report_preview_base(
+                    ctx.operations.datasets.projects, ctx.operations.project_id, ctx.preview_source, actions,
+                ) if ctx.preview_source else None
+            except ValueError as exc:
+                for row in bound_rows:
+                    row.answer = row.answer.replace(block.group(), str(exc), 1)
+                    row.status, row.source_call_ids = "gap", []
+                continue
+            accepted = []
+            for row in bound_rows:
+                if detail := document_row_issue(body, expected_rows[row.goal_id]):
+                    row.answer = row.answer.replace(block.group(), detail, 1)
+                    row.status, row.source_call_ids = "gap", []
+                else:
+                    accepted.append(row)
+            if accepted:
+                preview_id = await record_preview(ctx.operations.sf, owner=ctx.operations.owner,
+                    project=ctx.operations.project_id, thread=ctx.operations.thread_id, delegation=delegation,
+                    digest=content_hash(body), references=references)
+                tagged = f':::ndt-document{{kind="report" preview="{preview_id}"}}\n{body}\n:::'
+                for row in accepted:
+                    row.answer = row.answer.replace(block.group(), tagged, 1)
+        answer = "\n\n".join(dict.fromkeys(row.answer for row in rows))
+    if submission is not None and ctx.control is not None and ctx.control.result_refs is not None:
+        from app.ndt.contract_delivery import commit_result_review
+        await commit_result_review(ctx.control, submission, rows, ctx.goals)
+    return ModelResponse(result=[message.model_copy(update={"content": answer,
+        "tool_calls": [], "invalid_tool_calls": [], "additional_kwargs": {
+            **{k: v for k, v in message.additional_kwargs.items() if k not in {"tool_calls", "function_call"}},
+            **({"web_search_disabled": True} if not ctx.web_search_enabled and any(g.web for g in ctx.goals) else {}),
+            "ndt_delivery": {"kind": kind, "source_call_ids": list(dict.fromkeys(
+                key for row in rows for key in row.source_call_ids)), "research_ids": accepted_research(ctx, rows),
+                "goals": goal_records(ctx, rows), "engineering_approval": False}}})])
+
+
+def branch_value(branch, messages):
+    """Follow the pinned message and verify the digest before reading any evidence."""
+    original = messages.get((branch["message_id"], branch["call_id"]))
+    if not original or original.tool_call_id != branch["call_id"] or canonical_json_hash(original.content) != branch["digest"]:
+        raise ValueError("Verified tool output has changed")
+    data = json.loads(original.content)["data"]
+    if branch["node_id"] is not None:
+        data = next((n["data"] for n in data["nodes"] if n["node_id"] == branch["node_id"]), {})
+    return data
+
+
+async def _accepted_summary(ctx, rows=None):
+    """Use the sole final worker's original only when the complete read-only plan has been signed off."""
+    if ctx.coordination_version != 1 or not (summary := final_summary_goal(ctx.goals)):
+        return None
+    key = next(reversed(ctx.delegated_calls), None)
+    if key not in ctx.bound_calls or key in ctx.takeovers or ctx.queue or ctx.report_rows:
+        return None
+    action = ctx.delegated_calls[key]["args"]["action"]
+    if rows is None and not action.get("reviewed_nodes"):
+        return None
+    if rows is not None and any(r.status != "completed" or r.source_call_ids != [key] for r in rows):
+        return None
+    branches = {b["node_id"]: b for b in ctx.branches(completed=True) if b["call_id"] == key}
+    if set(branches) != {g.id for g in ctx.goals}:
+        return None
+    messages = {(m.id, m.tool_call_id): m for m in ctx.turn if isinstance(m, ToolMessage)}
+    message = messages.get((branches[summary.id]["message_id"], key))
+    if not message or {(b["message_id"], b["digest"]) for b in branches.values()} != {(message.id, canonical_json_hash(message.content))}:
+        return None
+    plan = json.loads(message.content)["data"]
+    plan_id = plan.get("plan_id")
+    initial = (ctx.progress or {}).get("plans", {}).get(plan_id)
+    if (initial not in ctx.intake_ids or initial not in ctx.bound_calls
+            or key != initial and action.get("resume_plan_id") != plan_id
+            or plan.get("status") != "completed" or not plan.get("ready_for_delivery")
+            or plan.get("coordination_version") != 1 or len(plan["nodes"]) != len(ctx.goals)):
+        return None
+    definitions = {n["node_id"]: n for n in ctx.delegated_calls[initial]["args"]["action"]["nodes"]}
+    nodes = {n["node_id"]: n for n in plan["nodes"]}
+    verified = []
+    for goal in ctx.goals:
+        definition = definitions.get(goal.id, {})
+        node = nodes.get(goal.id, {})
+        data = node.get("data") or {}
+        digest = node.get("answer_sha256")
+        if (definition.get("user_goal_ids") != [goal.id] or set(definition.get("required_dependency_reads", ())) != set(goal.depends_on)
+                or node.get("worker") != "temporary" or node.get("state") != "completed" or not digest
+                or digest != (node.get("lead_review") or {}).get("answer_sha256")
+                or data.get("stage_outcome") != "complete" or not read_only_handoff(data, data.get("delegation_receipt") or {})
+                or any(data.get(k) for k in ("knowledge_evidence", "research", "expert_handoff", "report_delivery"))):
+            return None
+        body = data.get("answer")
+        if data.get("answer_truncated") and data.get("delivery_ref") and ctx.plan_store:
+            try:
+                body = await ctx.plan_store.completed_text(plan_id, goal.id, data["delivery_ref"])
+            except (PlanConflictError, PlanNotFoundError, PermissionError, ValueError):
+                return None
+        if not isinstance(body, str) or not body.strip() or content_hash(body) != digest or _DOCUMENT_BLOCK.search(body):
+            return None
+        verified.append(GoalResult.model_construct(goal_id=goal.id, answer=body, source_call_ids=[key]))
+    return next(r.answer for r in verified if r.goal_id == summary.id), verified
+
+
+def _public_answer(ctx, g, branch, answer):
+    run, ref = ctx.research_run, branch["research"]
+    if g.need == "unclassified":
+        # Preserve the lead's cited summary only for a single unscoped
+        # handoff whose complete set of reviewed sources is still available.
+        status, _ = run.reviewed_handoff(ref)
+        if len(ctx.goals) != 1 or status != "complete":
+            raise ValueError("A complete, reviewed batch is required")
+        task = run.tasks[ref["research_id"]]
+        if task.goal_review_scope:
+            raise ValueError("Scoped research requires its matching goal")
+        facts = [d for d in task.reviewed_decisions()
+                 if d["verdict"] == "supported" and d.get("contribution") != "source_scope"]
+        if not facts:
+            raise ValueError("Missing reviewed statements")
+        if (not ctx.action_available and allowed_text(answer) and (cited := _public_urls(answer))
+                and cited == {d["url"] for d in facts} and len(list(ctx.branches(g.id, completed=True))) == 1):
+            # A linked replay cannot add a value absent from both the original
+            # question and the reviewed excerpts. Check links independently.
+            summary = answer
+            for url in cited:
+                summary = summary.replace(url, "")
+            evidence = "\n".join([g.text, *(d["statement"] + "\n" + d["quote"] for d in facts)])
+            numbers = r"\d+(?:[.,]\d+)*"
+            if set(re.findall(numbers, summary)) <= set(re.findall(numbers, evidence)):
+                return answer, False
+        return "\n".join(dict.fromkeys(d["statement"] for d in facts)), False
+    from app.ndt.orchestrator.review import _research_scope
+
+    goals = [x.id for x in ctx.goals if (x.web or x.need == "standard") and any(b["research"] == ref for b in ctx.branches(x.id))]
+    gaps = {}
+    _, facts = _research_scope(ctx, ref, goals, gaps)
+    rows = [f for f in facts if f["goal_id"] == g.id]
+    if not rows:
+        raise ValueError("Missing reviewed web evidence")
+    lines = [f"{f['statement']} 原文「{f['quote']}」[来源]({url_quote(f['url'], safe=':/?&=%#')})" for f in rows]
+    if g.id in gaps:
+        lines.append(gaps[g.id])
+    return "\n".join(dict.fromkeys(lines)), g.id in gaps or any(f.get("status") == "partial" for f in rows)
+
+
+def _ground(ctx, messages, previews, incomplete, heads, g, answer, ids):
+    documents, versions = defaultdict(lambda: defaultdict(set)), defaultdict(list)
+    sources, public, reviews, publications = [], [], [], []
+    for b in ctx.branches(g.id, completed=True):
+        key = b["call_id"]
+        if key not in ids:
+            continue
+        data = branch_value(b, messages)
+        receipt = data.get("delegation_receipt") or {}
+        actions = receipt.get("actions", [])
+        if b["research"] and (g.web or g.need in {"standard", "unclassified"}):
+            text, partial = _public_answer(ctx, g, b, answer)
+            public.append(text)
+            if partial:
+                incomplete.add(g.id)
+        packet = data.get("knowledge_evidence") or {}
+        sources.extend(packet.get("sources", []))
+        if packet.get("status") == "paged":
+            for page in b.get("pages", []):
+                page_message = messages.get((page["id"], page["call_id"]))
+                if not page_message or canonical_json_hash(page_message.content) != page["digest"]:
+                    raise ValueError("Evidence page changed")
+                sources.extend(json.loads(page_message.content)["sources"])
+        if b.get("expert_id"):
+            handoff = ExpertHandoff.model_validate(data["expert_handoff"])
+            quality = verify_review_coverage(handoff.quality_review, handoff.targets, actions)
+            if quality:
+                reviews.append(review_text(quality, ctx.review_labels))
+                if quality.status != "accepted":
+                    incomplete.add(g.id)
+        for item in actions:
+            if item.get("state") == "succeeded" and item.get("operation") == "published_results":
+                publications.append((item.get("output_refs") or {}).get("published_result_ids"))
+            if item.get("state") == "succeeded" and item.get("operation") in {"draft_read", "draft_create", "draft_update"}:
+                ref = item.get("output_refs") or {}
+                if digest := b.get("version_hashes", {}).get(ref.get("version_id")):
+                    ref["content_hash"] = digest
+                versions[key].append((item.get("operation"), ref))
+        for kind, body in _DOCUMENT_BLOCK.findall(data.get("answer") or ""):
+            documents[key][kind].add(body.strip())
+            if kind == "report" and data.get("expert") == "ndt-report-writer" and receipt.get("delegation_id"):
+                selection = DocumentPreviewSources.model_validate(data.get("preview_sources", {}))
+                previews[body.strip()].append(((key, b["node_id"]), receipt["delegation_id"], selection, actions, data.get("template_selection")))
+    if public:
+        answer = "\n\n".join(dict.fromkeys(public))
+    elif g.web:
+        if len(ids) != 1 or not (descriptor := ctx.dispatches.get(ids[0], {}).get("composition")):
+            raise ValueError("A public goal requires reviewed evidence")
+        ctx.research_run.validate_composition(ctx.task_contract, descriptor)
+    kind = _document_goal_kind(g)
+    if kind == "report" and not any(d.get(kind) for d in documents.values()) and publications and all(p == [] for p in publications):
+        ctx.outcomes[g.id]["gaps"].append("当前项目没有已发布的检测结果。请先将核验后的结果发布至本项目，再生成报告。")
+    # Review labels identify the pinned revision inspected by the reviewer,
+    # not the current project head. Keep findings separate from save status.
+    if any(":::ndt-" in review for review in reviews):
+        raise ValueError("Review findings cannot supply document bodies")
+    if reviews and not kind:
+        answer = ""
+    else:
+        answer = _ground_document(answer, ids, documents, versions, kind, g.text, heads, document_subject=g.output in _DOCUMENT_LABELS)
+        if answer == _VERSION_GAP:
+            ctx.outcomes[g.id]["gaps"].append(_VERSION_GAP)
+            raise ValueError("Unverified document status cannot accept an original result")
+    clauses = ctx.goal_clauses.get(g.id, ())
+    if any(not (rows := clause.sources(sources)) or all(clause.missing_location(s) for s in rows) for clause in clauses):
+        incomplete.add(g.id)
+    body = _document_clause_notes(answer, clauses, sources)
+    return "\n\n".join(dict.fromkeys(filter(None, [body, *reviews])))
+
+
+def review_only_sources(ctx):
+    return {b["call_id"] for b in ctx.branches() if b["research"] or b["state"] != "completed"}
+
+
+async def accept_submission(ctx, verdict, message):
+    # Validate the whole submission here, including rows retained from a retry.
+    if verdict.kind == "formal_document":
+        cited = set(verdict.source_call_ids).union(*(row.source_call_ids for row in verdict.goal_results))
+        if cited.intersection(message.additional_kwargs.get("knowledge_partial_call_ids", ())):
+            return failed()
+        if cited.intersection(review_only_sources(ctx)):
+            raise ValueError("A partial or research-only receipt cannot authorize a document")
+    if not verdict.goal_results and len(ctx.goals) == 1 and verdict.answer:
+        verdict.goal_results = [GoalResult(goal_id=ctx.goals[0].id, answer=verdict.answer, source_call_ids=verdict.source_call_ids)]
+    references = {b["call_id"]: b["result_ref"] for b in ctx.branches(completed=True) if b["result_ref"]}
+    submitted = [row.goal_id for row in verdict.goal_results]
+    if len(set(submitted)) != len(submitted) or not set(submitted) <= {goal.id for goal in ctx.goals}:
+        raise ValueError("Each registered goal can be submitted only once")
+    for call_id in references:
+        if not (descriptor := ctx.dispatches.get(call_id, {}).get("composition")):
+            continue
+        citations = [row for row in verdict.goal_results if call_id in row.source_call_ids and row.status == "completed"]
+        if not citations:
+            continue
+        if {r.goal_id for r in citations} != set(descriptor["goal_ids"]):
+            raise ValueError("Review the complete assignment together")
+        sources = {b["call_id"] for b in ctx.branches(completed=True) if b["research"] and
+                   any(ref["research_id"] == b["research"]["research_id"] and ref["batch"] == b["research"]["batch"]
+                       for ref in descriptor["references"])}
+        for row in citations:
+            if set(row.source_call_ids) - {call_id} - sources or not row.result_ref or row.result_ref.model_dump() != references[call_id]:
+                raise ValueError("Composition requires its exact bound result")
+            row.source_call_ids = [call_id]
+    if references or any(r.result_ref for r in verdict.goal_results):
+        if not ctx.control or not ctx.control.result_refs:
+            raise ValueError("No authorized result store")
+        verdict = await resolve_result_review(ctx.control, verdict, references, ctx.goals)
+    bindings = {g.id: {b["call_id"]: b for b in ctx.branches(g.id, completed=True)} for g in ctx.goals}
+    messages = {(m.id, m.tool_call_id): m for m in ctx.request.state["messages"] if isinstance(m, ToolMessage)}
+    handoffs = [ExpertHandoff.model_validate(branch_value(b, messages)["expert_handoff"])
+                for b in ctx.branches(completed=True) if b["expert_id"]]
+    ctx.review_labels = await ctx.operations.quality_dataset_labels(handoffs) if handoffs and isinstance(ctx.operations, NdtTools) else {}
+    previews = defaultdict(list)
+    incomplete = set()
+    heads = None
+    for branch in ctx.branches(completed=True):
+        data = branch_value(branch, messages)
+        packet = data.get("knowledge_evidence") or {}
+        if packet.get("handoff_id") and ctx.knowledge_handoffs:
+            import asyncio
+            if not await asyncio.to_thread(ctx.knowledge_handoffs.verify_complete, packet):
+                raise ValueError("Knowledge evidence review is incomplete")
+        for action in data.get("delegation_receipt", {}).get("actions", []):
+            if not isinstance(ctx.operations, NdtTools) or action.get("state") != "succeeded":
+                continue
+            ref = action.get("output_refs") or {}
+            if action.get("operation") == "draft_read" and ref.get("version_id") and heads is None:
+                heads = await ctx.operations.datasets.projects.list_deliverable_heads(ctx.operations.project_id)
+            if (action.get("operation") in {"draft_create", "draft_update"}
+                    and ref.get("deliverable_id") and ref.get("version_id") and not ref.get("content_hash")):
+                version = await ctx.operations.datasets.projects.get_deliverable_version(ref["deliverable_id"], ref["version_id"])
+                if version.project_id == ctx.operations.project_id:
+                    branch.setdefault("version_hashes", {})[ref["version_id"]] = version.content_hash
+    _, rows = assemble_goals(ctx.goals, verdict, bindings, web_enabled=ctx.web_search_enabled,
+        web_notice=WEB_SEARCH_DISABLED_NOTICE, ground=lambda g, text, ids: _ground(ctx, messages, previews, incomplete, heads, g, text, ids))
+    rows = [ctx.report_rows.get(row.goal_id, row) for row in rows]
+    for row in rows:
+        if row.goal_id in ctx.report_rows:
+            continue
+        if row.status == "completed" and (row.goal_id in incomplete or any(b["node_id"] and b["state"] != "completed"
+                and b["call_id"] in row.source_call_ids for b in ctx.branches(row.goal_id))):
+            row.status = "partial"
+        if row.status == "gap" and ctx.goal_clauses.get(row.goal_id):
+            row.answer = ground_clauses("", ctx.goal_clauses[row.goal_id], [])
+        if row.status == "gap" and (gaps := ctx.outcomes.get(row.goal_id, {}).get("gaps")):
+            row.answer = "\n".join(dict.fromkeys(gaps))
+    if order := lookup_followup(ctx, verdict, rows):
+        return order
+    if all(r.status == "gap" and not ctx.outcomes.get(r.goal_id, {}).get("gaps") for r in rows) and any(r.status != "gap" for r in verdict.goal_results):
+        raise ValueError("No valid goal receipts")
+    for binding in ctx.dispatches.values():
+        if descriptor := binding.get("composition"):
+            for row in rows:
+                if row.goal_id in descriptor["goal_ids"] and row.status == "gap":
+                    row.answer = "完整答复尚未通过复核，已保留核验资料和待修订正文。"
+    if approved_summary := await _accepted_summary(ctx, rows):
+        answer, rows = approved_summary
+    else:
+        bodies = list(dict.fromkeys(r.answer for r in rows))
+        answer = bodies[0] if len(bodies) == 1 else shared_goal_table(ctx.goals, rows) or "\n\n".join(bodies)
+    return await reviewed_reply(ctx, message, verdict.kind, answer, rows, submission=verdict, previews=previews)
+
+
+async def delivery(ctx):
+    if approved_summary := await _accepted_summary(ctx):
+        return await reviewed_reply(ctx, AIMessage(content=""), "professional", *approved_summary)
+    references = {b["call_id"]: b["result_ref"] for b in ctx.branches(completed=True) if b["result_ref"]}
+    tools = [ctx.delivery_tool]
+    context = [{"goal_id": g.id, "task": g.text, "source_call_ids": list(dict.fromkeys(
+        b["call_id"] for b in ctx.branches(g.id, completed=True)))} for g in ctx.goals if g.id not in ctx.report_rows]
+    approved = {b["call_id"] for b in ctx.branches(completed=True)}
+    professional_only = review_only_sources(ctx)
+    eligible = {"formal_document": sorted(approved - professional_only), "professional": sorted(approved)}
+    instructions = ("仅用交付工具核对原问题。按目标提交 goal_results，未完成或缺依据填 gap。不得把摘要当正文，不得声明未验证的保存。\n"
+                    + "source_call_ids 只使用对应目标下列编号，不能填写工具返回的 action_id。\n"
+                    + json.dumps(eligible, ensure_ascii=False) + "\n"
+                    + json.dumps(context, ensure_ascii=False))
+    messages = list(ctx.request.messages)
+    closing = bool(ctx.approval_middleware and (ctx.control.state.get("delivery_only") or not ctx.approval_middleware.can_additional_model_call()))
+    if references and ctx.control is not None and ctx.control.result_refs:
+        if not closing and not ctx.review_retry:
+            tools.append(ctx.control.result_refs.reader_tool())
+        messages.append(HumanMessage(name="result_review", content=await result_review_context(ctx.control, references, ctx.goals)))
+    shared_output = set.intersection(*({text for kind, text in g.delivery_requirements if kind == "output"} for g in ctx.goals))
+    revision = (not closing and not ctx.review_retry and ctx.action_available and ctx.bound_calls
+                and (references or len(ctx.goals) > 1 and not shared_output) and local_answer_component(ctx.goals)
+                and any(b["call_id"] in ctx.bound_calls for b in ctx.branches(completed=True)))
+    if revision:
+        tools.extend(t for t in ctx.request.tools if getattr(t, "name", None) == "ndt_action")
+        instructions += "\n仅当原文确需修订时，允许原临时执行者使用相同工具修订该目标一次。"
+    if ctx.review_retry:
+        instructions += "\n上次引用或交付未通过核验，请只使用本轮已完成的来源编号。"
+    request = select_tools(ctx.request, tools=tools, tool_choice=tools[0].name if len(tools) == 1 else "required",
+                           messages=[*messages, HumanMessage(name="delivery_review", content=instructions)])
+    response = await ctx.invoke(request)
+    if isinstance(response, ServerResponse):
+        return response
+    msg = response.result[-1]
+    if revision and msg.tool_calls and not msg.invalid_tool_calls and all(c["name"] == "ndt_action" for c in msg.tool_calls):
+        from app.ndt.orchestrator.dispatch import accept_dispatch
+        ctx.message, ctx.response = msg, response
+        return await accept_dispatch(ctx, revisions_only=True)
+    if not msg.invalid_tool_calls and len(msg.tool_calls) == 1:
+        call, = msg.tool_calls
+        if call["name"] == "read_result" and references and not closing:
+            return ModelResponse(result=[msg.model_copy(update={"content": ""})])
+        if call["name"] == ctx.delivery_tool.name:
+            try:
+                verdict = FinalDeliveryVerdict.model_validate(call["args"])
+                if len(ctx.goals) == 1 and ctx.goals[0].constraints.get("formal_document"):
+                    verdict.kind = "formal_document"
+                if any(r.status != "completed" and r.review_note and any(key in references and
+                       ctx.dispatches.get(key, {}).get("composition") for key in r.source_call_ids) for r in verdict.goal_results):
+                    from app.ndt.orchestrator.dispatch import dispatch_composition
+                    if order := await dispatch_composition(ctx, correction=True):
+                        return order
+                    return await accept_submission(ctx, FinalDeliveryVerdict(kind="professional"), msg)
+                if isinstance(ctx.review_retry, dict) and "accepted" in ctx.review_retry:
+                    prior = FinalDeliveryVerdict.model_validate(ctx.review_retry["accepted"])
+                    verdict.goal_results = prior.goal_results + [r for r in verdict.goal_results
+                        if r.goal_id not in {saved.goal_id for saved in prior.goal_results}]
+                if any(binding.get("composition") for binding in ctx.dispatches.values()):
+                    for row in verdict.goal_results:
+                        for key in row.source_call_ids:
+                            descriptor = ctx.dispatches.get(key, {}).get("composition")
+                            if descriptor and not set(descriptor["goal_ids"]) <= {r.goal_id for r in verdict.goal_results if r.status == "completed" and key in r.source_call_ids}:
+                                return await accept_submission(ctx, FinalDeliveryVerdict(kind="professional"), msg)
+                if not ctx.review_retry and len(ctx.goals) > 1 and verdict.goal_results:
+                    covered = set(ctx.report_rows) | {row.goal_id for row in verdict.goal_results}
+                    for key in ctx.bound_calls:
+                        covered.update((ctx.dispatches[key].get("lookup") or {}).get("completed", {}))
+                    if any(g.id not in covered and any(ctx.branches(g.id, completed=True)) for g in ctx.goals):
+                        return ctx.retry("review", msg, {"accepted": verdict.model_dump()})
+                return await accept_submission(ctx, verdict, msg)
+            except (ValueError, PermissionError):
+                if ctx.report_rows:
+                    return await accept_submission(ctx, FinalDeliveryVerdict(kind="professional"), msg)
+                if getattr(ctx.operations, "preview_only", False) is True:
+                    return failed("正文预览的交付引用尚未通过核验，已保留读取记录。请重新生成预览。")
+                if not approved:
+                    return failed()
+                if len(ctx.goals) == 1 and not references:
+                    await interrupted_delivery(ctx, response)
+    if isinstance(ctx.review_retry, dict) and "accepted" in ctx.review_retry:
+        return await accept_submission(ctx, FinalDeliveryVerdict.model_validate(ctx.review_retry["accepted"]), msg)
+    if any(ctx.branches(completed=True)) and (ctx.review_retry or not msg.tool_calls and len(ctx.goals) == 1 and not references):
+        await interrupted_delivery(ctx, response)
+    if not ctx.review_retry and (not ctx.approval_middleware or ctx.approval_middleware.can_additional_model_call()):
+        return ctx.retry("review", msg, {"reason": "请按目标逐一核对交付与本轮回执。"})
+    return failed()
