@@ -7,6 +7,7 @@ import pytest
 from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from sqlalchemy import event
+from app.ndt.worker_context import WorkerExecutionContext
 from test_ndt_auto_delegation import request
 from test_ndt_plan_coordination import accepted_delivery, blocked, node, plan_history, review_for
 from test_ndt_task_contract import controller
@@ -14,7 +15,7 @@ from test_ndt_task_contract import controller
 from app.ndt import conversation_files as files
 from app.ndt.agent import FormalDraftDelegationMiddleware
 from app.ndt.approval_store import ApprovalConflict, ApprovalStore
-from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime, current_approval_runtime, plan_node_acceptance
+from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime
 from app.ndt.delivery_goals import UserGoal
 from app.ndt.expert_handoff import ExpertHandoff
 from app.ndt.json_utils import canonical_json_hash
@@ -74,16 +75,13 @@ async def test_actual_reply_persists_current_goal_and_adoption_before_atomic_res
         restored = ApprovalRuntime(approval_store, config=control.config, app_config=control.app_config,
             saved=snapshot["runtime"], principal_check=control.principal_check)
         calls = []
-        async def execute(_):
-            calls.append(plan_node_acceptance.get()["review_scope"])
+        async def execute(_, attempt):
+            calls.append(attempt.node_contract["review_scope"])
             assert restored.selected_inputs(calls[-1]["user_goal_ids"]) == []
             return {"state": "succeeded", "data": accepted_delivery("Completed")}
-        token = current_approval_runtime.set(restored)
-        try:
-            await execute_persisted_plan(PlanInput.model_validate(action), store=store, execute_action=execute,
-                node_factory=PlanNode.model_validate, coordination_version=1, contract_ref=restored.task_contract_ref)
-        finally:
-            current_approval_runtime.reset(token)
+        ctx = WorkerExecutionContext(approval_runtime=restored)
+        await execute_persisted_plan(PlanInput.model_validate(action), store=store, execution=ctx, execute_action=execute,
+            node_factory=PlanNode.model_validate, coordination_version=1, contract_ref=restored.task_contract_ref)
         assert len(calls) == 2 and all(scope["user_goal_ids"] == ["g1"] for scope in calls)
         assert all(row["handoff"]["resolved_inputs"][0]["source_message_id"] == human.id
                    for row in (await store.read(first.plan_id)).results)
@@ -99,17 +97,14 @@ async def test_matching_goal_name_cannot_adopt_old_plan_and_mutated_definition_i
         goal = UserGoal("g1", f"继续计划 {original.plan_id}", output="answer", operation="execute_plan")
         await control.bind_task_goals((goal,))
         calls = []
-        async def execute(action):
+        async def execute(action, attempt):
             calls.append(action)
             return {"state": "succeeded", "data": accepted_delivery("Completed")}
-        token = current_approval_runtime.set(control)
-        try:
-            with pytest.raises(ApprovalConflict, match="明确承接"):
-                await execute_persisted_plan(PlanInput(operation="plan", resume_plan_id=original.plan_id, expected_revision=original.revision),
-                    store=store, execute_action=execute, node_factory=PlanNode.model_validate,
-                    coordination_version=1, contract_ref=control.task_contract_ref)
-        finally:
-            current_approval_runtime.reset(token)
+        ctx = WorkerExecutionContext(approval_runtime=control)
+        with pytest.raises(ApprovalConflict, match="明确承接"):
+            await execute_persisted_plan(PlanInput(operation="plan", resume_plan_id=original.plan_id, expected_revision=original.revision),
+                store=store, execution=ctx, execute_action=execute, node_factory=PlanNode.model_validate,
+                coordination_version=1, contract_ref=control.task_contract_ref)
         assert calls == [] and (await store.read(original.plan_id)).revision == original.revision
         await bind_plan_adoption(control, store, original, goal, selection="id")
         assert adopted_plan_goal_ids(control, original, "left") == ["g1"]
@@ -195,20 +190,17 @@ async def test_original_uploads_are_reissued_for_reply_and_kept_per_node_after_r
         restored = ApprovalRuntime(approval_store, config=control.config, app_config=control.app_config,
             saved=snapshot["runtime"], principal_check=control.principal_check)
         observed = {}
-        async def execute(_):
-            scope = plan_node_acceptance.get()["review_scope"]
-            selected = restored.selected_inputs(scope["user_goal_ids"])
+        async def execute(_, attempt):
+            scope = attempt.node_contract["review_scope"]
+            selected = restored.selected_inputs(scope["user_goal_ids"], selected_refs=attempt.node_contract["selected_input_refs"])
             assert len(selected) == 1
             source = selected[0]
             observed[scope["node_id"]] = files.read_conversation_input(source, owner=restored.store.owner,
                 thread_id=restored.store.thread_id)["text"]
             return {"state": "succeeded", "data": accepted_delivery("Completed original material")}
-        token = current_approval_runtime.set(restored)
-        try:
-            await execute_persisted_plan(PlanInput.model_validate(action), store=store, execute_action=execute,
-                node_factory=PlanNode.model_validate, coordination_version=1, contract_ref=restored.task_contract_ref)
-        finally:
-            current_approval_runtime.reset(token)
+        ctx = WorkerExecutionContext(approval_runtime=restored)
+        await execute_persisted_plan(PlanInput.model_validate(action), store=store, execution=ctx, execute_action=execute,
+            node_factory=PlanNode.model_validate, coordination_version=1, contract_ref=restored.task_contract_ref)
         assert observed == {"left": "private left material", "right": "private right material"}
         assert "private left material" not in response.result[-1].model_dump_json()
     finally:
@@ -281,22 +273,19 @@ async def test_review_reuses_exact_worker_goal_text_without_broadcasting_file_in
         saved = await store.read(first.plan_id)
         review = review_for(saved, disposition="available", known_source_ref={"kind": "goal_context", "goal_id": "g1",
             "quote": "The location is Site A.", "value": "A model-invented replacement"})
-        token = current_approval_runtime.set(control)
-        try:
-            reviewed = await store.review_inputs(saved.plan_id, expected_revision=saved.revision, reviews=[review],
-                                                validate_source=control.validate_plan_input_source)
-            actual = reviewed.results[0]["handoff"]["resolved_sources"][0]["source_ref"]
-            assert actual["value"] == "The location is Site A." and actual["input_ref"] != review.input_ref
-            calls = []
-            async def execute(action):
-                calls.append(action["task"])
-                return {"state": "succeeded", "data": accepted_delivery("Completed")}
-            await execute_persisted_plan(PlanInput(operation="plan", resume_plan_id=saved.plan_id, expected_revision=reviewed.revision),
-                store=store, execute_action=execute, node_factory=PlanNode.model_validate, coordination_version=1,
-                contract_ref=control.task_contract_ref, validate_source=control.validate_plan_input_source)
-            assert len(calls) == 2 and all("The location is Site A." in call and "model-invented" not in call for call in calls)
-        finally:
-            current_approval_runtime.reset(token)
+        ctx = WorkerExecutionContext(approval_runtime=control)
+        reviewed = await store.review_inputs(saved.plan_id, expected_revision=saved.revision, reviews=[review], control=control,
+                                            validate_source=control.validate_plan_input_source)
+        actual = reviewed.results[0]["handoff"]["resolved_sources"][0]["source_ref"]
+        assert actual["value"] == "The location is Site A." and actual["input_ref"] != review.input_ref
+        calls = []
+        async def execute(action, attempt):
+            calls.append(action["task"])
+            return {"state": "succeeded", "data": accepted_delivery("Completed")}
+        await execute_persisted_plan(PlanInput(operation="plan", resume_plan_id=saved.plan_id, expected_revision=reviewed.revision),
+            store=store, execution=ctx, execute_action=execute, node_factory=PlanNode.model_validate, coordination_version=1,
+            contract_ref=control.task_contract_ref, validate_source=control.validate_plan_input_source)
+        assert len(calls) == 2 and all("The location is Site A." in call and "model-invented" not in call for call in calls)
     finally:
         await engine.dispose()
 
@@ -332,15 +321,12 @@ async def test_adopted_completed_independent_original_is_read_without_rerun(tmp_
         assert await store.completed_text(saved.plan_id, "right", reference) == original
         action = {"operation": "plan", "resume_plan_id": saved.plan_id, "expected_revision": page["revision"], "retry_nodes": ["left"]}
         workers = []
-        async def execute(_):
-            workers.append(plan_node_acceptance.get()["review_scope"]["node_id"])
+        async def execute(_, attempt):
+            workers.append(attempt.node_contract["review_scope"]["node_id"])
             return {"state": "succeeded", "data": accepted_delivery(remaining)}
-        token = current_approval_runtime.set(control)
-        try:
-            completed = await execute_persisted_plan(PlanInput.model_validate(action), store=store, execute_action=execute,
-                node_factory=PlanNode.model_validate, coordination_version=1, contract_ref=control.task_contract_ref)
-        finally:
-            current_approval_runtime.reset(token)
+        ctx = WorkerExecutionContext(approval_runtime=control)
+        completed = await execute_persisted_plan(PlanInput.model_validate(action), store=store, execution=ctx, execute_action=execute,
+            node_factory=PlanNode.model_validate, coordination_version=1, contract_ref=control.task_contract_ref)
         assert workers == ["left"] and (await store.read(saved.plan_id)).results[1] == saved.results[1]
         scope = canonical_json_hash([human.id, [(goal.id, goal.text)]])
         history = [human]

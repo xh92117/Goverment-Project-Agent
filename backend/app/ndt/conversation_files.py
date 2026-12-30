@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 from langchain.tools import tool
 
+from app.ndt.worker_context import execution_of
 from app.ndt.json_utils import canonical_json_hash
 from deerflow.config.paths import get_paths
 from deerflow.filesystem import io_path
@@ -426,10 +427,8 @@ def conversation_file_binding(*, owner, thread_id, project_id, run_id, phase_id,
 
 
 def _bound_access(runtime, filename, output_ref, expected_hash):
-    from app.ndt.approvals import current_approval_runtime
-
     owner, thread_id = _scope(runtime)
-    control = current_approval_runtime.get()
+    control = execution_of(runtime).approval_runtime
     access = conversation_file_access.get()
     if access is None:
         if output_ref is not None or control is not None and control.state.get("task_policy") is not None:
@@ -453,12 +452,9 @@ def _bound_access(runtime, filename, output_ref, expected_hash):
     return access
 
 
-def _write_bound_text(access, content):
-    from app.ndt.approvals import current_tool_execution_id
-
+def _write_bound_text(access, content, call_id):
     if not isinstance(content, str) or len(content.encode("utf-8")) > MAX_WRITE_BYTES:
         raise ValueError("Output text exceeds the per-file limit")
-    call_id = current_tool_execution_id.get()
     if not isinstance(call_id, str) or len(call_id) != 64 or any(c not in "0123456789abcdef" for c in call_id):
         raise PermissionError("Conversation output requires a persisted invocation")
     proof = deepcopy(access["conversation_output"])
@@ -548,7 +544,7 @@ def write_conversation_file(runtime: Runtime, filename: str, content: str, outpu
     try:
         access = _bound_access(runtime, filename, output_ref, expected_hash)
         if access is not None:
-            return _write_bound_text(access, content)
+            return _write_bound_text(access, content, execution_of(runtime).parent_tool_call_id)
         return _write_text(owner, thread_id, runtime.context["ndt_task_id"], filename, content)
     except FileVersionConflict:
         return file_version_error()

@@ -8,6 +8,7 @@ from langchain.agents import create_agent
 from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
+from app.ndt.worker_context import WorkerExecutionContext
 from test_ndt_auto_delegation import TOOL, declaration, intake_decision, record_handoffs, request, text_worker
 from test_ndt_execution_plan import accepted_delivery, delivery
 from test_ndt_final_delivery import execute
@@ -17,7 +18,7 @@ from test_ndt_stage7 import ndt as ndt
 
 from app.ndt.agent import FormalDraftDelegationMiddleware
 from app.ndt.delegation import DelegationExecutionError, DelegationRegistry
-from app.ndt.planning import PlanStore, dependency_reader, execute_persisted_plan, execute_plan
+from app.ndt.planning import PlanStore, execute_persisted_plan, execute_plan
 from app.ndt.research import ResearchMiddleware, ResearchRun
 from app.ndt.tools import PlanInput, PlanNode
 from app.ndt.web_access import WEB_SEARCH_DISABLED_NOTICE, research_question
@@ -212,7 +213,7 @@ def test_transitive_blockage_preserves_independent_work(length, first_state):
                       depends_on=[f"n{i-1}"] if i else []) for i in range(length)]
     nodes.append(PlanNode(node_id="free", worker="temporary", role="reader", task="free"))
     seen = []
-    async def work(action):
+    async def work(action, attempt):
         seen.append(action["task"])
         data = accepted_delivery("ok")
         if action["task"] == "step 0":
@@ -235,11 +236,11 @@ def test_downstream_can_read_the_tail_after_review_and_restart(ndt, size):
     store = PlanStore(ndt.sf, owner=ndt.owner, thread_id=ndt.thread_id, project_id=ndt.project_id)
     seen = []
 
-    async def work(action):
+    async def work(action, attempt):
         if action["task"] == "collect":
             return {"state": "succeeded", "data": delivery(source)}
         packet = json.loads(next(line for line in action["task"].splitlines() if line.startswith("[{")))[0]
-        reader = dependency_reader.get()
+        reader = attempt.dependency_reader
         if size <= 2100:
             assert packet["answer"] == source and reader is None
         else:
@@ -263,9 +264,10 @@ def test_downstream_can_read_the_tail_after_review_and_restart(ndt, size):
             offset, revision = page["selected_node"]["delivery_page"]["next_offset"], page["revision"]
         resume = PlanInput(operation="plan", resume_plan_id=saved.plan_id, expected_revision=revision,
                            reviewed_nodes=[{"node_id":"source", "answer_sha256": hashlib.sha256(source.encode()).hexdigest(), "note":"已阅读全文并核对数据"}])
-        final = await execute_persisted_plan(resume, store=fresh, execute_action=work, node_factory=PlanNode.model_validate)
+        parent = WorkerExecutionContext()
+        final = await execute_persisted_plan(resume, store=fresh, execution=parent, execute_action=work, node_factory=PlanNode.model_validate)
         assert final["status"] == "completed", [(node["node_id"], node["reason"], node.get("attempts")) for node in final["nodes"]]
-        assert seen == [suffix] and dependency_reader.get() is None
+        assert seen == [suffix] and parent.dependency_reader is None
 
     asyncio.run(exercise())
 
@@ -278,11 +280,11 @@ def test_dependency_page_is_bound_to_the_real_assigned_expert(ndt, monkeypatch):
     delegate, _ = real_delegate(ndt, monkeypatch, model)
     nodes = [PlanNode(node_id="data", worker="temporary", role="reader", task="data", review_answer=True),
              PlanNode(node_id="report", worker="temporary", role="writer", task="report", depends_on=["data"])]
-    async def work(action):
+    async def work(action, attempt):
         if action["task"] == "data":
             data = accepted_delivery(source)
         else:
-            data = await delegate("temporary", action["task"], role="writer")
+            data = await delegate("temporary", action["task"], role="writer", runtime=attempt.bind())
         return {"state": "succeeded", "data": data}
     async def exercise():
         store = ndt.plan_store

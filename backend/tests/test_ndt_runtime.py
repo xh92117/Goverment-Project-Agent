@@ -5,6 +5,7 @@ import importlib
 import sys
 from types import SimpleNamespace
 
+from app.ndt import worker_runner
 import pytest
 import yaml
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
@@ -61,13 +62,12 @@ def test_reflection_depth_input_requirements_separate_calibration_and_comparison
 
 
 def test_real_expert_scheduler_scope_and_trace(ndt, monkeypatch):
-    from app.ndt import experts
 
     # conftest pre-mocks the executor for legacy imports; this check needs real execution.
     monkeypatch.delitem(sys.modules, "deerflow.subagents.executor")
     executor = importlib.import_module("deerflow.subagents.executor")
     for name in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "get_background_task_result", "request_cancel_background_task"):
-        monkeypatch.setattr(experts, name, getattr(executor, name))
+        monkeypatch.setattr(worker_runner, name, getattr(executor, name))
 
     model = ExpertModel(
         responses=[
@@ -122,7 +122,9 @@ def test_modes_and_server_delegation_switch(ndt, monkeypatch, enabled, mode):
     # Project intake follows the request, not the legacy display-mode selector.
     assert graph["mode"] == "general" and graph["operations"] is not None
     assert graph["project_intake"] is enabled and graph["delegation_enabled"] is enabled
-    assert ("ndt-plan-engineer" in graph["system_prompt"]) is enabled
+    context = next(m for m in graph["middleware"] if isinstance(m, agent.NdtDynamicContextMiddleware))
+    assert "ndt-plan-engineer" not in graph["system_prompt"]
+    assert ("ndt-plan-engineer" in "\n".join(context.instructions)) is enabled
     expected = {"create_plan", "inspect_plan", "resume_plan", "ask_clarification", "read_knowledge_handoff"}
     if enabled:
         expected.update({"delegate_expert", "delegate_temporary"})

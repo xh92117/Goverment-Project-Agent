@@ -6,6 +6,7 @@ import importlib
 import json
 import sys
 
+from app.ndt import worker_runner
 import pytest
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -162,7 +163,7 @@ def test_two_real_workers_create_read_and_revise_one_scoped_file_without_approva
     monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
     executor = importlib.import_module("deerflow.subagents.executor")
     for name in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "get_background_task_result", "request_cancel_background_task"):
-        monkeypatch.setattr(experts, name, getattr(executor, name))
+        monkeypatch.setattr(worker_runner, name, getattr(executor, name))
     paths = Paths(str(tmp_path / "files"))
     monkeypatch.setattr(conversation_files, "get_paths", lambda: paths)
     active_model = []

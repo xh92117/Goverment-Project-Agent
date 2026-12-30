@@ -367,13 +367,17 @@ def test_actual_ndt_approval_resume_delivers_cumulative_usage_but_journal_only_n
         control = ApprovalRuntime(store, config={"context": {"thread_id": "usage-parent", "project_id": ""}}, app_config=cfg)
         await control.initialize()
         goal = "Read synthetic reference"
-        parent = OfflineModel(responses=[AIMessage(id="parent-dispatch", content="", usage_metadata=tokens(1, 1),
-                                                   tool_calls=[{"name": "ndt_action", "id": "parent-child", "args": {"action": {
-                                                       "operation": "delegate_temporary", "role": "reference reader",
-                                                       "task": goal, "tools": [tool.name]}}}]),
-                                         AIMessage(id="parent-final", content="", usage_metadata=tokens(2, 1), tool_calls=[{
-                                             "name": "ndt_delivery", "id": "delivery", "args": {"kind": "professional",
-                                             "answer": "Synthetic reference read", "source_call_ids": ["parent-child"]}}])])
+        from test_ndt_orchestrator_graph import route_request, submit_delivery
+
+        route = route_request(goal, need="expert")
+        route.usage_metadata = tokens(1, 1)
+        dispatch = AIMessage(id="parent-dispatch", content="", usage_metadata=tokens(1, 1), tool_calls=[{
+            "name": "delegate_temporary", "id": "parent-child",
+            "args": {"role": "reference reader", "task": goal, "tools": [tool.name], "user_goal_ids": ["g1"]},
+        }])
+        delivery = submit_delivery("professional", "Synthetic reference read", "parent-child")
+        delivery.usage_metadata = tokens(2, 1)
+        parent = OfflineModel(responses=[route, dispatch, delivery])
         monkeypatch.setattr(agent, "get_session_factory", lambda: ndt.sf)
         monkeypatch.setattr(agent, "create_chat_model", lambda **kwargs: parent)
         monkeypatch.setattr("deerflow.agents.runtime.create_chat_model", lambda **kwargs: OfflineModel(responses=[AIMessage(content="offline summary")]))
@@ -419,8 +423,8 @@ def test_actual_ndt_approval_resume_delivers_cumulative_usage_but_journal_only_n
             assert ai.usage_metadata == tokens(13, 7)
             assert ai.additional_kwargs["subagent_token_usage_by_call"] == {"parent-child": usage}
             assert resumed_journal.get_completion_data()["subagent_tokens"] == 18
-            assert resumed_journal.get_completion_data()["total_tokens"] == 23
-            assert resumed_journal.get_completion_data()["llm_call_count"] == 4
+            assert resumed_journal.get_completion_data()["total_tokens"] == 25
+            assert resumed_journal.get_completion_data()["llm_call_count"] == 5
             assert TokenUsageMiddleware()._apply((await actual.aget_state(resumed_config)).values, allow_legacy_cache=False) is None
 
     asyncio.run(run())

@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.ndt.approvals import current_tool_execution_id
+from app.ndt.worker_context import WorkerExecutionContext, execution_of
 from app.ndt.tools import NdtTools
 from deerflow.runtime.user_context import reset_current_user, set_current_user
 
@@ -24,20 +24,25 @@ def test_worker_reads_share_owner_loop_and_preserve_context(tmp_path):
             async with factory() as session:
                 assert await session.scalar(text('select 1')) == 1
                 await asyncio.sleep(0.001)  # Hold the sole connection so other reads really queue.
-            seen.append(current_tool_execution_id.get())
             return project_id
+
+        from app.ndt.tools import _on_project_loop
+
+        class Reader(NdtTools):
+            @_on_project_loop
+            async def read_project(self, runtime):
+                value = await self.authorize()
+                seen.append(execution_of(runtime).parent_tool_call_id)
+                return value
 
         token = set_current_user(SimpleNamespace(id='owner-a'))
         try:
             datasets = SimpleNamespace(owner='owner-a', repository=SimpleNamespace(_sf=factory), projects=SimpleNamespace(get_project=get_project))
-            operations = NdtTools(datasets, factory, thread_id='thread-a', project_id='project-a')
+            operations = Reader(datasets, factory, thread_id='thread-a', project_id='project-a')
 
             async def read(index):
-                marker = current_tool_execution_id.set(f'read-{index}')
-                try:
-                    return await operations.authorize()
-                finally:
-                    current_tool_execution_id.reset(marker)
+                runtime = WorkerExecutionContext(parent_tool_call_id=f"read-{index}").bind()
+                return await operations.read_project(runtime)
 
             async def worker():
                 result = await asyncio.gather(*(read(index) for index in range(24)))

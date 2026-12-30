@@ -76,7 +76,7 @@ def test_confirmed_plan_inputs_are_saved_and_only_reach_their_node(ndt):
     store = PlanStore(ndt.sf, owner=ndt.owner, thread_id=ndt.thread_id, project_id=ndt.project_id)
     calls = []
 
-    async def execute(action):
+    async def execute(action, attempt):
         calls.append(action["task"])
         if action["task"].startswith("Assemble") and "West" not in action["task"]:
             return {"state": "succeeded", "data": {**delivery("Waiting for two fields"), "stage_outcome": "blocked",
@@ -130,7 +130,7 @@ def test_targeted_plan_retry_isolated_from_expired_independent_evidence(ndt):
              for node_id, depends_on in (("stale", []), ("derived", ["stale"]), ("retry", []), ("consumer", ["derived"]))]
     attempts = []
 
-    async def execute(action):
+    async def execute(action, attempt):
         attempts.append(action["task"])
         return {"state": "succeeded", "data": accepted_delivery("Retried")}
 

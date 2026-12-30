@@ -12,11 +12,11 @@ from app.ndt.kb.handoff import KnowledgeHandoffStore, record_knowledge_result, v
 from app.ndt.kb.library_schemas import LibraryReference, LibrarySearch, Permissions, PolicyPatch
 from app.ndt.kb.schemas import EvidenceRead
 from test_ndt_graph_paths import relation_model  # noqa: F401
-from test_ndt_library import activate, build, library, request  # noqa: F401
+from test_ndt_library import activate, build, library as library, request  # noqa: F401
 from test_ndt_phase_approvals import setup
 from test_ndt_llm_wiki import wiki_model, wiki_request  # noqa: F401
-from test_ndt_stage4 import gateway  # noqa: F401
-from test_ndt_stage7 import ndt  # noqa: F401
+from test_ndt_stage4 import gateway as gateway
+from test_ndt_stage7 import ndt as ndt
 
 
 def observe(info, call_id, data, name="read_private_evidence", args=None):
@@ -46,7 +46,7 @@ def test_lead_requires_read_original_for_the_requested_clause():
 
 
 def test_only_bound_standard_reads_reach_the_lead_handoff():
-    from app.ndt.experts import _standard_handoff_results
+    from app.ndt.worker_runner import _standard_handoff_results
 
     messages = [{"tool_calls": [
         {"name": "read_public_standard", "id": "selected"},

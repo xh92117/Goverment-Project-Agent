@@ -6,9 +6,10 @@ from types import SimpleNamespace
 import pytest
 from langchain_core.messages import ToolMessage
 from langgraph.errors import GraphBubbleUp
+from app.ndt.worker_context import WorkerExecutionContext, execution_of
 from test_ndt_phase_approvals import setup
 
-from app.ndt.approvals import ApprovalMiddleware, current_approval_runtime, current_tool_execution_id, digest
+from app.ndt.approvals import ApprovalMiddleware, digest
 from deerflow.sandbox.file_versions import approved_file_versions
 
 
@@ -45,10 +46,10 @@ def test_execution_receipt_order_and_context_restoration(tmp_path, write, outcom
         outer_runtime = object()
 
         async def handler(received):
-            assert received is request
+            assert received is not request and received.tool_call is request.tool_call
             effects.append(call_id)
-            assert current_tool_execution_id.get() == call_id
-            assert current_approval_runtime.get() is control
+            assert execution_of(received.runtime).parent_tool_call_id == call_id
+            assert execution_of(received.runtime).approval_runtime is control
             expected_guard = {(binding["file_guard"]["sandbox_id"], binding["file_guard"]["path"]):
                               binding["resource_version"]} if write else outer_guard
             assert approved_file_versions.get() == expected_guard
@@ -73,20 +74,17 @@ def test_execution_receipt_order_and_context_restoration(tmp_path, write, outcom
             return ToolMessage(content='{"status":"succeeded"}', tool_call_id=call["id"], name=name)
 
         async def invoke():
-            execution_token = current_tool_execution_id.set("outer-call")
-            runtime_token = current_approval_runtime.set(outer_runtime)
+            outer = WorkerExecutionContext(approval_runtime=outer_runtime, parent_tool_call_id="outer-call")
+            request.runtime = outer.bind()
             file_token = approved_file_versions.set(outer_guard)
             try:
                 try:
                     return await middleware.awrap_tool_call(request, handler)
                 finally:
-                    assert current_tool_execution_id.get() == "outer-call"
-                    assert current_approval_runtime.get() is outer_runtime
+                    assert execution_of(request.runtime) is outer
                     assert approved_file_versions.get() is outer_guard
             finally:
                 approved_file_versions.reset(file_token)
-                current_tool_execution_id.reset(execution_token)
-                current_approval_runtime.reset(runtime_token)
 
         try:
             if outcome == "cancel":

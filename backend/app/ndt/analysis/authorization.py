@@ -55,15 +55,14 @@ def compute_capability(request) -> dict:
         return denied
 
 
-async def capture_task_execution(owner, project_id, request, request_hash):
+async def capture_task_execution(owner, project_id, request, request_hash, *, execution=None):
     """Called inside an admitted tool handler; API clients cannot supply this proof."""
-    from app.ndt.approvals import current_approval_runtime, current_tool_execution_id
-    runtime = current_approval_runtime.get()
+    runtime = execution.approval_runtime if execution is not None else None
     if runtime is None or runtime.task_policy is None:
         return None
     policy = runtime.task_policy
     scope = policy["scope"]
-    call_id = current_tool_execution_id.get()
+    call_id = execution.parent_tool_call_id
     if scope["owner"] != owner or scope["project_id"] != project_id or not call_id or "compute" not in policy["effects"]:
         raise NativeExecutionError("execution_authorization_invalid")
     await runtime.execution_identity()
@@ -86,13 +85,12 @@ async def capture_task_execution(owner, project_id, request, request_hash):
     return proof
 
 
-async def verify_inline_compute(request, *, owner, project_id, proof=None):
+async def verify_inline_compute(request, *, owner, project_id, proof=None, execution=None):
     """Pin an admitted preflight batch, then recheck before each subprocess."""
     request_hash = canonical_json_hash({"project_id": project_id, **request.model_dump(mode="json")})
     if proof is None:
-        return await capture_task_execution(owner, project_id, request, request_hash)
-    from app.ndt.approvals import current_approval_runtime
-    runtime = current_approval_runtime.get()
+        return await capture_task_execution(owner, project_id, request, request_hash, execution=execution)
+    runtime = execution.approval_runtime if execution is not None else None
     if runtime is None:
         raise NativeExecutionError("execution_authorization_unavailable")
     await runtime.execution_identity()

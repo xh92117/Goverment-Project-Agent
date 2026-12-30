@@ -5,6 +5,7 @@ import importlib
 import json
 import sys
 import threading
+from app.ndt import worker_runner
 import pytest
 from contextlib import suppress
 from types import SimpleNamespace
@@ -44,7 +45,7 @@ def real_delegate(ndt, monkeypatch, model, *, integrations=(), web_search_enable
     monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
     executor = importlib.import_module("deerflow.subagents.executor")
     for name in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "get_background_task_result", "request_cancel_background_task"):
-        monkeypatch.setattr(experts, name, getattr(executor, name))
+        monkeypatch.setattr(worker_runner, name, getattr(executor, name))
     monkeypatch.setattr(executor, "create_chat_model", lambda **kwargs: model)
     cfg = approval_runtime.app_config if approval_runtime else _make_app_config([_make_model("test", supports_thinking=False)])
     cfg.subagents.max_turns = 64
@@ -176,7 +177,7 @@ def test_cancelled_delegate_joins_child_and_prevents_late_draft(ndt, monkeypatch
         finished.append(executor.get_background_task_result(task_id))
         cleanup(task_id)
 
-    monkeypatch.setattr(experts, "cleanup_background_task", capture_cleanup)
+    monkeypatch.setattr(worker_runner, "cleanup_background_task", capture_cleanup)
     usage = []
     recorder = SimpleNamespace(record_external_llm_usage_records=usage.extend)
     runtime = SimpleNamespace(config={"callbacks": [recorder]}, tool_call_id="cancel-save")

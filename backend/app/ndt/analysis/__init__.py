@@ -190,7 +190,7 @@ class AnalysisService:
 
     async def submit(
         self, project_id: str, body: AnalysisSubmitRequest, *, key: str, require_skill: Callable[[str | None, str | None], str] | None = None,
-        entrypoint: Literal["workbench", "conversation"] = "workbench",
+        entrypoint: Literal["workbench", "conversation"] = "workbench", execution=None,
         retry_snapshot: dict | None = None,
     ) -> AnalysisStatus:
         if not key.strip() or len(key) > 255:
@@ -226,7 +226,7 @@ class AnalysisService:
         except NdtNotFoundError as exc:
             raise AnalysisAdmissionError("analysis_unavailable", blockers=["所选配方没有可用执行器。"]) from exc
         from app.ndt.analysis.authorization import capture_task_execution, verify_task_execution
-        task_execution = await capture_task_execution(self.datasets.owner, project_id, body, request_hash)
+        task_execution = await capture_task_execution(self.datasets.owner, project_id, body, request_hash, execution=execution)
         preflight = await SoftwareService(self.datasets, catalog).preflight(
             project_id,
             SoftwarePreflightRequest(
@@ -236,6 +236,7 @@ class AnalysisService:
                 operation_id=operation.id,
                 inputs=[SoftwareInput(dataset_id=body.dataset_id, dataset_version=body.dataset_version, raw_sha256=body.raw_sha256, input_manifest_sha256=body.input_manifest_sha256, parameters=body.parameters)],
             ),
+            execution=execution,
         )
         if not preflight["items"][0]["can_submit"]:
             checks = [check for check in preflight["items"][0]["checks"] if check["state"] == "blocked"]
@@ -281,7 +282,7 @@ class AnalysisService:
 
     async def retry(
         self, project_id: str, analysis_id: str, body: AnalysisCancelRequest, *, key: str, require_skill: Callable[[str | None, str | None], str] | None = None,
-        entrypoint: Literal["workbench", "conversation"] = "workbench",
+        entrypoint: Literal["workbench", "conversation"] = "workbench", execution=None,
     ) -> AnalysisStatus:
         status = await self.status(project_id, analysis_id)
         if status.revision != body.expected_revision or status.state not in {"failed", "cancelled", "needs_attention"}:
@@ -292,7 +293,7 @@ class AnalysisService:
         if not request:
             raise NdtConflictError("历史任务没有完整输入快照，请重新选择数据。")
         return await self.submit(project_id, AnalysisSubmitRequest.model_validate(request), key=key, require_skill=require_skill,
-                                 entrypoint=entrypoint, retry_snapshot=snapshot)
+                                 entrypoint=entrypoint, retry_snapshot=snapshot, execution=execution)
 
     async def delete(self, project_id: str, analysis_id: str, *, expected_revision: int) -> None:
         await self.datasets.projects.get_project(project_id)

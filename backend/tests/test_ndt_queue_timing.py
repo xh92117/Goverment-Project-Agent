@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
 
+from app.ndt import worker_runner
 import pytest
 from langchain_core.messages import AIMessage
 from pydantic import Field
@@ -215,11 +216,11 @@ def timing_fixture(ndt, monkeypatch, responses):
     # deadlines continue to use the real monotonic clock.
     local_clock = SimpleNamespace(monotonic=lambda: clock[0])
     monkeypatch.setattr(module, "time", local_clock)
-    monkeypatch.setattr(experts, "time", local_clock)
+    monkeypatch.setattr(worker_runner, "time", local_clock)
     published = threading.Event()
     holders = []
     original_execute = module.SubagentExecutor.execute_async
-    original_cleanup = experts.cleanup_background_task
+    original_cleanup = worker_runner.cleanup_background_task
 
     def execute(self, *args, **kwargs):
         task_id = original_execute(self, *args, **kwargs)
@@ -232,7 +233,7 @@ def timing_fixture(ndt, monkeypatch, responses):
         return original_cleanup(task_id)
 
     monkeypatch.setattr(module.SubagentExecutor, "execute_async", execute)
-    monkeypatch.setattr(experts, "cleanup_background_task", cleanup)
+    monkeypatch.setattr(worker_runner, "cleanup_background_task", cleanup)
 
     async def segment(delegate, base):
         occupied, release_queue = threading.Event(), threading.Event()

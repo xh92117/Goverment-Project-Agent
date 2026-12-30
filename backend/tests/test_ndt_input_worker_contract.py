@@ -6,6 +6,8 @@ import json
 import sys
 from types import SimpleNamespace
 
+from app.ndt.worker_context import WorkerExecutionContext
+from app.ndt import worker_runner
 import pytest
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -20,7 +22,7 @@ from test_ndt_task_authorization import policy_for
 
 from app.ndt import agent, experts
 from app.ndt import conversation_files as files
-from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime, plan_node_acceptance
+from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime
 from app.ndt.delivery_goals import UserGoal
 from app.ndt.task_contract import build_task_contract, project_read_scope
 from deerflow.config.checkpointer_config import CheckpointerConfig
@@ -162,15 +164,12 @@ def test_direct_worker_gets_reader_only_for_task_bound_inputs(tmp_path, ndt, mon
             options = {"role": "汇总助手"} if worker == "temporary" else {}
             if selection == "private_library_selected":
                 options["tool_names"] = ("search_private_knowledge", "read_private_evidence")
+            runtime = delegation_runtime()
             if selection == "plan_reader":
                 options["tool_names"] = ("read_conversation_file",)
-                token = plan_node_acceptance.set({"review_scope": {"node_id": "source", "task": "核对既有信息", "user_goal_ids": ["goal"]},
-                    "required_operations": [], "required_tools": ["read_conversation_file"], "selected_input_refs": list(selected_refs)})
-            try:
-                await asyncio.wait_for(delegate(worker, "核对既有信息", runtime=delegation_runtime(), **options), 25)
-            finally:
-                if selection == "plan_reader":
-                    plan_node_acceptance.reset(token)
+                runtime = WorkerExecutionContext(node_contract={"review_scope": {"node_id": "source", "task": "核对既有信息", "user_goal_ids": ["goal"]},
+                    "required_operations": [], "required_tools": ["read_conversation_file"], "selected_input_refs": list(selected_refs)}).bind(runtime)
+            await asyncio.wait_for(delegate(worker, "核对既有信息", runtime=runtime, **options), 25)
             (child,) = control.state["children"].values()
             assert ("read_conversation_file" in child["allowed_tools"]) is expected_reader
             library_tools = {"search_private_knowledge", "read_private_evidence"} & set(child["allowed_tools"])
@@ -309,7 +308,7 @@ def test_real_worker_pins_input_and_destination_across_sqlite_approval_resume(tm
     monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
     executor = importlib.import_module("deerflow.subagents.executor")
     for name in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "get_background_task_result", "request_cancel_background_task"):
-        monkeypatch.setattr(experts, name, getattr(executor, name))
+        monkeypatch.setattr(worker_runner, name, getattr(executor, name))
     paths = Paths(str(tmp_path / "files"))
     monkeypatch.setattr(files, "get_paths", lambda: paths)
     models, effects = [], []
@@ -418,7 +417,7 @@ def test_plan_expected_output_version_checked_before_worker_or_cache(tmp_path, n
     monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
     executor = importlib.import_module("deerflow.subagents.executor")
     for name in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "get_background_task_result", "request_cancel_background_task"):
-        monkeypatch.setattr(experts, name, getattr(executor, name))
+        monkeypatch.setattr(worker_runner, name, getattr(executor, name))
     model = scripted([{"id": "produce", "name": "write_conversation_file", "args": {"filename": "note.md", "content": "Original"}}])
     monkeypatch.setattr(executor, "create_chat_model", lambda **kwargs: model)
     paths = Paths(str(tmp_path / "files"))
@@ -443,23 +442,20 @@ def test_plan_expected_output_version_checked_before_worker_or_cache(tmp_path, n
                 _, _, row = write(control, text="Changed", outputs=[first], output_ref=first["output_ref"], call="revision")
                 await store.record_call(row["call_id"], **{k: row[k] for k in ("phase_id", "tool_name", "arguments_hash", "state", "response")})
             before_children, before_calls = set(control.state["children"]), len(model.captured)
-            token = plan_node_acceptance.set({"review_scope": {"task": "检查上游文件"}, "output_refs": [first["output_ref"]], "expected_output_bindings": [
-                {"upstream_node_id": "producer", "source_attempt": 1, "output_ref": first["output_ref"], "content_hash": first["content_hash"]}]})
-            try:
-                if stale:
-                    with pytest.raises(PermissionError, match="版本已变化"):
-                        await delegate("temporary", "检查上游文件", role="读取", tool_names=("read_conversation_file",))
-                    assert set(control.state["children"]) == before_children and len(model.captured) == before_calls
-                else:
-                    model.responses = scripted([{"id": "consume", "name": "read_conversation_file", "args": {
-                        "output_ref": first["output_ref"], "expected_hash": first["content_hash"]}}]).responses
-                    model.i = 0
-                    consumed = await delegate("temporary", "检查上游文件", role="读取", tool_names=("read_conversation_file",))
-                    assert consumed["execution_status"] == "completed", consumed
-                    assert len(control.state["children"]) == len(before_children) + 1
-                    assert len(model.captured) > before_calls
-            finally:
-                plan_node_acceptance.reset(token)
+            runtime = WorkerExecutionContext(node_contract={"review_scope": {"task": "检查上游文件"}, "output_refs": [first["output_ref"]], "expected_output_bindings": [
+                {"upstream_node_id": "producer", "source_attempt": 1, "output_ref": first["output_ref"], "content_hash": first["content_hash"]}]}).bind()
+            if stale:
+                with pytest.raises(PermissionError, match="版本已变化"):
+                    await delegate("temporary", "检查上游文件", runtime=runtime, role="读取", tool_names=("read_conversation_file",))
+                assert set(control.state["children"]) == before_children and len(model.captured) == before_calls
+            else:
+                model.responses = scripted([{"id": "consume", "name": "read_conversation_file", "args": {
+                    "output_ref": first["output_ref"], "expected_hash": first["content_hash"]}}]).responses
+                model.i = 0
+                consumed = await delegate("temporary", "检查上游文件", runtime=runtime, role="读取", tool_names=("read_conversation_file",))
+                assert consumed["execution_status"] == "completed", consumed
+                assert len(control.state["children"]) == len(before_children) + 1
+                assert len(model.captured) > before_calls
         finally:
             await engine.dispose()
     asyncio.run(run())

@@ -109,12 +109,17 @@ def test_lead_preview_scope_exposes_no_mutations_or_external_tools(ndt, monkeypa
     monkeypatch.setattr(agent, "create_chat_model", lambda **k: CaptureModel(responses=[AIMessage(content="ready")]))
     monkeypatch.setattr(agent, "external_tools", lambda _: public_tools())
     monkeypatch.setattr(agent, "_create_summarization_middleware", lambda **kwargs: None)
-    _, prompt, tools = agent.make_ndt_agent({"context": {"project_id": ndt.project_id, "thread_id": "preview",
-        "ndt_mode": mode, "ndt_document_preview": True, "ndt_web_search_enabled": True}}, app_config=config(), context_only=True)
+    monkeypatch.setattr(agent, "build_ndt_orchestrator", lambda **kwargs: kwargs)
+    graph = agent.make_ndt_agent({"context": {"project_id": ndt.project_id, "thread_id": "preview",
+        "ndt_mode": mode, "ndt_document_preview": True, "ndt_web_search_enabled": True}}, app_config=config())
+    prompt, tools = graph["system_prompt"], graph["tools"]
+    context = next(m for m in graph["middleware"] if isinstance(m, agent.NdtDynamicContextMiddleware))
+    notes = "\n".join(context.instructions)
     assert not {"web_search", "web_fetch"} & {tool.name for tool in tools}
     assert {tool.name for tool in tools} == {"delegate_expert", "create_plan", "inspect_plan", "resume_plan",
                                            "ask_clarification", "read_knowledge_handoff"}
-    assert "仅预览正文" in prompt and "尚未保存" in prompt
+    assert "仅预览正文" not in prompt
+    assert "仅预览正文" in notes and "尚未保存" in notes
 
 
 def test_preview_mutations_are_denied_even_outside_model_schema(ndt):

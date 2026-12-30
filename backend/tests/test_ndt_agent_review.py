@@ -7,11 +7,12 @@ from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 
+from app.ndt.worker_context import WorkerExecutionContext
 from app.ndt import agent
 from app.ndt.agent import FormalDraftDelegationMiddleware
 from app.ndt.delivery_goals import RouteGoal, UserGoal, assess_request, bind_dispatch, clarification_owners, clause_goals
 from app.ndt.integrations import _public_urls, search_scoped_web_tools
-from app.ndt.planning import _dependency_context, _dependency_reader, dependency_reader
+from app.ndt.planning import _dependency_context, _dependency_reader
 from app.ndt.research import ResearchRun
 from app.ndt.roles import EXPERT_SKILLS
 from app.ndt.tools import PlanInput, PlanNode
@@ -66,11 +67,8 @@ def test_read_reviewed_tail(ndt, monkeypatch, worker):
     delegate, _ = real_delegate(ndt, monkeypatch, model)
 
     async def exercise():
-        token = dependency_reader.set(_dependency_reader(pages, results, None))
-        try:
-            await delegate(worker, assignment, role=node.role)
-        finally:
-            dependency_reader.reset(token)
+        ctx = WorkerExecutionContext(dependency_reader=_dependency_reader(pages, results, None))
+        await delegate(worker, assignment, role=node.role, runtime=ctx.bind())
 
     asyncio.run(exercise())
     observed = [message.text for sent in model.captured for message in sent
@@ -285,11 +283,15 @@ def test_disabled_delegation_prompt_matches_runtime(ndt, monkeypatch):
     monkeypatch.setattr(agent, "load_agent_config", lambda *args, **kw: AgentConfig(name="ndt"))
     monkeypatch.setattr(agent, "_create_summarization_middleware", lambda **kw: None)
     monkeypatch.setattr(agent, "create_chat_model", lambda **kw: CaptureModel(responses=[AIMessage(content="测试")]))
-    _, prompt, tools = agent.make_ndt_agent({"context": {"project_id": "", "thread_id": "check-disabled",
-        "subagent_enabled": False}}, app_config=config(), context_only=True)
+    monkeypatch.setattr(agent, "build_ndt_orchestrator", lambda **kwargs: kwargs)
+    graph = agent.make_ndt_agent({"context": {"project_id": "", "thread_id": "check-disabled",
+        "subagent_enabled": False}}, app_config=config())
+    prompt, tools = graph["system_prompt"], graph["tools"]
+    context = next(m for m in graph["middleware"] if isinstance(m, agent.NdtDynamicContextMiddleware))
+    notes = "\n".join(context.instructions)
     assert all(t.name != "ndt_action" for t in tools)
-    assert "任何实质任务均说明需启用委派才能执行" in prompt
-    assert "委派被关闭时仍可回答第 1 条限定的简单问题" not in prompt
+    assert "委派关闭时仍可直答" in prompt and "本轮委派已关闭" in notes
+    assert "不代替子智能体执行" in notes
 
 
 def test_compact_clauses_keep_their_standard_edition_and_range():

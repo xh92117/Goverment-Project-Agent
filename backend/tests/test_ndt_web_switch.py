@@ -134,13 +134,18 @@ def test_actual_lead_catalog_never_executes_web_with_or_without_project(ndt, mon
     monkeypatch.setattr(agent, "create_chat_model", lambda **k: CaptureModel(responses=[AIMessage(content="ready")]))
     monkeypatch.setattr(agent, "external_tools", lambda _: public_tools())
     monkeypatch.setattr(agent, "_create_summarization_middleware", lambda **kwargs: None)
-    _, prompt, tools = agent.make_ndt_agent({"context": {"project_id": project, "thread_id": "web-switch",
-        "ndt_web_search_enabled": enabled}}, app_config=config(), context_only=True)
+    monkeypatch.setattr(agent, "build_ndt_orchestrator", lambda **kwargs: kwargs)
+    graph = agent.make_ndt_agent({"context": {"project_id": project, "thread_id": "web-switch",
+        "ndt_web_search_enabled": enabled}}, app_config=config())
+    prompt, tools = graph["system_prompt"], graph["tools"]
+    context = next(m for m in graph["middleware"] if isinstance(m, agent.NdtDynamicContextMiddleware))
+    notes = "\n".join(context.instructions)
     names = {t.name for t in tools}
     assert not {"web_search", "web_fetch", "research_progress"} & names
     assert "delegate_temporary" in names and "ndt_action" not in names
     assert all("lookup_public_standards" not in json.dumps(t.args_schema.model_json_schema()) for t in tools)
-    assert ("本轮联网搜索已开启" in prompt) is enabled
+    assert "本轮联网搜索" not in prompt
+    assert ("本轮联网搜索已开启" in notes) is enabled
 
 
 def test_worker_web_uses_fetched_evidence_and_existing_semantic_review():

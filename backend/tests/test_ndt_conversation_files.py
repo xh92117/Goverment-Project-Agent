@@ -4,6 +4,7 @@ import importlib
 import sys
 from types import SimpleNamespace
 
+from app.ndt import worker_runner
 import pytest
 from langchain_core.messages import AIMessage
 
@@ -12,8 +13,8 @@ from deerflow.config.paths import Paths
 from deerflow.runtime.user_context import require_current_user
 from test_lead_agent_model_resolution import _make_app_config, _make_model
 from test_ndt_review_20260917 import CaptureModel
-from test_ndt_stage4 import gateway
-from test_ndt_stage7 import ndt
+from test_ndt_stage4 import gateway as gateway
+from test_ndt_stage7 import ndt as ndt
 
 
 def test_local_temporary_catalog_has_only_scoped_text_tools():
@@ -108,7 +109,7 @@ def test_temporary_worker_reads_and_writes_standalone_text(ndt, monkeypatch):
     executor = importlib.import_module("deerflow.subagents.executor")
 
     for name in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "get_background_task_result", "request_cancel_background_task"):
-        monkeypatch.setattr(experts, name, getattr(executor, name))
+        monkeypatch.setattr(worker_runner, name, getattr(executor, name))
     owner = str(require_current_user().id)
     thread_id = "text-worker"
     uploads = conversation_files.get_paths().sandbox_uploads_dir(thread_id, user_id=owner)

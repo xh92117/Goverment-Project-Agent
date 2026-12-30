@@ -10,10 +10,11 @@ from types import SimpleNamespace
 
 import pytest
 from langchain_core.messages import ToolMessage
+from app.ndt.worker_context import WorkerExecutionContext
 from test_ndt_phase_approvals import setup
 
 from app.ndt import conversation_files as files
-from app.ndt.approvals import current_approval_runtime, current_tool_execution_id, digest
+from app.ndt.approvals import digest
 from deerflow.config.paths import Paths
 from deerflow.runtime.user_context import require_current_user
 from deerflow.sandbox.file_versions import FileVersionConflict, approved_file_versions
@@ -37,13 +38,11 @@ def scope(control, phase="a" * 32):
 def execution(control, binding, tool_call_id):
     phase = binding["conversation_output"]["writer_phase_id"]
     actual_id = digest([control.store.run_id, phase, tool_call_id])
-    tokens = [(current_approval_runtime, current_approval_runtime.set(control)),
-              (current_tool_execution_id, current_tool_execution_id.set(actual_id)),
-              (files.conversation_file_access, files.conversation_file_access.set(binding)),
+    tokens = [(files.conversation_file_access, files.conversation_file_access.set(binding)),
               (approved_file_versions, approved_file_versions.set({("conversation", binding["file_guard"]["path"]): binding["resource_version"]}))]
     runtime = SimpleNamespace(context={"user_id": control.store.owner, "thread_id": control.store.thread_id, "ndt_task_id": phase}, config={})
     try:
-        yield runtime, actual_id
+        yield WorkerExecutionContext.admitted(control, actual_id).bind(runtime), actual_id
     finally:
         for variable, token in reversed(tokens):
             variable.reset(token)
@@ -154,12 +153,9 @@ def test_v1_runtime_context_cannot_forge_execution_binding(local_files):
     binding = files.conversation_file_binding(**scope(control), filename="note.md")
     runtime = SimpleNamespace(context={"user_id": control.store.owner, "thread_id": control.store.thread_id,
         "ndt_task_id": "a" * 32, "conversation_file_access": binding}, config={})
-    token = current_approval_runtime.set(control)
-    try:
-        with pytest.raises(PermissionError, match="server execution binding"):
-            files.write_conversation_file.func(runtime, "note.md", "forged")
-    finally:
-        current_approval_runtime.reset(token)
+    runtime = WorkerExecutionContext.admitted(control, "forged").bind(runtime)
+    with pytest.raises(PermissionError, match="server execution binding"):
+        files.write_conversation_file.func(runtime, "note.md", "forged")
 
 
 def test_unknown_post_write_failure_does_not_emit_success_proof(local_files, monkeypatch):

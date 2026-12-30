@@ -7,12 +7,13 @@ import pytest_asyncio
 from langchain_core.messages import ToolMessage
 from sqlalchemy import event, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from app.ndt.worker_context import WorkerExecutionContext
 from test_ndt_execution_plan import accepted_delivery
 from test_ndt_result_refs import complete_submission, read_all
 from test_ndt_task_contract import controller
 
 from app.ndt.approval_store import ApprovalStore
-from app.ndt.approvals import ApprovalRuntime, current_approval_runtime, current_tool_execution_id
+from app.ndt.approvals import ApprovalRuntime
 from app.ndt.delivery_goals import UserGoal
 from app.ndt.expert_handoff import build_expert_handoff
 from app.ndt.json_utils import canonical_json_hash
@@ -42,18 +43,15 @@ async def adoption(tmp_path):
         {'node_id': 'next', 'worker': 'temporary', 'role': 'writer', 'task': 'Use the original result', 'user_goal_ids': ['g2'], 'depends_on': ['first']}],
         'adopt_completed': [{'node_id': 'first', 'source_call_id': 'source-call', 'result_ref': ref.model_dump(),
                              'review_note': 'Read the full original and verified it satisfies the assigned outcome.'}]}
-    token = current_approval_runtime.set(control)
-    call_token = current_tool_execution_id.set('plan-call')
     try:
         yield engine, store, control, child, body, ref, plans, action, call_id
     finally:
-        current_tool_execution_id.reset(call_token)
-        current_approval_runtime.reset(token)
         await engine.dispose()
 
 
 async def execute(plans, control, action, worker):
     return await execute_persisted_plan(PlanInput.model_validate(action), store=plans, execute_action=worker,
+        execution=WorkerExecutionContext.admitted(control, "plan-call"),
         node_factory=PlanNode.model_validate, coordination_version=1, contract_ref=control.task_contract_ref)
 
 
@@ -63,7 +61,7 @@ async def test_reviewed_original_is_atomically_imported_and_not_executed_again(a
     await read_all(control.result_refs, ref)
     calls = []
 
-    async def worker(request):
+    async def worker(request, attempt):
         calls.append(request)
         saved = (await plans.list(limit=5, offset=0))[0][0]
         assert saved.results[0]['state'] == 'completed'
@@ -105,7 +103,7 @@ async def test_direct_expert_handoff_is_verified_before_binding_to_plan(adoption
         await session.commit()
     calls = []
 
-    async def worker(request):
+    async def worker(request, attempt):
         calls.append(request)
         return {"state": "succeeded", "data": accepted_delivery("Checked the original.")}
 
@@ -159,7 +157,7 @@ async def test_invalid_adoption_creates_no_plan_or_worker(adoption, damage):
             await session.commit()
     calls = []
 
-    async def worker(request):
+    async def worker(request, attempt):
         calls.append(request)
         return {'state': 'succeeded', 'data': accepted_delivery('Should not run')}
 
@@ -179,7 +177,7 @@ async def test_plan_create_commit_failure_keeps_all_workers_unstarted(adoption):
         if statement.lstrip().upper().startswith('INSERT INTO NDT_EXECUTION_PLANS'):
             raise OSError('Synthetic plan commit failure')
 
-    async def worker(request):
+    async def worker(request, attempt):
         calls.append(request)
 
     event.listen(engine.sync_engine, 'before_cursor_execute', fail_plan_insert)
@@ -205,7 +203,7 @@ async def test_crash_after_initial_commit_retains_imported_original(adoption, mo
     monkeypatch.setattr(control, 'persist', fail_mapping)
     calls = []
 
-    async def worker(request):
+    async def worker(request, attempt):
         calls.append(request)
 
     with pytest.raises(OSError, match='Synthetic crash'):
@@ -216,7 +214,6 @@ async def test_crash_after_initial_commit_retains_imported_original(adoption, mo
     restored = ApprovalRuntime(store2, config=control.config, app_config=control.app_config,
         saved=(await store2.snapshot())['runtime'], principal_check=control.principal_check)
     await restored.initialize()
-    token = current_approval_runtime.set(restored)
     try:
         reopened = PlanStore(sf2, owner=store.owner, thread_id=store.thread_id, project_id=store.project_id)
         await recover_running_plans(sf2)
@@ -224,7 +221,7 @@ async def test_crash_after_initial_commit_retains_imported_original(adoption, mo
         assert not calls and saved.results[0]['state'] == 'completed'
         assert await reopened.completed_text(saved.plan_id, 'first', await reopened.accepted_delivery_reference(saved.plan_id, 'first')) == body
 
-        async def resumed_worker(request):
+        async def resumed_worker(request, attempt):
             calls.append(request)
             return {'state': 'succeeded', 'data': accepted_delivery('Resumed dependent result')}
 
@@ -233,7 +230,6 @@ async def test_crash_after_initial_commit_retains_imported_original(adoption, mo
         assert len(calls) == 1 and 'Use the original result' in calls[0]['task']
         assert result['resumed_nodes'] == ['next']
     finally:
-        current_approval_runtime.reset(token)
         await engine2.dispose()
 
 
@@ -254,7 +250,7 @@ async def test_adoption_requires_new_current_plan_and_closed_dependencies(adopti
         action['adopt_completed'][0]['node_id'] = 'missing'
     calls = []
 
-    async def worker(request):
+    async def worker(request, attempt):
         calls.append(request)
 
     with pytest.raises((PlanConflictError, ValueError)):

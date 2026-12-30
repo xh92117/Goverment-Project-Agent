@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import httpx
+from app.ndt import worker_runner
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -538,14 +539,14 @@ def test_ndt_workers_receive_deep_mode_minimums(ndt, monkeypatch):
 
     worker = CaptureModel(responses=[AIMessage(content="edited")])
     real_delegate(ndt, monkeypatch, worker)
-    original = experts.SubagentExecutor
+    original = worker_runner.SubagentExecutor
     seen = []
 
     def capture(worker_config, *args, **kwargs):
         seen.append(worker_config)
         return original(worker_config, *args, **kwargs)
 
-    monkeypatch.setattr(experts, "SubagentExecutor", capture)
+    monkeypatch.setattr(worker_runner, "SubagentExecutor", capture)
     cfg = config()
     cfg.subagents.max_turns = 8
     cfg.subagents.timeout_seconds = 10

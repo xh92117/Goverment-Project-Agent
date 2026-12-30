@@ -1,5 +1,11 @@
 # NDT Agent 后端开发约束
 
+编排 P3 的每次工具准入和计划节点尝试都显式传递 `worker_context.WorkerExecutionContext`。审批层在服务端登记调用后绑定独立的 ToolRuntime，计划节点通过 `replace` 绑定验收、依赖读取和未知副作用回调。不得把这些运行对象写入模型参数或持久化状态。分析提交、重试和内部预检沿用同一授权。文件版本、会话访问与检索范围仍由相应安全层控制。
+
+`experts.make_delegate` 管理派工身份、指纹和复用。`worker_runner` 的 WorkerConfigurator 绑定本次工单和工具，WorkerRunner 负责调度与清理，ReceiptAssembler 组装回执。终态通知与执行清理分开等待，审批暂停归还两级名额，清理不明时禁止自动重试。按实际执行模型的能力为方案、报告、质检和分析选择思考模式。
+
+长期规则归 SOUL、公共策略、工作流和角色配置。动态数据经 `NdtDynamicContextMiddleware` 只投影到本次模型请求，包含日期、当前输入、授权和可用能力。保持原用户消息及 ID，不把提醒写入审批检查点。普通单项目标仅在 intake 通过自足、无副作用检查时可直答。
+
 主智能体由 `agent.make_ndt_agent` 装配。`orchestrator.graph` 内的状态图负责一次准入内的判断，外层保留原工具节点、审批中断及检查点。跨调用只保存可序列化的 `NdtOrchestratorState`。原文、授权服务、模型处理器和本次回执索引仅在本次调用中使用。新输入不得提交服务端状态，事件序列化不得公开重试反馈或未核验的分支。恢复时优先使用服务端校验过的任务合同，再读取同轮状态。旧消息字段由 `orchestrator.history` 适配，禁止为历史运行补签权限。
 
 路由只绑定 `route_request`。知识交接、网页证据、计划和报告按待审项处理，已有审批锁和收尾预算优先。`submit_delivery` 的 schema 不接受路由。普通直答同样要经过范围检查。仅允许已通过目标检查的无工具直答开启模型流。空答案仅表示本次路由已获准进入直答阶段，下一次准入仍需独立计费。网关只推送已检查的完整句子，末次只发未显示正文和交付凭证。工具参数、委派结果和专业结论等待完整核验。协议与结构检查见 `test_ndt_orchestrator_graph.py`、`test_ndt_architecture_guards.py`。

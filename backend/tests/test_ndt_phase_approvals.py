@@ -4,6 +4,8 @@ import copy
 import json
 from types import SimpleNamespace
 
+from app.ndt.worker_context import WorkerExecutionContext
+from app.ndt import worker_runner
 import pytest
 from langchain.agents import create_agent
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
@@ -198,6 +200,7 @@ async def test_child_stage_report_has_priority_over_web_handoff(tmp_path):
         async def provider(req):
             assert req.runtime.context["__ndt_tool_lock"] == "stage_progress"
             assert req.tools == approval.tools
+            assert "runtime" not in req.tools[0].tool_call_schema.model_json_schema()["properties"]
             assert req.tool_choice == {"type": "function", "function": {"name": "stage_progress"}}
             return ModelResponse(result=[AIMessage(content="", usage_metadata={"input_tokens": 1, "output_tokens": 0, "total_tokens": 1})])
 
@@ -575,7 +578,7 @@ def test_temporary_worker_returns_actual_stage_delivery(tmp_path, monkeypatch, p
     from test_lead_agent_model_resolution import _make_model
 
     from app.ndt import agent, experts
-    from app.ndt.approvals import CompleteDocumentStageProgress, plan_node_acceptance
+    from app.ndt.approvals import CompleteDocumentStageProgress
     from deerflow.config.runtime_paths import project_root
 
     body = "内部通知\n\n| 事项 | 说明 |\n| --- | --- |\n| 时间 | 待确认 |"
@@ -599,7 +602,7 @@ def test_temporary_worker_returns_actual_stage_delivery(tmp_path, monkeypatch, p
             monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
             executor = import_module("deerflow.subagents.executor")
             for name in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "get_background_task_result", "request_cancel_background_task"):
-                monkeypatch.setattr(experts, name, getattr(executor, name))
+                monkeypatch.setattr(worker_runner, name, getattr(executor, name))
             monkeypatch.setattr(executor, "create_chat_model", lambda **_: model)
             control.app_config.models = [_make_model("test", supports_thinking=False)]
             delegate = experts.make_delegate(None, prompts=experts.load_expert_prompts(project_root() / "configs/ndt.experts.yaml"),
@@ -607,11 +610,8 @@ def test_temporary_worker_returns_actual_stage_delivery(tmp_path, monkeypatch, p
                 owner=store.owner, thread_id=store.thread_id, approval_runtime=control)
             contract = {"required_tools": [], "required_operations": [],
                 "review_scope": {"task": task, "node_id": "notice", "user_goal_ids": ["g1"]}} if plan else None
-            token = plan_node_acceptance.set(contract)
-            try:
-                result = await delegate("temporary", task, role="内部文稿起草员")
-            finally:
-                plan_node_acceptance.reset(token)
+            runtime = WorkerExecutionContext(node_contract=contract).bind()
+            result = await delegate("temporary", task, runtime=runtime, role="内部文稿起草员")
             assert result["execution_status"] == "completed"
             if plan:
                 assert result["stage_outcome"] == "blocked"
@@ -958,13 +958,13 @@ def test_plan_pause_does_not_consume_retry_or_start_downstream():
         nodes = [PlanNode(node_id="one", worker="temporary", role="reader", task="Read"),
                  PlanNode(node_id="two", worker="temporary", role="writer", task="Write", depends_on=["one"])]
         calls = []
-        async def paused(action):
+        async def paused(action, attempt):
             calls.append(action)
             raise GraphInterrupt(())
         waiting = await execute_plan(nodes, paused)
         assert waiting["status"] == "waiting_approval" and len(calls) == 1
         assert all(item["state"] == "waiting_approval" for item in waiting["nodes"])
-        async def complete(action):
+        async def complete(action, attempt):
             calls.append(action)
             return {"state": "succeeded", "error_code": None, "data": accepted_delivery("verified")}
         finished = await execute_plan(nodes, complete, previous_results=waiting["nodes"])

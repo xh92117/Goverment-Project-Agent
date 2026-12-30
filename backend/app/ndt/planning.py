@@ -8,8 +8,7 @@ import logging
 import re
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
-from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
@@ -27,6 +26,7 @@ from app.ndt.expert_handoff import ExpertHandoff, build_expert_handoff, verify_r
 from app.ndt.integrations import WEB_TOOL_NAMES
 from app.ndt.json_utils import canonical_json_hash
 from app.ndt.kb.access_sop import STANDARD_READ_OPERATIONS
+from app.ndt.worker_context import WorkerExecutionContext
 from app.ndt.models import NdtExecutionPlanRow
 from app.ndt.plan_handoff import PlanMissingInput, PlanResumeInput
 from app.ndt.roles import EXPERT_OPERATIONS, EXPERT_SKILLS, READ_ONLY_OPERATIONS
@@ -42,9 +42,6 @@ _RESUMABLE_STATUSES = {"failed", "blocked", "review_required", "interrupted", "w
 _UNKNOWN_EFFECT_REASON = "unknown_mutation_requires_recovery"
 _COMMITTED_EFFECT_REASON = "partial_mutation_requires_recovery"
 _STALE_EVIDENCE_REASONS = {"evidence_access_changed", "dependency_evidence_access_changed"}
-record_plan_unknown_effect = ContextVar("ndt_record_plan_unknown_effect", default=None)
-dependency_reader = ContextVar("ndt_dependency_reader", default=None)
-dependency_read_progress = ContextVar("ndt_dependency_read_progress", default=None)
 logger = logging.getLogger(__name__)
 
 
@@ -535,11 +532,11 @@ class PlanStore:
                 "answer_sha256": node["answer_sha256"], "total_chars": len(answer),
                 "source_attempt": _source_attempt(node)}
 
-    async def review_inputs(self, plan_id, *, expected_revision, reviews, validate_source=None):
+    async def review_inputs(self, plan_id, *, expected_revision, reviews, validate_source=None, control=None):
         record = await self.read(plan_id)
         if record.revision != expected_revision:
             raise PlanConflictError("Plan revision changed before input review")
-        updates = await _review_input_updates(record, reviews, validate_source=validate_source)
+        updates = await _review_input_updates(record, reviews, validate_source=validate_source, control=control)
         return await self.update_inputs(plan_id, expected_revision=expected_revision, node_updates=updates)
 
     async def delivery_results(self, results, reused_nodes):
@@ -1229,9 +1226,10 @@ def _dependency_output_bindings(node, results):
 async def _run_node(
     node: Any,
     results: dict[str, dict[str, Any]],
-    execute_action: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
+    execute_action: Callable[[dict[str, Any], WorkerExecutionContext], Awaitable[dict[str, Any]]],
     critical_depth: int,
     *,
+    execution: WorkerExecutionContext,
     plan_id: str,
     persist_progress: Callable[[], Awaitable[None]] | None,
     prior_result: dict[str, Any] | None = None,
@@ -1338,9 +1336,9 @@ async def _run_node(
     # Historical rows without an attempt intent still use the conservative legacy check.
     capability_may_have_effects = (bool(set(node.required_operations) & _MUTATING_OPERATIONS)
                                    if node.worker != "temporary" else _may_have_effects({"worker": node.worker, "tools": node.tools}))
-    from app.ndt.approvals import current_approval_runtime, current_tool_execution_id, digest, plan_node_acceptance, plan_node_identity
-    control = current_approval_runtime.get()
-    parent_call = current_tool_execution_id.get()
+    from app.ndt.approvals import digest
+    control = execution.approval_runtime
+    parent_call = execution.parent_tool_call_id
     current_goal_ids = list(getattr(node, "user_goal_ids", []))
     current_input_refs = None
     dependency_input_refs = []
@@ -1384,11 +1382,10 @@ async def _run_node(
                 results.pop(node.node_id, None)
                 raise
         try:
-            node_identity = plan_node_identity.set(f"{node.node_id}:{attempt}")
             upstream = {dep: _upstream_handoff(results[dep], adapt_legacy=True) for dep in node.depends_on} if node.worker == "ndt-quality-reviewer" else {}
             source = getattr(node, "report_source", None)
             source_scope = {"report_source": source.model_dump(mode="json")} if source else {}
-            acceptance_token = plan_node_acceptance.set({"required_tools": node.required_tools, "required_operations": node.required_operations,
+            node_contract = {"required_tools": node.required_tools, "required_operations": node.required_operations,
                 "output_refs": list(dict.fromkeys(item["output_ref"] for dep in node.depends_on
                     for item in ((results[dep].get("data") or {}).get("delegation_receipt") or {}).get("conversation_outputs", []))),
                 **({"expected_output_bindings": copy.deepcopy(dependency_inputs)} if coordinated else {}),
@@ -1401,8 +1398,7 @@ async def _run_node(
                 "parameter_waits": parameter_waits, **inspection, **source_scope,
                 "review_scope": {"task": node.task, "node_id": node.node_id, "user_goal_ids": current_goal_ids,
                     **({"original_user_goal_ids": list(getattr(node, "user_goal_ids", []))}
-                       if current_goal_ids != list(getattr(node, "user_goal_ids", [])) else {}), **source_scope}})
-            call_identity = current_tool_execution_id.set(invocation_id)
+                       if current_goal_ids != list(getattr(node, "user_goal_ids", [])) else {}), **source_scope}}
 
             async def persist_unknown(delegation_id, run_id):
                 nonlocal unresolved_effect
@@ -1418,18 +1414,12 @@ async def _run_node(
                 if persist_progress is not None:
                     await persist_progress()
 
-            unknown_effect_token = record_plan_unknown_effect.set(persist_unknown)
-            reader_token = dependency_reader.set(_dependency_reader(pages, results, validate_dependencies, read_progress))
-            read_progress_token = dependency_read_progress.set(read_progress)
-            try:
-                action_result = await execute_action(_delegation_action(node, task, research_id=research_id))
-            finally:
-                dependency_read_progress.reset(read_progress_token)
-                dependency_reader.reset(reader_token)
-                record_plan_unknown_effect.reset(unknown_effect_token)
-                plan_node_identity.reset(node_identity)
-                plan_node_acceptance.reset(acceptance_token)
-                current_tool_execution_id.reset(call_identity)
+            attempt_context = replace(
+                execution, parent_tool_call_id=invocation_id, node_identity=f"{node.node_id}:{attempt}",
+                node_contract=node_contract, on_unknown_effect=persist_unknown, dependency_progress=read_progress,
+                dependency_reader=_dependency_reader(pages, results, validate_dependencies, read_progress),
+            )
+            action_result = await execute_action(_delegation_action(node, task, research_id=research_id), attempt_context)
         except asyncio.CancelledError:
             raise
         except GraphBubbleUp:
@@ -1614,7 +1604,7 @@ def plan_input_questions(record):
     return list(questions.values())
 
 
-async def _review_input_updates(record, reviews, *, validate_source=None):
+async def _review_input_updates(record, reviews, *, validate_source=None, control=None):
     if record.coordination_contract is None:
         raise PlanConflictError("Legacy plans do not support reviewed input coordination")
     if record.status not in _RESUMABLE_STATUSES:
@@ -1656,9 +1646,7 @@ async def _review_input_updates(record, reviews, *, validate_source=None):
                 raise PlanConflictError("The existing input source could not be verified")
             allowed = source.get("allowed_goal_ids")
             definitions = {node["node_id"]: node for node in record.nodes}
-            from app.ndt.approvals import current_approval_runtime
             from app.ndt.task_contract import adopted_plan_goal_ids, adopted_plan_input_refs
-            control = current_approval_runtime.get()
             recipient_goals = {target["node_id"]: (
                 adopted_plan_goal_ids(control, record, target["node_id"])
                 if control is not None and control.task_contract is not None else definitions[target["node_id"]].get("user_goal_ids"))
@@ -1797,8 +1785,9 @@ async def _revalidate_resume_dependencies(store, nodes, previous, resumed_nodes,
 
 async def execute_plan(
     nodes: Sequence[Any],
-    execute_action: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
+    execute_action: Callable[[dict[str, Any], WorkerExecutionContext], Awaitable[dict[str, Any]]],
     *,
+    execution: WorkerExecutionContext | None = None,
     plan_id: str | None = None,
     previous_results: Sequence[dict[str, Any]] | None = None,
     retry_nodes: Sequence[str] | None = None,
@@ -1810,6 +1799,7 @@ async def execute_plan(
 ) -> dict[str, Any]:
     """Execute or resume ready DAG nodes without rerunning accepted work."""
     plan_id = plan_id or uuid4().hex
+    execution = execution or WorkerExecutionContext()
     by_id = {node.node_id: node for node in nodes}
     order = {node.node_id: index for index, node in enumerate(nodes)}
     depths = _critical_depths(nodes)
@@ -1878,7 +1868,7 @@ async def execute_plan(
                             results,
                             execute_action,
                             depths[node_id],
-                            plan_id=plan_id,
+                            execution=execution, plan_id=plan_id,
                             persist_progress=persist_progress if on_update is not None else None,
                             prior_result=previous.get(node_id),
                             resume_instruction=resume_instruction if node_id in recipients else None,
@@ -2032,22 +2022,27 @@ async def execute_persisted_plan(
     action: Any,
     *,
     store: PlanStore,
-    execute_action: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
+    execute_action: Callable[[dict[str, Any], WorkerExecutionContext], Awaitable[dict[str, Any]]],
     node_factory: Callable[[dict[str, Any]], Any],
     validate_nodes: Callable[[Sequence[Any]], None] | None = None,
     reviewed_research: Callable | None = None,
     coordination_version: int | None = None,
     contract_ref: dict[str, Any] | None = None,
     validate_source: Callable | None = None,
+    execution: WorkerExecutionContext | None = None,
 ) -> dict[str, Any]:
     """Create or claim a durable plan and run only the selected unfinished nodes."""
-    from app.ndt.approvals import current_approval_runtime, current_tool_execution_id
-    control = current_approval_runtime.get()
+    execution = execution or WorkerExecutionContext()
+    scope = (store.owner, store.thread_id, store.project_id)
+    if execution.owner and (execution.owner, execution.thread_id, execution.project_id) != scope:
+        raise PlanConflictError("Plan execution scope mismatch")
+    execution = replace(execution, owner=store.owner, thread_id=store.thread_id, project_id=store.project_id)
+    control = execution.approval_runtime
     if coordination_version is not None:
         _coordination_contract({"version": coordination_version, "contract_ref": contract_ref})
     elif contract_ref is not None:
         raise PlanConflictError("A task contract requires an explicit coordination version")
-    call_key = current_tool_execution_id.get()
+    call_key = execution.parent_tool_call_id
     saved_plan = control.state["plans"].get(call_key) if control is not None and call_key else None
     if saved_plan and action.resume_plan_id in {None, saved_plan}:
         loaded = await store.read(saved_plan)
@@ -2079,7 +2074,7 @@ async def execute_persisted_plan(
                 adopted_plan_goal_ids(control, loaded, node["node_id"])
         if getattr(action, "reviewed_inputs", ()):
             updated = await store.review_inputs(loaded.plan_id, expected_revision=loaded.revision,
-                                               reviews=action.reviewed_inputs, validate_source=validate_source)
+                                               reviews=action.reviewed_inputs, validate_source=validate_source, control=control)
             return {"schema_version": "ndt-execution-plan-v1", "plan_id": updated.plan_id,
                     "revision": updated.revision, "status": updated.status, "ready_for_delivery": False,
                     "nodes": await store.delivery_results(updated.results, set()), "resumed": True,
@@ -2194,6 +2189,7 @@ async def execute_persisted_plan(
     result = await execute_plan(
         nodes,
         execute_action,
+        execution=execution,
         plan_id=record.plan_id,
         previous_results=previous_results,
         retry_nodes=selected_retry_nodes,

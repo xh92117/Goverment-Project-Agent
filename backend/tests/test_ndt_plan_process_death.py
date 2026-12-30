@@ -30,7 +30,7 @@ async def _process_that_dies(database, external_effect):
 
     calls = 0
 
-    async def delegate(_):
+    async def delegate(_, attempt):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -74,7 +74,7 @@ def test_restart_does_not_repeat_an_effect_after_abrupt_process_exit(tmp_path):
             recovered = await store.read(records[0].plan_id)
             redispatches = []
 
-            async def must_not_delegate(action):
+            async def must_not_delegate(action, attempt):
                 redispatches.append(action)
                 raise AssertionError("Recovery attempted to repeat a possibly committed external write")
 
@@ -102,7 +102,7 @@ async def _interrupt_read(database, owner, thread, project, worker):
     scope = {"role": "记录员"} if worker == "temporary" else {"acceptance": "ndt_action_verified", "required_operations": ["project"]}
     node = PlanNode(node_id="read", worker=worker, task="核对项目登记。", max_attempts=1, **scope)
 
-    async def terminate_in_flight(action):
+    async def terminate_in_flight(action, attempt):
         os._exit(73)
 
     await execute_persisted_plan(PlanInput(operation="plan", nodes=[node]), store=store,

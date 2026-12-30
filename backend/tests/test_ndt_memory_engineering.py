@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import jsonschema
+from app.ndt import worker_runner
 import pytest
 import pytest_asyncio
 from langchain_core.messages import AIMessage, HumanMessage
@@ -542,7 +543,7 @@ async def test_dispatch_selects_account_and_thread_scoped_worker_memory(memory, 
     monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
     executor = importlib.import_module("deerflow.subagents.executor")
     for name in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "get_background_task_result", "request_cancel_background_task"):
-        monkeypatch.setattr(experts, name, getattr(executor, name))
+        monkeypatch.setattr(worker_runner, name, getattr(executor, name))
     monkeypatch.setattr(executor, "create_chat_model", lambda **_: model)
     async def get_project(identifier):
         async with memory.sf() as session:

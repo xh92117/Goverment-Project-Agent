@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
+from app.ndt import worker_runner
 import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool
@@ -15,7 +16,7 @@ from test_ndt_stage7 import ndt as ndt
 
 from app.ndt import experts
 from app.ndt.configuration import validate_ndt_assets
-from app.ndt.roles import EXPERT_SKILLS, bound_expert_names, migrate_search_skills
+from app.ndt.roles import EXPERT_SKILLS, READ_ONLY_OPERATIONS, bound_expert_names, migrate_search_skills
 from app.ndt.tools import PlanNode
 from deerflow.skills.parser import parse_skill_file
 from deerflow.skills.tool_policy import filter_tools_by_skill_allowed_tools
@@ -51,16 +52,16 @@ def test_fixed_web_tools_are_enabled_only_for_authorized_task(ndt, monkeypatch, 
         AIMessage(content="", tool_calls=[{"name": "research_progress", "id": "report",
             "args": {"outcome": "blocked", "summary": "web lookup incomplete", "gaps": ["Verify public source"]}}])])
     ndt.delegate, _ = real_delegate(ndt, monkeypatch, model, integrations=public_tools())
-    original = experts.SubagentExecutor
+    original = worker_runner.SubagentExecutor
     calls = []
 
     def capture(config, tools, **kwargs):
         calls.append(tools)
         return original(config, tools, **kwargs)
 
-    monkeypatch.setattr(experts, "SubagentExecutor", capture)
+    monkeypatch.setattr(worker_runner, "SubagentExecutor", capture)
 
-    expected = {t.name for t in ndt.expert_tools(expert_name, allowed_operations=experts.READ_ONLY_OPERATIONS)}
+    expected = {t.name for t in ndt.expert_tools(expert_name, allowed_operations=READ_ONLY_OPERATIONS)}
     expected |= {"web_search", "web_fetch", "research_progress"}
 
     async def run():

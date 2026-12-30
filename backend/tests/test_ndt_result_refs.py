@@ -5,6 +5,8 @@ import hashlib
 import json
 from types import SimpleNamespace
 
+from app.ndt.worker_context import WorkerExecutionContext
+from app.ndt import worker_runner
 import pytest
 import pytest_asyncio
 from langchain_core.messages import ToolMessage
@@ -340,7 +342,6 @@ async def test_real_worker_stage_preserves_full_text_and_issues_only_receipted_r
     from test_ndt_review_20260917 import CaptureModel
 
     from app.ndt import agent, experts
-    from app.ndt.approvals import plan_node_acceptance
     from deerflow.config.runtime_paths import project_root
 
     engine, store, control = await setup(tmp_path)
@@ -360,19 +361,16 @@ async def test_real_worker_stage_preserves_full_text_and_issues_only_receipted_r
         monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
         executor = importlib.import_module("deerflow.subagents.executor")
         for name in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "get_background_task_result", "request_cancel_background_task"):
-            monkeypatch.setattr(experts, name, getattr(executor, name))
+            monkeypatch.setattr(worker_runner, name, getattr(executor, name))
         monkeypatch.setattr(executor, "create_chat_model", lambda **_: model)
         control.app_config.models = [_make_model("test", supports_thinking=False)]
         delegate = experts.make_delegate(None, prompts=experts.load_expert_prompts(project_root() / "configs/ndt.experts.yaml"),
             app_config=control.app_config, model_name="test", middleware=agent.NdtScopeMiddleware,
             owner=store.owner, thread_id=store.thread_id, approval_runtime=control)
         task = "请起草内部通知，仅给正文。" if mode == "document" else "Explain the supplied reasoning and return the full result."
-        token = plan_node_acceptance.set({"required_tools": [], "required_operations": [],
-            "review_scope": {"task": task, "node_id": "reasoning", "user_goal_ids": ["g1"]}} if plan else None)
-        try:
-            result = await delegate("temporary", task, role="reasoning specialist")
-        finally:
-            plan_node_acceptance.reset(token)
+        runtime = WorkerExecutionContext(node_contract={"required_tools": [], "required_operations": [],
+            "review_scope": {"task": task, "node_id": "reasoning", "user_goal_ids": ["g1"]}} if plan else None).bind()
+        result = await delegate("temporary", task, runtime=runtime, role="reasoning specialist")
         assert result["execution_status"] == "completed", result
         assert result["answer"] == body
         assert await store.list() == []

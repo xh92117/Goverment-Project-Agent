@@ -4,7 +4,7 @@ from datetime import date
 import pytest
 from fastapi import HTTPException
 from langchain_core.messages import AIMessage, HumanMessage
-from test_ndt_stage7 import ndt
+from test_ndt_stage7 import ndt as ndt
 from test_ndt_review_20260917 import CaptureModel, real_delegate
 from test_ndt_orchestrator_graph import route_request, submit_delivery
 from test_lead_agent_model_resolution import _make_app_config, _make_model
@@ -47,7 +47,9 @@ def test_standalone_run_and_resume_have_no_project_tools_or_memory(ndt, monkeypa
     current_date = date.today().isoformat()
     for messages, question in zip(model.captured, ('问题', '问题', '继续', '继续'), strict=True):
         system = next(message.text for message in messages if message.type == 'system')
-        assert f'后端本地日期为 {current_date}' in system
+        assert current_date not in system
+        reminders = [m for m in messages if m.additional_kwargs.get("dynamic_context_reminder")]
+        assert len(reminders) == 1 and f"<current_date>{current_date}" in reminders[0].text
         assert '<memory>' not in system and '<project_memory>' not in system
         assert [message.text for message in messages if isinstance(message, HumanMessage) and message.name is None][-1] == question
 
@@ -82,7 +84,7 @@ def test_standalone_scope_is_explicit_immutable_and_qa_only(monkeypatch):
         with pytest.raises(HTTPException):
             asyncio.run(validate_ndt_run('solo', existing, 'ndt', {'context': values}, metadata))
 
-from test_ndt_stage4 import gateway
+from test_ndt_stage4 import gateway as gateway
 
 
 def test_http_context_preserves_explicit_standalone_scope_and_mode():

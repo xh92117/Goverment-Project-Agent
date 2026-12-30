@@ -114,7 +114,7 @@ class DynamicContextMiddleware(AgentMiddleware):
         self._app_config = app_config
         self._memory_scope = dict(memory_scope or {})
 
-    def _build_full_reminder(self, runtime_context: object = None) -> str:
+    def _build_full_reminder(self, runtime_context: object = None, *, instructions: tuple[str, ...] = ()) -> str:
         from deerflow.agents.memory.context import _get_memory_context
 
         # Memory injection is gated by injection_enabled; date is always included.
@@ -152,6 +152,7 @@ class DynamicContextMiddleware(AgentMiddleware):
             lines.append(memory_context.strip())
             lines.append("")  # blank line separating memory from date
         lines.append(f"<current_date>{current_date}</current_date>")
+        lines.extend(instructions)
         lines.append("</system-reminder>")
 
         return "\n".join(lines)

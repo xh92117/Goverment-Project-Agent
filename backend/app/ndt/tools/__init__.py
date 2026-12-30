@@ -21,6 +21,7 @@ from pydantic.json_schema import SkipJsonSchema
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
+from app.ndt.worker_context import execution_of
 from app.ndt.analysis import AnalysisAdmissionError, AnalysisCancelRequest, AnalysisService, AnalysisSubmitRequest
 from app.ndt.conversation_inputs import ConversationInputs, DatasetAttachment, attached_input, validate_inputs
 from app.ndt.datasets import DatasetIntegrityError
@@ -1051,10 +1052,8 @@ class NdtTools:
             raise ReportSourceUnavailable("绑定的分析结果尚未发布至当前项目，无法作为报告依据。")
         return min(matching, key=lambda row: (row.published_at, row.published_result_id))
 
-    def _require_report_source_approval(self):
-        from app.ndt.approvals import current_approval_runtime, current_tool_execution_id
-
-        control, call_id = current_approval_runtime.get(), current_tool_execution_id.get()
+    def _require_report_source_approval(self, execution):
+        control, call_id = execution.approval_runtime, execution.parent_tool_call_id
         source = self.assigned_report_source.model_dump(mode="json")
         if control is not None and call_id and (
                 control.store.owner, control.store.thread_id, control.store.project_id) == (self.owner, self.thread_id, self.project_id):
@@ -1215,11 +1214,12 @@ class NdtTools:
 
     @_on_project_loop
     async def execute(self, action, *, allowed_operations=None, runtime=None, preflight_error=None):
-        from app.ndt.approvals import current_tool_execution_id, digest
+        from app.ndt.approvals import digest
         from langgraph.errors import GraphBubbleUp
         action = ActionInput(action=action).action
         await self.bind()
-        call_id = current_tool_execution_id.get()
+        execution = execution_of(runtime)
+        call_id = execution.parent_tool_call_id
         action_id = digest([call_id, "ndt_action"]) if call_id else uuid4().hex
         started = time.monotonic()
         arguments_hash = digest(action.model_dump(mode="json"))
@@ -1383,10 +1383,9 @@ class NdtTools:
             output["delegation_receipt"] = references["delegation_receipt"]
             receipt = output["delegation_receipt"]
             if action.operation == "delegate" and receipt.get("expert") == action.expert and receipt.get("task_fingerprint"):
-                from app.ndt.approvals import plan_node_acceptance
                 from app.ndt.expert_handoff import build_expert_handoff
 
-                scope = (plan_node_acceptance.get() or {}).get("review_scope") or {"user_goal_ids": action.user_goal_ids}
+                scope = (execution.node_contract or {}).get("review_scope") or {"user_goal_ids": action.user_goal_ids}
                 failure = {"delegation_receipt": receipt, "stage_remaining": [receipt.get("failure_reason") or error or "tool_failed"]}
                 output["expert_handoff"] = build_expert_handoff(failure, scope).model_dump(mode="json", exclude_none=True)
         return output
@@ -1559,6 +1558,7 @@ class NdtTools:
         return {"require_skill": require_skill}
 
     async def dispatch(self, action, refs, *, runtime=None):
+        execution = execution_of(runtime)
         op = action.operation
         if op in _REPLAY_READS:
             from app.ndt.tools.legacy import replay_read
@@ -1759,7 +1759,7 @@ class NdtTools:
                 request = request.model_copy(update={"inputs": [
                     await attached_input(self.datasets, self.project_id, self.conversation_inputs, item, selection=request) for item in request.inputs
                 ]})
-            result = await SoftwareService(self.datasets).preflight(self.project_id, request)
+            result = await SoftwareService(self.datasets).preflight(self.project_id, request, execution=execution)
             refs.update({key: result[key] for key in ("software_id", "software_version", "package_sha256", "operation_id", "operation_version", "sop_version")})
             refs["inputs"] = [item.model_dump(mode="json", exclude={"parameters"}) for item in action.request.inputs]
             if self.software_skills is not None and not result.get("plugin_protocol"):
@@ -1859,7 +1859,7 @@ class NdtTools:
             return {key: value for key, value in result.items() if key != "vendor_json"}
         if op in {"analysis_cancel", "analysis_retry"}:
             method = self.analysis.cancel if op == "analysis_cancel" else self.analysis.retry
-            requirement = {**self._skill_requirement(refs), "entrypoint": "conversation"} if op == "analysis_retry" else {}
+            requirement = {**self._skill_requirement(refs), "entrypoint": "conversation", "execution": execution} if op == "analysis_retry" else {}
             row = await method(self.project_id, action.analysis_id, AnalysisCancelRequest(expected_revision=action.expected_revision),
                                key=action.idempotency_key, **requirement)
             refs.update(analysis_id=row.analysis_id)
@@ -1870,7 +1870,7 @@ class NdtTools:
             return {"deleted": True, "analysis_id": action.analysis_id}
         if op == "result_publish":
             if (source := self.assigned_report_source) is not None:
-                self._require_report_source_approval()
+                self._require_report_source_approval(execution)
             row = await self.analysis.publish(
                 action.target_project_id,
                 NdtAnalysisPublishRequest(source_project_id=self.project_id, analysis_id=action.analysis_id, title=action.title),
@@ -1888,7 +1888,7 @@ class NdtTools:
             if current.version != action.request.dataset_version:
                 raise NdtConflictError("Dataset changed")
             refs.update(dataset_id=current.dataset_id, dataset_version=current.version, recipe_id=action.request.recipe_id, recipe_version=action.request.recipe_version)
-            row = await self.analysis.submit(self.project_id, action.request, key=action.idempotency_key, entrypoint="conversation", **self._skill_requirement(refs))
+            row = await self.analysis.submit(self.project_id, action.request, key=action.idempotency_key, entrypoint="conversation", execution=execution, **self._skill_requirement(refs))
             refs["analysis_id"] = row.analysis_id
             return row.model_dump()
         if op in {"search_public_knowledge", "search_private_knowledge"} | STANDARD_SEARCH_OPERATIONS:
@@ -1954,16 +1954,15 @@ class NdtTools:
                 if action.resume_plan_id is None:
                     return {"steps": action.steps, "human_confirmation_points": ["missing_parameters", "engineering_conclusions", "approve", "finalize"]}
 
-            async def execute_node(node_action):
-                return await self.execute(node_action, allowed_operations={"delegate", "delegate_temporary"}, runtime=runtime)
+            async def execute_node(node_action, attempt):
+                return await self.execute(node_action, allowed_operations={"delegate", "delegate_temporary"}, runtime=attempt.bind(runtime))
 
-            from app.ndt.approvals import current_approval_runtime
-            plan_control = current_approval_runtime.get()
+            plan_control = execution.approval_runtime
             plan_contract = plan_control.task_contract if plan_control is not None else None
             result = await execute_persisted_plan(
                 action,
                 store=self.plan_store,
-                execute_action=execute_node,
+                execute_action=execute_node, execution=execution,
                 node_factory=PlanNode.model_validate,
                 reviewed_research=getattr(self.delegate, "reviewed_research", None),
                 coordination_version=plan_contract["version"] if plan_contract is not None else None,

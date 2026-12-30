@@ -3,6 +3,7 @@ import copy
 import json
 from types import SimpleNamespace
 
+from app.ndt import worker_runner
 import pytest
 from langchain_core.messages import AIMessage
 from test_ndt_shared_goal_evidence import CATALOG_GOAL, COUNT, DATE, URL, catalog_batch, catalog_decision, catalog_fact, fact
@@ -373,10 +374,8 @@ async def test_real_composition_worker_has_only_stage_tool_and_bound_result(tmp_
     from test_ndt_review_20260917 import CaptureModel
 
     from app.ndt import agent, experts
-    from app.ndt.approvals import current_approval_runtime
 
     engine, store, control, goals, messages, middleware, batches = await public_delivery_setup(tmp_path)
-    token = current_approval_runtime.set(control)
     try:
         async def unexpected(req):
             pytest.fail("Expected server dispatch")
@@ -389,7 +388,7 @@ async def test_real_composition_worker_has_only_stage_tool_and_bound_result(tmp_
         monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
         executor = importlib.import_module("deerflow.subagents.executor")
         for name in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "get_background_task_result", "request_cancel_background_task"):
-            monkeypatch.setattr(experts, name, getattr(executor, name))
+            monkeypatch.setattr(worker_runner, name, getattr(executor, name))
         monkeypatch.setattr(executor, "create_chat_model", lambda **kwargs: model)
         cfg = _make_app_config([_make_model("test", supports_thinking=False)])
         control.lead_model = approval_reviewer()
@@ -418,7 +417,6 @@ async def test_real_composition_worker_has_only_stage_tool_and_bound_result(tmp_
             await delegate("temporary", call["args"]["action"]["task"], runtime=runtime,
                 role=call["args"]["action"]["role"], tool_names=[])
     finally:
-        current_approval_runtime.reset(token)
         await engine.dispose()
 
 
@@ -453,7 +451,7 @@ async def test_rejected_composition_drafts_do_not_become_retry_examples():
     from langchain_core.messages import HumanMessage, ToolMessage
     from test_ndt_auto_delegation import request
 
-    from app.ndt.experts import _PublicCompositionGuard
+    from app.ndt.worker_runner import _PublicCompositionGuard
 
     messages = [HumanMessage(content="已复核的来源材料")]
     for number in ("a", "b"):
@@ -475,7 +473,7 @@ async def test_rejected_composition_drafts_do_not_become_retry_examples():
 
 @pytest.mark.asyncio
 async def test_composition_guard_rechecks_source_before_each_model_and_tool(tmp_path):
-    from app.ndt.experts import _PublicCompositionGuard
+    from app.ndt.worker_runner import _PublicCompositionGuard
     called = []
     active = [True]
     def validate():

@@ -9,12 +9,13 @@ import json
 import pytest
 from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, ToolMessage
+from app.ndt.worker_context import WorkerExecutionContext
 from test_ndt_auto_delegation import request
 from test_ndt_task_contract import controller
 
 from app.ndt import conversation_files as files
 from app.ndt.agent import FormalDraftDelegationMiddleware, LeadDelivery
-from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime, current_tool_execution_id
+from app.ndt.approvals import ApprovalMiddleware, ApprovalRuntime
 from app.ndt.delivery_goals import assess_request, bind_dispatch, final_summary_goal, independent_answer_plan, local_answer_component, summary_format_issue, worker_scope
 from app.ndt.json_utils import canonical_json_hash
 from app.ndt.orchestrator.dispatch import dispatch
@@ -427,12 +428,9 @@ async def test_single_worker_must_correct_a_miscount_before_sealing_the_answer(t
         tool = ApprovalMiddleware(control, child=child).tools[0]
         body = "以下三类：\n\n1. 纸张\n2. 塑料\n3. 金属"
         async def submit(value):
-            token = current_tool_execution_id.set(content_hash(value))
-            try:
-                return json.loads(await tool.ainvoke({"outcome": "complete", "remaining": [],
-                    "summary": "已分组", "result_body": value}))
-            finally:
-                current_tool_execution_id.reset(token)
+            runtime = WorkerExecutionContext.admitted(control, content_hash(value)).bind()
+            return json.loads(await tool.ainvoke({"runtime": runtime, "outcome": "complete", "remaining": [],
+                "summary": "已分组", "result_body": value}))
 
         feedback = await submit(body + "\n4. 铝罐")
         assert feedback["reason"] == "summary_format_mismatch" and "4" in feedback["message"]

@@ -14,7 +14,7 @@ def parse(path):
 
 
 @pytest.mark.parametrize("module", [
-    "approvals", "message_inspect", "model_call", "experts", "planning", "research", "delivery_goals", "report_review",
+    "approvals", "message_inspect", "model_call", "experts", "worker_runner", "worker_context", "dynamic_context", "planning", "research", "delivery_goals", "report_review",
     "goal_scope", "goal_dispatch", "goal_tables", "goal_types", "goal_clauses",
 ])
 def test_support_modules_do_not_import_orchestration(module):
@@ -110,12 +110,16 @@ def test_control_signals_are_checkpoint_fields_in_current_nodes():
         assert not any(getattr(node, "name", "") == "_orchestrate" for node in ast.walk(tree))
 
 
-def test_worker_contract_context_does_not_expand():
-    for name, limit in (("approvals", 4), ("planning", 3), ("experts", 0), ("worker_runner", 0)):
-        path = NDT / f"{name}.py"
-        if path.exists():
-            calls = (node for node in ast.walk(parse(path)) if isinstance(node, ast.Call))
-            assert sum(ast.unparse(call.func).split(".")[-1] == "ContextVar" for call in calls) <= limit, name
+def test_worker_inputs_are_explicit_and_waits_are_event_driven():
+    for name in ("approvals", "planning", "experts", "worker_runner", "worker_context"):
+        tree = parse(NDT / f"{name}.py")
+        calls = {ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+        assert all(call.split(".")[-1] != "ContextVar" for call in calls), name
+        if name in {"worker_runner", "experts"}:
+            assert "asyncio.sleep" not in calls
+            functions = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            assert max(node.end_lineno - node.lineno for node in functions) <= 200, name
+
 
 def test_intake_and_graph_boundaries():
     core = NDT / "orchestrator"

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool
+from app.ndt.worker_context import WorkerExecutionContext
 from test_ndt_execution_plan import accepted_delivery, delivery
 from test_ndt_orchestration import config as app_config
 from test_ndt_result_references import seed_results
@@ -14,7 +15,7 @@ from test_ndt_stage4 import gateway as gateway
 from test_ndt_stage7 import ndt as ndt
 
 from app.ndt.approval_store import ApprovalConflict, ApprovalStore
-from app.ndt.approvals import ApprovalRuntime, current_approval_runtime, current_tool_execution_id
+from app.ndt.approvals import ApprovalRuntime
 from app.ndt.tools import NdtTools
 
 
@@ -189,31 +190,26 @@ def test_declared_write_waits_for_user_consent_then_commits_once(ndt, monkeypatc
         control.user_request = "保存检测方案草稿"
         ndt.delegate, _ = real_delegate(ndt, monkeypatch, model, approval_runtime=control)
         runtime = SimpleNamespace(tool_call_id="plan-write", state={}, context={})
-        run_token = current_approval_runtime.set(control)
-        call_token = current_tool_execution_id.set("plan-write")
-        try:
-            first = await ndt.execute(action, runtime=runtime)
-            assert first["state"] == "waiting_approval"
-            assert not await ndt.datasets.projects.list_deliverables(ndt.project_id)
-            pending, = control.pending()
-            assert pending["proposal"]["operation"] == "draft_create"
-            # Older saved phases kept the node's operation contract but not the worker name.
-            if as_plan:
-                control.state["children"][pending["phase_id"]].pop("expert_role")
-            await control.persist()
-            record, lookup = legacy_approval_record(control.store, monkeypatch)
-            await validate_pending_proposal(record, control.store, pending["approval_id"], SimpleNamespace(app_config=cfg))
-            lookup.assert_awaited_once_with(control.store.owner)
-            await control.store.decide(pending["approval_id"], revision=pending["revision"], option_id="once", idempotency_key="allow")
-            await control.refresh()
-            approved = await ndt.execute(action, runtime=runtime)
-            assert approved["data"]["status" if as_plan else "execution_status"] == "completed", approved
-            replay = await ndt.execute(action, runtime=runtime)
-            assert replay["state"] == "succeeded"
-            assert len(await ndt.datasets.projects.list_deliverables(ndt.project_id)) == 1
-        finally:
-            current_tool_execution_id.reset(call_token)
-            current_approval_runtime.reset(run_token)
+        runtime = WorkerExecutionContext.admitted(control, "plan-write").bind(runtime)
+        first = await ndt.execute(action, runtime=runtime)
+        assert first["state"] == "waiting_approval"
+        assert not await ndt.datasets.projects.list_deliverables(ndt.project_id)
+        pending, = control.pending()
+        assert pending["proposal"]["operation"] == "draft_create"
+        # Older saved phases kept the node's operation contract but not the worker name.
+        if as_plan:
+            control.state["children"][pending["phase_id"]].pop("expert_role")
+        await control.persist()
+        record, lookup = legacy_approval_record(control.store, monkeypatch)
+        await validate_pending_proposal(record, control.store, pending["approval_id"], SimpleNamespace(app_config=cfg))
+        lookup.assert_awaited_once_with(control.store.owner)
+        await control.store.decide(pending["approval_id"], revision=pending["revision"], option_id="once", idempotency_key="allow")
+        await control.refresh()
+        approved = await ndt.execute(action, runtime=runtime)
+        assert approved["data"]["status" if as_plan else "execution_status"] == "completed", approved
+        replay = await ndt.execute(action, runtime=runtime)
+        assert replay["state"] == "succeeded"
+        assert len(await ndt.datasets.projects.list_deliverables(ndt.project_id)) == 1
 
     asyncio.run(run())
 
@@ -284,16 +280,11 @@ def test_completed_cross_chat_plan_supports_final_delivery_recovery_only_for_its
         assert plan["status"] == "review_required"
         node, = plan["nodes"]
         ctl = await control_for(ndt, other.thread_id, "receiving-run", cfg)
-        token1 = current_approval_runtime.set(ctl)
-        token2 = current_tool_execution_id.set("accept-here")
-        try:
-            page = await other.plan_store.inspect(plan["plan_id"], node_id="check")
-            accepted = await other.execute({"operation": "plan", "resume_plan_id": plan["plan_id"],
-                "expected_revision": page["revision"], "reviewed_nodes": [
-                    {"node_id":"check", "answer_sha256":node["answer_sha256"], "note":"已核实原材料与本任务的关系。"}]})
-        finally:
-            current_tool_execution_id.reset(token2)
-            current_approval_runtime.reset(token1)
+        ctx = WorkerExecutionContext.admitted(ctl, "accept-here")
+        page = await other.plan_store.inspect(plan["plan_id"], node_id="check")
+        accepted = await other.execute({"operation": "plan", "resume_plan_id": plan["plan_id"],
+            "expected_revision": page["revision"], "reviewed_nodes": [
+                {"node_id":"check", "answer_sha256":node["answer_sha256"], "note":"已核实原材料与本任务的关系。"}]}, runtime=ctx.bind())
         assert accepted["data"]["status"] == "completed"
         other.delegate.assert_not_awaited()
         cp = SimpleNamespace(next=("model",), tasks=[SimpleNamespace(error="delivery error", interrupts=())],
@@ -335,16 +326,11 @@ def test_saved_paused_worker_cannot_resume_with_obsolete_unreviewed_dependency(n
         ]
         revision = await store.save(record.plan_id, expected_revision=record.revision, status="waiting_approval", results=results)
         control.state["plans"]["parent"] = record.plan_id
-        a = current_approval_runtime.set(control)
-        b = current_tool_execution_id.set("parent")
+        ctx = WorkerExecutionContext.admitted(control, "parent")
         dispatch = AsyncMock()
-        try:
-            with pytest.raises(PlanConflictError, match="obsolete upstream handoff"):
-                await execute_persisted_plan(PlanInput(operation="plan", resume_plan_id=record.plan_id, expected_revision=revision),
-                    store=store, execute_action=dispatch, node_factory=PlanNode.model_validate)
-        finally:
-            current_tool_execution_id.reset(b)
-            current_approval_runtime.reset(a)
+        with pytest.raises(PlanConflictError, match="obsolete upstream handoff"):
+            await execute_persisted_plan(PlanInput(operation="plan", resume_plan_id=record.plan_id, expected_revision=revision),
+                store=store, execution=ctx, execute_action=dispatch, node_factory=PlanNode.model_validate)
         dispatch.assert_not_awaited()
         saved = await store.read(record.plan_id)
         assert saved.status == "waiting_approval" and saved.revision == revision

@@ -12,12 +12,13 @@ import pytest
 from langchain_core.messages import AIMessage
 from langgraph.errors import GraphBubbleUp
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from app.ndt.worker_context import WorkerExecutionContext
 from test_ndt_review_20260917 import CaptureModel, real_delegate
 from test_ndt_stage4 import gateway as gateway
 from test_ndt_stage4 import upload
 from test_ndt_stage7 import ndt as ndt
 
-from app.ndt.approvals import current_tool_execution_id, digest
+from app.ndt.approvals import digest
 from app.ndt.delegation import DelegationState, DelegationTrace
 from app.ndt.models import NdtActionRow
 from app.ndt.planning import execute_plan
@@ -28,11 +29,8 @@ DRAFT = {"operation": "draft_create", "draft": {"kind": "plan", "title": "Synthe
 
 
 async def execute_call(ndt, action, call_id="stable-call", **kwargs):
-    token = current_tool_execution_id.set(call_id)
-    try:
-        return await ndt.execute(action, **kwargs)
-    finally:
-        current_tool_execution_id.reset(token)
+    execution = WorkerExecutionContext(parent_tool_call_id=call_id)
+    return await ndt.execute(action, runtime=execution.bind(kwargs.pop("runtime", None)), **kwargs)
 
 
 async def seed(ndt, *, call_id, state, operation="draft_create", references=None, arguments=None):
@@ -159,7 +157,7 @@ def test_running_call_is_not_claimed_twice_and_late_finish_cannot_replace_recove
         entered, release = asyncio.Event(), asyncio.Event()
         calls = []
 
-        async def dispatch(action, refs):
+        async def dispatch(action, refs, *, runtime=None):
             calls.append(action.operation)
             entered.set()
             await release.wait()
@@ -201,7 +199,7 @@ def test_two_initial_database_claims_dispatch_one_stable_action(ndt, gateway, mo
                     await asyncio.wait_for(ready.wait(), 3)
                 return row
 
-        async def dispatch(action, refs):
+        async def dispatch(action, refs, *, runtime=None):
             effects.append(action.operation)
             entered.set()
             await release.wait()
@@ -241,7 +239,7 @@ def test_waiting_approval_reenters_same_payload_without_clearing_other_terminal_
     async def run():
         attempts = []
 
-        async def dispatch(action, refs):
+        async def dispatch(action, refs, *, runtime=None):
             attempts.append(action.operation)
             if len(attempts) == 1:
                 raise GraphBubbleUp()
@@ -317,7 +315,7 @@ def test_final_commit_failure_still_ends_mutation_and_invalidates_cache(ndt, gat
     final = threading.Event()
     ndt.sf = async_sessionmaker(gateway.engine, class_=FailedFinalSession, expire_on_commit=False)
 
-    async def dispatch(action, refs):
+    async def dispatch(action, refs, *, runtime=None):
         final.set()
         return {"synthetic_write_done": True}
 
@@ -332,7 +330,7 @@ def test_final_commit_failure_still_ends_mutation_and_invalidates_cache(ndt, gat
 
 @pytest.mark.parametrize("failure", [TimeoutError, OSError])
 def test_failed_mutation_keeps_unknown_effect_in_durable_audit_and_receipt(ndt, monkeypatch, failure):
-    async def dispatch(action, refs):
+    async def dispatch(action, refs, *, runtime=None):
         raise failure("synthetic unresolved mutation")
 
     monkeypatch.setattr(ndt, "dispatch", dispatch)
@@ -354,7 +352,7 @@ def test_real_worker_loop_mutation_blocks_old_cache_and_invalidates_after_finish
     entered, release = threading.Event(), threading.Event()
     threads = []
 
-    async def dispatch(action, refs):
+    async def dispatch(action, refs, *, runtime=None):
         threads.append(threading.get_ident())
         entered.set()
         assert await asyncio.to_thread(release.wait, 5)
@@ -452,17 +450,14 @@ def test_plan_node_call_identity_is_unique_without_parent_and_preserves_legacy_p
     ids = []
     node = PlanNode(node_id="same-node", worker="temporary", role="editor", task="synthetic", max_attempts=1)
 
-    async def execute(action):
-        ids.append(current_tool_execution_id.get())
+    async def execute(action, attempt):
+        ids.append(attempt.parent_tool_call_id)
         return {"state": "failed", "error_code": "not_started", "data": None}
 
     async def run():
-        token = current_tool_execution_id.set(parent)
-        try:
-            await execute_plan([node], execute, plan_id="first-plan")
-            await execute_plan([node], execute, plan_id="second-plan")
-        finally:
-            current_tool_execution_id.reset(token)
+        ctx = WorkerExecutionContext(parent_tool_call_id=parent)
+        await execute_plan([node], execute, execution=ctx, plan_id="first-plan")
+        await execute_plan([node], execute, execution=ctx, plan_id="second-plan")
         if parent:
             assert ids == [digest([parent, "same-node", 1])] * 2
         else:
@@ -477,7 +472,7 @@ def test_plan_does_not_retry_an_interrupted_mutation_with_approvals_disabled(sta
     node = PlanNode(node_id="write", worker="ndt-report-writer", task="save synthetic draft",
         acceptance="ndt_action_verified", required_operations=["draft_create"], max_attempts=3)
 
-    async def execute(action):
+    async def execute(action, attempt):
         calls.append(action)
         return {"state": "succeeded", "data": {"delegation_receipt": {
             "execution_status": "completed", "verification": {"status": "action_incomplete"},

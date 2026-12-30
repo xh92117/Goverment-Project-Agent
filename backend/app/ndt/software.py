@@ -420,9 +420,9 @@ class SoftwareService:
                 candidates = [candidate for candidate in candidates if not candidate["blockers"]] or candidates
         return {"candidates": candidates, "needs_choice": len(candidates) > 1}
 
-    async def preflight(self, project_id: str, body: SoftwarePreflightRequest):
+    async def preflight(self, project_id: str, body: SoftwarePreflightRequest, *, execution=None):
         from app.ndt.analysis.authorization import verify_inline_compute
-        execution_proof = await verify_inline_compute(body, owner=self.datasets.owner, project_id=project_id)
+        execution_proof = await verify_inline_compute(body, execution=execution, owner=self.datasets.owner, project_id=project_id)
         project = await self.datasets.projects.get_project(project_id)
         package, digest = await asyncio.to_thread(self.catalog.get, body.software_id, body.software_version, body.package_sha256)
         operation = self.catalog.operation(package, body.operation_id)
@@ -464,7 +464,7 @@ class SoftwareService:
             except DatasetIntegrityError:
                 issues.append("原件缺失或已改变，请核对数据完整性。")
             if package.is_plugin and paths and not issues and executable and method_conflict is None:
-                await verify_inline_compute(body, owner=self.datasets.owner, project_id=project_id, proof=execution_proof)
+                await verify_inline_compute(body, execution=execution, owner=self.datasets.owner, project_id=project_id, proof=execution_proof)
                 input_errors, blockers, parameter_resolution, executor_sha256, sdk_binary_sha256 = await asyncio.to_thread(
                     adapter.preflight, *paths, snapshot.model_dump(mode="json"),
                     {name: value.model_dump(mode="json") for name, value in item.parameters.items()},

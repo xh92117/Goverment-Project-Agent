@@ -7,14 +7,14 @@ import json
 import os
 import threading
 import time
-from contextvars import ContextVar
 from types import SimpleNamespace
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import InjectedToolArg
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
@@ -34,6 +34,7 @@ from app.ndt.roles import PUBLIC_STANDARDS_LOOKUP, READ_ONLY_OPERATIONS
 from app.ndt.tool_protocol import action_call, action_of
 from deerflow.tools.ndt_protocol import EXPERT_TOOLS, LEAD_MESSAGES, NATIVE_MESSAGES
 from app.ndt.task_authorization import validate_task_policy
+from app.ndt.worker_context import WorkerExecutionContext, execution_of
 from app.ndt.task_contract import assigned_web_urls, project_read_scope, uses_only_conversation_inputs
 from deerflow.runtime.user_context import require_current_user, reset_current_user, set_current_user
 from deerflow.sandbox.file_versions import approved_file_versions
@@ -41,10 +42,6 @@ from deerflow.tools.mcp_metadata import current_mcp_identity, is_mcp_tool, mcp_r
 from deerflow.tools.results import normalize_tool_result, tool_result_outcome
 
 # A plan node keeps its identity across a pause, independently of sibling tasks.
-plan_node_identity = ContextVar("ndt_plan_node_identity", default="")
-plan_node_acceptance = ContextVar("ndt_plan_node_acceptance", default=None)
-current_tool_execution_id = ContextVar("ndt_tool_execution_id", default="")
-current_approval_runtime = ContextVar("ndt_approval_runtime", default=None)
 _EVIDENCE_TOOLS = STANDARD_OPERATIONS | {"web_search", "web_fetch", "search_public_knowledge", "search_private_knowledge",
                                         "read_public_evidence", "read_private_evidence"}
 _EVIDENCE_OPERATIONS = _EVIDENCE_TOOLS | {PUBLIC_STANDARDS_LOOKUP, "search", "evidence", "materials_search", "materials_read"}
@@ -84,6 +81,7 @@ _STAGE_DELIVERY_PROMPT = (
 
 
 class StageProgress(BaseModel):
+    runtime: Annotated[Any, InjectedToolArg] = None
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     outcome: Literal["complete", "partial", "blocked"] = Field(
         description=("complete: original request answered, including verified absence of requested evidence; remaining must be "
@@ -368,9 +366,6 @@ class ApprovalRuntime:
         if contract is None:
             return []
         inputs = selected_contract_inputs(contract, goal_ids)
-        context = plan_node_acceptance.get() or {}
-        if selected_refs is None and "selected_input_refs" in context:
-            selected_refs = context["selected_input_refs"]
         if selected_refs is not None:
             if (not isinstance(selected_refs, list) or not all(isinstance(ref, str) for ref in selected_refs)
                     or set(selected_refs) - {source["input_ref"] for source in inputs}):
@@ -1180,39 +1175,39 @@ class ApprovalMiddleware(AgentMiddleware):
                                      wiki_navigation: list[WikiNavigation] | None = None,
                                      wiki_navigation_not_needed_reason: str = "", document_body: str | None = None,
                                      preview_sources: DocumentPreviewSources | None = None,
-                                     findings: list[Finding] | None = None):
+                                     findings: list[Finding] | None = None, runtime=None):
                 """Report actual stage delivery for lead review. complete: all original-task obligations are answered, including an explicit
                 finding that requested evidence is absent; document source limitations in summary, not as invented unfinished work. partial:
                 necessary work remains executable with the assigned tools and available data. blocked: required external data, permission or
                 user input is missing; hand off verified results and gaps without requesting another execution stage. Never mark unsupported
                 claims as complete."""
-                scoped_work_order = runtime.task_contract_ref is not None and bool(child.info.get("budget_goal_ids"))
+                scoped_work_order = self.control.task_contract_ref is not None and bool(child.info.get("budget_goal_ids"))
                 if missing_inputs and not ((child.info.get("review_scope") or {}).get("node_id") or scoped_work_order):
                     return json.dumps({"status": "rejected", "reason": "invalid_stage_report",
                         "issues": [{"field": "missing_inputs", "message": "只有已绑定目标的工单或计划节点可登记结构化缺项。"}]}, ensure_ascii=False)
                 missing = [PlanMissingInput.model_validate(item).model_dump(mode="json") for item in missing_inputs or []]
                 gaps = list(dict.fromkeys([*(item["question"] for item in missing), *(remaining or []), *self._acceptance_gaps()]))
                 claims = [item.model_dump() if isinstance(item, KnowledgeClaim) else item for item in knowledge_claims or []]
-                with runtime.state_lock:
+                with self.control.state_lock:
                     observations = copy.deepcopy(child.info)
                 navigation = [item.model_dump() if isinstance(item, WikiNavigation) else item for item in wiki_navigation or []]
-                checked = await asyncio.to_thread(validate_claims, runtime.store.owner, claims, observations, complete=outcome == "complete",
+                checked = await asyncio.to_thread(validate_claims, self.control.store.owner, claims, observations, complete=outcome == "complete",
                     wiki_navigation=navigation, wiki_navigation_not_needed_reason=wiki_navigation_not_needed_reason)
                 if checked["status"] == "rejected":
-                    with runtime.state_lock:
+                    with self.control.state_lock:
                         child.info["knowledge_claim_failures"] = child.info.get("knowledge_claim_failures", 0) + 1
                         exhausted = child.info["knowledge_claim_failures"] >= 3
                         if exhausted:
                             child.info["stage_report"] = {"outcome": "blocked", "summary": summary[:4000],
                                 "remaining": ["关键结论与原文的绑定尚未通过，已保留成功读取记录。"],
                                 "knowledge_claims": [], "knowledge_binding_status": "failed"}
-                    await runtime.persist()
+                    await self.control.persist()
                     return json.dumps({**checked, "retry_allowed": not exhausted,
                         "note": "修订全部指出的问题后重交，不重复检索已读资料。" if not exhausted else "已停止重复登记，交接原文与缺口。"}, ensure_ascii=False)
                 report = {"outcome": "partial" if outcome == "complete" and gaps else outcome,
                           "summary": summary[:4000], "remaining": gaps[:16], "knowledge_claims": checked["claims"],
                           "knowledge_access": checked["access_checks"]}
-                result_refs = getattr(runtime, "result_refs", None)
+                result_refs = getattr(self.control, "result_refs", None)
                 if self.ordinary_text_draft and document_body is not None and (not document_body.strip() or result_body is not None):
                     return json.dumps({"status": "rejected", "reason": "invalid_document_body"})
                 if result_body is not None and result_refs is None:
@@ -1226,8 +1221,8 @@ class ApprovalMiddleware(AgentMiddleware):
                         if scoped_work_order and outcome == "complete":
                             from app.ndt.delivery_goals import summary_format_issue
 
-                            issue = summary_format_issue(runtime.task_contract["goals"], child.info["budget_goal_ids"], body,
-                                                         project_id=runtime.store.project_id, summary=summary)
+                            issue = summary_format_issue(self.control.task_contract["goals"], child.info["budget_goal_ids"], body,
+                                                         project_id=self.control.store.project_id, summary=summary)
                             if issue:
                                 return json.dumps({"status": "rejected", "reason": "summary_format_mismatch",
                                                    "message": issue}, ensure_ascii=False)
@@ -1235,7 +1230,7 @@ class ApprovalMiddleware(AgentMiddleware):
                             # PlanStore owns the immutable full delivery; no second output cache.
                             report["result_body"] = body
                         else:
-                            call_id = current_tool_execution_id.get()
+                            call_id = execution_of(runtime).parent_tool_call_id
                             report["result_submission"] = await result_refs.save_submission(child.phase_id, body, tool_call_id=call_id)
                             report["result_submission_call_id"] = call_id
                 if missing:
@@ -1246,9 +1241,9 @@ class ApprovalMiddleware(AgentMiddleware):
                     report["preview_sources"] = DocumentPreviewSources.model_validate(preview_sources).model_dump()
                 if findings is not None:
                     report["findings"] = [f.model_dump() if isinstance(f, Finding) else f for f in findings]
-                with runtime.state_lock:
+                with self.control.state_lock:
                     child.info["stage_report"] = report
-                await runtime.persist()
+                await self.control.persist()
                 return json.dumps({"status": "recorded", **report}, ensure_ascii=False)
 
             def validation_feedback(error):
@@ -2047,8 +2042,7 @@ class ApprovalMiddleware(AgentMiddleware):
                 return message
         await self.control.on_owner_loop(self.control.store.record_call, call_id, phase_id=phase_id,
             tool_name=call["name"], arguments_hash=argument_hash, state="started")
-        token = current_tool_execution_id.set(call_id)
-        runtime_token = current_approval_runtime.set(self.control)
+        request = WorkerExecutionContext.admitted(self.control, call_id).bind_request(request)
         from app.ndt.kb.search_results import current_search_scope
 
         search_scope_token = current_search_scope.set((self.control, phase_id))
@@ -2095,8 +2089,6 @@ class ApprovalMiddleware(AgentMiddleware):
                 conversation_file_access.reset(conversation_token)
             if file_token is not None:
                 approved_file_versions.reset(file_token)
-            current_tool_execution_id.reset(token)
-            current_approval_runtime.reset(runtime_token)
             current_search_scope.reset(search_scope_token)
         if isinstance(result, ToolMessage):
             result = normalize_tool_result(result)

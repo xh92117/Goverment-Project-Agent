@@ -5,7 +5,6 @@ import asyncio
 import pytest
 from test_ndt_execution_plan import accepted_delivery
 
-from app.ndt.approvals import plan_node_acceptance
 from app.ndt.delivery_goals import UserGoal
 from app.ndt.inspection_workflow import inspection_report_plan, inspection_stage_goals
 from app.ndt.planning import execute_plan
@@ -39,8 +38,8 @@ def test_standard_lookup_cannot_complete_with_only_project_metadata():
     goal = UserGoal("g1", "按适用标准完成检测并出报告", need="project", output="report", operation="preview")
     action = PlanInput.model_validate(inspection_report_plan(goal, {"dataset": DATASET}, include_plan=True))
 
-    async def execute(_):
-        assert plan_node_acceptance.get()["required_operations"] == ["project"]
+    async def execute(_, attempt):
+        assert attempt.node_contract["required_operations"] == ["project"]
         observed = {"operation": "project", "state": "succeeded", "output_refs": {"project_id": "project"}}
         return {"state": "succeeded", "data": accepted_delivery("仅查到项目登记", actions=[observed])}
 
@@ -73,9 +72,9 @@ def test_pipeline_retries_only_the_pending_read_then_releases_the_bound_report(r
     observed = []
     pending = True
 
-    async def execute(_):
+    async def execute(_, attempt):
         nonlocal pending
-        scope = plan_node_acceptance.get()
+        scope = attempt.node_contract
         operation = scope["required_operations"][0]
         observed.append(operation)
         body = operation

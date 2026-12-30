@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from app.ndt import worker_runner
 import pytest
 import uvicorn
 from _agent_e2e_helpers import FakeToolCallingModel
@@ -157,11 +158,11 @@ def runtime_env(isolated_deer_flow_home, tmp_path, monkeypatch):
     cfg.subagents.approvals.enabled = True
     cfg.subagents.research.max_model_calls = 16
     # Some older tests replace this module with a stub. Use the real executor.
-    from app.ndt import agent, experts
+    from app.ndt import agent
     monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
     executor = importlib.import_module("deerflow.subagents.executor")
     for name in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "get_background_task_result", "request_cancel_background_task"):
-        monkeypatch.setattr(experts, name, getattr(executor, name))
+        monkeypatch.setattr(worker_runner, name, getattr(executor, name))
     scenario = _Scenario()
     from app.ndt import conversation_files
     native_write = conversation_files._write_bound_text

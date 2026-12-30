@@ -3,10 +3,11 @@
 import asyncio
 import hashlib
 import importlib
-import json
 import sys
 from types import SimpleNamespace
 
+from app.ndt.worker_context import WorkerExecutionContext
+from app.ndt import worker_runner
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 from test_lead_agent_model_resolution import _make_app_config, _make_model
@@ -15,7 +16,7 @@ from test_ndt_review_20260917 import CaptureModel
 from test_ndt_task_authorization import policy_for
 
 from app.ndt import agent, conversation_files as files, experts, result_refs
-from app.ndt.approvals import ApprovalRuntime, current_approval_runtime, plan_node_acceptance
+from app.ndt.approvals import ApprovalRuntime
 from app.ndt.delivery_goals import UserGoal
 from app.ndt.planning import DependencyReadProgress, PlanStore, execute_persisted_plan
 from app.ndt.task_contract import build_task_contract
@@ -37,7 +38,7 @@ def test_real_plan_worker_receives_only_its_direct_inputs(tmp_path, monkeypatch,
     monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
     executor = importlib.import_module("deerflow.subagents.executor")
     for name in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "get_background_task_result", "request_cancel_background_task"):
-        monkeypatch.setattr(experts, name, getattr(executor, name))
+        monkeypatch.setattr(worker_runner, name, getattr(executor, name))
 
     async def run():
         engine, store, old = await setup(tmp_path)
@@ -57,7 +58,6 @@ def test_real_plan_worker_receives_only_its_direct_inputs(tmp_path, monkeypatch,
         control = ApprovalRuntime(store, config=old.config, app_config=cfg, task_policy=policy,
             task_contract=build_task_contract(policy, inputs=sources), principal_check=principal_check)
         control.lead_model = approval_reviewer()
-        token = current_approval_runtime.set(control)
         try:
             await control.initialize()
             await control.bind_task_goals([
@@ -91,12 +91,13 @@ def test_real_plan_worker_receives_only_its_direct_inputs(tmp_path, monkeypatch,
                     **({"tools": ["read_conversation_file"], "required_tools": ["read_conversation_file"], "acceptance": "tool_executed"}
                         if case == "direct_reader" else {}))]
 
-            async def execute(action):
+            async def execute(action, attempt):
                 return {"state": "succeeded", "data": await delegate("temporary", action["task"],
-                    role=action["role"], tool_names=action["tools"])}
+                    runtime=attempt.bind(), role=action["role"], tool_names=action["tools"])}
 
             async def run_plan(action):
                 return await execute_persisted_plan(action, store=plans, execute_action=execute,
+                    execution=WorkerExecutionContext(approval_runtime=control),
                     node_factory=PlanNode.model_validate, coordination_version=1, contract_ref=control.task_contract_ref)
 
             first = await asyncio.wait_for(run_plan(PlanInput(operation="plan", nodes=nodes)), 30)
@@ -104,10 +105,8 @@ def test_real_plan_worker_receives_only_its_direct_inputs(tmp_path, monkeypatch,
             viewed = await plans.inspect(first["plan_id"], node_id="source")
             if case == "restored":
                 snapshot = await store.snapshot()
-                current_approval_runtime.reset(token)
                 control = ApprovalRuntime(store, config=snapshot["config"], app_config=cfg,
                     saved=snapshot["runtime"], principal_check=principal_check)
-                token = current_approval_runtime.set(control)
                 await control.initialize()
                 control.research.resume_clock()
                 delegate = experts.make_delegate(None, prompts={}, app_config=cfg, model_name="test", middleware=agent.NdtScopeMiddleware,
@@ -134,7 +133,6 @@ def test_real_plan_worker_receives_only_its_direct_inputs(tmp_path, monkeypatch,
             assert len(raw_reads) == 1 and raw_reads[0]["phase_id"] != child["phase_id"]
             assert await store.list() == []
         finally:
-            current_approval_runtime.reset(token)
             await engine.dispose()
 
     asyncio.run(run())
@@ -155,17 +153,16 @@ def test_dependency_provenance_is_revalidated_before_worker_tools(tmp_path, monk
         control.state["task_policy"] = policy
         control.state["task_contract"] = build_task_contract(policy, inputs=[source])
         await control.bind_task_goals([UserGoal("g1", "Use reviewed text", input_refs=(source["input_ref"],))])
-        token = plan_node_acceptance.set({"selected_input_refs": [], "dependency_input_refs": [source["input_ref"]]})
+        contract = {"selected_input_refs": [], "dependency_input_refs": [source["input_ref"]]}
         try:
-            validate = lambda: experts._selected_task_inputs(control, ["g1"], store.owner, store.thread_id)
+            validate = lambda: experts._selected_task_inputs(control, ["g1"], store.owner, store.thread_id, contract)
             assert validate() == []
-            guard = experts._RequiredDependencyReadGuard(DependencyReadProgress({}), validate_inputs=validate)
+            guard = worker_runner._RequiredDependencyReadGuard(DependencyReadProgress({}), validate_inputs=validate)
             upload.write_text("Changed", encoding="utf-8")
             async def no_dispatch(_):
                 pytest.fail("Changed source must not reach the handler")
             with pytest.raises(FileVersionConflict):
                 await guard.awrap_tool_call(SimpleNamespace(tool_call={"name": "stage_progress", "id": "complete"}), no_dispatch)
         finally:
-            plan_node_acceptance.reset(token)
             await engine.dispose()
     asyncio.run(run())

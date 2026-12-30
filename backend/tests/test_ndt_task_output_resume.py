@@ -7,6 +7,7 @@ import json
 import sys
 from types import SimpleNamespace
 
+from app.ndt import worker_runner
 import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool
@@ -43,7 +44,7 @@ def test_own_revision_resumes_same_phase_but_unbound_changes_are_rejected(tmp_pa
     monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
     executor = importlib.import_module("deerflow.subagents.executor")
     for name in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "get_background_task_result", "request_cancel_background_task"):
-        monkeypatch.setattr(experts, name, getattr(executor, name))
+        monkeypatch.setattr(worker_runner, name, getattr(executor, name))
     paths = Paths(str(tmp_path / "files"))
     monkeypatch.setattr(conversation_files, "get_paths", lambda: paths)
     active_model = []

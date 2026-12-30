@@ -9,13 +9,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import update
+from app.ndt.worker_context import WorkerExecutionContext
 from test_ndt_execution_plan import accepted_delivery
 from test_ndt_knowledge_handoff import original
 from test_ndt_library import library as library
 from test_ndt_stage4 import gateway as gateway
 from test_ndt_stage7 import ndt as ndt
 
-from app.ndt.approvals import current_approval_runtime, current_tool_execution_id
 from app.ndt.kb.handoff import KnowledgeHandoffStore
 from app.ndt.kb.library_schemas import Permissions, PolicyPatch
 from app.ndt.kb.schemas import EvidenceRead
@@ -215,19 +215,14 @@ def test_completed_exact_replay_revalidates_saved_knowledge(ndt, library):
     async def run():
         _, continuation, before = await saved_plan(ndt, packet, source_state="completed", finished=True)
         control = SimpleNamespace(state={"plans": {"original-call": before.plan_id}})
-        runtime_token = current_approval_runtime.set(control)
-        call_token = current_tool_execution_id.set("original-call")
-        try:
-            revoke(library, ref)
-            dispatch = AsyncMock(side_effect=AssertionError("Completed replay must not dispatch"))
-            action = PlanInput(operation="plan", resume_plan_id=before.plan_id, expected_revision=before.revision)
-            with pytest.raises(PlanConflictError, match="knowledge sources"):
-                await execute_persisted_plan(action, store=continuation, execute_action=dispatch, node_factory=PlanNode.model_validate)
-            dispatch.assert_not_awaited()
-            after = await continuation.read(before.plan_id)
-            assert after.revision == before.revision and after.results == before.results
-        finally:
-            current_tool_execution_id.reset(call_token)
-            current_approval_runtime.reset(runtime_token)
+        ctx = WorkerExecutionContext(approval_runtime=control, parent_tool_call_id="original-call")
+        revoke(library, ref)
+        dispatch = AsyncMock(side_effect=AssertionError("Completed replay must not dispatch"))
+        action = PlanInput(operation="plan", resume_plan_id=before.plan_id, expected_revision=before.revision)
+        with pytest.raises(PlanConflictError, match="knowledge sources"):
+            await execute_persisted_plan(action, store=continuation, execution=ctx, execute_action=dispatch, node_factory=PlanNode.model_validate)
+        dispatch.assert_not_awaited()
+        after = await continuation.read(before.plan_id)
+        assert after.revision == before.revision and after.results == before.results
 
     asyncio.run(run())

@@ -14,7 +14,6 @@ from test_ndt_auto_delegation import record_handoffs, request
 from test_ndt_execution_plan import accepted_delivery, delivery
 
 from app.ndt.agent import FormalDraftDelegationMiddleware, _bind_plan_resume_inputs, _plan_clarification_reply
-from app.ndt.approvals import plan_node_acceptance
 from app.ndt.json_utils import canonical_json_hash
 from app.ndt.models import NdtExecutionPlanRow
 from app.ndt.plan_handoff import PlanInputReview, PlanResumeInput
@@ -74,7 +73,7 @@ async def test_shared_review_is_persisted_before_one_question_and_reply_claim_is
     store, engine = plan_store
     first = await shared_plan(store)
     calls = []
-    async def execute(action):
+    async def execute(action, attempt):
         calls.append(action["task"])
         return {"state": "succeeded", "data": accepted_delivery("Completed")}
     reviewed = await run_plan(store, {"resume_plan_id": first.plan_id, "expected_revision": first.revision,
@@ -203,11 +202,11 @@ async def test_first_downstream_attempt_saves_exact_accepted_version_before_work
     revision = await store.save(plan.plan_id, expected_revision=plan.revision, status="blocked", results=[producer, consumer])
     expected = [{"upstream_node_id": "producer", "source_attempt": 2, "output_ref": "1" * 64, "content_hash": "2" * 64}]
     calls = []
-    async def execute(action):
+    async def execute(action, attempt):
         saved = await store.read(plan.plan_id)
         current = next(row for row in saved.results if row["node_id"] == "consumer")
         assert current["in_flight_attempt"]["dependency_inputs"] == expected
-        assert current["dependency_inputs"] == plan_node_acceptance.get()["expected_output_bindings"] == expected
+        assert current["dependency_inputs"] == attempt.node_contract["expected_output_bindings"] == expected
         assert '"source_attempt":2' in action["task"] and "2" * 64 in action["task"]
         calls.append(action)
         return {"state": "succeeded", "data": accepted_delivery("Finished")}
@@ -347,7 +346,7 @@ async def test_reviewed_question_reply_reaches_safe_failed_recipient_but_not_unk
         _plan_user_inputs([PlanResumeInput.model_validate(item) for item in action["resume_inputs"]],
                           {row["node_id"]: row for row in reviewed.results})  # Legacy behavior stays unchanged.
     calls = []
-    async def execute(order):
+    async def execute(order, attempt):
         calls.append(order["task"])
         return {"state": "succeeded", "data": accepted_delivery("Completed corrected recipient")}
     result = await run_plan(store, action, execute)

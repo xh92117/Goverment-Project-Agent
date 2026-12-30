@@ -124,7 +124,6 @@ def test_long_atomic_publish_rechecks_real_link_substitution_after_streaming(tmp
 def test_native_input_output_receipt_and_artifact_listing_agree_on_long_file(tmp_path, monkeypatch):
     from app.gateway.routers.artifacts import _scan_artifacts
     from app.ndt import conversation_files
-    from app.ndt.approvals import current_tool_execution_id
     from deerflow.config.paths import Paths
     from deerflow.uploads.manager import ensure_private_upload_tree
 
@@ -141,11 +140,7 @@ def test_native_input_output_receipt_and_artifact_listing_agree_on_long_file(tmp
     access = conversation_files.conversation_file_binding(owner=owner, thread_id=thread, project_id="", run_id="native-run",
                                                         phase_id=phase, filename="result.txt")
     assert not access["file_guard"]["path"].startswith("\\\\?\\")
-    token = current_tool_execution_id.set("b" * 64)
-    try:
-        result = conversation_files._write_bound_text(access, "完整成果\n")
-    finally:
-        current_tool_execution_id.reset(token)
+    result = conversation_files._write_bound_text(access, "完整成果\n", "b" * 64)
     actual = paths.sandbox_outputs_dir(thread, user_id=owner) / f"{phase}-result.txt"
     assert len(str(actual)) > 260
     expected = hashlib.sha256("完整成果\n".encode()).hexdigest()

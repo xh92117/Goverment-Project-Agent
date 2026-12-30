@@ -33,6 +33,8 @@ class SubagentConfig:
     model: str = "inherit"
     max_turns: int = 50
     timeout_seconds: int = 900
+    thinking_enabled: bool = False
+    reasoning_effort: str | None = None
 
 
 def _default_model_name(app_config: "AppConfig") -> str:

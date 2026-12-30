@@ -117,6 +117,8 @@ class SubagentResult:
     _usage_collector: Any | None = field(default=None, init=False, repr=False)
     _finish_callbacks: list[Callable] = field(default_factory=list, init=False, repr=False)
     _cleanup_requested: bool = field(default=False, init=False, repr=False)
+    _terminal_callbacks: list[Callable] = field(default_factory=list, init=False, repr=False)
+    _release_on_pause: Callable | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
         """Initialize mutable defaults."""
@@ -169,6 +171,44 @@ class SubagentResult:
         if finished:
             callback(self)
 
+    async def wait_until_terminal(self, timeout: float | None = None) -> None:
+        """Wait for the status, including an interrupted or abandoned execution."""
+        await self._wait(timeout, terminal=True)
+
+    async def wait_until_finished(self, timeout: float | None = None) -> None:
+        """Join actual cleanup, which can outlive a terminal timeout."""
+        await self._wait(timeout, terminal=False)
+
+    async def _wait(self, timeout, *, terminal):
+        loop = asyncio.get_running_loop()
+        ready = loop.create_future()
+
+        def resolve():
+            if not ready.done():
+                ready.set_result(None)
+
+        def wake(_result):
+            try:
+                loop.call_soon_threadsafe(resolve)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+
+        with self._state_lock:
+            if self.execution_finished.is_set() or (terminal and self.status.is_terminal):
+                return
+            if terminal:
+                self._terminal_callbacks.append(wake)
+        self.add_finish_callback(wake)
+        try:
+            async with asyncio.timeout(timeout):
+                await ready
+        finally:
+            with self._state_lock:
+                for callbacks in (self._terminal_callbacks, self._finish_callbacks):
+                    if wake in callbacks:
+                        callbacks.remove(wake)
+
     def finish_execution(self) -> None:
         with self._state_lock:
             self._execution_task = None
@@ -219,7 +259,14 @@ class SubagentResult:
             self.completed_at = completed_at or datetime.now()
             self.queue_timed_out = queue_timeout
             self.status = status
-            return True
+            release = self._release_on_pause if status is SubagentStatus.WAITING_APPROVAL else None
+            self._release_on_pause = None
+            callbacks, self._terminal_callbacks = self._terminal_callbacks, []
+        if release is not None:
+            release()
+        for wake in callbacks:
+            wake(self)
+        return True
 
 
 # Global storage for background task results
@@ -486,7 +533,8 @@ class SubagentExecutor:
         app_config = self.app_config or get_app_config()
         if self.model_name is None:
             self.model_name = resolve_subagent_model_name(self.config, self.parent_model, app_config=app_config)
-        model = create_chat_model(name=self.model_name, thinking_enabled=False, app_config=app_config,
+        model = create_chat_model(name=self.model_name, thinking_enabled=self.config.thinking_enabled, app_config=app_config,
+                                  **({"reasoning_effort": self.config.reasoning_effort} if self.config.reasoning_effort else {}),
                                   **({"managed_retries": True} if self.managed_retries else {}))
 
         from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
@@ -1116,6 +1164,7 @@ class SubagentExecutor:
                 with result_holder._state_lock:
                     if result_holder.status.is_terminal:
                         return
+                    result_holder._release_on_pause = release_process_slot
                     result_holder.status = SubagentStatus.RUNNING
                     result_holder.started_at = datetime.now()
 

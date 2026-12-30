@@ -67,7 +67,7 @@ def test_recovered_read_failure_requires_review_without_reexecuting_node():
         "task": "read the selected dataset", "acceptance": "ndt_action_verified", "required_operations": ["dataset"], "max_attempts": 3}]})
     calls = []
 
-    async def execute(action):
+    async def execute(action, attempt):
         calls.append(action)
         return {"state": "succeeded", "data": {**result("Dataset read and version confirmed."), "delegation_receipt": receipt}}
 
@@ -209,7 +209,7 @@ def test_real_scheduler_partial_plan_survives_failed_nonknowledge_branch(failure
             {"node_id": "remote", "worker": "temporary", "role": "reader", "task": "remote",
              "max_attempts": 1, "user_goal_ids": ["g1"]}]})
 
-        async def execute(action):
+        async def execute(action, attempt):
             data = result("Independent dataset facts" if action["task"] == "local" else "SECRET_FAILED_ANSWER")
             data["delegation_receipt"]["verification"] = {"status": "tool_verified"}
             if action["task"] == "local":

@@ -9,15 +9,14 @@ from types import SimpleNamespace
 import pytest
 import pytest_asyncio
 from langchain_core.messages import ToolMessage
-from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from app.ndt.worker_context import WorkerExecutionContext
 from test_ndt_conversation_output_identity import execution, scope
 from test_ndt_stage4 import gateway as gateway
 from test_ndt_stage7 import ndt as ndt
 
 from app.ndt import conversation_files as files
 from app.ndt.approval_store import ApprovalStore
-from app.ndt.approvals import current_tool_execution_id
 from app.ndt.json_utils import canonical_json_hash as digest
 from app.ndt.migrations import ensure_schema
 from app.ndt.models import NdtActionRow, NdtToolExecutionRow
@@ -173,11 +172,7 @@ def test_actual_native_create_and_old_key_replay_have_distinct_task_ownership(nd
         call_id = digest([store.run_id, phase, call])
         action = {"operation": "draft_create", "idempotency_key": "old-business-key",
                   "draft": {"kind": "plan", "title": "Synthetic plan", "content": "No engineering conclusion."}}
-        token = current_tool_execution_id.set(call_id)
-        try:
-            result = await ndt.execute(action)
-        finally:
-            current_tool_execution_id.reset(token)
+        result = await ndt.execute(action, runtime=WorkerExecutionContext(parent_tool_call_id=call_id).bind())
         assert result["state"] == "succeeded", result
         await store.record_call(call_id, phase_id=phase, tool_name="ndt_action", arguments_hash=digest({"action": action}), state="completed",
             response=ToolMessage(content=json.dumps(result), name="ndt_action", tool_call_id=call).model_dump(mode="json"))

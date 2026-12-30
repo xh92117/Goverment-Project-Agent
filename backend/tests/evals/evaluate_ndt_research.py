@@ -321,7 +321,7 @@ async def run_agents(cases, args):
     from langchain_core.messages import HumanMessage, ToolMessage, message_to_dict
 
     from deerflow.tools.ndt_protocol import LEAD_MESSAGES
-    from app.ndt import agent, experts
+    from app.ndt import agent, web_access
     from app.ndt.research import ResearchRun
     from deerflow.config import get_app_config
     from deerflow.persistence import close_engine
@@ -356,12 +356,12 @@ async def run_agents(cases, args):
 
                     # All policies share model, total budgets, source validation
                     # and prompts. Only initial grant/continuation differs.
-                    limits = {**experts.WEB_RESEARCH_LIMITS, "standard": {"web_search": 12, "web_fetch": 12}} if policy == "large_batch" else experts.WEB_RESEARCH_LIMITS
+                    limits = {**web_access.WEB_RESEARCH_LIMITS, "standard": {"web_search": 12, "web_fetch": 12}} if policy == "large_batch" else web_access.WEB_RESEARCH_LIMITS
                     context = {"project_id": "", "thread_id": f"eval-{case['id']}-{policy}", "model_name": args.model,
                                "thinking_enabled": False, "execution_mode": "standard", "ndt_web_search_enabled": True}
                     started = time.monotonic()
                     record = {"case_id": case["id"], "policy": policy, "model": args.model, "trust_env": args.trust_env, "utc": datetime.now(UTC).isoformat()}
-                    with patch.object(agent, "ResearchRun", return_value=ledger), patch.object(experts, "WEB_RESEARCH_LIMITS", limits), patch.object(ledger, "record_usage", record_usage):
+                    with patch.object(agent, "ResearchRun", return_value=ledger), patch.object(web_access, "WEB_RESEARCH_LIMITS", limits), patch.object(ledger, "record_usage", record_usage):
                         graph = agent.make_ndt_agent({"context": context}, app_config=config)
                         try:
                             async with asyncio.timeout(300):

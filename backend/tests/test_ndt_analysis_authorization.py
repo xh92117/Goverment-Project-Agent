@@ -10,10 +10,11 @@ from unittest.mock import AsyncMock
 import pytest
 from langchain_core.messages import HumanMessage
 from sqlalchemy import delete, update
+from app.ndt.worker_context import WorkerExecutionContext
 from test_ndt_sdk_plugins import install_plugin, pinned
-from test_ndt_software import SOFTWARE, software_gateway, upload_pair
+from test_ndt_software import SOFTWARE, software_gateway as software_gateway, upload_pair
 from test_ndt_stage1 import _project_body
-from test_ndt_stage4 import gateway
+from test_ndt_stage4 import gateway as gateway
 
 from app.gateway.auth.models import User
 from app.gateway.auth.repositories.sqlite import SQLiteUserRepository
@@ -22,7 +23,6 @@ from app.ndt.analysis import AnalysisService, AnalysisSubmitRequest
 from app.ndt.analysis import authorization
 from app.ndt.analysis.worker import NativeAnalysisWorker
 from app.ndt.approval_store import ApprovalStore
-from app.ndt.approvals import current_approval_runtime, current_tool_execution_id
 from app.ndt.json_utils import canonical_json_hash
 from app.ndt.models import NdtAnalysisRequestRow, NdtExecutionSnapshotRow, NdtToolExecutionRow
 from app.ndt.software import SoftwareCatalog, SoftwarePreflightRequest, SoftwareService
@@ -70,13 +70,8 @@ async def authority(g, item):
 
 
 async def submit(g, item, runtime, *, key="task"):
-    rt = current_approval_runtime.set(runtime)
-    call = current_tool_execution_id.set("admitted-call")
-    try:
-        return await AnalysisService(ndt_datasets.get_dataset_service()).submit(PROJECT, item.body, key=key, entrypoint="conversation")
-    finally:
-        current_tool_execution_id.reset(call)
-        current_approval_runtime.reset(rt)
+    ctx = WorkerExecutionContext.admitted(runtime, "admitted-call")
+    return await AnalysisService(ndt_datasets.get_dataset_service()).submit(PROJECT, item.body, key=key, entrypoint="conversation", execution=ctx)
 
 
 @pytest.mark.parametrize("change", ["valid", "completed_run", "revoked", "deleted_user", "stopped", "interrupted", "unknown",
@@ -241,8 +236,8 @@ def test_compute_capability_checks_deployed_bytes_without_running_them(tmp_path,
     assert authorization.compute_capability(request)["compute_allowed"] is False
 
 
-@pytest.mark.parametrize("revoke_at", [1, 2])
-def test_each_inline_plugin_preflight_rechecks_identity(software_gateway, tmp_path, monkeypatch, revoke_at):
+@pytest.mark.parametrize("revoke_at,via_submit", [(1, False), (2, False), (1, True)])
+def test_each_inline_plugin_preflight_rechecks_identity(software_gateway, tmp_path, monkeypatch, revoke_at, via_submit):
     g = software_gateway
     item = setup_submission(g, tmp_path, monkeypatch)
     second = upload_pair(g, key="second").json()
@@ -272,13 +267,11 @@ def test_each_inline_plugin_preflight_rechecks_identity(software_gateway, tmp_pa
         body = SoftwarePreflightRequest(software_id="telegraphpole", operation_id="analyze-original",
             software_version=item.body.software_version, package_sha256=item.body.package_sha256,
             inputs=[{name: getattr(item.body, name) for name in ("dataset_id", "dataset_version", "raw_sha256", "input_manifest_sha256")}, pinned(second)])
-        rt = current_approval_runtime.set(runtime)
-        call = current_tool_execution_id.set("admitted-call")
-        try:
-            with pytest.raises(NativeExecutionError, match="execution_authorization_unavailable"):
-                await SoftwareService(ndt_datasets.get_dataset_service()).preflight(PROJECT, body)
-            assert len(calls) == revoke_at - 1
-        finally:
-            current_tool_execution_id.reset(call)
-            current_approval_runtime.reset(rt)
+        ctx = WorkerExecutionContext.admitted(runtime, "admitted-call")
+        with pytest.raises(NativeExecutionError, match="execution_authorization_unavailable"):
+            if via_submit:
+                await submit(g, item, runtime)
+            else:
+                await SoftwareService(ndt_datasets.get_dataset_service()).preflight(PROJECT, body, execution=ctx)
+        assert len(calls) == revoke_at - 1
     asyncio.run(run())
