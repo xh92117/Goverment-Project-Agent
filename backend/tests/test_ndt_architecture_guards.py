@@ -1,12 +1,21 @@
 """Enforce the dependency boundaries established in the orchestration refactor."""
 
 import ast
+import json
+import re
+import sys
+from functools import partial
 from importlib.util import resolve_name
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from test_ndt_stage4 import gateway as gateway
+from test_ndt_stage7 import ndt as ndt
 
 NDT = Path(__file__).resolve().parents[1] / "app" / "ndt"
+ROOT = NDT.parents[2]
 
 
 def parse(path):
@@ -144,3 +153,159 @@ def test_explicit_read_prohibition_cannot_be_widened_by_route():
             "worker_context": ["仅查当前项目试件登记"], "constraints": {"project_reads": ["project", "datasets"]}}
     with pytest.raises(PermissionError):
         project_read_scope({"state": "ready", "goals": [goal]}, ["g1"])
+
+
+def _work_order_literals(path):
+    """Inspect instruction text, including f-string fragments, not internal operation enums."""
+    tree = parse(path)
+    operation_lists = {
+        item for mapping in ast.walk(tree) if isinstance(mapping, ast.Dict)
+        for key, value in zip(mapping.keys, mapping.values, strict=True)
+        if isinstance(key, ast.Constant) and key.value == "required_operations"
+        for item in ast.walk(value) if isinstance(item, ast.List)
+    }
+    for parent in ast.walk(tree):
+        for node in ast.iter_child_nodes(parent):
+            if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+                continue
+            if node.value.isidentifier() and (parent in operation_lists or isinstance(parent, (ast.Compare, ast.Set, ast.IfExp, ast.Subscript))):
+                continue
+            if isinstance(parent, ast.Dict) and (node in parent.keys or node.value.isidentifier() and
+                    all(isinstance(key, ast.Constant) and key.value in {"create", "update"} for key in parent.keys)):
+                continue
+            if isinstance(parent, ast.keyword) and parent.arg == "name":
+                continue
+            yield node.lineno, node.value
+
+
+def test_production_instructions_use_public_tool_names():
+    from app.ndt.roles import READ_ONLY_OPERATIONS
+    from app.ndt.worker_context import WorkerExecutionContext
+    from app.ndt.worker_runner import WorkerConfigurator
+    from deerflow.tools.ndt_protocol import EXPERT_NAMES, EXPERT_TOOLS
+
+    # The v1 ban remains in force even if a mapping is removed from the live registry.
+    retired = (EXPERT_NAMES.keys() - EXPERT_TOOLS.keys()) | {
+        "ndt_action", "draft_read", "draft_create", "draft_update", "software_preflight",
+        "software_sop", "software_catalog", "software_match", "analysis_cancel", "analysis_retry",
+    }
+
+    def check(source, text, *, allow_labels=False):
+        # Exclude qualified fields such as dataset.parameters and versioned schema names.
+        words = set(re.findall(r"(?<![\w-])\w+(?![\w-]|\.[a-zA-Z_])", text, re.ASCII))
+        obsolete = words & retired
+        if allow_labels and text.isascii():
+            # Single English nouns such as project/status/result also occur in diagnostics and field keys.
+            obsolete = {word for word in obsolete if "_" in word or f"{word}(" in text or f"`{word}`" in text
+                        or re.search(rf"\b(?:use|call|invoke|run|tool)\s+{word}\b", text, re.I)}
+        assert not obsolete, (source, obsolete)
+
+    for pattern in ("skills/public/ndt-*/SKILL.md", "configs/ndt-software/**/plugin.json", "configs/ndt-software/**/manifest.json"):
+        paths = sorted(ROOT.glob(pattern))
+        assert paths, pattern
+        for path in paths:
+            text = path.read_text(encoding="utf-8-sig")
+            if path.suffix == ".json":
+                text = json.dumps(json.loads(text), ensure_ascii=False, indent=2)
+            for line, body in enumerate(text.splitlines(), 1):
+                # An SOP step ID (for example "result") is a label, not an instruction.
+                check((path, line), body, allow_labels=path.suffix == ".json" and body.lstrip().startswith('"id":'))
+    for module in ("planning", "inspection_workflow", "document_previews", "experts", "worker_runner"):
+        for line, body in _work_order_literals(NDT / f"{module}.py"):
+            check((module, line), body, allow_labels=True)
+
+    # Operation names in a separate worker's read scope are interpolated at runtime.
+    contract = {"goals": [{"id": "g1", "work_order": "separate"}]}
+    job = SimpleNamespace(expert="temporary", task="", inputs=[], input_goal_ids=["g1"], contract=contract,
+        web_required=False, project_reads=READ_ONLY_OPERATIONS & EXPERT_NAMES.keys(),
+        execution=WorkerExecutionContext(node_contract={"required_operations": []}, approval_runtime=SimpleNamespace(task_contract=contract)),
+        child=SimpleNamespace(info={"budget_goal_ids": ["g1"]}))
+    WorkerConfigurator._bind_phase_inputs(job)
+    assert all(EXPERT_NAMES[op] in job.task for op in job.project_reads)
+    check("project_reads", job.task)
+
+
+def test_injected_readers_survive_every_fixed_expert_skill_policy(monkeypatch):
+    from test_lead_agent_model_resolution import _make_app_config
+
+    import deerflow.subagents as subagents
+    from app.ndt.experts import available_expert_skills, expert_configs, load_expert_prompts
+    from app.ndt.roles import EXPERT_SKILLS
+    from app.ndt.worker_runner import WorkerConfigurator
+
+    # conftest installs an executor stub for isolated imports.
+    monkeypatch.setattr(subagents, "executor", None, raising=False)
+    monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
+    from deerflow.subagents.executor import SubagentExecutor
+
+    app_config = _make_app_config([])
+    available = available_expert_skills(app_config)
+    configs = expert_configs(load_expert_prompts(ROOT / "configs/ndt.experts.yaml"), app_config, available=available)
+    assert configs.keys() == EXPERT_SKILLS.keys() and len(configs) == 6
+    names = ("read_conversation_file", "memory_search", "memory_get", "read_dependency", "read_tool_output")
+    readers = [SimpleNamespace(name=name) for name in names]
+    for role, config in configs.items():
+        skills = [available[name] for name in config.skills]
+        assert {EXPERT_SKILLS[role], "web-research"} <= set(config.skills)
+        assert not SubagentExecutor(config, readers)._apply_skill_allowed_tools(skills), role
+        job = SimpleNamespace(config=config, selected_tools=[])
+        WorkerConfigurator._inject_tools(job, *readers[:-1], generated=[names[-1]])
+        assert set(job.config.system_injected_tools) == set(names), role
+        executor = SubagentExecutor(job.config, [*job.selected_tools, readers[-1]])
+        assert executor._apply_skill_allowed_tools(skills) == readers, role
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pages", [1, 3])
+async def test_report_review_charges_both_ledgers_once_per_page(ndt, tmp_path, monkeypatch, pages):
+    from test_ndt_phase_approvals import setup
+    from test_ndt_report_paging import page_response
+    from test_ndt_report_semantics import SOURCE, request, seed
+
+    from app.ndt.approvals import ApprovalMiddleware
+    from app.ndt.orchestrator import graph
+    from app.ndt.report_review import PAGE_BLOCKS, review_report_handoff
+    from app.ndt.research import ResearchRun
+    from deerflow.config.subagents_config import ResearchBudgetConfig
+
+    _, delivery, _ = await seed(ndt, "\n".join([SOURCE] * ((pages - 1) * PAGE_BLOCKS + 1)))
+    engine, store, control = await setup(tmp_path)
+    try:
+        run = control.research = ResearchRun(ResearchBudgetConfig(max_reserved_tokens=1000, model_call_token_reserve=50),
+            persist_budget=control.persist, budget_policy_version=1)
+        run.before_model_send = control.before_model_send
+        approval = ApprovalMiddleware(control, graph_managed=True)
+        invoke = graph._wrap([approval.awrap_model_call], partial(graph._reserve, run))
+        provider = AsyncMock(side_effect=page_response)
+        monkeypatch.setattr(graph, "_provider", provider)
+        reply = await review_report_handoff(request(), invoke, ndt, delivery, research_run=run, approval_middleware=approval)
+        review = reply.result[-1].additional_kwargs["report_source_review"]
+        assert review["delivery_status"] == "passed", review.get("reason")
+        assert review["pages_expected"] == review["pages_reviewed"] == pages
+        assert provider.await_count == approval.phase_info()["model_calls"] == run.model_calls == pages
+        saved = (await store.snapshot())["runtime"]
+        assert saved["lead"]["model_calls"] == saved["research"]["model_calls"] == pages
+    finally:
+        await engine.dispose()
+
+
+def test_every_native_tool_has_flat_arguments(ndt):
+    from app.ndt.roles import EXPERT_SKILLS
+    from deerflow.tools.ndt_protocol import EXPERT_TOOLS, LEAD_TOOLS
+
+    lead = ndt.lead_tools()
+    experts = [tool for role in EXPERT_SKILLS for tool in ndt.expert_tools(role) if tool.name in EXPERT_TOOLS]
+    assert {tool.name for tool in lead} == LEAD_TOOLS.keys() and len(LEAD_TOOLS) == 5
+    assert {tool.name for tool in experts} == EXPERT_TOOLS.keys() and len(EXPERT_TOOLS) == 27
+    for tool in [*lead, *experts]:
+        properties = tool.args_schema.model_json_schema()["properties"]
+        assert not {"operation", "action", "request"}.intersection(properties), tool.name
+
+
+@pytest.mark.parametrize("module, limit", [
+    ("research.py", 2690), ("approvals.py", 2580), ("planning.py", 2230),
+    ("tools/__init__.py", 2080), ("worker_runner.py", 1560),
+])
+def test_core_module_line_limits(module, limit):
+    lines = len((NDT / module).read_text(encoding="utf-8").splitlines())
+    assert lines <= limit, (module, lines, limit)

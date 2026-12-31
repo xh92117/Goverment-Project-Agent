@@ -238,11 +238,6 @@ def resolve_scope(ctx):
 
 
 async def prepare_intake(ctx):
-    approval = ctx.approval_middleware
-    can_continue = ((not approval or approval.can_additional_model_call()
-                     and approval.phase_info()["model_calls"] + 1 < ctx.control.app_config.subagents.approvals.max_model_calls_per_phase)
-                    and (not ctx.research_run or ctx.research_run.can_continue_work()))
-    answer = "可留空 answer 进入无工具直答。" if can_continue else "请在本次提交中填写 answer。"
     messages = list(ctx.request.messages)
     if inputs := (ctx.task_contract or {}).get("inputs"):
         # Only opaque references issued for this request may be selected by route_request.
@@ -251,7 +246,7 @@ async def prepare_intake(ctx):
                                      + json.dumps(catalog, ensure_ascii=False)))
     ctx.request = select_tools(ctx.request, tools=[ctx.route_tool], tool_choice=ctx.route_tool.name,
         messages=[*messages, HumanMessage(name="goal_intake", content=
-            f"先选择 mode。无需项目、查证、专业判断、额外材料或外部操作的单一普通问答，可用 direct_answer，填写一个 self_contained 的 answer 目标。{answer}"
+            "先选择 mode。无需项目、查证、专业判断、额外材料或外部操作的单一普通问答，可用 direct_answer，填写一个 self_contained 的 answer 目标，并在本次路由的顶层 answer 提交完整非空答复。"
             "必要信息缺失时用 clarify 并填 question。仅询问既有文稿入口时用 document_help。其他请求用 delegate，只填 goals。"
             "每个独立结果各列一个 outcome，一次提交，填写 outcome_basis、need、output、operation。解读材料、核对标准、起草文稿分别列项，用 depends_on 表达依赖。"
             "来源、引文、输出要求和查法用 source_requirement、citation_requirement、output_requirement、execution_method，只填 role、task、for_goals。"
@@ -326,10 +321,6 @@ async def accept_route(ctx):
                 ctx.task_contract = ctx.control.task_contract
             ctx.goals = selected
             if decision.mode == "direct_answer":
-                if not decision.answer:
-                    ctx.next_stage = "direct_answer"
-                    ctx.progress = {"turn": ctx.user_turn_id}
-                    return None
                 ctx.direct = (selected[0], decision.answer)
                 return None
             possible = any(g.need != "unavailable" and (not g.web or ctx.web_search_enabled) for g in selected)
@@ -368,7 +359,9 @@ async def accept_route(ctx):
                 ctx.control.state.setdefault("coordination_audit", []).append({"kind": "route_rejected",
                     "call_id": ctx.message.tool_calls[0].get("id"), "reason": route_error})
             await ctx.control.persist()
-    if not any(c["name"] == ctx.route_tool.name for c in ctx.message.tool_calls):
+    # Missing fields can be corrected. A blocked answer must not trigger another generation.
+    blocked_answer = decision and decision.mode == "direct_answer" and decision.answer and not allowed_text(decision.answer)
+    if blocked_answer or not any(c["name"] == ctx.route_tool.name for c in ctx.message.tool_calls):
         return ModelResponse(result=[AIMessage(content="未通过本轮路由核验。", usage_metadata=ctx.message.usage_metadata, additional_kwargs={
             "ndt_delivery_failed": True, "delegation_delivery_gated": True})])
     return ctx.retry("intake", ctx.message, route_error or "请调用 route_request，仅提交一次结构化路由。")
@@ -378,13 +371,16 @@ def allowed_text(answer):
     return 0 < len(answer) <= 4000 and bool(answer.strip()) and ":::ndt-" not in answer
 
 
-def check_direct_answer(ctx, goals, answer=None):
+def check_direct_answer(ctx, goals, answer):
+    if not allowed_text(answer):
+        raise ValueError("direct_answer 必须在本次路由的 answer 中提交完整非空纯文本答复。")
     contract = ctx.task_contract or {}
+    # Project intake is request-driven. Only standalone sessions pin a specialist mode.
+    standalone_specialist = not ctx.operations and ctx.mode in {"plan", "analysis", "report"}
     if (len(goals) != 1 or ctx.plan_input_reply or ctx.delegated_calls or ctx.tool_history
             or ctx.preview_source or getattr(ctx.operations, "preview_only", False)
             or contract.get("inputs") or contract.get("input_gaps") or getattr(ctx.operations, "conversation_inputs", None)
-            or ctx.mode in {"plan", "analysis", "report"} or ctx.active_inputs[1:]
-            or answer and not allowed_text(answer)):
+            or standalone_specialist or ctx.active_inputs[1:]):
         raise ValueError("该请求需要委派或核验证据。")
     goal = goals[0]
     if (not goal.direct or goal.output != "answer" or goal.operation not in {"read", "compose", "compute"}

@@ -474,7 +474,7 @@ def test_indexed_context_is_bounded_and_failure_never_sends_partial_material(ndt
         else: monkeypatch.setattr("app.ndt.report_review.MAX_CONTEXT_CHARS", 50)
         monkeypatch.setattr("app.ndt.report_review.load_report_context", AsyncMock(return_value=context))
         handler = AsyncMock()
-        result = (await review_report_handoff(request(), handler, ndt, delivery)).result[0]
+        result = (await review_report_handoff(request(), handler, ndt, delivery, allow_paging=False)).result[0]
         assert result.additional_kwargs[TOOL_NAME]["status"] == "unreviewed" and handler.await_count == 0
         assert result.usage_metadata["total_tokens"] == 0
     asyncio.run(run())

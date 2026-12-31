@@ -378,12 +378,15 @@ async def accept_dispatch(ctx, *, revisions_only=False):
                 ctx.feedback["dispatch"] = feedback
             else:
                 ctx.feedback.pop("dispatch", None)
-            # Keep the exact bounded arguments as the sole provider representation.
-            metadata = {k: v for k, v in ctx.message.additional_kwargs.items()
-                        if k not in {"tool_calls", "function_call"} and not k.startswith("ndt_")}
-            return ModelResponse(result=[ctx.message.model_copy(update={"content": "", "tool_calls": calls, "invalid_tool_calls": [],
-                "additional_kwargs": {**metadata, "ndt_delivery_validated": True, "ndt_dispatch_scope": ctx.scope_key,
-                    **({"ndt_plan_takeovers": plan_takeovers} if plan_takeovers else {})}})], structured_response=ctx.response.structured_response)
+            # Replay signatures only for accepted IDs. The typed calls supply the bound arguments.
+            message = clone_ai_message_with_tool_calls(ctx.message, calls, content="")
+            message.invalid_tool_calls = []
+            message.additional_kwargs = {k: v for k, v in message.additional_kwargs.items()
+                                         if k != "function_call" and not k.startswith("ndt_")}
+            message.additional_kwargs.update(ndt_delivery_validated=True, ndt_dispatch_scope=ctx.scope_key)
+            if plan_takeovers:
+                message.additional_kwargs["ndt_plan_takeovers"] = plan_takeovers
+            return ModelResponse(result=[message], structured_response=ctx.response.structured_response)
         if feedback:
             return await retry_coordination(ctx, ctx.message, feedback)
     return None

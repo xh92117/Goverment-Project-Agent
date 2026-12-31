@@ -6,7 +6,7 @@
   "version": "1.5.0",
   "adapter_id": "telegraphpole-cli-v1",
   "skill_name": "ndt-data-validation",
-  "skill_sha256": "4283d7f938ee3cca593e830795ce813a44b3a534ab247d576dbc912912d1c9c4",
+  "skill_sha256": "d4b9a4e6c99ef6403995679d12034affc892dab79c25e928fc2d20bdc26cded9",
   "platforms": [
     "windows",
     "linux"
@@ -84,7 +84,7 @@
         {
           "id": "input",
           "title": "核对成对原件",
-          "instruction": "读取 dataset 摘要并固定版本、BIN hash 和 input_manifest_sha256；必须有同名 BIN/OAC3。结构校验通过仅证明声明的记录与文件大小吻合，不证明采样单位或工程有效性。"
+          "instruction": "用 get_dataset 读取摘要并固定版本、BIN hash 和 input_manifest_sha256。必须有同名 BIN/OAC3。结构校验通过仅证明声明的记录与文件大小吻合，不证明采样单位或工程有效性。"
         },
         {
           "id": "parameters",
@@ -94,17 +94,17 @@
         {
           "id": "preflight",
           "title": "检查执行条件",
-          "instruction": "调用 software_preflight，逐项核对输入、运行环境及验收阻塞项。can_submit=false 时返回具体原因，不尝试宿主命令、不猜测配方，也不创建虚假执行任务。"
+          "instruction": "调用 preflight_software，逐项核对输入、运行环境及验收阻塞项。can_submit=false 时返回具体原因，不尝试宿主命令、不猜测配方，也不创建虚假执行任务。"
         },
         {
           "id": "run",
           "title": "提交与跟踪",
-          "instruction": "can_submit=true 且任务要求执行时，使用目录中的 recipe_id/recipe_version，以及软件版本、包 hash、数据版本和双文件摘要调用 submit；幂等键在不确定失败时复用。用 status 查询真实状态，analysis_cancel 请求取消后须等待 cancelled；失败或取消可用 analysis_retry 创建新任务。"
+          "instruction": "can_submit=true 且任务要求执行时，使用目录中的 recipe_id/recipe_version，以及软件版本、包 hash、数据版本和双文件摘要调用 submit_analysis。幂等键在不确定失败时复用。用 get_analysis_status 查询真实状态，调用 cancel_analysis 请求取消后须等待 cancelled。失败或取消可用 retry_analysis 创建新任务。"
         },
         {
           "id": "result",
           "title": "核查软件结果",
-          "instruction": "succeeded 只表示此版本 SDK 返回且保存了符合格式的原始结果。用 result 读取保存的厂商字段、警示与溯源；保留 Fcu/fB/fL/finclination 等原字段名和数值，单位未经确认不得推断物理含义、换算或声称数值已验收。读取不到结果时不得生成检测数值。"
+          "instruction": "succeeded 只表示此版本 SDK 返回且保存了符合格式的原始结果。用 get_analysis_result 读取保存的厂商字段、警示与溯源。保留 Fcu/fB/fL/finclination 等原字段名和数值，单位未经确认不得推断物理含义、换算或声称数值已验收。读取不到结果时不得生成检测数值。"
         },
         {
           "id": "deliver",

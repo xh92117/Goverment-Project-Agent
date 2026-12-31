@@ -40,6 +40,63 @@ async def execute(graph, *, messages=None, modes=None, controller=None, interrup
     return record, trace
 
 
+@pytest.mark.asyncio
+async def test_direct_answer_is_charged_once_with_spare_model_budget(tmp_path):
+    from test_ndt_orchestrator_graph import Lead, route_request
+    from test_ndt_task_contract import controller
+
+    from app.ndt.approvals import ApprovalMiddleware
+    from app.ndt.orchestrator.graph import build_ndt_orchestrator
+    from app.ndt.orchestrator.protocols import SUBMIT_TOOL
+    from deerflow.agents.middlewares.token_usage_middleware import TokenUsageMiddleware
+
+    question, answer = "什么是会议纪要？", "会议纪要记录会议的讨论和决定。"
+    engine, _, control, human = await controller(tmp_path, question)
+    try:
+        admission = ApprovalMiddleware(control, delivery_tool=SUBMIT_TOOL)
+        control.app_config.subagents.approvals.max_model_calls_per_phase = 3
+        model = Lead(responses=[route_request(question, answer=answer)])
+        graph = build_ndt_orchestrator(model=model, tools=[ask_clarification_tool],
+            middleware=[admission, TokenUsageMiddleware()], approval_middleware=admission,
+            checkpointer=InMemorySaver(), interrupt_after=["intake"])
+        config = {"configurable": {"thread_id": control.store.thread_id}}
+        paused = await graph.ainvoke({"messages": [human]}, config=config)
+        assert paused["ndt_stage"] == "direct_answer" and paused["ndt_continue"]
+        assert not paused["messages"][-1].text
+        state = await graph.ainvoke(None, config=config)
+        assert admission.phase_info()["model_calls"] == len(model.captured) == 1
+        assert model.bindings == [["route_request"]]
+        assert state["messages"][-1].text == answer
+        assert state["ndt_stage"] == "done" and not state["ndt_continue"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank", ["", "   "])
+async def test_empty_direct_route_can_only_correct_the_route(blank):
+    from test_ndt_orchestrator_graph import build, route_request
+
+    question, answer = "什么是会议纪要？", "会议纪要记录会议的讨论和决定。"
+    invalid = route_request(question, answer=answer)
+    invalid.tool_calls[0]["args"]["answer"] = blank
+    model, graph = build([invalid, route_request(question, answer=answer, call_id="corrected")], [])
+    result = await graph.ainvoke({"messages": [HumanMessage(content=question)]})
+    assert result["ndt_retry_counts"] == {"intake": 1}
+    assert model.bindings == [["route_request"], ["route_request"]]
+    assert result["messages"][-1].text == answer
+
+
+@pytest.mark.asyncio
+async def test_missing_direct_checkpoint_cannot_start_another_model_call():
+    from app.ndt.orchestrator.delivery import direct_answer
+
+    ctx = SimpleNamespace(direct=None, invoke=AsyncMock())
+    result = await direct_answer(ctx)
+    assert result.result[-1].additional_kwargs["ndt_delivery_failed"]
+    ctx.invoke.assert_not_awaited()
+
+
 @pytest.mark.parametrize("modes", [["messages"], ["values"], ["messages", "updates", "custom"]])
 def test_empty_final_keeps_completed_tool_and_persists_visible_failure(modes):
     calls = []

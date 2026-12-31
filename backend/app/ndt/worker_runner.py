@@ -651,12 +651,19 @@ class WorkerConfigurator:
                 lead=False,
                 recall_names=self.tool_names if self.expert == "temporary" else self.env.recall_names,
             )
-            self.selected_tools.extend(self.child_context.tools)
             if self.child_context.tools:
                 self.instructions.append(MEMORY_POLICY)
-                self.config = replace(
-                    self.config, tools=list(dict.fromkeys([*(self.config.tools or []), *(tool.name for tool in self.child_context.tools)]))
-                )
+                self._inject_tools(*self.child_context.tools)
+
+    def _inject_tools(self, *tools, generated=()):
+        """Register only this assignment's readers. Middleware creates generated tools after filtering."""
+        self.selected_tools.extend(tools)
+        names = [*(tool.name for tool in tools), *generated]
+        self.config = replace(
+            self.config,
+            tools=list(dict.fromkeys([*(self.config.tools or []), *names])),
+            system_injected_tools=tuple(dict.fromkeys([*self.config.system_injected_tools, *names])),
+        )
 
     async def bind_inputs(self):
         from app.ndt.task_contract import assigned_web_urls
@@ -684,23 +691,20 @@ class WorkerConfigurator:
                 self.config = replace(self.config, tools=[name for name in self.config.tools or () if name not in excluded])
             if (
                 self.inputs
-                and self.execution.node_contract is None
-                and (self.attachment_only or self.expert != "temporary")
+                and (self.expert != "temporary" or (self.attachment_only and self.execution.node_contract is None))
                 and all(tool.name != "read_conversation_file" for tool in self.selected_tools)
             ):
                 from app.ndt.conversation_files import read_conversation_file
 
-                self.selected_tools.append(read_conversation_file)
-                self.config = replace(self.config, tools=list(dict.fromkeys([*(self.config.tools or []), read_conversation_file.name])))
+                self._inject_tools(read_conversation_file)
         self.mcp_tool_names = {tool.name for tool in self.selected_tools if is_mcp_tool(tool)}
         self.mcp_enabled = bool(self.mcp_tool_names)
         self.output_read_tools = [READ_TOOL_OUTPUT] if self.mcp_enabled else []
         self.upstream = self.execution.dependency_reader if self.composition is None else None
         if self.composition is not None and self.selected_tools:
             raise PermissionError("Composition cannot receive additional tools")
-        if self.upstream is not None:
-            self.selected_tools.append(self.upstream)
-            self.config = replace(self.config, tools=[*(self.config.tools or []), self.upstream.name])
+        if self.upstream is not None or self.output_read_tools:
+            self._inject_tools(*([self.upstream] if self.upstream is not None else []), generated=self.output_read_tools)
 
     def _bind_phase_inputs(self):
         if self.child.info["budget_goal_ids"] != self.input_goal_ids:
@@ -721,7 +725,8 @@ class WorkerConfigurator:
             )
             if self.project_reads:
                 self.task += (
-                    "\n本岗位仅负责 " + "、".join(sorted(self.project_reads)) + " 查询。共同限制中的其他来源不属于本岗位，不列为待补事项。"
+                    "\n本岗位仅负责 " + "、".join(sorted(EXPERT_NAMES.get(op, op) for op in self.project_reads))
+                    + " 查询。共同限制中的其他来源不属于本岗位，不列为待补事项。"
                     "把字段含义、实际数值和必要限制写入正文，未要求的系统标识、接口字段名和操作名只放在 summary。"
                 )
         elif self.dependency_only:

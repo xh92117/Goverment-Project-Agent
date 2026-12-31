@@ -11,12 +11,16 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 from pydantic import ValidationError
 from test_ndt_gateway_task_authorization import environment
+from test_ndt_stage4 import gateway as gateway
+from test_ndt_stage7 import ndt as ndt
 
 from app.gateway import approval_service, deps, internal_auth, services
 from app.gateway.auth_middleware import AuthMiddleware
 from app.gateway.routers import runs, thread_runs, threads
 from app.ndt.approval_store import ApprovalConflict, ApprovalStore
-from app.ndt.approvals import policy_digest
+from app.ndt.approvals import digest, policy_digest
+from app.ndt.roles import EXPERT_SKILLS
+from app.ndt.tool_protocol import action_call, action_of
 from deerflow.config.app_config import AppConfig
 from deerflow.persistence.models.run_event import RunEventRow
 from deerflow.persistence.run.model import RunRow
@@ -25,6 +29,7 @@ from deerflow.runtime import RunManager, RunStatus
 from deerflow.runtime.events.store.db import DbRunEventStore
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.user_context import reset_current_user, set_current_user
+from deerflow.tools.ndt_protocol import EXPERT_TOOLS, LEAD_TOOLS
 
 BUNDLES = ("authorization-v1", "coordination-v1")
 KEY = "ndt_new_run_bundle"
@@ -37,6 +42,37 @@ INGRESSES = [
     ("internal", "/api/threads/thread/runs/wait"),
     ("internal", "/api/threads/thread/runs/stream"),
 ]
+
+
+def test_model_visible_commands_have_no_internal_envelope(ndt):
+    expert = {tool.name: tool for role in EXPERT_SKILLS for tool in ndt.expert_tools(role) if tool.name in EXPERT_TOOLS}
+    lead = {tool.name: tool for tool in ndt.lead_tools()}
+    assert expert.keys() == EXPERT_TOOLS.keys() and len(expert) == 27
+    assert lead.keys() == LEAD_TOOLS.keys() and len(lead) == 5
+    for tool in (*expert.values(), *lead.values()):
+        properties = tool.tool_call_schema.model_json_schema()["properties"]
+        assert not {"operation", "action", "request", "runtime"}.intersection(properties), tool.name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["calculate_demo", "check_demo_input"])
+async def test_demo_wire_round_trips_to_internal_request(ndt, monkeypatch, name):
+    tool = next(t for t in ndt.expert_tools("ndt-data-analyst") if t.name == name)
+    args = {"dataset_id": "sample", "dataset_version": 1, "raw_sha256": "a" * 64, "input_format": "pile-round-trip-csv-v1"}
+    if name == "calculate_demo":
+        args["source_plan_version_id"] = "version"
+    action = {"operation": EXPERT_TOOLS[name], "request": args}
+    call = action_call(action, "demo")
+    assert call == {"name": name, "id": "demo", "args": args}
+    assert action_of(call) == action
+    with pytest.raises(ValidationError):
+        tool.args_schema.model_validate({"request": args})
+    dispatch = AsyncMock(return_value={})
+    monkeypatch.setattr(ndt, "dispatch", dispatch)
+    assert (await tool.ainvoke(args))["state"] == "succeeded"
+    assert dispatch.await_args.args[0].model_dump(mode="json") == action
+    receipt, = await ndt.trace()
+    assert receipt["references"]["action_arguments_sha256"] == digest(action)
 
 
 def body_for(**kwargs):

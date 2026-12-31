@@ -1,10 +1,12 @@
 ---
 name: ndt-policy-research
 description: 查找并核对检测相关政策和监管文件的官方原文、地区、日期及适用条件。
-allowed-tools: [get_project, list_actions, list_deliverables, read_draft, read_dependency, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
+allowed-tools: [get_project, list_actions, list_deliverables, read_draft, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
 ---
 
 # 政策检索
+
+仅在本工单提供对应工具时读取已绑定的会话附件、上游交付和工具输出。工程记忆只作背景，须另行核验。
 
 先明确地区、事项和所需时点。只用公开的概括性关键词搜索，不发送项目名称、客户资料、原始检测数据或凭据。
 

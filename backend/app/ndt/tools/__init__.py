@@ -7,6 +7,7 @@ import logging
 import time
 from datetime import date
 from functools import reduce, wraps
+from inspect import getmembers, iscoroutinefunction
 from operator import or_
 from pathlib import PureWindowsPath
 from typing import Annotated, Any, Literal, get_args
@@ -719,23 +720,41 @@ def _on_project_loop(method):
     @wraps(method)
     async def invoke(self, *args, **kwargs):
         loop = self._project_loop
-        if loop is None or asyncio.get_running_loop() is loop:
+        if loop is None or loop.is_closed() or asyncio.get_running_loop() is loop:
             return await method(self, *args, **kwargs)
+        if not loop.is_running():
+            raise RuntimeError("The project owner loop is not running")
         future = asyncio.run_coroutine_threadsafe(method(self, *args, **kwargs), loop)
         return await asyncio.wrap_future(future)
     return invoke
 
 
+def _project_api(cls):
+    """Route every public async entry point, including inherited plan operations."""
+    for name, method in getmembers(cls, iscoroutinefunction):
+        if not name.startswith("_"):
+            setattr(cls, name, _on_project_loop(method))
+    return cls
+
+
+@_project_api
+class _ProjectPlanStore(PlanStore):
+    @property
+    def _project_loop(self):
+        return self._tools._project_loop
+
+
+@_project_api
 class NdtTools:
+    @property
+    def _project_loop(self):
+        return self._delegation_state.owner_loop
+
     def __init__(self, datasets, session_factory, *, thread_id: str, project_id: str,
                  conversation_inputs: ConversationInputs | None = None, expert_role: ExpertName | None = None,
                  preview_only: bool = False, assigned_operations=None,
                  assigned_document_acceptance: PlanDocumentAcceptance | None = None,
                  assigned_report_source: ReportAnalysisSource | None = None):
-        try:
-            self._project_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self._project_loop = None  # Synchronous legacy callers do not share a live loop.
         self.datasets = datasets
         self.sf = session_factory
         self.owner = datasets.owner
@@ -781,16 +800,20 @@ class NdtTools:
         self.standard_search_calls = 0
         self.standard_evidence_count = 0
         self.standard_generations: dict[str, str | None] = {}
-        self.plan_store = PlanStore(session_factory, owner=self.owner, thread_id=thread_id, project_id=project_id)
+        self.plan_store = _ProjectPlanStore(session_factory, owner=self.owner, thread_id=thread_id, project_id=project_id)
+        self.plan_store._tools = self
+        try:
+            self._delegation_state.owner_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._delegation_state.owner_loop = None  # Synchronous construction defers ownership to bind().
 
-    @_on_project_loop
     async def authorize(self):
         if str(require_current_user().id) != self.owner:
             raise PermissionError("NDT identity mismatch")
         return await self.datasets.projects.get_project(self.project_id)
 
-    @_on_project_loop
     async def bind(self, *, has_history=False):
+        self._delegation_state.owner_loop = asyncio.get_running_loop()
         await self.authorize()
         async with self.sf() as session:
             row = await session.get(NdtAgentThreadRow, (self.owner, self.thread_id))
@@ -807,7 +830,6 @@ class NdtTools:
             if row is None or row.project_id != self.project_id:
                 raise NdtConflictError("NDT conversation belongs to another project.")
 
-    @_on_project_loop
     async def quality_dataset_labels(self, handoffs):
         from app.ndt.expert_handoff import Analysis
 
@@ -850,7 +872,6 @@ class NdtTools:
         """Latest action rows for existing in-process consumers."""
         return (await self.trace_page())["items"]
 
-    @_on_project_loop
     async def trace_page(self, *, limit=100, cursor=None):
         async with self.sf() as session:
             query = select(NdtActionRow).where(NdtActionRow.owner_user_id == self.owner, NdtActionRow.project_id == self.project_id,
@@ -866,7 +887,6 @@ class NdtTools:
             return {"items": [{key: getattr(row, key) for key in fields} for row in rows[:limit]],
                     "next_cursor": rows[limit - 1].action_id if len(rows) > limit else None}
 
-    @_on_project_loop
     async def revalidate_evidence(self):
         """Reject historical context when evidence access or observed status changes."""
         await self.authorize()
@@ -912,7 +932,6 @@ class NdtTools:
             # These actions will be excluded only together with a checkpoint context reset.
             raise EvidenceContextInvalid([action_id for action_id, _ in rows]) from exc
 
-    @_on_project_loop
     async def approval_binding(self, action):
         """Read current domain versions before approving or replaying an effect."""
         action = ActionInput(action=action).action
@@ -970,7 +989,6 @@ class NdtTools:
                     binding["display"].append("本次委派锁定的知识库模板")
         return binding
 
-    @_on_project_loop
     async def check_action_permissions(self, action, *, allowed_operations=None, draft_kind=None):
         action = ActionInput(action=action).action
         if self.preview_only and action.operation not in PREVIEW_OPERATIONS:
@@ -1067,7 +1085,6 @@ class NdtTools:
                 return
         raise PermissionError("发布绑定分析结果需要用户授权。")
 
-    @_on_project_loop
     async def reconcile_approval_call(self, action, call_id, *, runtime=None):
         from app.ndt.approvals import digest
         await self.authorize()
@@ -1185,7 +1202,6 @@ class NdtTools:
             raise PlanDraftValidationError("上游标准原文、效力或访问权限已变化，请重新核验该标准后再保存。",
                                            code="plan_standard_evidence_changed", repairable=False)
 
-    @_on_project_loop
     async def preflight_draft(self, action):
         normalized = ActionInput(action=action).action
         await self.check_action_permissions(action)
@@ -1196,7 +1212,6 @@ class NdtTools:
             return exc
         return await self._preflight_report(normalized)
 
-    @_on_project_loop
     async def preflight_report(self, action):
         """Return only confirmed input failures; unavailable checks fail closed."""
         action = ActionInput(action=action).action
@@ -1212,7 +1227,6 @@ class NdtTools:
             return exc
         return None
 
-    @_on_project_loop
     async def execute(self, action, *, allowed_operations=None, runtime=None, preflight_error=None):
         from app.ndt.approvals import digest
         from langgraph.errors import GraphBubbleUp
@@ -1390,7 +1404,6 @@ class NdtTools:
                 output["expert_handoff"] = build_expert_handoff(failure, scope).model_dump(mode="json", exclude_none=True)
         return output
 
-    @_on_project_loop
     async def report_delivery_from_messages(self, messages):
         """Use this turn's tool identities to re-read scoped server audit, not model claims."""
         from langchain_core.messages import HumanMessage, ToolMessage
@@ -1434,7 +1447,6 @@ class NdtTools:
         reviewed = await self.review_report_delivery({"delegation_receipt": {"actions": actions}})
         return reviewed.get("report_delivery")
 
-    @_on_project_loop
     async def review_report_delivery(self, response):
         """Re-read saved full versions at handoff, including cached child results."""
         actions = response.get("delegation_receipt", {}).get("actions", [])
@@ -1530,8 +1542,9 @@ class NdtTools:
         skill = (self.software_skills or {}).get(name)
         if skill is None or skill.category != SkillCategory.PUBLIC or not skill.enabled:
             raise ExpertSkillUnavailable(f"软件所需的公用 SOP 技能 {name} 缺失或未启用。")
-        if "ndt_action" not in (skill.allowed_tools or []):
-            raise ExpertSkillUnavailable(f"软件 SOP 技能 {name} 未声明 ndt_action 工具。")
+        required = {"get_software_sop", "preflight_software", "submit_analysis"}
+        if missing := required - set(skill.allowed_tools or ()):
+            raise ExpertSkillUnavailable(f"软件 SOP 技能 {name} 未声明必需工具 {', '.join(sorted(missing))}。")
         return skill
 
     def _read_software_skill(self, name: str | None, refs: dict, expected_sha256: str | None = None) -> str:

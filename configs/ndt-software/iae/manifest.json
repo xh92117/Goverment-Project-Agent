@@ -6,7 +6,7 @@
   "version": "1.0.0",
   "adapter_id": "iae-native-cli-v1",
   "skill_name": "ndt-iae-impact-echo",
-  "skill_sha256": "e19bf6d7c59510aa8bdcedb02d45a8dd654de5de219e6d8727df012ac9665db7",
+  "skill_sha256": "da912c39e1108f3c1302c986b07bfac9131c75b318aea5ec39605b3b5302f747",
   "platforms": ["windows"],
   "input_extensions": [".bin", ".oac3"],
   "operations": [
@@ -48,7 +48,7 @@
         {
           "id": "input",
           "title": "核对成对原件",
-          "instruction": "核对同名 BIN 和 OAC3、IAE 文件结构、数据版本及输入摘要。只有一件时保留项目内原件并请用户补齐同名文件。"
+          "instruction": "用 get_dataset 核对同名 BIN 和 OAC3、IAE 文件结构、数据版本及输入摘要。只有一件时保留项目内原件并请用户补齐同名文件。"
         },
         {
           "id": "parameters",
@@ -58,12 +58,12 @@
         {
           "id": "preflight",
           "title": "预检与提交",
-          "instruction": "固定软件版本、SOP 版本、清单摘要和数据版本。检查入参、项目方法、执行环境和授权。can_submit=true 后按组提交，一组原件对应一个任务。"
+          "instruction": "固定软件版本、SOP 版本、清单摘要和数据版本。调用 preflight_software 检查入参、项目方法、执行环境和授权。can_submit=true 后按组调用 submit_analysis，一组原件对应一个任务。"
         },
         {
           "id": "result",
           "title": "核对任务和图件",
-          "instruction": "通过任务 ID 查真实状态，成功后读取原始 BMP 和 PNG 预览及参数来源。报告使用已发布的图件。厚度、缺陷与工程判定需相应数值和参考依据。"
+          "instruction": "用 get_analysis_status 按任务 ID 查询真实状态，成功后用 get_analysis_result 读取原始 BMP 和 PNG 预览及参数来源。报告使用已发布的图件。厚度、缺陷与工程判定需相应数值和参考依据。"
         }
       ]
     }

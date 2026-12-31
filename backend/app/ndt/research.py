@@ -24,11 +24,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from deerflow.tools.ndt_protocol import LEAD_MESSAGES
 from app.ndt.delivery_goals import (
-    catalog_record_identifier,
-    catalog_record_identifies,
-    quoted_catalog_fields,
-    samr_detail_heading_fields,
-    standard_catalog_fields,
+    catalog_record_identifier, catalog_record_identifies, quoted_catalog_fields,
+    samr_detail_heading_fields, standard_catalog_fields,
 )
 from app.ndt.model_call import ServerResponse, bind_tool_schema, lock_tool, locked_tool, response_body, select_tools, unsent_response
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
@@ -43,9 +40,7 @@ _STANDARD_CATALOG_DETAILS = {
     "openstd.samr.gov.cn": {"/bzgk/std/newGbInfo", "/bzgk/gb/newGbInfo"},
     "std.samr.gov.cn": {"/gb/search/gbDetailed"},
 }
-_NATIONAL_STANDARD_DETAIL = re.compile(
-    r"(?:国家标准(?:的)?(?:官方(?:网站|平台)?|官网)|全国标准信息公共服务平台)(?:的)?(?:标准)?详情页"
-)
+_NATIONAL_STANDARD_DETAIL = re.compile(r"(?:国家标准(?:的)?(?:官方(?:网站|平台)?|官网)|全国标准信息公共服务平台)(?:的)?(?:标准)?详情页")
 _DETAIL_WEB_ACTION = r"(?:查阅|查找|打开|读取|访问|使用|引用|附上?|给出|提供|列出|注明|查看|查|用|通过|从|在|依据|根据|以)"
 _DETAIL_WEB_INTENT = re.compile(rf"(?:{_DETAIL_WEB_ACTION}\s*(?:(?:对应|所选)的?|该)?|^交付要求（source）：)\s*$")
 _DETAIL_WEB_OPTIONAL = re.compile(rf"(?:不用|不必|无需|不需要|不要|不要求|不限于|不限定)\s*{_DETAIL_WEB_ACTION}?\s*$")

@@ -356,17 +356,28 @@ def review_pages(material):
     return pages
 
 
-async def review_report_handoff(request, handler, operations, delivery, *, research_run=None, approval_middleware=None, additional_call=False):
+async def _admit_review_page(handler, request, run, approval, *, lead):
+    """A raw provider inside an existing admission cannot book its own extra pages."""
+    attempt = run.reserve_model_attempt(lead=lead)
+    if attempt is None:
+        return None
+    send = partial(run.invoke_reserved, attempt, partial(handler, request))
+    if approval is None:
+        return await send()
+    return await approval.control.invoke_phase_model(approval.phase_info(), send)
+
+
+async def review_report_handoff(request, handler, operations, delivery, *, research_run=None, approval_middleware=None,
+                                allow_paging: bool = True, parallel_delivery: bool = False):
     """Return the version-bound report verdict and its display summary."""
     context = None
-    paging = research_run is not None and research_run.has_active_model_admission()
     pages = []
     try:
-        context = await load_report_context(operations, delivery, allow_paging=paging)
-        material = review_material(context, max_chars=MAX_PAGED_CONTEXT_CHARS if paging else None,
-                                   max_blocks=MAX_REVIEW_PAGES * PAGE_BLOCKS if paging else 512)
-        if paging and (sum(len(r["blocks"]) for r in material["reports"]) > PAGE_BLOCKS
-                       or len(json.dumps(material, ensure_ascii=False)) > MAX_CONTEXT_CHARS):
+        context = await load_report_context(operations, delivery, allow_paging=allow_paging)
+        material = review_material(context, max_chars=MAX_PAGED_CONTEXT_CHARS if allow_paging else None,
+                                   max_blocks=MAX_REVIEW_PAGES * PAGE_BLOCKS if allow_paging else 512)
+        if allow_paging and (sum(len(r["blocks"]) for r in material["reports"]) > PAGE_BLOCKS
+                             or len(json.dumps(material, ensure_ascii=False)) > MAX_CONTEXT_CHARS):
             pages = review_pages(material)
         else:
             pages = [(None, None, material)]
@@ -419,12 +430,15 @@ async def review_report_handoff(request, handler, operations, delivery, *, resea
             "versions": [{k: r[k] for k in ("deliverable_id", "version_id", "content_hash")} for r in context["reports"]]}
         merged = [{"report_index": index, "checks": []} for index in range(len(context["reports"]))]
         boundaries = []
+        # The graph handler admits every page. An enclosing legacy admission
+        # covers the final delivery if there is one, otherwise the first page.
+        outer_admission = research_run is not None and research_run.has_active_model_admission()
         for page_number, (report_index, indices, page_material) in enumerate(pages):
             # Recheck permission and immutable versions before each additional
             # send as well as after every response. One changed source voids all.
             if page_number:
                 try:
-                    if (await load_report_context(operations, delivery, allow_paging=paging))["context_hash"] != context["context_hash"]:
+                    if (await load_report_context(operations, delivery, allow_paging=allow_paging))["context_hash"] != context["context_hash"]:
                         result["reason"] = "source_context_changed"
                         break
                 except Exception:
@@ -436,28 +450,25 @@ async def review_report_handoff(request, handler, operations, delivery, *, resea
                 system_message=SystemMessage(content=prompt + ("本次只复核提供的固定版本页面，不推断未见页面；服务端核对所有页覆盖后统一交付。" if len(pages) > 1 else "")),
                 messages=[HumanMessage(content=json.dumps(payload, ensure_ascii=False), name="report_source_context")],
                 model_settings={**request.model_settings, "stream": False})
-            if page_number or additional_call:
+            use_outer = outer_admission and not parallel_delivery and page_number == 0
+            if not use_outer:
                 if approval_middleware is not None:
-                    control = approval_middleware.control
                     if research_run is None or research_run.before_model_send is None:
-                        await control.before_model_send()
+                        await approval_middleware.control.before_model_send()
                     if not approval_middleware.can_additional_model_call():
                         result["reason"] = "review_phase_blocked"
                         break
-                send_page = partial(handler, page_request)
-                if research_run is not None:
-                    attempt = research_run.reserve_model_attempt(lead=page_number == 0)
-                    if attempt is None:
-                        result["reason"] = "review_budget_exhausted"
-                        break
-                    send_page = partial(research_run.invoke_reserved, attempt, send_page)
-                if approval_middleware is None:
-                    response = await send_page()
-                else:
-                    response = await control.invoke_phase_model(approval_middleware.phase_info(), send_page)
+                if research_run is not None and not research_run.can_continue_work():
+                    result["reason"] = "review_budget_exhausted"
+                    break
+            if outer_admission and not use_outer:
+                response = await _admit_review_page(handler, page_request, research_run, approval_middleware, lead=page_number == 0)
+                if response is None:
+                    result["reason"] = "review_budget_exhausted"
+                    break
             else:
                 response = await handler(page_request)
-                if len(pages) > 1:
+                if use_outer and len(pages) > 1:
                     await research_run.settle_current_model_response(response)
             message = response.result[-1] if response.result and isinstance(response.result[-1], AIMessage) else AIMessage(content="")
             responses.append(message)
@@ -466,7 +477,7 @@ async def review_report_handoff(request, handler, operations, delivery, *, resea
                     raise ValueError("Expected one complete review response")
                 page_context = context if report_index is None else {"reports": [context["reports"][report_index]]}
                 parsed = validate_review(message.tool_calls[0]["args"], page_context, material=page_material)
-                if (await load_report_context(operations, delivery, allow_paging=paging))["context_hash"] != context["context_hash"]:
+                if (await load_report_context(operations, delivery, allow_paging=allow_paging))["context_hash"] != context["context_hash"]:
                     result["reason"] = "source_context_changed"
                     break
                 if report_index is None:

@@ -81,7 +81,7 @@ def _public_composition(runtime, control, research, *, expert, task, role, tool_
 
 
 _PROJECT_REGISTRATION_POLICY = (
-    "当交付依赖项目检测方法或登记试件时，用 project 操作读取本项目 registered_inputs。"
+    "当交付依赖项目检测方法或登记试件时，用 get_project 读取本项目 registered_inputs。"
     "方法为 confirmed 表示使用者登记，legacy 表示历史登记且确认来源未知，unset 表示待确认。"
     "登记仅说明拟用方法和试件范围。实际检测方法、观测和发布状态需要独立的来源。"
     "按本次任务指定的试件范围交付。仅在使用者明确要求全部登记试件时，把已确认的完整登记清单用于逐项核对。"
@@ -182,13 +182,13 @@ def _document_task(task, expert, review_target_ids, review_documents, document_a
     if preview_source is not None and expert == "ndt-report-writer":
         task += "\n" + preview_source.read_instruction()
         if any("section" in document for document in review_documents):
-            task += ("\n存在 section 时，只核验指定章节。使用该章节 start 作为 draft_read 的 offset，"
+            task += ("\n存在 section 时，只核验指定章节。使用该章节 start 作为 read_draft 的 offset，"
                      "按返回的 next_offset 读到 end，end 为不含终点的原文字符位置。"
                      "不得把章节结论扩大为整稿结论。section.issue 表示当前版本无法按该标题定位。")
     if document_acceptance and document_acceptance.kind == "plan" and document_acceptance.required_rows:
         task += "\n保存前逐项核对受检对象表。编号应完整填写在试件编号列，每项一行。"
         if document_acceptance.registered_specimen_scope:
-            task += "使用 project 查询登记的完整试件清单。"
+            task += "使用 get_project 查询登记的完整试件清单。"
     if document_acceptance and document_acceptance.kind == "report" and document_acceptance.intent == "preview":
         task += ("\n交回未保存的可编辑报告正文。没有已发布的检测结果时，仍可交付现有事实支持的报告框架，"
                  "把结果、分析、结论留待补充，不能把摘要当作正文。")

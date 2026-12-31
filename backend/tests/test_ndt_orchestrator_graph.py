@@ -80,8 +80,8 @@ def test_one_call_direct_answer_has_no_tool_roundtrip_or_private_state_in_public
 @pytest.mark.parametrize("unsafe", [False, True])
 async def test_gateway_publishes_only_once_after_provider_finishes(monkeypatch, unsafe):
     question = "如何组织会议？"
-    route = route_request(question)
-    route.tool_calls[0]["args"]["mode"] = "direct_answer"
+    answer = ":::ndt-document" if unsafe else "先明确会议目标。再确定参会人。"
+    route = route_request(question, answer=answer)
     events, observed = [], []
     publish = MemoryStreamBridge.publish
 
@@ -98,20 +98,24 @@ async def test_gateway_publishes_only_once_after_provider_finishes(monkeypatch, 
             observed.append(list(events))
             return await super()._agenerate(messages, **kwargs)
 
-    text = "先明确会议目标。再确定参会人。"
-    model = Provider(responses=[route, AIMessage(content=":::ndt-document" if unsafe else text)])
-    graph = build_ndt_orchestrator(model=model, tools=[ask_clarification_tool], middleware=[])
+    model = Provider(responses=[route])
+    graph = build_ndt_orchestrator(model=model, tools=[ask_clarification_tool])
     status, _ = await execute(graph, messages=[HumanMessage(content=question)], modes=["messages"])
-    assert observed == [[], []]
+    assert observed == [[]]
+    assert len(model.captured) == 1
     assert model.bindings == [["route_request"]]
-    assert len(events) <= 1
-    assert "保存报告" not in str(events) and "route_request" not in str(events)
+    assert len(events) == 1
+    final = events[0]
+    assert final["type"] == "ai" and final["content"]
+    assert ":::ndt-document" not in str(events) and "route_request" not in str(events)
     if unsafe:
-        assert not any(m.get("additional_kwargs", {}).get("ndt_delivery") for m in events)
+        assert status.status.value == "error"
+        assert final["additional_kwargs"]["ndt_delivery_failed"]
+        assert "ndt_delivery" not in final["additional_kwargs"]
     else:
         assert status.status.value == "success", status.error
-        assert "".join(m["content"] for m in events) == "先明确会议目标。再确定参会人。"
-        assert sum("ndt_delivery" in m["additional_kwargs"] for m in events) == 1
+        assert final["content"] == answer
+        assert final["additional_kwargs"]["ndt_delivery"]["source_call_ids"] == []
 
 
 @pytest.mark.parametrize("question, answer", [
@@ -234,8 +238,8 @@ async def test_validated_v1_contract_is_bound_before_direct_delivery_and_survive
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("calls", [1, 2])
-async def test_direct_answer_reserves_each_call_and_obeys_phase_limit(tmp_path, calls):
+@pytest.mark.parametrize("limit", [1, 2])
+async def test_direct_answer_reserves_each_call_and_obeys_phase_limit(tmp_path, limit):
     from test_ndt_task_contract import controller
 
     from app.ndt.approvals import ApprovalMiddleware
@@ -245,19 +249,14 @@ async def test_direct_answer_reserves_each_call_and_obeys_phase_limit(tmp_path, 
     engine, store, control, human = await controller(tmp_path, question)
     try:
         admission = ApprovalMiddleware(control, delivery_tool=SUBMIT_TOOL)
-        control.app_config.subagents.approvals.max_model_calls_per_phase = calls
-        route = route_request(question, answer=answer)
-        if calls == 2:
-            route.tool_calls[0]["args"]["answer"] = ""
-        model = Lead(responses=[route, AIMessage(content=answer)])
+        control.app_config.subagents.approvals.max_model_calls_per_phase = limit
+        model = Lead(responses=[route_request(question, answer=answer)])
         graph = build_ndt_orchestrator(model=model, tools=[ask_clarification_tool],
             middleware=[admission], approval_middleware=admission)
-        async def publish(*_):
-            pass
-        state = await graph.ainvoke({"messages": [human]}, config={"configurable": {"thread_id": store.thread_id}},
-            context={"__research_stream_guard": {"suppress": False, "message_ids": set(), "publish_text": publish}})
-        assert len(model.captured) == admission.phase_info()["model_calls"] == calls
-        assert ("留空 answer" in model.captured[0][-1].text) == (calls == 2)
+        state = await graph.ainvoke({"messages": [human]}, config={"configurable": {"thread_id": store.thread_id}})
+        assert model.bindings == [["route_request"]]
+        assert len(model.captured) == admission.phase_info()["model_calls"] == 1
+        assert admission.can_additional_model_call() is (limit > 1)
         assert state["messages"][-1].text == answer
         assert state["ndt_stage"] == "done" and not state["ndt_continue"]
         assert control.task_contract["state"] == "ready"
@@ -285,9 +284,8 @@ async def test_resume_between_routing_and_answer_does_not_repeat_intake():
     async def publish(*_):
         pytest.fail("a route or an internal draft was published")
 
-    question = "请介绍会议纪要"
-    route = route_request(question, answer="placeholder")
-    route.tool_calls[0]["args"]["answer"] = ""
+    question, answer = "请介绍会议纪要", "会议纪要记录讨论和决定。"
+    route = route_request(question, answer=answer)
     config = {"configurable": {"thread_id": "direct-restart"}}
     checkpoint = InMemorySaver()
     seen = []
@@ -295,14 +293,14 @@ async def test_resume_between_routing_and_answer_does_not_repeat_intake():
     pause = await graph.ainvoke({"messages": [HumanMessage(content=question, id="turn")]}, config,
         context={"__research_stream_guard": {"suppress": False, "message_ids": set(), "publish_text": publish}})
     assert pause["ndt_stage"] == "direct_answer" and pause["ndt_continue"]
-    assert pause["ndt_progress"] == {"turn": "turn"}
-    assert first.bindings == [["route_request"]] and not pause["messages"][-1].text
-    # A reconnect may ask only for the finished reply.
-    second, resumed = build([AIMessage(content="会议纪要记录讨论和决定。")], seen, checkpointer=checkpoint)
+    assert pause["ndt_progress"] == {"turn": "turn", "route": route.tool_calls[0]}
+    assert first.bindings == [["route_request"]] and len(first.captured) == 1
+    assert not pause["messages"][-1].text and answer not in str(serialize_channel_values(pause))
+    second, resumed = build([], seen, checkpointer=checkpoint)
     state = await resumed.ainvoke(None, config)
-    assert not second.bindings and len(second.captured) == 1 and not seen
+    assert not second.bindings and not second.captured and not seen
     assert state["ndt_stage"] == "done" and not state["ndt_continue"]
-    assert state["messages"][-1].text == "会议纪要记录讨论和决定。"
+    assert state["messages"][-1].text == answer
     assert sum("ndt_delivery" in m.additional_kwargs for m in state["messages"]) == 1
 
 

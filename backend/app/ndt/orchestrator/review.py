@@ -416,7 +416,11 @@ async def record_outputs(ctx, messages, *, authenticated=False):
         if message.status == "error":
             if (authenticated and message.tool_call_id in ctx.bound_calls and result.get("tool_call_id") == message.tool_call_id
                     and result.get("error_code") == "subagent_response_limit"):
-                ctx.feedback.setdefault("deferred", []).append(message.tool_call_id)
+                # A queued review owns its resume_plan retry. Do not also ask dispatch to resubmit it.
+                approvals = (q["binding"].get("approved_decision", {}) for q in ctx.queue)
+                if not any(message.tool_call_id in approved.get("attempt_call_ids", ()) for approved in approvals):
+                    ctx.feedback.setdefault("deferred", []).append(message.tool_call_id)
+                continue
             if action_of(call).get("operation") != "plan" or result.get("state") not in {"blocked", "failed"}:
                 continue
         if ctx.control and not await trusted_handoff(ctx.control, call, message):
@@ -457,16 +461,51 @@ async def record_outputs(ctx, messages, *, authenticated=False):
     ctx.queue.sort(key=lambda item: order.index(item["kind"]))
 
 
-async def _plan_review(ctx, item):
-    b = item["binding"]
-    action = {"operation": "plan", "expected_revision": b["revision"]}
-    uid = uuid4().hex
+async def _submit_plan_review(ctx, b, text, definition):
     node = {"node_id": b["node_id"], "reason": b["reason"], "answer_sha256": b["answer_sha256"],
             "next_offset": b["offset"], "complete_text_read": b["offset"] is None, "task": b["task"]}
     scope = {"plan_id": b["plan_id"], "revision": b["revision"], "nodes": {b["node_id"]: node}}
     messages = [*ctx.request.messages, HumanMessage(name="plan_review_scope", content="只复核此节点的当前交付。\n" +
                                                   json.dumps([scope], ensure_ascii=False))]
+    evidence = {"task": b["task"], "delivery": text}
+    if upstream := definition.get("depends_on"):
+        evidence["depends_on"] = upstream
+    req = select_tools(ctx.request, tools=[ctx.plan_tool], tool_choice=ctx.plan_tool.name,
+        messages=[*messages, HumanMessage(name="plan_semantic_review", content=json.dumps(evidence, ensure_ascii=False))])
+    response = await ctx.invoke(req)
+    if isinstance(response, ServerResponse):
+        return response
+    msg = response.result[-1]
+    try:
+        call, = msg.tool_calls
+        if call["name"] != ctx.plan_tool.name or msg.invalid_tool_calls or not call.get("id"):
+            raise ValueError
+        decision = PlanSemanticReview.model_validate(call["args"])
+    except ValueError:
+        decision = None
+    if ctx.task_contract is not None:
+        verdict = ({"kind": "plan_semantic_review", "call_id": call["id"], **decision.model_dump()}
+                   if decision else {"kind": "plan_review_rejected"})
+        with ctx.control.state_lock:
+            audit = ctx.control.state.setdefault("coordination_audit", [])
+            audit.append({**verdict, **{key: b[key] for key in ("plan_id", "revision", "node_id", "answer_sha256")}})
+        await ctx.control.persist()
+    if not decision or decision.decision == "hold":
+        pause = "暂缓签收" if decision else "未取得有效复核决定"
+        reason = f"计划 {b['plan_id']} {pause}，已保留现有交付，等待复核。"
+        rows = [GoalResult(goal_id=g.id, status="gap", answer=reason) for g in ctx.goals]
+        reply = await reviewed_reply(ctx, msg, "professional", reason, rows)
+        reply.result[-1].additional_kwargs[_PLAN_REVIEW_PENDING] = b["plan_id"]
+        return reply
+    b["approved_decision"] = {"call_id": call["id"], "note": decision.note, "answer_sha256": b["answer_sha256"],
+                              "attempt_call_ids": [call["id"]]}
+
+
+async def _plan_review(ctx, item):
+    b = item["binding"]
+    action = {"operation": "plan", "expected_revision": b["revision"]}
     if b["offset"] is not None:
+        uid = uuid4().hex
         action.update(inspect_plan_id=b["plan_id"], inspect_node_id=b["node_id"], inspect_offset=b["offset"],
                       inspect_answer_sha256=b["answer_sha256"])
     else:
@@ -477,39 +516,18 @@ async def _plan_review(ctx, item):
         text = "".join(p["result"]["data"]["answer"] for p in pages)
         if content_hash(text) != b["answer_sha256"]:
             return failed("计划复核原文与交付摘要不一致。")
-        evidence = {"task": b["task"], "delivery": text}
-        if upstream := pages[-1]["definition"].get("depends_on"):
-            evidence["depends_on"] = upstream
-        req = select_tools(ctx.request, tools=[ctx.plan_tool], tool_choice=ctx.plan_tool.name,
-            messages=[*messages, HumanMessage(name="plan_semantic_review", content=json.dumps(evidence, ensure_ascii=False))])
-        response = await ctx.invoke(req)
-        if isinstance(response, ServerResponse):
-            return response
-        msg = response.result[-1]
-        try:
-            call, = msg.tool_calls
-            if call["name"] != ctx.plan_tool.name or msg.invalid_tool_calls or not call.get("id"):
-                raise ValueError
-            decision = PlanSemanticReview.model_validate(call["args"])
-        except ValueError:
-            decision = None
-        if ctx.task_contract is not None:
-            verdict = ({"kind": "plan_semantic_review", "call_id": call["id"], **decision.model_dump()}
-                       if decision else {"kind": "plan_review_rejected"})
-            with ctx.control.state_lock:
-                audit = ctx.control.state.setdefault("coordination_audit", [])
-                audit.append({**verdict, **{key: b[key] for key in ("plan_id", "revision", "node_id", "answer_sha256")}})
-            await ctx.control.persist()
-        if not decision or decision.decision == "hold":
-            pause = "暂缓签收" if decision else "未取得有效复核决定"
-            reason = f"计划 {b['plan_id']} {pause}，已保留现有交付，等待复核。"
-            rows = [GoalResult(goal_id=g.id, status="gap", answer=reason) for g in ctx.goals]
-            reply = await reviewed_reply(ctx, msg, "professional", reason, rows)
-            reply.result[-1].additional_kwargs[_PLAN_REVIEW_PENDING] = b["plan_id"]
-            return reply
-        uid = call["id"]
+        approved = b.get("approved_decision")
+        if approved and approved.get("answer_sha256") == b["answer_sha256"]:
+            # Keep the review identity stable while giving each tool response a distinct request.
+            uid = uuid4().hex
+            approved.setdefault("attempt_call_ids", [approved["call_id"]]).append(uid)
+        else:
+            if reply := await _submit_plan_review(ctx, b, text, pages[-1]["definition"]):
+                return reply
+            approved = b["approved_decision"]
+            uid = approved["call_id"]
         action.update(resume_plan_id=b["plan_id"], reviewed_nodes=[{"node_id": b["node_id"],
-            "answer_sha256": b["answer_sha256"], "note": decision.note}])
+            "answer_sha256": b["answer_sha256"], "note": approved["note"]}])
     metadata = {"ndt_dispatch_scope": ctx.scope_key, "ndt_delivery_validated": True}
     if takeover := ctx.takeovers.get(item["call_id"]):
         metadata["ndt_plan_takeovers"] = {uid: takeover}
@@ -533,8 +551,7 @@ async def _report_review(ctx, item):
     parallel = len(owned) < len(ctx.goals)
     if report["status"] == "passed":
         response = await review_report_handoff(ctx.request, ctx.invoke, ctx.operations, report,
-            research_run=ctx.research_run, approval_middleware=ctx.approval_middleware,
-            additional_call=bool(parallel and ctx.research_run and ctx.research_run.has_active_model_admission()))
+            research_run=ctx.research_run, approval_middleware=ctx.approval_middleware, parallel_delivery=parallel)
         message = response.result[-1]
         passed = message.additional_kwargs.get("report_source_review", {}).get("delivery_status") == "passed"
     else:
@@ -543,6 +560,7 @@ async def _report_review(ctx, item):
     for gid, branch in owned.items():
         ctx.report_rows[gid] = GoalResult.model_construct(goal_id=gid, answer=message.text,
             source_call_ids=[branch["call_id"]] if passed else [], status="completed" if passed else "gap")
+    ctx.queue.remove(item)
     if not parallel:
         return await reviewed_reply(ctx, message, "formal_document", message.text, [ctx.report_rows[g.id] for g in ctx.goals])
     visible = [{"goal_id": g.id, "task": g.text, "receipts": [

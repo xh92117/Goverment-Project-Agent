@@ -1267,7 +1267,7 @@ async def _run_node(
         base_task = node.task + _dependency_context(node, results, pages=pages, saved=saved, required_reads=required_reads,
                                                    output_bindings=dependency_inputs)
         if analysis_id := inspection.get("analysis_id"):
-            base_task += f"\n只查询上游已提交的 analysis_id={analysis_id}。使用 result(wait_seconds=60)，不要重复提交。"
+            base_task += f"\n只查询上游已提交的 analysis_id={analysis_id}。使用 get_analysis_result(wait_seconds=60)，不要重复提交。"
         if plan_version := inspection.get("source_plan_version_id"):
             base_task += f"\n提交分析时固定上游方案 source_plan_version_id={plan_version}。"
         if (source := getattr(node, "report_source", None)) and "result_publish" in node.required_operations:
@@ -1304,7 +1304,7 @@ async def _run_node(
                            if isinstance(a, dict) and a.get("operation") == "wait_parameters" and a.get("state") == "waiting_parameters" and a.get("action_id"))
     parameter_waits = sorted(parameter_waits)
     if parameter_waits:
-        base_task += "\n先用 resume 重验本节点等待参数时保存的数据版本。等待记录 action_id：" + "、".join(parameter_waits)
+        base_task += "\n先用 resume_analysis 重验本节点等待参数时保存的数据版本。等待记录 action_id：" + "、".join(parameter_waits)
     attempts = copy.deepcopy(prior_result.get("attempts", [])) if prior_result else []
     attempt_offset = max((int(item.get("attempt", 0)) for item in attempts if isinstance(item, dict)), default=0)
     task = base_task

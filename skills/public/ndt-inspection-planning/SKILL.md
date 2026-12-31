@@ -1,10 +1,12 @@
 ---
 name: ndt-inspection-planning
 description: 根据项目条件、标准证据和可用设备编写无损检测方案候选稿，明确测点、现场流程、质量控制及待确认条件。
-allowed-tools: [create_draft, get_capabilities, get_dataset, get_project, get_software_sop, list_actions, list_datasets, list_deliverables, list_published_results, list_software, preflight_software, read_draft, update_draft, read_dependency, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
+allowed-tools: [create_draft, get_capabilities, get_dataset, get_project, get_software_sop, list_actions, list_datasets, list_deliverables, list_published_results, list_software, preflight_software, read_draft, update_draft, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
 ---
 
 # 检测方案
+
+仅在本工单提供对应工具时读取已绑定的会话附件、上游交付和工具输出。工程记忆只作背景，须另行核验。
 
 任务依赖项目条件时读取 get_project，必要时用 search_private_knowledge 与 read_private_evidence 读取项目材料，用 list_deliverables/read_draft 查看已有方案。确认检测对象、目的、范围、可接近性、现场条件、设备及人员信息；影响方法选择或关键设计的缺项返回主智能体询问，其余列为待确认，不填入推测值。
 

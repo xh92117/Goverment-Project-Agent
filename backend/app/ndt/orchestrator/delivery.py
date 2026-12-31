@@ -41,23 +41,13 @@ async def interrupted_delivery(ctx, response):
 
 
 async def direct_answer(ctx):
+    if not ctx.direct:
+        return failed()
+    goal, answer = ctx.direct
     try:
-        check_direct_answer(ctx, ctx.goals)
+        check_direct_answer(ctx, ctx.goals, answer)
     except ValueError:
         return failed()
-    goal = ctx.goals[0]
-    if ctx.direct:
-        _, answer = ctx.direct
-    else:
-        request = select_tools(ctx.request, tools=[], tool_choice=None, messages=[ctx.request.messages[ctx.user_index],
-            HumanMessage(name="direct_answer", content="已核对本轮只需普通问答。直接用纯文本回答，不调用工具，不声明操作结果或专业结论。")])
-        result = await ctx.invoke(request)
-        if isinstance(result, ServerResponse):
-            return result
-        ctx.message = result.result[-1]
-        answer = ctx.message.text
-        if ctx.message.tool_calls or ctx.message.invalid_tool_calls or not allowed_text(answer):
-            return failed()
     record = {"goal_id": goal.id, "task": goal.text, "status": "completed", "answer": answer,
               "source_call_ids": [], "web": False}
     return ModelResponse(result=[AIMessage(content=answer, id=ctx.message.id, usage_metadata=ctx.message.usage_metadata,

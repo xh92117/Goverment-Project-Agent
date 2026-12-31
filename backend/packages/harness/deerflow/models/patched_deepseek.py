@@ -51,23 +51,31 @@ class PatchedChatDeepSeek(ChatDeepSeek):
             original_messages,
             restore_reasoning_content,
         )
-        if self.model_name != "deepseek-v4-pro":
-            return payload
-
         extra_body = payload.get("extra_body") or {}
+        thinking = (extra_body.get("thinking") or {}).get("type")
+        model = payload.get("model", self.model_name).rsplit("/", 1)[-1].lower()
+        assistants = [message for message in payload.get("messages", []) if message["role"] == "assistant"]
+        # A profile can declare the capability even when a gateway aliases the model.
+        thinking_model = (self.profile or {}).get("reasoning_output") or model.startswith("deepseek-v4-") or model in {
+            "deepseek-reasoner", "deepseek-flash",
+        }
+        # An explicit request setting takes precedence over defaults and prior turns.
+        thinking_enabled = thinking == "enabled" or (
+            thinking is None
+            and payload.get("reasoning_effort") != "none"
+            and (thinking_model or any("reasoning_content" in message for message in assistants))
+        )
         choice = payload.get("tool_choice")
-        if choice == "required" or (isinstance(choice, dict) and choice.get("type") == "function"):
+        forced = choice == "required" or (isinstance(choice, dict) and choice.get("type") == "function")
+        if forced and model == "deepseek-reasoner":
+            raise ValueError("deepseek-reasoner cannot disable thinking for forced tool_choice. Use 'auto' or a model with switchable thinking.")
+        if thinking_enabled and forced:
             # DeepSeek rejects forced choices in thinking mode. Keep the choice itself.
             payload["extra_body"] = {**extra_body, "thinking": {"type": "disabled"}}
-            return payload
-
-        thinking = (extra_body.get("thinking") or {}).get("type")
-        thinking_enabled = thinking == "enabled" or (thinking is None and payload.get("reasoning_effort") != "none")
-        if thinking_enabled and payload.get("tools"):
+        elif thinking_enabled and payload.get("tools"):
             # A thinking request with tools still needs the field on history
             # entries produced by non-thinking requests or by orchestration.
-            for message in payload["messages"]:
-                if message["role"] == "assistant":
-                    message.setdefault("reasoning_content", "")
+            for message in assistants:
+                message.setdefault("reasoning_content", "")
 
         return payload

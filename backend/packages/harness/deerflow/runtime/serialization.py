@@ -41,7 +41,7 @@ def public_trace_entry(entry: dict) -> dict:
 # review may contain private excerpts, even when the tool message is redacted.
 _PRIVATE_NDT_STATE = frozenset({
     "ndt_review_retry", "ndt_lookup_followup", "ndt_feedback", "ndt_progress", "ndt_intake_calls", "ndt_dispatches",
-    "ndt_goals", "ndt_pending_reviews", "ndt_branch_outcomes", "ndt_continue", "ndt_retry_counts",
+    "ndt_goals", "ndt_pending_reviews", "ndt_report_rows", "ndt_branch_outcomes", "ndt_continue", "ndt_retry_counts",
     "ndt_turn_id", "ndt_contract_id", "ndt_stage",
 })
 

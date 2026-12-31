@@ -28,6 +28,34 @@ def request():
     return SimpleNamespace(runtime=SimpleNamespace(context={}))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate", ["phase", "budget"])
+async def test_report_cannot_start_a_page_after_work_stops(monkeypatch, gate):
+    from unittest.mock import AsyncMock
+
+    from langchain.agents.middleware.types import ModelRequest
+
+    from app.ndt.report_review import review_report_handoff
+
+    report = {"deliverable_id": "d", "version_id": "v", "content_hash": "hash",
+              "title": "报告", "body": "待核验", "sources": []}
+    monkeypatch.setattr("app.ndt.report_review.load_report_context",
+                        AsyncMock(return_value={"context_hash": "snapshot", "reports": [report]}))
+    run = ResearchRun(ResearchBudgetConfig(), budget_policy_version=1)
+    if gate == "budget":
+        run.begin_closing()
+    approval = SimpleNamespace(control=SimpleNamespace(before_model_send=AsyncMock()),
+                               can_additional_model_call=lambda: gate != "phase")
+    handler = AsyncMock()
+    result = await review_report_handoff(ModelRequest(model=None, messages=[]), handler, None, {"summary": "已保存"},
+                                         research_run=run, approval_middleware=approval)
+    review = result.result[-1].additional_kwargs["report_source_review"]
+    assert review["reason"] == ("review_budget_exhausted" if gate == "budget" else "review_phase_blocked")
+    assert review["status"] == "unreviewed" and "reports" not in review
+    handler.assert_not_awaited()
+    assert run.model_calls == 0 and not run.model_reservations
+
+
 @pytest.mark.parametrize("strict", [False, True])
 def test_transient_retry_reenters_shared_budget_and_preserves_unknown_usage(strict):
     import httpx

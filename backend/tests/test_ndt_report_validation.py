@@ -1,21 +1,34 @@
 """Publication prerequisites and full persisted-body review using real SQL state."""
 import asyncio
+import json
 from unittest.mock import AsyncMock
 
 import pytest
 from langchain.agents import create_agent
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from test_ndt_action_recovery import execute_call
+from test_ndt_execution_plan import accepted_delivery
 from test_ndt_result_references import seed_results, snapshot
+from test_ndt_result_refs import complete_submission
 from test_ndt_review_20260917 import CaptureModel, real_delegate
 from test_ndt_stage4 import gateway as gateway
 from test_ndt_stage7 import ndt as ndt
+from test_ndt_task_contract import controller
 
 from app.ndt.agent import NdtScopeMiddleware
+from app.ndt.approvals import ApprovalMiddleware
+from app.ndt.delivery_goals import UserGoal
+from app.ndt.json_utils import canonical_json_hash
 from app.ndt.models import NdtActionRow, NdtDeliverableVersionRow
+from app.ndt.orchestrator.graph import build_ndt_orchestrator
+from app.ndt.orchestrator.protocols import SUBMIT_TOOL
+from app.ndt.report_review import review_report_handoff
 from app.ndt.schemas import NdtDeliverableCreateRequest, NdtDeliverablePatchRequest
+from app.ndt.tools import EvidenceContextInvalid
+from deerflow.runtime.serialization import serialize_channel_values, serialize_lc_object
 
 
 def create(published=(), content="合成检测报告。结论待工程复核。", key="report"):
@@ -30,6 +43,94 @@ async def receipt(ndt, results):
             "delegation_receipt": {"schema_version": "ndt-delegation-receipt-v1", "execution_status": "completed",
                 "verification": {"status": "tool_verified"}, "actions": [
                     {"operation": row.operation, "state": row.state, "output_refs": row.references} for row in rows]}}
+
+
+def test_report_checkpoint_is_private_and_reset_on_evidence_invalidation(ndt):
+    from fastapi import HTTPException
+
+    from app.gateway.services import normalize_input
+
+    state = {"ndt_report_rows": {"g1": {"answer": "private review"}}}
+    with pytest.raises(HTTPException) as rejected:
+        normalize_input(state)
+    assert rejected.value.status_code == 400
+    assert serialize_channel_values(state) == {}
+    assert serialize_lc_object({"review": state}) == {"review": {}}
+    assert NdtScopeMiddleware(ndt)._reset_context(EvidenceContextInvalid(["stale"]))["ndt_report_rows"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version_changed", [False, True])
+async def test_saved_report_review_survives_parallel_result_read(ndt, tmp_path, monkeypatch, version_changed):
+    from test_ndt_report_semantics import decision, model_review, seed
+
+    report = UserGoal("g1", "生成检测报告", need="project", output="report", operation="create")
+    other = UserGoal("g2", "另附一份项目说明", need="self_contained", output="answer", operation="compose")
+    engine, store, control, human = await controller(tmp_path, f"{report.text}；{other.text}。")
+    try:
+        await control.bind_task_goals((report, other))
+        saved, delivery, context = await seed(ndt)
+        if version_changed:
+            await ndt.datasets.projects.update_deliverable(saved["data"]["deliverable_id"],
+                NdtDeliverablePatchRequest(expected_version=1, content="人工修订正文"), idempotency_key="external-update")
+        child = await control.child(key="writer", assignment=other.text, tools=["stage_progress"])
+        child.info["budget_goal_ids"] = [other.id]
+        body = "项目说明包含工作范围、交付清单和时间安排。"
+        ref = await complete_submission(control.result_refs, store, child, body)
+        calls = [
+            {"id": "report", "name": "delegate_expert", "args": {
+                "expert": "ndt-report-writer", "task": report.text, "user_goal_ids": [report.id]}},
+            {"id": "writer", "name": "delegate_temporary", "args": {
+                "role": "writer", "task": other.text, "user_goal_ids": [other.id], "tools": []}},
+        ]
+        messages = [human, AIMessage(content="", tool_calls=calls)]
+        packets = [
+            await receipt(ndt, [saved]),
+            {**accepted_delivery("说明摘要", delegation_id=child.phase_id), "result_ref": ref.model_dump()},
+        ]
+        for call, packet in zip(calls, packets, strict=True):
+            message = ToolMessage(content=json.dumps({"state": "succeeded", "data": packet}, ensure_ascii=False),
+                                  name=call["name"], tool_call_id=call["id"])
+            await store.record_call(canonical_json_hash([store.run_id, "lead", call["id"]]), phase_id="lead",
+                tool_name=call["name"], arguments_hash=canonical_json_hash(call["args"]), state="completed",
+                response=message.model_dump(mode="json"))
+            messages.append(message)
+
+        review = AsyncMock(wraps=review_report_handoff)
+        monkeypatch.setattr("app.ndt.report_review.review_report_handoff", review)
+        responses = [] if version_changed else [model_review(decision(context)).result[0]]
+        model = CaptureModel(responses=[*responses,
+            AIMessage(content="", tool_calls=[{"id": "read", "name": "read_result",
+                "args": {"ref_id": ref.ref_id, "expected_hash": ref.content_hash}}]),
+            AIMessage(content="", tool_calls=[{"id": "submit", "name": "submit_delivery", "args": {
+                "kind": "professional", "goal_results": [{"goal_id": other.id, "source_call_ids": ["writer"],
+                    "result_ref": ref.model_dump(), "review_note": "已核对原文中的范围、清单与安排。"}]}}]),
+        ])
+        approval = ApprovalMiddleware(control, delivery_tool=SUBMIT_TOOL)
+        control.research.resume_clock()
+        graph = build_ndt_orchestrator(model=model, tools=[control.result_refs.reader_tool()], operations=ndt,
+            middleware=[approval], approval_middleware=approval, research_run=control.research,
+            checkpointer=InMemorySaver(), interrupt_before=["tools"])
+        config = {"configurable": {"thread_id": store.thread_id}}
+        paused = await graph.ainvoke({"messages": messages}, config)
+        assert paused["messages"][-1].tool_calls[0]["name"] == "read_result"
+        state = await graph.ainvoke(None, config)
+        assert review.await_count == (0 if version_changed else 1)
+        assert approval.phase_info()["model_calls"] == control.research.model_calls == review.await_count + 2
+        assert not paused["ndt_pending_reviews"]
+        stored = paused["ndt_report_rows"][report.id]
+        assert stored["status"] == ("gap" if version_changed else "completed")
+        assert stored["source_call_ids"] == ([] if version_changed else ["report"])
+        if not version_changed:
+            assert delivery["summary"] in stored["answer"]
+        page, = [m for m in state["messages"] if isinstance(m, ToolMessage) and m.name == "read_result"]
+        assert json.loads(page.content).get("content") == body, page.content
+        final = state["messages"][-1]
+        reviewed, written = final.additional_kwargs["ndt_delivery"]["goals"]
+        assert reviewed["answer"] == stored["answer"] and reviewed["answer"] in final.text
+        assert written["source_call_ids"] == ["writer"] and written["answer"] == body and body in final.text
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.parametrize("case", ["no_publication", "raw_fallback", "unpublished_lineage", "internal_field", "actual_id"])

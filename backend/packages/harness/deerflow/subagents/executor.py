@@ -44,6 +44,8 @@ logger = logging.getLogger(__name__)
 
 # Bound orchestration waits without claiming that an uncooperative tool stopped.
 CANCELLATION_GRACE_SECONDS = 10.0
+# After abandonment, quarantine capacity for one more minute, never the task identity.
+ABANDONED_LEASE_SECONDS = 60.0
 
 
 _previous_shutdown_isolated_subagent_loop = globals().get("_shutdown_isolated_subagent_loop")
@@ -119,6 +121,7 @@ class SubagentResult:
     _cleanup_requested: bool = field(default=False, init=False, repr=False)
     _terminal_callbacks: list[Callable] = field(default_factory=list, init=False, repr=False)
     _release_on_pause: Callable | None = field(default=None, init=False, repr=False)
+    _capacity_gate: "_ProcessSubagentCapacityGate | None" = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
         """Initialize mutable defaults."""
@@ -137,6 +140,8 @@ class SubagentResult:
             scheduler_future = self._scheduler_future
         if scheduler_future is not None:
             scheduler_future.cancel()
+        if self._capacity_gate is not None:
+            self._capacity_gate.wake()
         if task is not None:
             task.get_loop().call_soon_threadsafe(task.cancel)
 
@@ -152,11 +157,13 @@ class SubagentResult:
             self.request_cancel(reason="queue_timeout")
 
     def abandon_cleanup(self) -> None:
-        """Stop waiting; real execution and its capacity remain until it exits."""
+        """Stop waiting without treating unfinished work as safe to retry."""
         with self._state_lock:
-            if self.execution_finished.is_set():
+            if self.execution_finished.is_set() or self.cleanup_incomplete:
                 return
             self.cleanup_incomplete = True
+        if self._capacity_gate is not None:
+            self._capacity_gate.abandon(self)
         self.snapshot_usage()
         self.try_set_terminal(
             SubagentStatus.CANCELLED if self.cancel_reason == "user" else SubagentStatus.TIMED_OUT,
@@ -220,7 +227,7 @@ class SubagentResult:
             except Exception:
                 logger.exception("Subagent completion callback failed for %s", self.task_id)
         if self._cleanup_requested:
-            cleanup_background_task(self.task_id)
+            cleanup_background_task(self.task_id, expected=self)
 
     def try_set_terminal(
         self,
@@ -280,18 +287,31 @@ MAX_PROCESS_SUBAGENT_CAPACITY = 6
 _scheduler_pool = ThreadPoolExecutor(max_workers=MAX_PROCESS_SUBAGENT_CAPACITY, thread_name_prefix="subagent-scheduler-")
 
 
+@dataclass
+class _Admission:
+    result: SubagentResult
+    limit: int
+    deadline: float
+    submit: Callable[[], None]
+
+
 class _ProcessSubagentCapacityGate:
-    """Process-wide dynamic concurrency gate shared by all parent runs."""
+    """One deadline monitor per busy gate, independent of the scheduler and execution loop."""
 
     def __init__(self) -> None:
         self._condition = threading.Condition()
-        self._active = 0
+        self._leases: dict[str, SubagentResult] = {}
+        self._anonymous = 0
+        self._pending: dict[str, _Admission] = {}
+        self._abandoned: dict[str, float] = {}
+        self._monitoring = False
 
-    def acquire(self, limit: int, cancel_event: threading.Event, *, timeout_seconds: float | None = None) -> bool:
+    def acquire(self, limit: int, cancel_event: threading.Event, *, timeout_seconds: float | None = None,
+                result: SubagentResult | None = None) -> bool:
         bounded_limit = max(1, min(MAX_PROCESS_SUBAGENT_CAPACITY, limit))
         deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
         with self._condition:
-            while self._active >= bounded_limit:
+            while len(self._leases) + self._anonymous >= bounded_limit:
                 if cancel_event.is_set():
                     return False
                 remaining = deadline - time.monotonic() if deadline is not None else 0.1
@@ -300,20 +320,105 @@ class _ProcessSubagentCapacityGate:
                 self._condition.wait(timeout=min(0.1, remaining))
             if cancel_event.is_set():
                 return False
-            self._active += 1
+            if result is None:
+                self._anonymous += 1
+            else:
+                self._leases[result.task_id] = result
             return True
 
-    def release(self) -> None:
+    def release(self, result: SubagentResult | None = None) -> None:
         with self._condition:
-            if self._active <= 0:
+            if result is not None:
+                if self._leases.get(result.task_id) is not result:
+                    return
+                del self._leases[result.task_id]
+                self._pending.pop(result.task_id, None)
+                self._abandoned.pop(result.task_id, None)
+            elif self._anonymous:
+                self._anonymous -= 1
+            else:
                 raise RuntimeError("Subagent process capacity released without a matching acquire")
-            self._active -= 1
             self._condition.notify_all()
 
     @property
     def active(self) -> int:
         with self._condition:
-            return self._active
+            return len(self._leases) + self._anonymous
+
+    def wake(self) -> None:
+        with self._condition:
+            self._condition.notify_all()
+
+    def _watch(self) -> None:
+        if not self._monitoring:
+            self._monitoring = True
+            threading.Thread(target=self._drain, name="subagent-admission", daemon=True).start()
+        self._condition.notify_all()
+
+    def abandon(self, result: SubagentResult) -> None:
+        with self._condition:
+            if self._leases.get(result.task_id) is not result:
+                return
+            self._abandoned[result.task_id] = time.monotonic() + ABANDONED_LEASE_SECONDS
+            self._watch()
+        logger.warning("Subagent %s cleanup incomplete; lease expires in %ss", result.task_id, ABANDONED_LEASE_SECONDS)
+
+    def _reserve(self, job: _Admission) -> bool:
+        return self.acquire(job.limit, job.result.cancel_event, timeout_seconds=0, result=job.result)
+
+    def schedule(self, job: _Admission) -> None:
+        result = job.result
+        result._capacity_gate = self
+        with self._condition:
+            # Do not let a new arrival take a just-released slot ahead of a waiter.
+            waiting_ahead = any(key not in self._leases for key in self._pending)
+            ready = not waiting_ahead and time.monotonic() < job.deadline and self._reserve(job)
+            if not ready:
+                # The admission is in progress, but no scheduler worker is occupied.
+                waiting = Future()
+                waiting.set_running_or_notify_cancel()
+                result._scheduler_future = waiting
+            self._pending[result.task_id] = job
+            self._watch()
+        if ready:
+            job.submit()
+
+    def scheduler_started(self, result: SubagentResult) -> None:
+        with self._condition:
+            self._pending.pop(result.task_id, None)
+            self._condition.notify_all()
+
+    def _drain(self) -> None:
+        while True:
+            ready, expired = [], []
+            with self._condition:
+                now = time.monotonic()
+                for key, deadline in list(self._abandoned.items()):
+                    if now >= deadline:
+                        self.release(self._leases[key])
+                        logger.warning("Reclaimed abandoned subagent lease %s; effects remain unknown", key)
+                for key, job in list(self._pending.items()):
+                    if job.result.cancel_event.is_set() or now >= job.deadline:
+                        del self._pending[key]
+                        expired.append((job.result, key in self._leases))
+                    elif key not in self._leases and self._reserve(job):
+                        ready.append(job)
+                if not ready and not expired:
+                    deadlines = [job.deadline for job in self._pending.values()] + list(self._abandoned.values())
+                    if not deadlines:
+                        self._monitoring = False
+                        return
+                    self._condition.wait(max(0, min(deadlines) - time.monotonic()))
+                    continue
+            # Submission, cancellation and completion callbacks can re-enter this gate.
+            for result, submitted in expired:
+                result.expire_queue()
+                if not submitted:
+                    result.try_set_terminal(SubagentStatus.CANCELLED, error="Cancelled before admission")
+                    result.finish_execution()
+                    result._scheduler_future.set_result(None)
+            for job in ready:
+                job.submit()
 
 
 _process_capacity_gate = _ProcessSubagentCapacityGate()
@@ -614,7 +719,12 @@ class SubagentExecutor:
         # than the union of its reusable skills. Missing declarations here are
         # expected; configured tools that the skill policy removes are still
         # enforced and covered by the tool-contract tests.
-        return filter_tools_by_skill_allowed_tools(self._base_tools, skills, warn_on_missing=False)
+        filtered = filter_tools_by_skill_allowed_tools(self._base_tools, skills, warn_on_missing=False)
+        if not self.config.system_injected_tools:
+            return filtered
+        # Keep the original binding order and the executor's allow/deny decisions.
+        allowed = {tool.name for tool in filtered} | set(self.config.system_injected_tools)
+        return [tool for tool in self._base_tools if tool.name in allowed]
 
     async def _load_skill_messages(self, skills: list[Skill]) -> list[SystemMessage]:
         """Load skill content as conversation items based on config.skills.
@@ -1072,6 +1182,7 @@ class SubagentExecutor:
         if task_id is None:
             task_id = str(uuid.uuid4())[:8]
 
+        process_limit = self._process_concurrency_limit()
         # Create initial pending result
         result = SubagentResult(
             task_id=task_id,
@@ -1102,20 +1213,15 @@ class SubagentExecutor:
             result.add_finish_callback(trace_finished)
 
         parent_context = copy_context()
+        gate = _process_capacity_gate
+        pool = _scheduler_pool
 
-        # Submit to scheduler pool
+        def release_process_slot(_future=None):
+            gate.release(result)
+
         def run_task():
-            process_slot_acquired = False
+            gate.scheduler_started(result)
             execution_future = None
-            slot_lock = threading.Lock()
-            capacity_gate = _process_capacity_gate
-
-            def release_process_slot(_future=None):
-                nonlocal process_slot_acquired
-                with slot_lock:
-                    if process_slot_acquired:
-                        process_slot_acquired = False
-                        capacity_gate.release()
 
             async def run_execution():
                 try:
@@ -1141,32 +1247,18 @@ class SubagentExecutor:
                     result.finish_execution()
 
             try:
-                with _background_tasks_lock:
-                    result_holder = _background_tasks[task_id]
-
-                queue_seconds = self.config.timeout_seconds if queue_deadline is None else queue_deadline - time.monotonic()
-                if queue_seconds <= 0:
-                    result_holder.expire_queue()
+                if result.cancel_event.is_set():
+                    result.try_set_terminal(SubagentStatus.CANCELLED, error="Cancelled before scheduled execution started")
                     return
-                process_slot_acquired = capacity_gate.acquire(self._process_concurrency_limit(), result_holder.cancel_event,
-                                                               timeout_seconds=queue_seconds)
-                if not process_slot_acquired:
-                    if queue_deadline is not None and not result_holder.cancel_event.is_set():
-                        result_holder.expire_queue()
-                        return
-                    result_holder.try_set_terminal(
-                        SubagentStatus.CANCELLED if result_holder.cancel_event.is_set() else SubagentStatus.TIMED_OUT,
-                        error="Cancelled before a process execution slot became available" if result_holder.cancel_event.is_set()
-                        else "Timed out waiting for a process execution slot; execution did not start",
-                    )
+                if queue_deadline is not None and time.monotonic() >= queue_deadline:
+                    result.expire_queue()
                     return
-
-                with result_holder._state_lock:
-                    if result_holder.status.is_terminal:
+                with result._state_lock:
+                    if result.status.is_terminal:
                         return
-                    result_holder._release_on_pause = release_process_slot
-                    result_holder.status = SubagentStatus.RUNNING
-                    result_holder.started_at = datetime.now()
+                    result._release_on_pause = release_process_slot
+                    result.status = SubagentStatus.RUNNING
+                    result.started_at = datetime.now()
 
                 # Submit execution directly to the persistent isolated loop so the
                 # background path does not create a temporary loop via execute().
@@ -1183,30 +1275,29 @@ class SubagentExecutor:
                     except FuturesTimeoutError:
                         if execution_future.done():
                             raise
-                        if result_holder.cancel_event.is_set() and result_holder.cancellation_started_monotonic is None:
-                            result_holder.request_cancel()
-                        started = result_holder.execution_started_monotonic
+                        if result.cancel_event.is_set() and result.cancellation_started_monotonic is None:
+                            result.request_cancel()
+                        started = result.execution_started_monotonic
                         now = time.monotonic()
                         if started is None and queue_deadline is not None and now >= queue_deadline:
-                            result_holder.expire_queue()
+                            result.expire_queue()
                         deadline = legacy_deadline
                         if deadline is None and started is not None:
                             deadline = started + self.config.timeout_seconds
-                        if deadline is not None and not result_holder.cancel_event.is_set() and now >= deadline:
+                        if deadline is not None and not result.cancel_event.is_set() and now >= deadline:
                             self._execution_timed_out = self.execution_controller is not None
                             if self.execution_controller is None:
-                                result_holder.try_set_terminal(SubagentStatus.TIMED_OUT,
+                                result.try_set_terminal(SubagentStatus.TIMED_OUT,
                                     error=f"Execution timed out after {self.config.timeout_seconds} seconds")
-                            result_holder.request_cancel(reason="timeout")
-                        cancelled_at = result_holder.cancellation_started_monotonic
-                        if result_holder.queue_timed_out:
+                            result.request_cancel(reason="timeout")
+                        cancelled_at = result.cancellation_started_monotonic
+                        if result.queue_timed_out:
                             # Admission is already closed under the result lock.
                             # The pending coroutine can only exit without starting.
                             release_process_slot()
                             break
-                        if result_holder.cleanup_incomplete or (cancelled_at is not None and now - cancelled_at >= result_holder.cleanup_grace_seconds):
-                            result_holder.abandon_cleanup()
-                            logger.error("Subagent %s cleanup incomplete; execution capacity remains reserved", task_id)
+                        if result.cleanup_incomplete or (cancelled_at is not None and now - cancelled_at >= result.cleanup_grace_seconds):
+                            result.abandon_cleanup()
                             break
             except Exception as e:
                 logger.exception(f"[trace={self.trace_id}] Subagent {self.config.name} async execution failed")
@@ -1216,21 +1307,35 @@ class SubagentExecutor:
                     release_process_slot()
                     result.finish_execution()
 
-        def scheduler_done(future):
-            if future.cancelled():
-                result.try_set_terminal(SubagentStatus.CANCELLED, error="Cancelled before scheduled execution started")
-                result.finish_execution()
+        def submit():
+            waiting = result._scheduler_future
 
-        scheduler_future = _scheduler_pool.submit(run_task)
-        scheduler_future.add_done_callback(scheduler_done)
-        with result._state_lock:
-            result._scheduler_future = scheduler_future
-            cancelled = result.cancel_event.is_set()
-        # Cancellation may arrive while submit() is still publishing its Future.
-        # Future.cancel() only succeeds before run_task starts; active tools must
-        # retain their existing cleanup and process-slot lifetime.
-        if cancelled:
-            scheduler_future.cancel()
+            def scheduler_done(future):
+                if future.cancelled():
+                    release_process_slot()
+                    result.try_set_terminal(SubagentStatus.CANCELLED, error="Cancelled before scheduled execution started")
+                    result.finish_execution()
+                if waiting is not None:
+                    waiting.set_result(None)
+
+            try:
+                future = pool.submit(run_task)
+            except RuntimeError as exc:
+                release_process_slot()
+                result.try_set_terminal(SubagentStatus.FAILED, error=str(exc))
+                result.finish_execution()
+                if waiting is not None:
+                    waiting.set_result(None)
+                return
+            future.add_done_callback(scheduler_done)
+            with result._state_lock:
+                result._scheduler_future = future
+                cancelled = result.cancel_event.is_set()
+            if cancelled:
+                future.cancel()
+
+        deadline = queue_deadline if queue_deadline is not None else result.submitted_monotonic + self.config.timeout_seconds
+        gate.schedule(_Admission(result, process_limit, deadline, submit))
         return task_id
 
 
@@ -1270,7 +1375,7 @@ def list_background_tasks() -> list[SubagentResult]:
         return list(_background_tasks.values())
 
 
-def cleanup_background_task(task_id: str) -> None:
+def cleanup_background_task(task_id: str, *, expected: SubagentResult | None = None) -> None:
     """Remove a completed task from background tasks.
 
     Should be called by task_tool after it finishes polling and returns the result.
@@ -1284,6 +1389,8 @@ def cleanup_background_task(task_id: str) -> None:
     """
     with _background_tasks_lock:
         result = _background_tasks.get(task_id)
+        if expected is not None and result is not expected:
+            return
         if result is None:
             # Nothing to clean up; may have been removed already.
             logger.debug("Requested cleanup for unknown background task %s", task_id)

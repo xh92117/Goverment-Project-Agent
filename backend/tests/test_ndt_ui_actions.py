@@ -72,7 +72,8 @@ def test_public_library_read_and_auto_scope_are_admin_only():
 
 
 @pytest.mark.parametrize('mode',['general','qa','plan','analysis','report'])
-def test_all_conversation_modes_allow_explicit_standalone(ndt,monkeypatch,mode):
+@pytest.mark.parametrize('enabled', [True, False])
+def test_all_conversation_modes_allow_explicit_standalone(ndt,monkeypatch,mode,enabled):
     import deerflow.agents.runtime as runtime
     monkeypatch.setattr(agent,'get_session_factory',lambda:ndt.sf)
     monkeypatch.setattr(agent,'load_agent_config',lambda *a,**k:AgentConfig(name='ndt'))
@@ -80,11 +81,14 @@ def test_all_conversation_modes_allow_explicit_standalone(ndt,monkeypatch,mode):
     monkeypatch.setattr(runtime,'create_chat_model',lambda **k:CaptureModel(responses=[AIMessage(content='summary')]))
     monkeypatch.setattr(agent,'build_ndt_orchestrator',lambda **k:k)
     cfg=_make_app_config([_make_model('test',supports_thinking=False)])
+    cfg.subagents.enabled = enabled
     result=agent.make_ndt_agent({'context':{'project_id':'','thread_id':'solo','ndt_mode':mode}},app_config=cfg)
     assert '按本轮用户请求和会话中可核验的材料选择处理路径' in result['system_prompt']
     assert '当前为独立对话，没有项目绑定、固定项目专家或项目记忆' in result['system_prompt']
     assert 0 < len(result['middleware']) <= 10
     assert result['mode'] == mode and result['operations'] is None and not result['project_intake']
-    assert result['delegation_enabled'] is cfg.subagents.enabled
-    assert {t.name for t in result['tools']}==({'ndt_action','ask_clarification','read_knowledge_handoff'}
-        if cfg.subagents.enabled else {'ask_clarification','read_knowledge_handoff'})
+    assert result['delegation_enabled'] is enabled
+    expected = {'ask_clarification', 'read_knowledge_handoff'}
+    if enabled:
+        expected.update({'delegate_temporary', 'create_plan', 'inspect_plan', 'resume_plan'})
+    assert {t.name for t in result['tools']} == expected

@@ -19,6 +19,7 @@ import asyncio
 import copy
 import inspect
 import logging
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -101,50 +102,60 @@ def _build_runtime_context(
 
 def _safe_research_message(message: Any) -> bool:
     return getattr(message, "name", None) == "ask_clarification" or any(message.additional_kwargs.get(key) for key in
-               ("research_delivery_gated", "deerflow_error_fallback", "safety_termination", "refusal", "loop_termination",
+               ("research_delivery_gated", "deerflow_error_fallback", "safety_termination", "refusal", "loop_termination", "stage_blocked",
                 *_VALIDATED_DELIVERY_KEYS))
 
 
-def _guard_research_stream_chunk(mode: str, chunk: Any, guard: dict[str, Any]) -> Any | None:
-    """Suppress provisional AI events and remove their IDs from later snapshots."""
+def _stream_ai_messages(value: Any) -> Iterator[AIMessage]:
+    if isinstance(value, AIMessage):
+        yield value
+    elif isinstance(value, (dict, tuple, list)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _stream_ai_messages(item)
+
+
+def _guard_research_stream_chunk(mode: str, chunk: Any, guard: dict[str, Any], *,
+                                 delivery_checkpoint_ids: set[str] | None = None) -> Any | None:
+    """Keep unverified output and answers awaiting a receipt out of SSE and the execution trace."""
     suppressed = guard["message_ids"]
-    if not guard["suppress"] and not suppressed:
+    if not guard["suppress"] and not suppressed and delivery_checkpoint_ids is None:
         return chunk
 
-    def raw_ai(value: Any) -> list[Any]:
-        if isinstance(value, (AIMessage, AIMessageChunk)):
-            if _safe_research_message(value):
-                suppressed.discard(value.id)
-                return []
-            return [value]
-        if isinstance(value, dict):
-            return [message for item in value.values() for message in raw_ai(item)]
-        if isinstance(value, (list, tuple)):
-            return [message for item in value for message in raw_ai(item)]
-        return []
+    def pending(message: Any) -> bool:
+        # A safe reply is eligible for settlement, but cannot yet be shown.
+        return (delivery_checkpoint_ids is not None and isinstance(message, AIMessage)
+                and not message.tool_calls and message.id not in delivery_checkpoint_ids)
 
     if (mode == "messages" and guard.get("redact_response") and isinstance(chunk, (list, tuple))
             and chunk and isinstance(chunk[0], AIMessageChunk)):
         # Provider deltas arrive before the server can verify the receipt.
         return None
-    if mode in {"messages", "updates"} and guard["suppress"]:
-        provisional = raw_ai(chunk[0] if mode == "messages" and isinstance(chunk, tuple) else chunk)
-        if provisional:
-            suppressed.update(message.id for message in provisional if message.id)
-            return None
-    if mode == "messages":
-        return chunk
     if mode == "values" and isinstance(chunk, dict) and isinstance(chunk.get("messages"), list):
         messages = chunk["messages"]
         if guard["suppress"] and messages and isinstance(messages[-1], (AIMessage, AIMessageChunk)):
             latest = messages[-1]
             if not _safe_research_message(latest) and latest.id:
                 suppressed.add(latest.id)
-        visible = [message for message in messages if getattr(message, "id", None) not in suppressed
-                   or (isinstance(message, (AIMessage, AIMessageChunk)) and _safe_research_message(message))]
-        if len(visible) != len(messages):
-            return {**chunk, "messages": visible}
-    return chunk
+        visible = [message for message in messages if not pending(message)
+                   and (getattr(message, "id", None) not in suppressed
+                        or (isinstance(message, AIMessage) and _safe_research_message(message)))]
+        return {**chunk, "messages": visible} if len(visible) != len(messages) else chunk
+
+    research_guard = mode in {"messages", "updates"} and guard["suppress"]
+    if not research_guard and delivery_checkpoint_ids is None:
+        return chunk
+    source = chunk[0] if mode == "messages" and isinstance(chunk, tuple) else chunk
+    provisional = []
+    deferred = False
+    for message in _stream_ai_messages(source):
+        deferred = deferred or pending(message)
+        if research_guard:
+            if _safe_research_message(message):
+                suppressed.discard(message.id)
+            else:
+                provisional.append(message)
+    suppressed.update(message.id for message in provisional if message.id)
+    return None if provisional or deferred else chunk
 
 
 @dataclass(frozen=True)
@@ -284,9 +295,15 @@ async def run_agent(
             # text is evidence that a durable answer exists.
             final = AIMessage(content=safe_feedback("storage_unavailable"),
                 id=f"{run_id}:unsaved-delivery", additional_kwargs={"ndt_delivery_unknown": True})
+        if final.id in published_answer_ids:
+            return
         if execution_trace is not None:
-            execution_trace.observe_main("updates", {"delivery": {"messages": [final]}})
+            trace_message = final
+            if message is not None and message.additional_kwargs.get("approval_stopped"):
+                trace_message = final.model_copy(update={"additional_kwargs": {"approval_stopped": True}})
+            execution_trace.observe_main("updates", {"delivery": {"messages": [trace_message]}})
         await bridge.publish(run_id, "messages", serialize((final, {}), mode="messages"))
+        published_answer_ids.add(final.id)
 
     async def transition(status: RunStatus, *, error: str | None = None, reason: str = "execution_error") -> None:
         if delivery_protocol and status not in (RunStatus.pending, RunStatus.running):
@@ -525,7 +542,8 @@ async def run_agent(
                         chunk, ignored_message_ids=historical_message_ids if record.assistant_id == "ndt" else None)
                 if root_chunk:
                     observe_delivery(mode, chunk)
-                chunk = _guard_research_stream_chunk(mode, chunk, research_stream_guard)
+                chunk = _guard_research_stream_chunk(mode, chunk, research_stream_guard,
+                    delivery_checkpoint_ids=checkpoint_message_ids if delivery_protocol else None)
                 if chunk is None:
                     continue
                 sse_event = _lg_mode_to_sse_event(mode)
@@ -542,11 +560,11 @@ async def run_agent(
                 ctx.execution_controller.journal_state = journal.resume_state()
             waiting_approval = await ctx.execution_controller.finish_segment()
 
-        if (isinstance(last_delivery_message, AIMessage)
+        if (not delivery_protocol and isinstance(last_delivery_message, AIMessage)
                 and (last_delivery_message.name == "ask_clarification" or any(
                     last_delivery_message.additional_kwargs.get(key) for key in _VALIDATED_DELIVERY_KEYS))
                 and last_delivery_message.text.strip()):
-            if not delivery_protocol and journal is not None and not last_delivery_message.additional_kwargs.get("ndt_report_recovery_recorded"):
+            if journal is not None and not last_delivery_message.additional_kwargs.get("ndt_report_recovery_recorded"):
                 try:
                     journal.record_assistant_message(last_delivery_message.text, caller="middleware:validated_delivery")
                 except Exception:

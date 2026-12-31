@@ -162,7 +162,7 @@ async def analysis_report_plan(
         "node_id": "publish-report-source",
         "worker": "ndt-data-analyst",
         "task": (
-            "为本轮报告发起发布申请。立即调用 result_publish，发布只在对话内获得用户确认后执行。"
+            "为本轮报告发起发布申请。立即调用 publish_result，发布只在对话内获得用户确认后执行。"
             f"analysis_id={source.analysis_id}；target_project_id={project}；"
             f"idempotency_key={source.idempotency_key}。省略 title。"
             "已有任务的分析结果已接纳，无需重新计算。发布成功后调用 stage_progress，声明 complete 且 remaining=[]。"
@@ -171,7 +171,7 @@ async def analysis_report_plan(
     }]
     create = getattr(goal, "operation", "preview") == "create"
     draft_instruction = (
-        "使用选定模板编写正文，调用 draft_create 保存报告并遵循审批。保存只使用刚读取的唯一已发布结果；"
+        "使用选定模板编写正文，调用 create_draft 保存报告并遵循审批。保存只使用刚读取的唯一已发布结果；"
         "若该读取回执提供关联方案版本，则一并绑定。保存成功后，交回与实际保存版本一致的 Markdown 正文。"
         if create else "交回 Markdown 报告正文。"
     )
@@ -180,7 +180,7 @@ async def analysis_report_plan(
         "node_id": "draft-report",
         "worker": "ndt-report-writer",
         "task": (
-            task + "\n先读 published_results，使用其中唯一绑定的检测分析结果。"
+            task + "\n先读 list_published_results，使用其中唯一绑定的检测分析结果。"
             "按实际提供的指标、图件和警示撰写。缺少的明细或单位列为待核实。登记信息和工程结论按实际证据分别处理。"
             + draft_instruction + "通过 stage_progress 提交实际使用的来源。"
             "草稿已经组织完成时，资料缺项留在正文中，阶段汇报使用 complete 和 remaining=[]。"

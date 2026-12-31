@@ -34,6 +34,36 @@ from deerflow.runtime.runs.manager import RunManager, RunStatus
 from deerflow.runtime.runs.worker import FinalResponseError
 
 
+@pytest.mark.asyncio
+async def test_loop_checkpoint_ends_graph_before_tools_and_delivers_diagnostic(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from test_ndt_final_delivery import execute
+    from test_ndt_orchestrator_graph import build, route_request
+    from test_ndt_task_contract import controller
+
+    from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
+    from deerflow.agents.middlewares.token_usage_middleware import TokenUsageMiddleware
+
+    question = "整理一句会议纪要"
+    engine, _, control, human = await controller(tmp_path, question)
+    try:
+        checkpoint = ApprovalMiddleware(control)
+        blocked = AsyncMock(return_value="return_to_lead")
+        monkeypatch.setattr(checkpoint, "_stage_request", blocked)
+        loop = LoopDetectionMiddleware(hard_limit=1)
+        loop.execution_controller = checkpoint
+        seen = []
+        model, graph = build([route_request(question)], seen, middleware=[TokenUsageMiddleware(), loop])
+        record, _ = await execute(graph, messages=[human], modes=["messages", "values"], interrupt_before=["tools"])
+        blocked.assert_awaited_once_with("no_result")
+        assert record.status == RunStatus.success, record.error
+        assert "工具调用重复" in record.last_ai_message
+        assert not seen and len(model.captured) == 1
+    finally:
+        await engine.dispose()
+
+
 class FailFinalModel(CaptureModel):
     def _generate(self, messages, *args, **kwargs):
         if self.captured:

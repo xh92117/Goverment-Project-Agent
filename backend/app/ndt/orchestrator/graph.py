@@ -67,7 +67,7 @@ async def _provider(request):
     if message.additional_kwargs:
         message = message.model_copy(update={"additional_kwargs": {
             key: value for key, value in message.additional_kwargs.items()
-            if key in {"reasoning_content", "refusal", "reasoning"}}})
+            if key in {"reasoning_content", "refusal", "reasoning", "tool_calls"}}})
     return ModelResponse(result=[message])
 
 
@@ -203,7 +203,6 @@ def build_ndt_orchestrator(*, model, tools, middleware=(), system_prompt=None, c
             return response
 
         ctx = context(state, runtime, send)
-        ctx.stream_guard = (runtime.context or {}).get("__research_stream_guard", {})
         result = await read_turn(ctx)
         if not result:
             if name == "intake" and not ctx.intake:
@@ -237,6 +236,9 @@ def build_ndt_orchestrator(*, model, tools, middleware=(), system_prompt=None, c
                 target = "done"
             if deltas := after.pop("messages", None):
                 update["messages"] = [*update["messages"], *deltas]
+                # Only a removed tool call invalidates the route. Usage hooks also re-emit empty intake messages.
+                if calls and isinstance(deltas[-1], AIMessage) and not deltas[-1].tool_calls:
+                    target = "done"
             update.update(after)
         return Command(update=update, goto=target)
 

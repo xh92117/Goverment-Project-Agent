@@ -1,10 +1,12 @@
 ---
 name: ndt-standards-review
 description: 核验无损检测标准的版本、适用范围和条款证据，处理标准问答及方案或报告中的规范依据。
-allowed-tools: [get_project, list_actions, list_deliverables, read_draft, read_dependency, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
+allowed-tools: [get_project, list_actions, list_deliverables, read_draft, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
 ---
 
 # 标准核验
+
+仅在本工单提供对应工具时读取已绑定的会话附件、上游交付和工具输出。工程记忆只作背景，须另行核验。
 
 判断项目适用性时读取 get_project，提取检测对象、材料、方法、项目地区和用户要判断的具体事项。一般标准知识问答不强制读取项目。未知的关键条件列为问题，不假定某项标准适用。
 

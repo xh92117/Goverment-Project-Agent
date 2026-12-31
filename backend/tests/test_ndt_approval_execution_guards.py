@@ -1,16 +1,57 @@
 """Observable execution guards for the approval middleware's orchestration."""
 
 import asyncio
+import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import ToolMessage
 from langgraph.errors import GraphBubbleUp
-from app.ndt.worker_context import WorkerExecutionContext, execution_of
 from test_ndt_phase_approvals import setup
+from test_ndt_stage4 import gateway as gateway
+from test_ndt_stage7 import ndt as ndt
 
 from app.ndt.approvals import ApprovalMiddleware, digest
+from app.ndt.worker_context import WorkerExecutionContext, execution_of
 from deerflow.sandbox.file_versions import approved_file_versions
+from deerflow.tools.ndt_protocol import EXPERT_TOOLS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,args,field", [
+    ("calculate_demo", {}, "dataset_id"),
+    ("get_project", {"operation": "private"}, "$"),
+    ("get_project", {"action": {"operation": "private"}}, "$"),
+    ("check_demo_input", {"dataset_id": "private", "dataset_version": "private", "raw_sha256": "private",
+                         "input_format": "private", "private_parameter": "private"}, "dataset_version"),
+    ("match_software", {"inputs": [{"dataset_id": "private", "raw_sha256": "a" * 64}]}, "inputs.0.dataset_version"),
+])
+async def test_invalid_expert_call_is_audited_before_approval_or_execution(tmp_path, ndt, name, args, field):
+    engine, store, control = await setup(tmp_path)
+    try:
+        tool = next(t for t in ndt.expert_tools("ndt-data-analyst") if t.name == name)
+        child = await control.child(key="analysis", assignment="check", tools=[name], operations=ndt)
+        call = {"name": name, "id": "invalid", "args": args}
+        call_id = digest([store.run_id, child.phase_id, call["id"]])
+        handler = AsyncMock()
+        result = await ApprovalMiddleware(control, child=child).awrap_tool_call(
+            SimpleNamespace(tool=tool, tool_call=call, runtime=None), handler)
+        assert (result.status, result.name, result.tool_call_id) == ("error", name, call["id"])
+        body = json.loads(result.content)
+        assert (body["state"], body["error_code"], body["effect_status"]) == ("failed", "invalid_tool_arguments", "not_started")
+        assert field in {error["field"] for error in body["field_errors"]}
+        saved = (await store.snapshot())["runtime"]["children"][child.phase_id]
+        denial = saved["argument_denials"][call_id]
+        assert denial == child.info["argument_denials"][call_id]
+        assert denial["operation"] == EXPERT_TOOLS[name]
+        assert all(denial[key] == body[key] for key in ("error_code", "effect_status", "field_errors"))
+        assert "private" not in result.content and "private" not in json.dumps(denial)
+        assert not saved.get("permission_denials") and saved["tool_calls"] == 0
+        assert await store.receipt(call_id) is None and not await store.list()
+        handler.assert_not_awaited()
+    finally:
+        await engine.dispose()
 
 
 async def approve(control, store, child, request):

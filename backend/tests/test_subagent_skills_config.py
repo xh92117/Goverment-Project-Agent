@@ -9,6 +9,7 @@ Covers:
 - Skills filter passthrough in task_tool config assembly
 """
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -41,6 +42,27 @@ class TestSubagentConfigSkills:
     def test_default_skills_is_none(self):
         config = SubagentConfig(name="test", description="test", system_prompt="test")
         assert config.skills is None
+        assert config.system_injected_tools == ()
+
+    @pytest.mark.parametrize("container", [tuple, list])
+    def test_injected_tools_bypass_only_the_skill_policy(self, monkeypatch, container):
+        monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
+        from deerflow.subagents.executor import SubagentExecutor
+
+        config = SubagentConfig(
+            name="reader",
+            description="reader",
+            tools=["read_dependency", "get_project", "read_tool_output", "submit_analysis", "denied"],
+            disallowed_tools=["denied"],
+            system_injected_tools=container(["read_dependency", "read_tool_output", "denied", "unassigned", "missing"]),
+        )
+        tools = [SimpleNamespace(name=name) for name in [*config.tools, "unassigned"]]
+        executor = SubagentExecutor(config, tools)
+        skill = SimpleNamespace(name="project", allowed_tools=["get_project", "read_tool_output"])
+        filtered = executor._apply_skill_allowed_tools([skill])
+        assert filtered == tools[:3]
+        assert all(bound is original for bound, original in zip(filtered, tools))
+        assert executor._apply_skill_allowed_tools([]) == tools[:4]
 
     def test_skills_whitelist(self):
         config = SubagentConfig(

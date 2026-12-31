@@ -55,7 +55,7 @@ def inspection_report_plan(goal, inputs, *, include_plan, supplements=(), stage_
                 "worker": "ndt-standards-expert",
                 "user_goal_ids": [standard_goal.id] if standard_goal else shared["user_goal_ids"],
                 "task": (_stage_task(standard_goal) if standard_goal else task)
-                        + "\n读取当前项目登记（project），查阅授权的适用标准及条文，提交实际采用的依据与方法限制。",
+                        + "\n用 get_project 读取当前项目登记，查阅授权的适用标准及条文，提交实际采用的依据与方法限制。",
                 "required_operations": ["project"],
                 "require_standard_evidence": True,
                 "review_answer": True,
@@ -65,7 +65,7 @@ def inspection_report_plan(goal, inputs, *, include_plan, supplements=(), stage_
                 "node_id": "inspection-plan",
                 "worker": "ndt-plan-engineer",
                 "user_goal_ids": [plan_goal.id] if plan_goal else shared["user_goal_ids"],
-                "task": plan_task + "\n根据上游已经核验的标准与项目条件编制检测方案，读取 project。"
+                "task": plan_task + "\n用 get_project 读取项目条件，结合上游已核验的标准编制检测方案。"
                         + ("按授权保存，交回与所存版本完全一致的方案正文。" if plan_intent == "create" else "交回只读方案正文，供主智能体核对。"),
                 "depends_on": ["standards"],
                 "required_operations": ["draft_create"] if plan_intent == "create" else ["project"],

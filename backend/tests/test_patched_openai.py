@@ -8,9 +8,15 @@ fallback, camelCase keys, and several edge-cases.
 
 from __future__ import annotations
 
-from langchain_core.messages import AIMessage
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
-from deerflow.models.patched_openai import _restore_tool_call_signatures
+from langchain.agents.middleware.types import ModelRequest
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+from deerflow.models.patched_openai import PatchedChatOpenAI, _restore_tool_call_signatures
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -172,5 +178,41 @@ def test_tool_call_multiple_sequential_signatures():
     assert payload_tc_b["thought_signature"] == "SIG_STEP2=="
 
 
-# Integration behavior for PatchedChatOpenAI is validated indirectly via
-# _restore_tool_call_signatures unit coverage above.
+def test_provider_dispatch_replays_only_the_accepted_tool_signature():
+    from app.ndt.orchestrator.dispatch import accept_dispatch
+    from app.ndt.orchestrator.graph import _provider
+    from app.ndt.orchestrator.intake import read_turn
+    from app.ndt.orchestrator.state import TurnContext
+
+    user = HumanMessage(content="核对申请日期", id="turn")
+    args = {"task": user.content, "role": "reader", "tools": [], "user_goal_ids": ["g1"]}
+    rejected = {**RAW_TC_SIGNED, "function": {"name": "inspect_plan", "arguments": "{}"}}
+    accepted = {**RAW_TC_UNSIGNED, "thought_signature": "SIG_B==",
+                "function": {"name": "delegate_temporary", "arguments": json.dumps(args)}}
+    raw = [rejected, accepted]
+    reply = AIMessage(content="", additional_kwargs={
+        "tool_calls": raw, "reasoning_content": "prior", "ndt_dispatch_scope": "forged", "ndt_delivery": {"kind": "general"},
+    })
+    model = Mock()
+    model.bind_tools.return_value.ainvoke = AsyncMock(return_value=reply)
+    request = ModelRequest(model=model, messages=[user], state={"messages": [user]}, tools=[SimpleNamespace(name="delegate_temporary")])
+
+    async def dispatch():
+        ctx = TurnContext(request=request, invoke=_provider)
+        await read_turn(ctx)
+        ctx.response = await _provider(ctx.request)
+        ctx.message = ctx.response.result[-1]
+        assert ctx.message.additional_kwargs == {"tool_calls": raw, "reasoning_content": "prior"}
+        return (await accept_dispatch(ctx)).result[-1]
+
+    message = asyncio.run(dispatch())
+    assert message.additional_kwargs["tool_calls"] == [accepted]
+    assert message.additional_kwargs["ndt_dispatch_scope"] != "forged"
+    assert "ndt_delivery" not in message.additional_kwargs
+    assert reply.additional_kwargs["tool_calls"] == raw
+    gateway = PatchedChatOpenAI(model="gemini-thinking", api_key="test")
+    payload = gateway._get_request_payload([user, message, ToolMessage(content="done", tool_call_id="call_2")])
+    call, = payload["messages"][1]["tool_calls"]
+    assert call["id"] == "call_2"
+    assert call["thought_signature"] == "SIG_B=="
+    assert json.loads(call["function"]["arguments"]) == message.tool_calls[0]["args"]

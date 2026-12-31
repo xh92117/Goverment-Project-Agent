@@ -1,10 +1,12 @@
 ---
 name: ndt-report-writing
 description: 将已确认项目事实、标准证据和现有检测结果编排为可追溯的报告草稿，处理草稿保存与版本更新。
-allowed-tools: [create_draft, get_dataset, get_project, list_actions, list_datasets, list_deliverables, list_demo_results, list_published_results, read_demo_result, read_draft, update_draft, read_dependency, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
+allowed-tools: [create_draft, get_dataset, get_project, list_actions, list_datasets, list_deliverables, list_demo_results, list_published_results, read_demo_result, read_draft, update_draft, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
 ---
 
 # 报告草稿
+
+仅在本工单提供对应工具时读取已绑定的会话附件、上游交付和工具输出。工程记忆只作背景，须另行核验。
 
 按任务读取 get_project、list_deliverables/read_draft、list_datasets/get_dataset、list_published_results 和普通资料。标准依据用 search_public_standards/search_private_standards 与对应的 read_public_standard/read_private_standard 核验。建立事实和来源对应，用户提供的现场信息注明来源与确认状态，未读取的成果、用户描述或项目记忆不能写成已确认检测结果。
 
@@ -12,7 +14,7 @@ allowed-tools: [create_draft, get_dataset, get_project, list_actions, list_datas
 
 published_result_ids 必须逐项使用 list_published_results 返回的 published_result_id；source_result_id、get_analysis_result 返回的 result_id 及 analysis_id 均不能替代。列表为空时说明尚未发布，返回未保存的空结构或缺口说明；待用户确认发布后再保存报告，不得自行发布，也不得改填 analysis_result_ids 绕过发布要求。invalid_result_reference 或 report_validation_failed 且 effect_status=not_started 表示本次未保存，可根据实际查询结果纠正参数；未知结果仍须先核验，不能自动重放。
 
-不得把 list_published_results、get_analysis_result、search、evidence 或其他工具返回的 JSON 原样复制到报告。依据软件 SOP 和已确认含义，把检测对象、日期、位置、方法、设备、测点、指标、数值、单位、警告和结论分别放入对应业务栏目，并使用可读中文名称。字段含义或单位没有确认时，不展示后端字段名；相应单元格留空或写“请使用者核对设备说明后补充”。同一缺项只在最相关章节提示一次，不生成包含内部状态的长篇待确认清单。
+不得把已发布结果、检索证据或其他工具返回的 JSON 原样复制到报告。依据软件 SOP 和已确认含义，把检测对象、日期、位置、方法、设备、测点、指标、数值、单位、警告和结论分别放入对应业务栏目，并使用可读中文名称。字段含义或单位没有确认时，不展示后端字段名；相应单元格留空或写“请使用者核对设备说明后补充”。同一缺项只在最相关章节提示一次，不生成包含内部状态的长篇待确认清单。
 
 更新已有报告时，先清理正文和附录中已经出现的内部字段、原始 JSON、工具过程和重复的技术追溯清单，再插入业务数据；不能只在旧内容后追加一份新结果。
 

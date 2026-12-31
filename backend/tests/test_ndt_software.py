@@ -3,7 +3,9 @@
 import asyncio
 import hashlib
 import json
+import re
 import stat
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -18,13 +20,18 @@ from app.ndt.analysis import AnalysisService
 from app.ndt.analysis.worker import NativeAnalysisWorker
 from app.ndt.dataset_schemas import ParameterSource
 from app.ndt.models import NdtAnalysisRequestRow
+from app.ndt.roles import ExpertSkillUnavailable
 from app.ndt.software import SoftwareCatalog, SoftwareOperation, SoftwareService, parameter_errors
 from app.ndt.software_adapters import SOFTWARE_ADAPTERS, TelegraphPoleAdapter
 from app.ndt.software_runtime import RECIPE_ID, RECIPE_VERSION
+from deerflow.skills.parser import parse_skill_file
+from deerflow.skills.types import SkillCategory
+from deerflow.tools.ndt_protocol import EXPERT_NAMES, EXPERT_TOOLS
 
 RAW = b"\0" * (8192 * 2 * 4)
 META = json.dumps({"CDC": {"wv_itol": 1, "iScan": 8192, "iChlNu": 2, "fSmpClk": 2, "Points": {}}, "cObjSet": {"fHDesign": 10, "fHOutLen": 8}}).encode()
 SOFTWARE = "/api/ndt/projects/ndt-project/software"
+CORE_ANALYSIS_TOOLS = ["get_software_sop", "preflight_software", "submit_analysis"]
 HISTORICAL_POLE_DIGESTS = (
     "05260ae52a22df6cedfc447c9eba2c94078e629be4f47c5599a7651351152843",
     "76b49fee16c9c0a11c937a708dc0dabdf49e12d42f0c8c13db7272dc950c418c",
@@ -233,6 +240,49 @@ def test_schema_parameter_constraints():
     assert parameter_errors(operation, {"length": ParameterSource(value=100.0, unit="cm", source="人工确认")})
 
 
+@pytest.mark.parametrize(("software_id", "plugin"), [("telegraphpole", True), ("telegraphpole", False), ("iae", False)])
+def test_analyst_reads_packaged_sop_with_semantic_tools(ndt, tmp_path, monkeypatch, software_id, plugin):
+    monkeypatch.setenv("NDT_SOFTWARE_PLUGIN_DEPLOYMENTS_DIR", str(tmp_path))
+    ndt.software_skills = {}
+    if plugin:
+        from test_ndt_sdk_plugins import install_plugin
+
+        install_plugin(software_id)
+    else:
+        name = SoftwareCatalog().get(software_id)[0].skill_name
+        path = Path(__file__).resolve().parents[2] / "skills/public" / name / "SKILL.md"
+        ndt.software_skills[name] = parse_skill_file(path, SkillCategory.PUBLIC)
+
+    tools = {tool.name: tool for tool in ndt.expert_tools("ndt-data-analyst")}
+    catalog = asyncio.run(tools["list_software"].ainvoke({}))
+    package = next(row for row in catalog["data"] if row["software_id"] == software_id)
+    assert package["schema_version"] == ("ndt-software-package-v2" if plugin else "ndt-software-package-v1")
+    result = asyncio.run(tools["get_software_sop"].ainvoke({
+        "software_id": software_id, "software_version": package["version"],
+        "package_sha256": package["package_sha256"], "operation_id": package["operations"][0]["id"],
+    }))
+    assert result["state"] == "succeeded", result
+    sop = result["data"]
+    if plugin:
+        assert sop["plugin_protocol"] and "skill_instructions" not in sop
+    else:
+        assert package["skill_available"] and sop["skill_instructions"]
+        assert sop["skill_sha256"] == package["skill_sha256"]
+    instructions = "\n".join(step["instruction"] for step in sop["steps"]) + "\n" + sop.get("skill_instructions", "")
+    words = set(re.findall(r"\b[a-z_]+\b(?!\.)", instructions))
+    assert not words & (EXPERT_NAMES.keys() - EXPERT_TOOLS.keys() | {"ndt_action"})
+    assert {"get_dataset", "preflight_software", "submit_analysis", "get_analysis_status",
+            "get_analysis_result", "cancel_analysis", "retry_analysis"} <= words & EXPERT_TOOLS.keys()
+
+
+@pytest.mark.parametrize("missing", CORE_ANALYSIS_TOOLS)
+def test_legacy_tool_does_not_replace_required_sop_tools(ndt, missing):
+    allowed = ["ndt_action", *(tool for tool in CORE_ANALYSIS_TOOLS if tool != missing)]
+    ndt.software_skills = {"example": SimpleNamespace(enabled=True, category="public", allowed_tools=allowed)}
+    with pytest.raises(ExpertSkillUnavailable):
+        ndt._software_skill("example")
+
+
 def test_expert_loads_selected_sop_and_records_version(ndt, synthetic_catalog, tmp_path, monkeypatch):
     monkeypatch.setenv("NDT_SOFTWARE_PACKAGES_DIR", str(synthetic_catalog.root))
     skills = {}
@@ -245,7 +295,7 @@ def test_expert_loads_selected_sop_and_records_version(ndt, synthetic_catalog, t
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         manifest["skill_sha256"] = hashlib.sha256(instructions.encode("utf-8")).hexdigest()
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-        skills[name] = SimpleNamespace(name=name, enabled=True, category="public", allowed_tools=["ndt_action"], skill_file=spec)
+        skills[name] = SimpleNamespace(name=name, enabled=True, category="public", allowed_tools=CORE_ANALYSIS_TOOLS, skill_file=spec)
     ndt.software_skills = skills
     catalog = call(ndt, operation="software_catalog")
     assert catalog["state"] == "succeeded"
@@ -375,7 +425,7 @@ def test_selected_adapters_share_the_project_queue(software_gateway, ndt, synthe
     skill.write_text("Instructions for wave-a.", encoding="utf-8")
     ndt.software_skills = {
         "ndt-wave-a": SimpleNamespace(
-            name="ndt-wave-a", enabled=True, category="public", allowed_tools=["ndt_action"], skill_file=skill,
+            name="ndt-wave-a", enabled=True, category="public", allowed_tools=CORE_ANALYSIS_TOOLS, skill_file=skill,
         ),
     }
 

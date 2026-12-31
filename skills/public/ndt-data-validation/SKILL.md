@@ -1,10 +1,12 @@
 ---
 name: ndt-data-validation
 description: 供现有数据分析师绑定使用，按电杆软件登记的版本化 SOP 核验数据、提交单份或批量分析并复核结果。
-allowed-tools: [calculate_demo, cancel_analysis, check_demo_input, get_analysis_result, get_analysis_status, get_capabilities, get_dataset, get_project, get_software_sop, list_actions, list_analyses, list_datasets, list_deliverables, list_demo_results, list_published_results, list_software, match_software, preflight_software, publish_result, read_demo_result, read_draft, resume_analysis, retry_analysis, submit_analysis, wait_parameters, read_dependency, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
+allowed-tools: [calculate_demo, cancel_analysis, check_demo_input, get_analysis_result, get_analysis_status, get_capabilities, get_dataset, get_project, get_software_sop, list_actions, list_analyses, list_datasets, list_deliverables, list_demo_results, list_published_results, list_software, match_software, preflight_software, publish_result, read_demo_result, read_draft, resume_analysis, retry_analysis, submit_analysis, wait_parameters, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
 ---
 
 # 电杆软件分析
+
+仅在本工单提供对应工具时读取已绑定的会话附件、上游交付和工具输出。工程记忆只作背景，须另行核验。
 
 本技能由电杆软件登记。文件组合、参数、单位、特征点、平台和输出含义以电杆软件当前操作的版本化 SOP 与接口为准。
 
@@ -18,7 +20,7 @@ allowed-tools: [calculate_demo, cancel_analysis, check_demo_input, get_analysis_
 
 已知 dataset_id 时按指定版本查询 get_dataset，记录版本/hash、格式、采样与通道元信息及校验错误。按 SOP 检查必需原件、附属文件、仪器及测点对应关系、标定、单位和参数来源；不预设任何固定扩展名、文件数量、通道排列或特征点处理方式。software_metadata 是原件声明，不是本次计算结果；原始波形不注入聊天。
 
-对话上传的附件已经由应用保存至当前项目，按委派提供的 dataset_id、版本和 hash 读取，不要求用户再次去软件界面导入。仅分析本轮附件，不扩大到整个项目。根据已确认的 source_format、项目检测方法及 list_software 选择匹配的软件，多个适用软件且用户未指定时澄清；没有适配器、格式未确认或缺少配套文件时明确阻塞原因。不得只凭扩展名猜格式或伪造附属文件。默认优先使用各组 dataset.parameters，未保存参数时沿用原文件。附件版本已改变时要求重新附加。修改参数执行受阻时不得静默改用原参数。
+对话中已保存至项目的检测数据附件，按委派提供的 dataset_id、版本和 hash 读取，不要求用户再次去软件界面导入。仅分析本轮附件，不扩大到整个项目。根据已确认的 source_format、项目检测方法及 list_software 选择匹配的软件，多个适用软件且用户未指定时澄清；没有适配器、格式未确认或缺少配套文件时明确阻塞原因。不得只凭扩展名猜格式或伪造附属文件。默认优先使用各组 dataset.parameters，未保存参数时沿用原文件。附件版本已改变时要求重新附加。修改参数执行受阻时不得静默改用原参数。
 
 区分格式有效、工程适用与可执行。只核对当前操作要求的参数；波速、采样时钟、触发零点、测点间距、几何信息等未知值不猜测、不套用其他软件的默认值。缺参数时用 wait_parameters 保存期望版本和明确问题，交由主智能体澄清；恢复时用 resume_analysis 重验，stale_version 要求重新核验。
 

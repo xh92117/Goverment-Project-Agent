@@ -19,6 +19,7 @@ class SubagentConfig:
         disallowed_tools: Optional list of tool names to deny.
         skills: Optional list of skill names to load. If None, inherits all enabled skills.
                 If an empty list, no skills are loaded.
+        system_injected_tools: Server-bound helpers exempt only from skill allowlists.
         model: Model to use - 'inherit' uses parent's model.
         max_turns: Maximum number of agent turns before stopping.
         timeout_seconds: Maximum execution time in seconds (default: 900 = 15 minutes).
@@ -35,6 +36,7 @@ class SubagentConfig:
     timeout_seconds: int = 900
     thinking_enabled: bool = False
     reasoning_effort: str | None = None
+    system_injected_tools: tuple[str, ...] | list[str] = ()
 
 
 def _default_model_name(app_config: "AppConfig") -> str:

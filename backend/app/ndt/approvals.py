@@ -31,14 +31,14 @@ from app.ndt.message_inspect import _public_standards_replies
 from app.ndt.model_call import lock_tool, restrict_to_delivery, unsent_response
 from app.ndt.plan_handoff import PlanMissingInput
 from app.ndt.roles import PUBLIC_STANDARDS_LOOKUP, READ_ONLY_OPERATIONS
-from app.ndt.tool_protocol import action_call, action_of
-from deerflow.tools.ndt_protocol import EXPERT_TOOLS, LEAD_MESSAGES, NATIVE_MESSAGES
 from app.ndt.task_authorization import validate_task_policy
-from app.ndt.worker_context import WorkerExecutionContext, execution_of
 from app.ndt.task_contract import assigned_web_urls, project_read_scope, uses_only_conversation_inputs
+from app.ndt.tool_protocol import action_call, action_of, expert_call_denial, tool_field_errors
+from app.ndt.worker_context import WorkerExecutionContext, execution_of
 from deerflow.runtime.user_context import require_current_user, reset_current_user, set_current_user
 from deerflow.sandbox.file_versions import approved_file_versions
 from deerflow.tools.mcp_metadata import current_mcp_identity, is_mcp_tool, mcp_read_arguments_match, mcp_read_policy
+from deerflow.tools.ndt_protocol import EXPERT_TOOLS, LEAD_MESSAGES, NATIVE_MESSAGES
 from deerflow.tools.results import normalize_tool_result, tool_result_outcome
 
 # A plan node keeps its identity across a pause, independently of sibling tasks.
@@ -1600,10 +1600,16 @@ class ApprovalMiddleware(AgentMiddleware):
                 and row["proposal"]["binding"]["stage"] == info["stage"]), None)
         if row_id is None and warning is None:
             return None
+
+        def blocked():
+            message = "检测到工具调用重复且没有新进展，已停止本阶段。"
+            if self.child is not None:
+                message += "当前阻塞已交回主智能体处理。"
+            return AIMessage(content=message, additional_kwargs={"stage_blocked": True})
+
         if row_id is None and self.control.automatic_task_allocation:
             choice = await self._stage_request("no_result")
-            return (AIMessage(content="当前阻塞已交回主智能体处理。", additional_kwargs={"stage_blocked": True})
-                    if choice == "return_to_lead" else choice)
+            return blocked() if choice == "return_to_lead" else choice
         if row_id is None:
             if self.child is None and tools and set(tools) == {"research_review"}:
                 evidence = self.control.research.unreviewed_delivery() if self.control.research is not None else None
@@ -1614,7 +1620,7 @@ class ApprovalMiddleware(AgentMiddleware):
                 return await self._standard_lookup_handoff()
             row = await self._stage_proposal("no_result", trigger="loop_detection")
             if row is None:
-                return AIMessage(content="当前阻塞已交回主智能体处理。", additional_kwargs={"stage_blocked": True})
+                return blocked()
             with self.control.state_lock:
                 info["loop_approval_id"] = row["approval_id"]
             await self.control.persist()
@@ -1629,9 +1635,7 @@ class ApprovalMiddleware(AgentMiddleware):
         with self.control.state_lock:
             info.pop("loop_approval_id", None)
         await self.control.persist()
-        if choice == "return_to_lead":
-            return AIMessage(content="当前阻塞已交回主智能体处理。", additional_kwargs={"stage_blocked": True})
-        return choice
+        return blocked() if choice == "return_to_lead" else choice
 
     async def _stage_proposal(self, reason, *, trigger=None, tool_call_ids=(), queued_calls=(), internal=False):
         info = self.phase_info()
@@ -1784,6 +1788,38 @@ class ApprovalMiddleware(AgentMiddleware):
                 tool_call_id=call["id"], name=call["name"], status="error")
         return None
 
+    async def _deny_expert_call(self, call, call_id, operation, *, field_errors=None):
+        ledger = "argument_denials" if field_errors is not None else "permission_denials"
+        failure, content = expert_call_denial(field_errors)
+        with self.control.state_lock:
+            self.child.info.setdefault(ledger, {})[call_id] = {"operation": operation, **failure}
+        await self.control.persist()
+        return ToolMessage(content=content, tool_call_id=call["id"], name=call["name"], status="error")
+
+    async def _check_native_call(self, request, call_id, operation):
+        from app.ndt.tools import NdtTools
+
+        call = request.tool_call
+        operations = self.child.operations if self.child is not None else None
+        # Validate the wire schema before translating it. Reserved envelope keys
+        # also need a recorded denial, even though action_of rejects them.
+        if isinstance(operations, NdtTools) and call["name"] in EXPERT_TOOLS:
+            if request.tool is None:
+                return await self._deny_expert_call(call, call_id, operation)
+            errors = tool_field_errors(request.tool.args_schema, call["args"])
+            if errors is not None:
+                return await self._deny_expert_call(call, call_id, operation, field_errors=errors)
+        action = action_of(call)
+        if not action:
+            return ToolMessage(content="无效的项目工具或参数。", tool_call_id=call["id"], name=call["name"], status="error")
+        if isinstance(operations, NdtTools):
+            try:
+                await operations.check_action_permissions(action)
+            except PermissionError:
+                return await self._deny_expert_call(call, call_id, operation)
+        if operations is not None:
+            await operations.revalidate_evidence()
+
     async def _execute_tool_call(self, request, handler, *, lease):
         self.control.check_identity()
         call = request.tool_call
@@ -1792,8 +1828,8 @@ class ApprovalMiddleware(AgentMiddleware):
                 "reason": "lead_orchestration_only", "effect_status": "not_started",
                 "message": "主智能体只负责编排；网页搜索、读取和进度登记须委派给子智能体执行。"}, ensure_ascii=False),
                 tool_call_id=call["id"], name=call["name"], status="error")
-        operation = operation_of(call)
-        if call["name"] in NATIVE_MESSAGES and (not action_of(call) or is_mcp_tool(getattr(request, "tool", None))):
+        operation = EXPERT_TOOLS.get(call["name"]) or operation_of(call)
+        if call["name"] in NATIVE_MESSAGES and is_mcp_tool(getattr(request, "tool", None)):
             return ToolMessage(content="无效的项目工具或参数。", tool_call_id=call["id"], name=call["name"], status="error")
         if self.child and self.child.info.get("returned_to_lead"):
             call_id = digest([self.control.store.run_id, self.child.phase_id, call["id"]])
@@ -1843,25 +1879,9 @@ class ApprovalMiddleware(AgentMiddleware):
         if receipt is None or receipt["state"] != "completed":
             if message := self._evidence_handoff_gate(request, operation):
                 return message
-        if self.child is not None and call["name"] in NATIVE_MESSAGES and self.child.operations is not None:
-            from app.ndt.tools import NdtTools
-            if isinstance(self.child.operations, NdtTools):
-                try:
-                    # ToolNode can pass unregistered calls here before it checks the tool or its inputs.
-                    if call["name"] in EXPERT_TOOLS:
-                        if request.tool is None:
-                            raise PermissionError("Tool not registered for this expert")
-                        request.tool.args_schema.model_validate(call["args"])
-                    await self.child.operations.check_action_permissions(action_of(call))
-                except PermissionError:
-                    with self.control.state_lock:
-                        self.child.info.setdefault("permission_denials", {})[call_id] = {
-                            "operation": operation, "error_code": "permission_denied", "effect_status": "not_started"}
-                    await self.control.persist()
-                    return ToolMessage(content=json.dumps({"state": "failed", "error_code": "permission_denied",
-                        "effect_status": "not_started", "message": "本角色无权执行该操作，请交回主智能体分配给对应专家；批准不能扩大角色权限。"}, ensure_ascii=False),
-                        tool_call_id=call["id"], name=call["name"], status="error")
-            await self.child.operations.revalidate_evidence()
+        if call["name"] in NATIVE_MESSAGES:
+            if message := await self._check_native_call(request, call_id, operation):
+                return message
         knowledge_search = {}
         duplicate_in_batch = False
         if self.child is not None and not is_mcp_tool(getattr(request, "tool", None)):

@@ -23,7 +23,7 @@ class ReportPreviewSource(BaseModel):
 
     def read_instruction(self) -> str:
         return (
-            "用户选定了报告的不可变版本。请使用 draft_read 的以下参数读取完整正文，"
+            "用户选定了报告的不可变版本。请使用 read_draft 的以下参数读取完整正文，"
             "按 next_offset 继续读取直至结束，每页保留相同的成果 ID 和版本 ID。\n"
             + self.model_dump_json()
         )
@@ -35,9 +35,9 @@ class DocumentPreviewSources(BaseModel):
     source_action_ids: list[str] = Field(default_factory=list, max_length=32,
         description="仅列正文实际使用且本轮成功的读取 action_id，涵盖方案、标准原文和演示结果。")
     base_report_action_id: str | None = Field(default=None, max_length=64,
-        description="仅当用户选择特定原报告且已成功读取时，提供相应 draft_read action_id。")
+        description="仅当用户选择特定原报告且已成功读取时，提供相应 read_draft action_id。")
     published_result_ids: list[str] = Field(default_factory=list, max_length=32,
-        description="正文实际采用的已发布结果 ID。每个 ID 都须出现在本轮成功读取的 published_results 中。")
+        description="正文实际采用的已发布结果 ID。每个 ID 都须出现在本轮 list_published_results 的成功回执中。")
 
 
 class SaveDocumentPreviewRequest(BaseModel):

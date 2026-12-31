@@ -16,14 +16,84 @@ from test_ndt_orchestrator_graph import route_request
 from test_ndt_review_20260917 import CaptureModel, real_delegate
 from test_ndt_stage4 import gateway as gateway
 from test_ndt_stage7 import ndt as ndt
+from test_ndt_web_wiring import public_tools
 
-from app.ndt import agent, experts
+from app.ndt import agent, experts, worker_runner
+from app.ndt.memory.middleware import MemoryContextMiddleware
+from app.ndt.memory.service import MemoryService
+from app.ndt.planning import _dependency_reader
+from app.ndt.roles import EXPERT_SKILLS
 from app.ndt.worker_context import WorkerExecutionContext, execution_of
 from deerflow.agents.middlewares import dynamic_context_middleware
 from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
 from deerflow.config.agents_config import AgentConfig
 from deerflow.config.runtime_paths import project_root
 from deerflow.subagents.config import SubagentConfig
+from deerflow.tools.mcp_metadata import tag_mcp_tool
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attachment,recall,mcp", [(True, True, True), (False, True, False), (True, False, False), (False, False, True)])
+async def test_fixed_experts_keep_only_assigned_readers_with_web_skill(ndt, monkeypatch, attachment, recall, mcp):
+    monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
+    module = importlib.import_module("deerflow.subagents.executor")
+    cfg = _make_app_config([_make_model("test", supports_thinking=False)])
+    cfg.memory.engineering.recall_enabled = recall
+    memory = MemoryService(ndt.sf, owner=ndt.owner, project_id=ndt.project_id, thread_id=ndt.thread_id, config=cfg.memory)
+    source = {"input_ref": "input", "content_hash": "a" * 64}
+    goal = {"id": "g1", "need": "standard", "text": "核对材料", "operation": "read", "output": "answer"}
+    control = SimpleNamespace(
+        state_lock=threading.Lock(), state={"children": {}}, persist=None, pending=lambda: False,
+        task_policy={}, task_contract_ref="contract", task_contract={"state": "ready", "goals": [goal], "inputs": [source]},
+        selected_inputs=lambda goals, selected_refs: [source] if source["input_ref"] in selected_refs else [],
+    )
+    monkeypatch.setattr("app.ndt.conversation_files.conversation_input_binding", lambda **kwargs: None)
+
+    async def inspect_bindings(job):
+        # Stop before opening the approval phase. Exercise the real tool and skill filters.
+        executor = module.SubagentExecutor(job.config, job.selected_tools)
+        assert "web-research" in job.config.skills
+        skills = [job.env.available_skills[name] for name in {EXPERT_SKILLS[job.expert], *job.config.skills}]
+        tools = executor._apply_skill_allowed_tools(skills)
+        assert job.env.configs[job.expert].system_injected_tools == ()
+        return {"bound": {tool.name for tool in tools}, "injected": set(job.config.system_injected_tools)}
+
+    monkeypatch.setattr(worker_runner.WorkerConfigurator, "open_phase", inspect_bindings)
+    web = public_tools()
+    if mcp:
+        tag_mcp_tool(web[0])
+    delegate = experts.make_delegate(
+        ndt, prompts=experts.load_expert_prompts(project_root() / "configs/ndt.experts.yaml"),
+        app_config=cfg, model_name="test", middleware=agent.NdtScopeMiddleware, integrations=web,
+        approval_runtime=control, memory_context=MemoryContextMiddleware(memory), web_search_enabled=True,
+    )
+    contract = {"review_scope": {"user_goal_ids": ["g1"]}, "required_operations": [],
+                "selected_input_refs": ["input"] if attachment else []}
+    execution = WorkerExecutionContext(node_identity="check", node_contract=contract,
+                                       dependency_reader=_dependency_reader({"source": ("hash", "上游正文")}, {}, None))
+    readers = {"read_conversation_file", "memory_search", "memory_get", "read_dependency"}
+    expected = {"read_dependency"}
+    if attachment:
+        expected.add("read_conversation_file")
+    if recall:
+        expected.update({"memory_search", "memory_get"})
+    for expert in EXPERT_SKILLS:
+        result = await delegate(expert, "核对材料", runtime=execution.bind(), allow_web=True)
+        assert {"web_search", "web_fetch", "research_progress"} <= result["bound"], expert
+        assert result["bound"] & readers == expected, expert
+        assert result["injected"] == expected | ({"read_tool_output"} if mcp else set()), expert
+
+
+def test_separate_project_task_lists_only_semantic_tool_names():
+    contract = {"goals": [{"id": "g1", "work_order": "separate"}]}
+    job = SimpleNamespace(
+        expert="temporary", task="", inputs=[], input_goal_ids=["g1"], contract=contract, web_required=False,
+        project_reads={"project", "draft_read", "search_private_knowledge"},
+        execution=WorkerExecutionContext(node_contract={"required_operations": []}, approval_runtime=SimpleNamespace(task_contract=contract)),
+        child=SimpleNamespace(info={"budget_goal_ids": ["g1"]}),
+    )
+    worker_runner.WorkerConfigurator._bind_phase_inputs(job)
+    assert "get_project、read_draft、search_private_knowledge" in job.task
 
 
 def test_explicit_attempt_context_never_mutates_parent_runtime():

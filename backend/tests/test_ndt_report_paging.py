@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from functools import partial
 from unittest.mock import AsyncMock
 
 import pytest
@@ -14,6 +15,7 @@ from test_ndt_stage7 import ndt as ndt
 
 from app.ndt.approvals import ApprovalMiddleware
 from app.ndt.models import NdtPublishedAnalysisResultRow
+from app.ndt.orchestrator import graph
 from app.ndt.report_review import MAX_CONTEXT_CHARS, review_report_handoff
 from app.ndt.research import ResearchMiddleware, ResearchRun
 from deerflow.config.subagents_config import ResearchBudgetConfig
@@ -44,6 +46,41 @@ def page_response(req, *, malformed=False):
     if malformed:
         reports[0]["checks"].pop()
     return model_review({"reports": reports})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lines,pages", [(1, 1), (130, 3), (513, 9)])
+async def test_graph_review_charges_each_page_once(ndt, tmp_path, monkeypatch, lines, pages):
+    _, delivery, _ = await seed(ndt, "\n".join([SOURCE] * lines))
+    engine, _, control = await setup(tmp_path)
+    try:
+        run = control.research = ResearchRun(ResearchBudgetConfig(max_reserved_tokens=1000, model_call_token_reserve=50),
+                                             persist_budget=control.persist, budget_policy_version=1)
+        run.before_model_send = control.before_model_send
+        approval = ApprovalMiddleware(control, graph_managed=True)
+        invoke = graph._wrap([approval.awrap_model_call], partial(graph._reserve, run))
+        sent = []
+
+        async def provider(req):
+            sent.append(req.tool_choice)
+            assert run.has_active_model_admission()
+            assert approval.phase_info()["model_calls"] == run.model_calls == len(sent)
+            assert sum(run.model_reservations.values()) == 50
+            return page_response(req)
+
+        monkeypatch.setattr(graph, "_provider", provider)
+        assert not run.has_active_model_admission()
+        response = await review_report_handoff(request(), invoke, ndt, delivery, research_run=run, approval_middleware=approval)
+        reviewed = response.result[-1].additional_kwargs["report_source_review"]
+        assert reviewed["delivery_status"] == "passed", reviewed.get("reason")
+        assert reviewed["pages_expected"] == reviewed["pages_reviewed"] == pages
+        assert len(reviewed["reports"][0]["checks"]) == lines + 1
+        assert sent == ["report_source_review"] * pages
+        assert approval.phase_info()["model_calls"] == run.model_calls == pages
+        assert run.tokens == response.result[-1].usage_metadata["total_tokens"] == 15 * pages
+        assert not run.model_reservations and not run.unknown_usage_calls and not run.has_active_model_admission()
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.parametrize("bad", [False, True])

@@ -160,17 +160,17 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
     agent_config = load_agent_config("ndt", user_id=owner)
     model_name = _resolve_model_name(cfg.get("model_name") or cfg.get("model") or agent_config.model, app_config=app_config)
     root = project_root()
-    mode = cfg.get("ndt_mode", "general" if project_id == "" else "qa")
+    requested_mode = cfg.get("ndt_mode", "general" if project_id == "" else "qa")
     preview_only = cfg.get("ndt_document_preview", False)
     if preview_only and not project_id:
         raise ValueError("报告正文预览需要项目范围")
     preview_source = cfg.get(REPORT_PREVIEW_SOURCE_KEY)
     if preview_source is not None:
-        if not preview_only or mode != "report":
+        if not preview_only or requested_mode != "report":
             raise ValueError("报告来源版本只适用于项目报告预览")
         preview_source = ReportPreviewSource.model_validate(preview_source)
     web_search_enabled = not preview_only and cfg.get("ndt_web_search_enabled", False)
-    if mode not in {"general", "qa", "plan", "analysis", "report"}:
+    if requested_mode not in {"general", "qa", "plan", "analysis", "report"}:
         raise ValueError("Unknown NDT mode")
     prompt = _lead_prompt(owner, root)
     notes = []
@@ -267,7 +267,9 @@ def make_ndt_agent(config, *, app_config=None, context_only=False):
         lead_tools.append(result_refs.reader_tool())
 
     approval = ApprovalMiddleware(approval_runtime, delivery_tool=SUBMIT_TOOL, graph_managed=True) if approval_runtime is not None else None
-    services = dict(research_run=research_run, operations=operations, mode="general" if project_id else mode,
+    # Project sessions route by the current request, independent of the UI mode.
+    intake_mode = "general" if project_id else requested_mode
+    services = dict(research_run=research_run, operations=operations, mode=intake_mode,
         approval_middleware=approval, plan_store=plan_store or getattr(operations, "plan_store", None),
         web_search_enabled=web_search_enabled, knowledge_handoffs=knowledge_handoffs, delegation_enabled=delegation_enabled,
         project_intake=bool(project_id) and delegation_enabled, preview_source=preview_source, standard_web_available=standard_web_available)

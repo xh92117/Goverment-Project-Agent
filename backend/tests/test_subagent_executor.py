@@ -17,6 +17,7 @@ import asyncio
 import importlib
 import sys
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -90,6 +91,140 @@ def test_executor_reads_process_limit_from_app_config(classes):
     )
 
     assert executor._process_concurrency_limit() == 4
+
+
+def test_queue_deadline_covers_all_waiters_beyond_scheduler_width(_setup_executor_classes, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    module = sys.modules["deerflow.subagents.executor"]
+    gate = module._ProcessSubagentCapacityGate()
+    config = module.SubagentConfig(name="slow", description="slow", model="test", timeout_seconds=10)
+    app = SimpleNamespace(models=[SimpleNamespace(name="test")], subagents=SimpleNamespace(max_process_concurrent_subagents=2))
+    executor = module.SubagentExecutor(config, [], app_config=app)
+    started = []
+
+    async def slow(task, result):
+        started.append(task)
+        await asyncio.sleep(5)
+        result.try_set_terminal(module.SubagentStatus.COMPLETED, result=task)
+        return result
+
+    monkeypatch.setattr(module, "_process_capacity_gate", gate)
+    monkeypatch.setattr(executor, "_aexecute", slow)
+    with ThreadPoolExecutor(max_workers=6) as scheduler:
+        monkeypatch.setattr(module, "_scheduler_pool", scheduler)
+        before = time.monotonic()
+        ids = [executor.execute_async(str(i), queue_deadline=before + 2) for i in range(10)]
+        results = [module.get_background_task_result(key) for key in ids]
+        finished = {}
+        all_expired = threading.Event()
+
+        def queue_done(item):
+            finished[item.task_id] = time.monotonic() - before
+            if len(finished) == 8:
+                all_expired.set()
+
+        for result in results[2:]:
+            result.add_finish_callback(queue_done)
+        try:
+            assert scheduler.submit(lambda: gate.active).result(timeout=1) == 2
+            assert all_expired.wait(max(0, before + 2.5 - time.monotonic()))
+            for result in results[2:]:
+                assert result.execution_finished.is_set()
+                assert result.status is module.SubagentStatus.TIMED_OUT and result.queue_timed_out
+                assert result.execution_started_monotonic is None
+            assert all(2 <= finished[key] <= 2.5 for key in ids[2:])
+            assert sorted(started) == ["0", "1"] and gate.active == 2
+            for result in results[:2]:
+                assert result.execution_finished.wait(4) and result.status is module.SubagentStatus.COMPLETED
+            assert gate.active == 0
+        finally:
+            for result in results:
+                if not result.execution_finished.is_set():
+                    result.request_cancel()
+                module.cleanup_background_task(result.task_id)
+
+
+@pytest.mark.parametrize("closed", [False, True], ids=["scheduler_busy", "scheduler_closed"])
+def test_reserved_lease_returns_if_scheduler_cannot_start(_setup_executor_classes, monkeypatch, closed):
+    from concurrent.futures import ThreadPoolExecutor
+
+    module = sys.modules["deerflow.subagents.executor"]
+    gate = module._ProcessSubagentCapacityGate()
+    monkeypatch.setattr(module, "_process_capacity_gate", gate)
+    config = module.SubagentConfig(name="waiting", description="waiting", model="test", timeout_seconds=10)
+    executor = module.SubagentExecutor(config, [])
+    release = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(module, "_scheduler_pool", pool)
+        if closed:
+            pool.shutdown()
+        else:
+            pool.submit(release.wait, 3)
+        task_id = executor.execute_async("must not start", queue_deadline=time.monotonic() + 0.2)
+        result = module.get_background_task_result(task_id)
+        try:
+            assert result.execution_finished.wait(1)
+            assert result.execution_started_monotonic is None and gate.active == 0
+            assert result.status is (module.SubagentStatus.FAILED if closed else module.SubagentStatus.TIMED_OUT)
+            assert result.queue_timed_out is (not closed)
+        finally:
+            release.set()
+            module.cleanup_background_task(task_id)
+
+
+def test_abandoned_lease_expires_without_claiming_execution_finished(_setup_executor_classes, monkeypatch, caplog):
+    module = sys.modules["deerflow.subagents.executor"]
+    gate = module._ProcessSubagentCapacityGate()
+    monkeypatch.setattr(module, "_process_capacity_gate", gate)
+    monkeypatch.setattr(module, "CANCELLATION_GRACE_SECONDS", 0.05)
+    monkeypatch.setattr(module, "ABANDONED_LEASE_SECONDS", 0.25)
+    config = module.SubagentConfig(name="lease", description="lease", model="test", timeout_seconds=10)
+    app = SimpleNamespace(models=[SimpleNamespace(name="test")], subagents=SimpleNamespace(max_process_concurrent_subagents=1))
+    executor = module.SubagentExecutor(config, [], app_config=app)
+    started, replacement, release, finish = (threading.Event() for _ in range(4))
+
+    async def execute(task, result):
+        if task == "first":
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await asyncio.to_thread(release.wait, 5)
+        else:
+            replacement.set()
+            await asyncio.to_thread(finish.wait, 5)
+        result.try_set_terminal(module.SubagentStatus.COMPLETED, result=task)
+        return result
+
+    monkeypatch.setattr(executor, "_aexecute", execute)
+    first = module.get_background_task_result(executor.execute_async("first"))
+    second = None
+    try:
+        assert started.wait(2)
+        first.request_cancel()
+        first._scheduler_future.result(timeout=2)
+        assert first.cleanup_incomplete and gate.active == 1
+        first.abandon_cleanup()
+        second = module.get_background_task_result(executor.execute_async("next", queue_deadline=time.monotonic() + 2))
+        assert not replacement.wait(0.05)
+        assert replacement.wait(1.5) and gate.active == 1
+        assert first.task_id in caplog.text and "lease" in caplog.text
+        assert not first.execution_finished.is_set()
+        with pytest.raises(RuntimeError, match="automatic retry is blocked"):
+            executor.execute_async("retry", task_id=first.task_id)
+        release.set()
+        assert first.execution_finished.wait(2)
+        assert first.status is module.SubagentStatus.CANCELLED and first.result is None
+        assert gate.active == 1
+        finish.set()
+        assert second.execution_finished.wait(2) and gate.active == 0
+    finally:
+        release.set()
+        finish.set()
+        for result in (first, second):
+            if result:
+                module.cleanup_background_task(result.task_id)
 
 
 @pytest.mark.parametrize("user_cancel", [False, True, "event_only"], ids=["timeout", "user_overrides_timeout", "event_only_cancel"])
@@ -1965,19 +2100,19 @@ class TestCooperativeCancellation:
         gate = executor_module._ProcessSubagentCapacityGate()
         entered = threading.Event()
         release = threading.Event()
-        original_acquire = gate.acquire
+        original_started = gate.scheduler_started
 
-        def acquire(limit, cancel_event, **kwargs):
+        def started(result):
+            original_started(result)
             entered.set()
             release.wait(timeout=3)
-            return original_acquire(limit, cancel_event, **kwargs)
 
         executor = executor_module.SubagentExecutor(base_config, [], thread_id="starting-cancel")
         try:
             with (
                 patch.object(executor_module, "_scheduler_pool", scheduler),
                 patch.object(executor_module, "_process_capacity_gate", gate),
-                patch.object(gate, "acquire", side_effect=acquire),
+                patch.object(gate, "scheduler_started", side_effect=started),
                 patch.object(executor, "_aexecute", side_effect=AssertionError("Cancelled work must not execute")) as execute,
             ):
                 task_id = executor.execute_async("Task")

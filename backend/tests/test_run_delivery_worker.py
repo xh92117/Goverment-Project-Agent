@@ -1,19 +1,22 @@
 """Exercise the worker boundary and durable journal alternatives without a model."""
 
 import asyncio
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.errors import GraphRecursionError
 
+from app.gateway.services import sse_consumer
 from deerflow.runtime.events.store.jsonl import JsonlRunEventStore
 from deerflow.runtime.runs.delivery import DeliveryProtocolError, DeliveryUnavailableError, get_delivery, read_delivery, saved_feedback
 from deerflow.runtime.runs.manager import RunManager
 from deerflow.runtime.runs.schemas import RunStatus
 from deerflow.runtime.runs.worker import FinalResponseError, RunContext, run_agent
+from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
 from test_ndt_finalization_persistence import storage  # noqa: F401 - shared real SQLite fixture
 
 
@@ -65,6 +68,79 @@ async def test_worker_always_saves_feedback_before_end(storage, case, status):
     await asyncio.sleep(0)
     bridge.publish_end.assert_awaited_once()
     assert record.metadata["ndt_business_outcome"]["status"] == ("completed" if case == "answer" else "blocked")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case,outcome", [
+    ("answer", "completed"), ("ask_clarification", "waiting_input"),
+    ("waiting_approval", "waiting_approval"), ("notification_failure", "waiting_approval"),
+    ("stage_blocked", "blocked"), ("storage_failure", "blocked"),
+])
+async def test_gateway_sse_only_publishes_settled_delivery(storage, monkeypatch, case, outcome):
+    _, _, _, repository, events = storage
+    manager = RunManager(repository, event_store=events, delivery_protocol_version=1)
+    record = await manager.create("thread", "ndt", user_id="default")
+    answer = AIMessage(id="answer", content="本轮核验结果。", additional_kwargs={
+        "ndt_delivery": {"goals": [{"goal_id": "one", "status": "completed"}]},
+    })
+    controller = None
+    if case == "ask_clarification":
+        answer = AIMessage(id="question", name=case, content="请提供检测日期。")
+    if case == "stage_blocked":
+        answer = AIMessage(id="stop", content="重复调用未取得进展，本阶段已停止。", additional_kwargs={case: True})
+    if case in {"waiting_approval", "notification_failure"}:
+        # A post-commit notification failure re-enters settlement for the same revision.
+        failure = RuntimeError("notify failed") if case == "notification_failure" else None
+        controller = SimpleNamespace(journal_state=None, start_segment=AsyncMock(), prepare_input=AsyncMock(return_value={}),
+                                     finish_segment=AsyncMock(return_value=True), settle=AsyncMock(), notify=AsyncMock(side_effect=failure))
+    if case == "storage_failure":
+        monkeypatch.setattr(events, "commit_delivery", AsyncMock(side_effect=OSError("write failed")))
+
+    early_frames = []
+
+    class Bridge(MemoryStreamBridge):
+        async def publish(self, run_id, event, data):
+            if get_delivery(record.metadata)["state"] != "persisted":
+                early_frames.append(data)
+            await super().publish(run_id, event, data)
+
+    class Agent:
+        async def astream(self, graph_input, *, config, **kwargs):
+            guard = config["configurable"]["__pregel_runtime"].context["__research_stream_guard"]
+            guard.update(suppress=True, redact_response=True)
+            yield "values", {"messages": [HumanMessage(content="请检查")]}
+            # A graph may emit the complete answer or only its state snapshot.
+            if case != "answer":
+                yield "messages", (answer, {})
+            yield "updates", {"delivery": {"messages": [answer]}}
+            yield "values", {"messages": [answer], "title": "公开进度"}
+
+    bridge = Bridge()
+    await run_agent(bridge, manager, record, ctx=RunContext(checkpointer=None, event_store=events,
+                    execution_controller=controller), agent_factory=lambda **kwargs: Agent(), graph_input={}, config={},
+                    stream_modes=["messages" if case == "answer" else "messages-tuple", "updates", "values"])
+    request = SimpleNamespace(headers={}, is_disconnected=AsyncMock(return_value=False))
+    frames = [frame async for frame in sse_consumer(bridge, record, request, manager)]
+    messages = [json.loads(frame.splitlines()[1].removeprefix("data: "))[0] for frame in frames
+                if frame.startswith("event: messages\n")]
+    assert len(messages) == 1
+    assert any(isinstance(data, dict) and data.get("title") == "公开进度" for data in early_frames)
+    assert answer.content not in str(early_frames)
+    assert record.metadata["ndt_business_outcome"]["status"] == outcome
+    if case == "storage_failure":
+        assert get_delivery(record.metadata)["state"] == "unknown"
+        assert messages[0]["additional_kwargs"]["ndt_delivery_unknown"]
+        assert answer.content not in "".join(frames)
+        return
+    receipt = await read_delivery(record, events)
+    assert messages[0] == receipt["message"]["content"]
+    if controller is not None:
+        controller.notify.assert_awaited_once()
+        assert record.status == RunStatus.waiting_approval
+        assert answer.content not in "".join(frames)
+    else:
+        assert record.status == RunStatus.success
+        assert (messages[0]["id"], messages[0]["content"]) == (answer.id, answer.content)
 
 
 @pytest.mark.anyio

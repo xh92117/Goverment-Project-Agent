@@ -1,10 +1,12 @@
 ---
 name: ndt-quality-review
 description: 独立复核无损检测方案或报告的事实、证据、单位、数值来源和完整性，输出分级问题与修订建议。
-allowed-tools: [check_demo_input, get_analysis_result, get_analysis_status, get_capabilities, get_dataset, get_project, get_software_sop, list_actions, list_analyses, list_datasets, list_deliverables, list_demo_results, list_published_results, list_software, match_software, preflight_software, read_demo_result, read_draft, read_dependency, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
+allowed-tools: [check_demo_input, get_analysis_result, get_analysis_status, get_capabilities, get_dataset, get_project, get_software_sop, list_actions, list_analyses, list_datasets, list_deliverables, list_demo_results, list_published_results, list_software, match_software, preflight_software, read_demo_result, read_draft, search_public_standards, search_private_standards, read_public_standard, read_private_standard, search_public_knowledge, search_private_knowledge, read_public_evidence, read_private_evidence, web_search, web_fetch, research_progress]
 ---
 
 # 质量复核
+
+仅在本工单提供对应工具时读取已绑定的会话附件、上游交付和工具输出。工程记忆只作背景，须另行核验。
 
 按审查范围读取 get_project 和待审成果的 read_draft；只有传入文本时，注明审查对象是聊天文本而非已保存版本。记录成果 ID/版本，读取必要数据状态及证据，不把撰写者的结论作为已核实事实。完整复核须按 next_offset 读至 null，续页使用首段版本或 hash；未读完时只能报告已检查的范围。
 

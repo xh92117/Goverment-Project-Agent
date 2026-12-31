@@ -85,14 +85,20 @@ def _make_payload_message(role: str, content: str | None = None, tool_calls: lis
 
 
 @pytest.mark.parametrize("choice", ["required", "lookup"])
-@pytest.mark.parametrize("explicit_thinking", [False, True])
-def test_forced_tool_choice_disables_thinking_only_for_that_request(choice, explicit_thinking):
+@pytest.mark.parametrize("model_name, explicit_thinking", [
+    ("deepseek-v4-pro", False),
+    ("deepseek-v4-pro", True),
+    ("deepseek-v4-flash", False),
+    ("deepseek-chat", True),
+    ("custom-alias", True),
+])
+def test_forced_tool_choice_disables_thinking_only_for_that_request(choice, model_name, explicit_thinking):
     tool = {"type": "function", "function": {"name": "lookup", "parameters": {}}}
     extra_body = {"provider_option": "kept"}
     if explicit_thinking:
         extra_body["thinking"] = {"type": "enabled"}
-    model = _make_model("deepseek-v4-pro", extra_body=extra_body)
-    messages = [HumanMessage(content="Look up the answer")]
+    model = _make_model(model_name, extra_body=extra_body)
+    messages = [HumanMessage(content="Look up the answer"), AIMessage(content="")]
     forced = model.bind_tools([tool], tool_choice=choice)
     forced_payload = model._get_request_payload(messages, **forced.kwargs)
 
@@ -100,6 +106,7 @@ def test_forced_tool_choice_disables_thinking_only_for_that_request(choice, expl
         "type": "function", "function": {"name": "lookup"},
     })
     assert forced_payload["extra_body"] == {"provider_option": "kept", "thinking": {"type": "disabled"}}
+    assert "reasoning_content" not in forced_payload["messages"][1]
 
     for other_choice in (None, "auto", "none"):
         bound = model.bind_tools([tool], tool_choice=other_choice)
@@ -107,12 +114,47 @@ def test_forced_tool_choice_disables_thinking_only_for_that_request(choice, expl
         assert fallback_payload.get("tool_choice") == other_choice
         assert fallback_payload["extra_body"] == extra_body
         assert (fallback_payload["extra_body"].get("thinking") == {"type": "enabled"}) == explicit_thinking
+        assert fallback_payload["messages"][1]["reasoning_content"] == ""
+
+
+def test_plain_chat_stays_non_thinking_until_history_indicates_reasoning():
+    model = _make_model("deepseek-chat")
+    messages = [HumanMessage(content="lookup"), AIMessage(content="")]
+    request = {"tools": [{"type": "function", "function": {"name": "lookup"}}], "tool_choice": "required"}
+    assert "extra_body" not in model._get_request_payload(messages, **request)
+    messages.append(AIMessage(content="prior", additional_kwargs={"reasoning_content": "saved"}))
+    payload = model._get_request_payload(messages, **request)
+    assert payload["extra_body"]["thinking"] == {"type": "disabled"}
+    assert payload["messages"][-1]["reasoning_content"] == "saved"
+
+
+def test_alias_capability_is_overridden_by_explicit_non_thinking_request():
+    model = _make_model("alias", profile={"reasoning_output": True})
+    messages = [HumanMessage(content="lookup"), AIMessage(content="")]
+    tools = [{"type": "function", "function": {"name": "lookup"}}]
+    automatic = model._get_request_payload(messages, tools=tools)
+    assert automatic["messages"][1]["reasoning_content"] == ""
+    forced = model._get_request_payload(messages, tools=tools, tool_choice="required")
+    assert forced["extra_body"]["thinking"] == {"type": "disabled"}
+    disabled = model._get_request_payload(messages, tools=tools, extra_body={"thinking": {"type": "disabled"}})
+    assert "reasoning_content" not in disabled["messages"][1]
+
+
+def test_reasoner_rejects_forced_choice_before_sending_an_unsupported_request():
+    model = _make_model("deepseek-reasoner")
+    messages = [HumanMessage(content="lookup"), AIMessage(content="")]
+    tools = [{"type": "function", "function": {"name": "lookup"}}]
+    with pytest.raises(ValueError, match="deepseek-reasoner.*tool_choice"):
+        model._get_request_payload(messages, tools=tools, tool_choice="required")
+    assert model._get_request_payload(messages, tools=tools)["messages"][1]["reasoning_content"] == ""
 
 
 @pytest.mark.parametrize("model_name, extra_body, expected_reasoning", [
     ("deepseek-v4-pro", None, ""),
     ("deepseek-v4-pro", {"thinking": {"type": "disabled"}}, None),
-    ("deepseek-chat", None, None),
+    ("deepseek-chat", None, ""),
+    ("custom-alias", None, ""),
+    ("custom-alias", {"thinking": {"type": "disabled"}}, None),
 ])
 def test_thinking_tool_request_replays_reasoning_after_a_non_thinking_call(model_name, extra_body, expected_reasoning):
     tool = {"type": "function", "function": {"name": "lookup", "parameters": {}}}

@@ -256,6 +256,67 @@ def plan_history(saved, *, questions):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stale, deferrals", [(False, 1), (False, 2), (True, 1)])
+async def test_deferred_plan_resume_reuses_only_review_of_the_same_delivery(stale, deferrals):
+    from langchain.agents.middleware import AgentMiddleware
+    from langchain_core.tools import StructuredTool
+    from langgraph.checkpoint.memory import InMemorySaver
+    from test_ndt_orchestrator_graph import Lead
+
+    from app.ndt.orchestrator.graph import build_ndt_orchestrator
+    from app.ndt.repositories import content_hash
+
+    plan_id, task, text = "a" * 32, "汇总差额", "共取出六件，归还四件，差额两件。"
+    note = "已比对两项原始记录及差额计算。"
+    page = ToolMessage(id="page", name="inspect_plan", tool_call_id="inspect", content=json.dumps({
+        "data": {"selected_node": {"definition": {"task": task}, "result": {"data": {"answer": text}}}}}))
+    binding = {"plan_id": plan_id, "node_id": "summary", "revision": 8, "reason": "text_review_required",
+               "task": task, "answer_sha256": content_hash(text), "pages": [(page.id, canonical_json_hash(page.content))],
+               "offset": None}
+    if stale:
+        binding["approved_decision"] = {"call_id": "old", "note": "旧版的复核记录不能复用。",
+                                        "answer_sha256": content_hash("旧版"), "attempt_call_ids": ["old"]}
+    item = {"kind": "plan_semantic_review", "tool": "submit_plan_review", "call_id": "original", "binding": binding}
+    model = Lead(responses=[AIMessage(content="", tool_calls=[{"name": "submit_plan_review", "id": "review",
+        "args": {"decision": "accept", "note": note}}])])
+    attempts = []
+
+    class DeferResume(AgentMiddleware):
+        async def awrap_tool_call(self, request, handler):
+            call = request.tool_call
+            attempts.append(call)
+            if len(attempts) <= deferrals:
+                return ToolMessage(name=call["name"], tool_call_id=call["id"], status="error", content=json.dumps({
+                    "status": "blocked", "error_code": "subagent_response_limit", "tool_call_id": call["id"]}))
+            return await handler(request)
+
+    def resume_plan(plan_id: str, expected_revision: int, reviewed_nodes: list[dict]):
+        return {"state": "succeeded", "data": {"plan_id": plan_id, "revision": expected_revision + 1, "status": "completed"}}
+
+    graph = build_ndt_orchestrator(model=model, tools=[StructuredTool.from_function(resume_plan, description="Resume")],
+        middleware=[DeferResume()], checkpointer=InMemorySaver(), interrupt_after=["record"])
+    config = {"configurable": {"thread_id": "deferred-review"}}
+    state = await graph.ainvoke({"messages": [HumanMessage(id="turn", content=task), page], "ndt_turn_id": "turn",
+        "ndt_stage": "review", "ndt_continue": True, "ndt_pending_reviews": [item]}, config)
+    for _ in range(deferrals):
+        assert state["messages"][-1].status == "error"
+        assert not state["ndt_feedback"].get("deferred")
+        assert state["ndt_pending_reviews"][0]["binding"]["approved_decision"] == {
+            "call_id": "review", "note": note, "answer_sha256": content_hash(text),
+            "attempt_call_ids": [call["id"] for call in attempts]}
+        state = await graph.ainvoke(None, config)
+    assert state["messages"][-1].status == "success"
+    assert not state["ndt_pending_reviews"] and not state["ndt_feedback"].get("deferred")
+    assert model.bindings == [["submit_plan_review"]] and len(model.captured) == 1
+    ids = [call["id"] for call in attempts]
+    assert ids[0] == "review" and len(set(ids)) == len(ids) == deferrals + 1
+    assert [m.tool_call_id for m in state["messages"] if isinstance(m, ToolMessage) and m.name == "resume_plan"] == ids
+    expected = {"plan_id": plan_id, "expected_revision": 8,
+        "reviewed_nodes": [{"node_id": "summary", "answer_sha256": content_hash(text), "note": note}]}
+    assert all(call["name"] == "resume_plan" and call["args"] == expected for call in attempts)
+
+
+@pytest.mark.asyncio
 async def test_main_requests_semantic_input_review_before_asking_a_new_plan_gap(plan_store):
     store, _ = plan_store
     saved = await shared_plan(store)

@@ -11,6 +11,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command
 
 from app.ndt.conversation_inputs import validate_inputs
+from app.ndt.delivery_goals import GoalResult
 from app.ndt.document_previews import ReportPreviewSource, load_report_preview_source
 from app.ndt.message_inspect import _has_parallel_handoffs
 from app.ndt.model_call import ServerResponse
@@ -77,6 +78,7 @@ class NdtOrchestratorState(ThreadState, total=False):
     ndt_goals: list[dict[str, Any]]
     ndt_branch_outcomes: dict[str, BranchOutcome]
     ndt_pending_reviews: list[ReviewQueueItem]
+    ndt_report_rows: dict[str, dict]
     ndt_retry_counts: dict[str, int]
     ndt_feedback: dict[str, Any]
     ndt_progress: dict | None
@@ -123,7 +125,7 @@ class TurnContext:
     intake_ids: list[str] = field(default_factory=list)
     queue: list[ReviewQueueItem] = field(default_factory=list)
     next_stage: Stage | None = None
-    report_rows: dict = field(default_factory=dict)
+    report_rows: dict[str, GoalResult] = field(default_factory=dict)
     clarification: str | None = None
     dispatch_decision: Any = None
     adoption: tuple | None = None
@@ -137,6 +139,8 @@ class TurnContext:
         self.feedback = dict(checkpoint.get("ndt_feedback", {}))
         self.intake_ids = list(checkpoint.get("ndt_intake_calls", ()))
         self.queue = copy.deepcopy(checkpoint.get("ndt_pending_reviews", []))
+        # Server-authored review summaries can exceed the model's answer limit.
+        self.report_rows = {gid: GoalResult.model_construct(**row) for gid, row in checkpoint.get("ndt_report_rows", {}).items()}
         self.outcomes = copy.deepcopy(checkpoint.get("ndt_branch_outcomes", {}))
 
     def branches(self, goal_id=None, *, completed=False):
@@ -170,6 +174,7 @@ class TurnContext:
             "ndt_dispatches": dict(self.dispatches),
             "ndt_progress": self.progress, "ndt_intake_calls": list(self.intake_ids),
             "ndt_branch_outcomes": self.outcomes, "ndt_pending_reviews": list(self.queue), "ndt_retry_counts": dict(self.retry_counts),
+            "ndt_report_rows": {gid: row.model_dump() for gid, row in self.report_rows.items()},
             "ndt_feedback": dict(self.feedback),
         }
 
@@ -213,7 +218,7 @@ class NdtScopeMiddleware(AgentMiddleware):
             "todos": [], "viewed_images": {}, "ndt_stage": "done", "ndt_continue": False,
             "ndt_turn_id": "", "ndt_contract_id": None, "ndt_progress": None, "ndt_retry_counts": {},
             "ndt_feedback": {}, "ndt_intake_calls": [], "ndt_dispatches": {}, "ndt_goals": [],
-            "ndt_pending_reviews": [], "ndt_branch_outcomes": {},
+            "ndt_pending_reviews": [], "ndt_branch_outcomes": {}, "ndt_report_rows": {},
         }
 
     async def awrap_model_call(self, request, handler):
