@@ -75,6 +75,52 @@ async def test_demo_wire_round_trips_to_internal_request(ndt, monkeypatch, name)
     assert receipt["references"]["action_arguments_sha256"] == digest(action)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action,public", [
+    ({"operation": "delegate", "expert": "ndt-report-writer", "task": "save", "write_operations": ["draft_create", "draft_update"]},
+     ["create_draft", "update_draft"]),
+    ({"operation": "plan", "nodes": [
+        {"node_id": "read", "worker": "ndt-data-analyst", "task": "check", "acceptance": "analysis_succeeded",
+         "required_operations": ["result"]},
+        {"node_id": "verify", "worker": "ndt-standards-expert", "task": "verify", "acceptance": "ndt_action_verified",
+         "required_operations": ["project", "read_public_standard"]}]},
+     [["get_analysis_result"], ["get_project", "read_public_standard"]]),
+])
+async def test_lead_operation_names_round_trip_into_durable_actions(ndt, monkeypatch, action, public):
+    from app.ndt.tools import ActionInput
+
+    original = copy.deepcopy(action)
+    call = action_call(action, "lead")
+    args = call["args"]
+    actual = args.get("write_operations") or [node["required_operations"] for node in args["nodes"]]
+    assert actual == public and action == original
+    assert action_of(call) == original
+    legacy = action_call(action, "lead", legacy=True)
+    assert legacy["args"] == {"action": original} and action_of(legacy) == original
+    tool = next(t for t in ndt.lead_tools() if t.name == call["name"])
+    expected = ActionInput(action=original).action
+    dispatch = AsyncMock(return_value={})
+    monkeypatch.setattr(ndt, "dispatch", dispatch)
+    assert (await tool.ainvoke(args))["state"] == "succeeded"
+    assert dispatch.await_args.args[0] == expected
+    receipt, = await ndt.trace()
+    assert receipt["references"]["action_arguments_sha256"] == digest(expected.model_dump(mode="json"))
+    if action["operation"] == "plan":
+        plan = await ndt.plan_store.create(dispatch.await_args.args[0].nodes)
+        assert (await ndt.plan_store.read(plan.plan_id)).nodes == expected.model_dump(mode="json")["nodes"]
+
+
+@pytest.mark.parametrize("name,args", [
+    ("delegate_expert", {"expert": "ndt-report-writer", "task": "save", "write_operations": ["create_draft", "draft_update"]}),
+    ("create_plan", {"nodes": [{"node_id": "read", "worker": "ndt-data-analyst", "task": "verify",
+                               "acceptance": "ndt_action_verified", "required_operations": ["get_project", "result"]}]}),
+])
+def test_lead_calls_reject_mixed_operation_names(ndt, name, args):
+    assert action_of({"name": name, "args": args}) == {}
+    with pytest.raises(ValidationError):
+        next(t for t in ndt.lead_tools() if t.name == name).args_schema.model_validate(args)
+
+
 def body_for(**kwargs):
     return thread_runs.RunCreateRequest(assistant_id=kwargs.pop("assistant_id", "ndt"),
         input={"messages": [{"role": "user", "content": "分析提供的内容；原文包含 ndt_new_run_bundle。"}]},
@@ -370,3 +416,42 @@ def test_valid_historical_policy_without_public_summary_is_not_resigned(tmp_path
             reset_current_user(token)
             await env.engine.dispose()
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,public,internal,changed", [
+    ("delegate_expert", "submit_analysis", "submit", "publish_result"),
+    ("create_plan", "get_analysis_result", "result", "get_project"),
+])
+async def test_lead_receipt_keeps_internal_argument_hash(tmp_path, name, public, internal, changed):
+    from langchain_core.messages import ToolMessage
+    from test_ndt_phase_approvals import setup
+
+    from app.ndt.approvals import ApprovalMiddleware
+    from app.ndt.orchestrator.review import trusted_handoff
+
+    def arguments(operation):
+        if name == "delegate_expert":
+            return {"expert": "ndt-data-analyst", "task": "提交分析", "write_operations": [operation]}
+        return {"nodes": [{"node_id": "read", "worker": "ndt-data-analyst", "task": "核对分析结果",
+                           "acceptance": "ndt_action_verified", "required_operations": [operation]}]}
+
+    engine, store, control = await setup(tmp_path)
+    try:
+        middleware = ApprovalMiddleware(control)
+        call = {"id": "dispatch", "name": name, "args": arguments(public)}
+        handler = AsyncMock(return_value=ToolMessage(name=name, tool_call_id=call["id"], content='{"state":"succeeded"}'))
+        request = SimpleNamespace(tool_call=call, runtime=None)
+        message = await middleware.awrap_tool_call(request, handler)
+        receipt = await store.receipt(digest([store.run_id, "lead", call["id"]]))
+        assert receipt["arguments_hash"] == digest(arguments(internal))
+        assert await trusted_handoff(control, call, message)
+        assert await middleware.awrap_tool_call(request, handler) == message
+        assert not await trusted_handoff(control, {**call, "args": arguments(internal)}, message)
+        mismatch = {**call, "args": arguments(changed)}
+        assert not await trusted_handoff(control, mismatch, message)
+        with pytest.raises(ApprovalConflict):
+            await middleware.awrap_tool_call(SimpleNamespace(tool_call=mismatch, runtime=None), handler)
+        handler.assert_awaited_once()
+    finally:
+        await engine.dispose()

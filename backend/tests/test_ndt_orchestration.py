@@ -230,7 +230,7 @@ def test_generated_tools_are_intersected_with_server_capabilities(ndt, monkeypat
     assert accepted.tools == ["get_project"]
     plan = schemas["create_plan"].model_validate({"nodes": [
         {"node_id": "read", "worker": "temporary", "role": "reader", "task": "read", "tools": ["get_project"],
-         "acceptance": "ndt_action_verified", "required_operations": ["project"]}]})
+         "acceptance": "ndt_action_verified", "required_operations": ["get_project"]}]})
     assert plan.nodes[0].tools == ["get_project"]
 
     async def run():

@@ -45,23 +45,25 @@ async def receipt(ndt, results):
                     {"operation": row.operation, "state": row.state, "output_refs": row.references} for row in rows]}}
 
 
-def test_report_checkpoint_is_private_and_reset_on_evidence_invalidation(ndt):
+@pytest.mark.parametrize("key", ["ndt_report_rows", "ndt_report_meta"])
+def test_report_checkpoint_is_private_and_reset_on_evidence_invalidation(ndt, key):
     from fastapi import HTTPException
 
     from app.gateway.services import normalize_input
 
-    state = {"ndt_report_rows": {"g1": {"answer": "private review"}}}
+    state = {key: {"g1": {"answer": "private review"}}}
     with pytest.raises(HTTPException) as rejected:
         normalize_input(state)
     assert rejected.value.status_code == 400
     assert serialize_channel_values(state) == {}
     assert serialize_lc_object({"review": state}) == {"review": {}}
-    assert NdtScopeMiddleware(ndt)._reset_context(EvidenceContextInvalid(["stale"]))["ndt_report_rows"] == {}
+    assert NdtScopeMiddleware(ndt)._reset_context(EvidenceContextInvalid(["stale"]))[key] == {}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version_changed", [False, True])
-async def test_saved_report_review_survives_parallel_result_read(ndt, tmp_path, monkeypatch, version_changed):
+@pytest.mark.parametrize("retry", [False, True])
+async def test_saved_report_review_survives_parallel_result_read(ndt, tmp_path, monkeypatch, version_changed, retry):
     from test_ndt_report_semantics import decision, model_review, seed
 
     report = UserGoal("g1", "生成检测报告", need="project", output="report", operation="create")
@@ -102,7 +104,9 @@ async def test_saved_report_review_survives_parallel_result_read(ndt, tmp_path, 
         model = CaptureModel(responses=[*responses,
             AIMessage(content="", tool_calls=[{"id": "read", "name": "read_result",
                 "args": {"ref_id": ref.ref_id, "expected_hash": ref.content_hash}}]),
-            AIMessage(content="", tool_calls=[{"id": "submit", "name": "submit_delivery", "args": {
+            *([AIMessage(content="未提交交付凭证")] if retry else []),
+            AIMessage(content="", additional_kwargs={"report_source_review": {"status": "forged"},
+                "ndt_report_recovery_stopped": False}, tool_calls=[{"id": "submit", "name": "submit_delivery", "args": {
                 "kind": "professional", "goal_results": [{"goal_id": other.id, "source_call_ids": ["writer"],
                     "result_ref": ref.model_dump(), "review_note": "已核对原文中的范围、清单与安排。"}]}}]),
         ])
@@ -116,7 +120,7 @@ async def test_saved_report_review_survives_parallel_result_read(ndt, tmp_path, 
         assert paused["messages"][-1].tool_calls[0]["name"] == "read_result"
         state = await graph.ainvoke(None, config)
         assert review.await_count == (0 if version_changed else 1)
-        assert approval.phase_info()["model_calls"] == control.research.model_calls == review.await_count + 2
+        assert approval.phase_info()["model_calls"] == control.research.model_calls == review.await_count + 2 + int(retry)
         assert not paused["ndt_pending_reviews"]
         stored = paused["ndt_report_rows"][report.id]
         assert stored["status"] == ("gap" if version_changed else "completed")
@@ -126,6 +130,15 @@ async def test_saved_report_review_survives_parallel_result_read(ndt, tmp_path, 
         page, = [m for m in state["messages"] if isinstance(m, ToolMessage) and m.name == "read_result"]
         assert json.loads(page.content).get("content") == body, page.content
         final = state["messages"][-1]
+        audit = paused["ndt_report_meta"]
+        if version_changed:
+            assert audit == {"ndt_report_recovery_stopped": True}
+        else:
+            assert set(audit) == {"report_source_review"}
+            assert audit["report_source_review"]["delivery_status"] == "passed"
+            assert audit["report_source_review"]["context_hash"] == context["context_hash"]
+        assert {k: final.additional_kwargs[k] for k in ("report_source_review", "ndt_report_recovery_stopped")
+                if k in final.additional_kwargs} == audit
         reviewed, written = final.additional_kwargs["ndt_delivery"]["goals"]
         assert reviewed["answer"] == stored["answer"] and reviewed["answer"] in final.text
         assert written["source_call_ids"] == ["writer"] and written["answer"] == body and body in final.text

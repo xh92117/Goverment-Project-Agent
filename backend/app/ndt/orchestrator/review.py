@@ -22,7 +22,7 @@ from app.ndt.planning import PlanConflictError, PlanNotFoundError, plan_input_qu
 from app.ndt.repositories import content_hash
 from app.ndt.research import goal_review_questions
 from app.ndt.roles import READ_ONLY_OPERATIONS
-from app.ndt.tool_protocol import action_of, dispatch_call
+from app.ndt.tool_protocol import action_of, dispatch_call, receipt_arguments
 from app.ndt.web_access import WEB_SEARCH_DISABLED_NOTICE
 from deerflow.tools.ndt_protocol import LEAD_MESSAGES, NATIVE_MESSAGES
 
@@ -99,7 +99,10 @@ async def _confirmed_empty_standard_search(control, phases, goal, clauses):
 async def trusted_handoff(control, call, message):
     if message.name != call["name"] or message.tool_call_id != call["id"]:
         return False
-    arguments_hash = canonical_json_hash(call.get("args") or {})
+    arguments = receipt_arguments(call)
+    if arguments is None:
+        return False
+    arguments_hash = canonical_json_hash(arguments)
     call_id = canonical_json_hash([control.store.run_id, "lead", call["id"]])
     saved = await control.store.receipt(call_id)
     return bool(saved and saved["state"] == "completed"
@@ -553,10 +556,13 @@ async def _report_review(ctx, item):
         response = await review_report_handoff(ctx.request, ctx.invoke, ctx.operations, report,
             research_run=ctx.research_run, approval_middleware=ctx.approval_middleware, parallel_delivery=parallel)
         message = response.result[-1]
-        passed = message.additional_kwargs.get("report_source_review", {}).get("delivery_status") == "passed"
+        audit = message.additional_kwargs["report_source_review"]
+        ctx.report_meta = {"report_source_review": audit}
+        passed = audit.get("delivery_status") == "passed"
     else:
         passed = False
-        message = AIMessage(content=report["summary"], additional_kwargs={"ndt_report_recovery_stopped": True})
+        ctx.report_meta = {"ndt_report_recovery_stopped": True}
+        message = AIMessage(content=report["summary"])
     for gid, branch in owned.items():
         ctx.report_rows[gid] = GoalResult.model_construct(goal_id=gid, answer=message.text,
             source_call_ids=[branch["call_id"]] if passed else [], status="completed" if passed else "gap")
@@ -568,10 +574,7 @@ async def _report_review(ctx, item):
         for b in ctx.branches(g.id, completed=True)]} for g in ctx.goals if g.id not in owned]
     ctx.request = ctx.request.override(messages=[HumanMessage(name="report_parallel_delivery", content=
         "仅复核这些独立目标，报告已单独审阅。\n" + json.dumps(visible, ensure_ascii=False))])
-    result = await delivery(ctx)
-    if result and result.result[-1].additional_kwargs.get("ndt_delivery"):
-        result.result[-1].additional_kwargs.update(message.additional_kwargs)
-    return result
+    return await delivery(ctx)
 
 
 def _research_scope(ctx, ref, assigned, gaps=None):

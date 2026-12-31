@@ -20,6 +20,7 @@ from app.ndt.json_utils import canonical_json_hash
 from app.ndt.model_call import ServerResponse, select_tools
 from app.ndt.orchestrator.intake import allowed_text, check_direct_answer
 from app.ndt.orchestrator.protocols import FinalDeliveryVerdict, lookup_followup
+from app.ndt.orchestrator.state import REPORT_META_KEYS
 from app.ndt.plan_handoff import PlanResumeInput
 from app.ndt.planning import PlanConflictError, PlanNotFoundError
 from app.ndt.repositories import content_hash
@@ -277,7 +278,9 @@ async def reviewed_reply(ctx, message, kind, answer, rows, *, submission=None, p
         await commit_result_review(ctx.control, submission, rows, ctx.goals)
     return ModelResponse(result=[message.model_copy(update={"content": answer,
         "tool_calls": [], "invalid_tool_calls": [], "additional_kwargs": {
-            **{k: v for k, v in message.additional_kwargs.items() if k not in {"tool_calls", "function_call"}},
+            **{k: v for k, v in message.additional_kwargs.items() if k not in REPORT_META_KEYS and k not in {"tool_calls", "function_call"}},
+            **ctx.report_meta,
+            **({"report_delivery_gated": True} if "report_source_review" in ctx.report_meta else {}),
             **({"web_search_disabled": True} if not ctx.web_search_enabled and any(g.web for g in ctx.goals) else {}),
             "ndt_delivery": {"kind": kind, "source_call_ids": list(dict.fromkeys(
                 key for row in rows for key in row.source_call_ids)), "research_ids": accepted_research(ctx, rows),

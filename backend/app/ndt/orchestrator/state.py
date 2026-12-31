@@ -20,6 +20,7 @@ from app.ndt.tools import EvidenceContextInvalid
 from deerflow.agents.thread_state import ThreadState
 
 Stage = Literal["intake", "clarify", "direct_answer", "dispatch", "review", "delivery", "done"]
+REPORT_META_KEYS = frozenset({"report_source_review", "ndt_report_recovery_stopped"})
 
 
 class VerifiedBranch(TypedDict):
@@ -79,6 +80,7 @@ class NdtOrchestratorState(ThreadState, total=False):
     ndt_branch_outcomes: dict[str, BranchOutcome]
     ndt_pending_reviews: list[ReviewQueueItem]
     ndt_report_rows: dict[str, dict]
+    ndt_report_meta: dict[str, Any]
     ndt_retry_counts: dict[str, int]
     ndt_feedback: dict[str, Any]
     ndt_progress: dict | None
@@ -126,6 +128,7 @@ class TurnContext:
     queue: list[ReviewQueueItem] = field(default_factory=list)
     next_stage: Stage | None = None
     report_rows: dict[str, GoalResult] = field(default_factory=dict)
+    report_meta: dict[str, Any] = field(default_factory=dict)
     clarification: str | None = None
     dispatch_decision: Any = None
     adoption: tuple | None = None
@@ -141,6 +144,7 @@ class TurnContext:
         self.queue = copy.deepcopy(checkpoint.get("ndt_pending_reviews", []))
         # Server-authored review summaries can exceed the model's answer limit.
         self.report_rows = {gid: GoalResult.model_construct(**row) for gid, row in checkpoint.get("ndt_report_rows", {}).items()}
+        self.report_meta = {k: copy.deepcopy(v) for k, v in checkpoint.get("ndt_report_meta", {}).items() if k in REPORT_META_KEYS}
         self.outcomes = copy.deepcopy(checkpoint.get("ndt_branch_outcomes", {}))
 
     def branches(self, goal_id=None, *, completed=False):
@@ -175,6 +179,7 @@ class TurnContext:
             "ndt_progress": self.progress, "ndt_intake_calls": list(self.intake_ids),
             "ndt_branch_outcomes": self.outcomes, "ndt_pending_reviews": list(self.queue), "ndt_retry_counts": dict(self.retry_counts),
             "ndt_report_rows": {gid: row.model_dump() for gid, row in self.report_rows.items()},
+            "ndt_report_meta": copy.deepcopy(self.report_meta),
             "ndt_feedback": dict(self.feedback),
         }
 
@@ -218,7 +223,7 @@ class NdtScopeMiddleware(AgentMiddleware):
             "todos": [], "viewed_images": {}, "ndt_stage": "done", "ndt_continue": False,
             "ndt_turn_id": "", "ndt_contract_id": None, "ndt_progress": None, "ndt_retry_counts": {},
             "ndt_feedback": {}, "ndt_intake_calls": [], "ndt_dispatches": {}, "ndt_goals": [],
-            "ndt_pending_reviews": [], "ndt_branch_outcomes": {}, "ndt_report_rows": {},
+            "ndt_pending_reviews": [], "ndt_branch_outcomes": {}, "ndt_report_rows": {}, "ndt_report_meta": {},
         }
 
     async def awrap_model_call(self, request, handler):

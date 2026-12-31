@@ -2,9 +2,10 @@
 
 import json
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
-from deerflow.tools.ndt_protocol import EXPERT_NAMES, TOOL_OPERATIONS
+from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS
+from deerflow.tools.ndt_protocol import EXPERT_NAMES, EXPERT_TOOLS, TOOL_OPERATIONS
 
 # Only the fields listed here belong to the command rather than its request body.
 REQUEST_TOOLS = {
@@ -63,6 +64,41 @@ def legacy_ndt_action_replay(args):
     return action if isinstance(action, dict) else {}
 
 
+def _to_internal_op(name):
+    if name in KNOWLEDGE_OPERATIONS:
+        return name
+    return EXPERT_TOOLS[name]
+
+
+def _to_public_op(op):
+    if op in KNOWLEDGE_OPERATIONS:
+        return op
+    return EXPERT_NAMES[op]
+
+
+def _map_operations(name, args, convert):
+    def mapped(item, key):
+        # StructuredTool passes validated nested models, checkpoints pass JSON.
+        if isinstance(item, BaseModel):
+            item = dict(item)
+        if not isinstance(item, dict) or not isinstance(item.get(key, []), list):
+            raise ValueError("Invalid operation list for " + name)
+        if key not in item:
+            return item
+        try:
+            return {**item, key: [convert(op) for op in item[key]]}
+        except (KeyError, TypeError) as exc:
+            raise ValueError("Invalid operation name for " + key) from exc
+
+    if name == "delegate_expert":
+        return mapped(args, "write_operations")
+    if name == "create_plan" and "nodes" in args:
+        if not isinstance(args["nodes"], list):
+            raise ValueError("Invalid plan nodes")
+        return {**args, "nodes": [mapped(node, "required_operations") for node in args["nodes"]]}
+    return args
+
+
 def action_of(call):
     name, args = call.get("name"), call.get("args")
     if not isinstance(args, dict):
@@ -80,7 +116,22 @@ def action_of(call):
         if args.keys() - fields.keys():
             return {}
         args = {fields[key]: value for key, value in args.items()}
+    try:
+        args = _map_operations(name, args, _to_internal_op)
+    except ValueError:
+        return {}
     return {"operation": TOOL_OPERATIONS[name], **args}
+
+
+def receipt_arguments(call):
+    """Preserve pre-rename argument hashes without adding defaults or an operation envelope."""
+    if call.get("name") in {"delegate_expert", "create_plan"}:
+        action = action_of(call)
+        if not action:
+            return None
+        action.pop("operation")
+        return action
+    return call.get("args") or {}
 
 
 def action_call(action, uid, *, legacy=False):
@@ -102,7 +153,7 @@ def action_call(action, uid, *, legacy=False):
             if not isinstance(body, dict) or args.keys() - set(outer) or body.keys() & {*outer, "action", "operation", "request"}:
                 raise ValueError("Unexpected fields for " + name)
             args.update(body)
-    return {"name": name, "args": args, "id": uid}
+    return {"name": name, "args": _map_operations(name, args, _to_public_op), "id": uid}
 
 
 def dispatch_call(ctx, action, uid):

@@ -1,5 +1,9 @@
 # NDT Agent Backend
 
+主智能体在 `delegate_expert.write_operations` 和 `create_plan.nodes[].required_operations` 中使用专家工具的公开名称，例如 `create_draft` 和 `get_analysis_result`。已有计划和审批回执沿用内部操作名。保存报告与其他目标并行时，最终答复保留报告来源复核结果或停止恢复的标记，读取其他结果和重试交付不会再次复核同一份报告。
+
+运行编排 Phase 4 联合回归时，两项 Windows 原生集成测试会在 SDK 明确返回 `license_invalid` 时跳过。需要验证真实授权时设置 `NDT_REQUIRE_SDK_LICENSE=1`。队列幂等与工作区隔离另有独立的离线用例。
+
 编排 P3 将子任务配置、运行与回执组装分开。子任务等待用户审批时会释放本轮和进程的并发名额，恢复时重新申请。等待期间仍保留审批、输入版本和任务归属。主智能体关闭委派时仍可回答单个自足、无副作用的普通问题，专业判断、取证及写入仍需委派。
 
 方案、报告、质检和数据分析专家在本轮允许思考且所用模型支持时开启思考。模型也支持强度选择时使用 `low`。其他角色默认关闭。日期、附件、可用工具和当前授权范围随模型请求注入，不改写系统提示词和历史消息。验证范围见 [P3 验收记录](../docs/ndt/orchestration-architecture-verification-2026-12-29.md)。

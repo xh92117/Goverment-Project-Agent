@@ -4,9 +4,10 @@ import struct
 import threading
 
 import pytest
-from test_ndt_software import META, SOFTWARE, body_for, software_gateway, upload_pair
-from test_ndt_stage4 import BASE, gateway
+from test_ndt_software import META, SOFTWARE, body_for, software_gateway as software_gateway, upload_pair
+from test_ndt_stage4 import BASE, gateway as gateway
 
+from app.ndt.dataset_schemas import MAX_RAW_PREVIEW_POINTS
 from app.ndt.software_runtime import execute_vendor, pole_arguments
 
 
@@ -31,7 +32,8 @@ def test_raw_preview_layout_extrema_limits_and_ownership(software_gateway):
     second = g.client.get(url + "?record=1&channel=1").json()
     assert second["points"][0] == {"sample": 0, "value": -10000.0}
     assert second["points"][-1] == {"sample": 8191, "value": -18191.0}
-    for query in ("record=2", "channel=2", "record=-1", "limit=3", "limit=2049"):
+    assert g.client.get(url + f"?limit={MAX_RAW_PREVIEW_POINTS}").status_code == 200
+    for query in ("record=2", "channel=2", "record=-1", "limit=3", f"limit={MAX_RAW_PREVIEW_POINTS + 1}"):
         assert g.client.get(url + "?" + query).status_code == 422
     g.current_owner["id"] = "owner-b"
     assert g.client.get(url).status_code == 404

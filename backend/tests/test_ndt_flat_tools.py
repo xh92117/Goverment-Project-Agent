@@ -48,7 +48,7 @@ def test_model_catalog_has_narrow_commands_and_rejects_cross_command_arguments(n
         _assert_narrow_schema(schema)
 
     for name, args in (
-        ("delegate_expert", {"expert": "ndt-quality-reviewer", "task": "read", "write_operations": ["draft_create"]}),
+        ("delegate_expert", {"expert": "ndt-quality-reviewer", "task": "read", "write_operations": ["create_draft"]}),
         ("delegate_temporary", {"role": "editor", "task": "edit", "operation": "delegate"}),
         ("create_plan", {"nodes": []}),
         ("create_plan", {"nodes": [{"node_id": "n", "worker": "ndt-standards-expert", "task": "read",
@@ -152,11 +152,21 @@ async def test_analysis_errors_use_public_fields_before_permissions(ndt, tmp_pat
         child = await control.child(key="analysis", assignment="check", tools=[name], operations=ndt)
         request = SimpleNamespace(tool=tool, tool_call={"name": name, "id": "invalid", "args": args}, runtime=None)
         middleware = ApprovalMiddleware(control, child=child)
-        for invocation in (tool.ainvoke(args), middleware.awrap_tool_call(request, AsyncMock())):
-            with pytest.raises(ValidationError) as error:
-                await invocation
-            assert error.value.title == name + "_input" and field in str(error.value)
-            assert "ActionInput" not in str(error.value) and "action.software_match.request" not in str(error.value)
+        with pytest.raises(ValidationError) as error:
+            await tool.ainvoke(args)
+        assert error.value.title == name + "_input" and field in str(error.value)
+        assert "ActionInput" not in str(error.value) and "action.software_match.request" not in str(error.value)
+
+        handler = AsyncMock()
+        denial = await middleware.awrap_tool_call(request, handler)
+        handler.assert_not_awaited()
+        body = json.loads(denial.content)
+        assert denial.status == "error" and body["error_code"] == "invalid_tool_arguments"
+        assert body["effect_status"] == "not_started"
+        call_id = digest([store.run_id, child.phase_id, "invalid"])
+        assert child.info["argument_denials"][call_id]["field_errors"] == body["field_errors"]
+        assert body["field_errors"] and all(set(item) == {"field", "type"} for item in body["field_errors"])
+        assert await store.receipt(call_id) is None
         assert not await store.list() and not await ndt.trace()
     finally:
         await engine.dispose()

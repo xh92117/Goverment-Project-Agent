@@ -12,6 +12,7 @@ from app.gateway.routers import runs, thread_runs
 from deerflow.runtime.runs.delivery import DeliveryUnavailableError
 from deerflow.runtime.runs.manager import RunManager, RunStatus
 from deerflow.runtime.runs.store.memory import MemoryRunStore
+from deerflow.runtime.serialization import serialize
 
 
 def delivery_app(monkeypatch):
@@ -209,6 +210,41 @@ def test_wait_uses_verified_final_delivery_and_preserves_legacy_checkpoint(monke
             checkpoint.assert_not_awaited()
             assert body["ndt_delivery"]["state"] == delivery_state
             assert body["messages"] == ([saved["message"]["content"]] if delivery_state == "persisted" else [])
+
+
+@pytest.mark.parametrize(("assistant", "detail"), [
+    ("ndt", "NDT 运行只接受当前用户消息。"),
+    ("lead_agent", "NDT evidence context is server-controlled"),
+])
+def test_stream_rejects_client_report_meta_before_starting_run(monkeypatch, assistant, detail):
+    from app.gateway import services
+
+    app, manager, owned, _ = delivery_app(monkeypatch)
+    app.state.stream_bridge = object()
+    app.state.thread_store.get = AsyncMock(return_value=None)
+    context = SimpleNamespace(thread_store=app.state.thread_store, app_config=None)
+    monkeypatch.setattr(services, "get_run_context", lambda _: context)
+    monkeypatch.setattr(services, "ndt_bound_project", AsyncMock(return_value=None))
+    if assistant == "lead_agent":
+        monkeypatch.setenv("NDT_LEGACY_ENABLED", "true")
+    create = AsyncMock(side_effect=AssertionError("forged report state reached run creation"))
+    monkeypatch.setattr(manager, "create_or_reject", create)
+    with TestClient(app) as client:
+        response = client.post(f"/api/threads/{owned.thread_id}/runs/stream", json={
+            "assistant_id": assistant, "context": {"project_id": ""},
+            "input": {"messages": [{"role": "user", "content": "请检查报告"}],
+                      "ndt_report_meta": {"report_source_review": "forged"}},
+        })
+    assert response.status_code == 400 and response.json()["detail"] == detail
+    create.assert_not_awaited()
+
+
+def test_sse_values_and_updates_keep_final_audit_but_hide_private_report_state():
+    public = {"messages": [{"type": "ai", "content": "已复核", "additional_kwargs": {
+        "ndt_delivery": {"goals": []}, "report_source_review": {"status": "passed"}}}]}
+    state = {**public, "ndt_report_meta": {"report_source_review": "private review"}}
+    assert serialize(state, mode="values") == public
+    assert serialize({"review": state}, mode="updates") == {"review": public}
 
 
 @pytest.mark.parametrize("existing_thread", [False, True])

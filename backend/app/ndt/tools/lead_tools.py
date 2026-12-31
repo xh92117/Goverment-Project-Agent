@@ -11,7 +11,7 @@ from pydantic import Field, StringConstraints, create_model, model_validator
 from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS
 from app.ndt.roles import ORCHESTRATOR_OPERATIONS, READ_ONLY_OPERATIONS
 from app.ndt.tool_protocol import PLAN_FIELDS, REQUEST_TOOLS, action_of
-from app.ndt.tools import _OPERATION_MODELS, PlanNode, StrictInput
+from app.ndt.tools import _OPERATION_MODELS, PlanNodeFields, StrictInput
 from deerflow.tools.ndt_protocol import EXPERT_NAMES, LEAD_TOOLS
 
 _DESCRIPTIONS = {
@@ -43,7 +43,7 @@ def flat_schema(name, model, *, temporary_tool_names=None, draft_kind=None, stan
         fields["plan_id"] = (str, Field(pattern=r"^[0-9a-f]{32}$"))
         fields["expected_revision"] = (int, Field(ge=1))
     if name == "delegate_expert":
-        writes = tuple(sorted(EXPERT_NAMES.keys() - READ_ONLY_OPERATIONS))
+        writes = tuple(sorted(EXPERT_NAMES[op] for op in EXPERT_NAMES.keys() - READ_ONLY_OPERATIONS))
         fields["write_operations"] = (list[Literal[writes]], copy(model.model_fields["write_operations"]))
     if name in {"delegate_temporary", "create_plan"}:
         from app.ndt.tools import TemporaryDelegateInput
@@ -55,12 +55,13 @@ def flat_schema(name, model, *, temporary_tool_names=None, draft_kind=None, stan
         if name == "delegate_temporary":
             fields.update(tools)
         else:
-            allowed = tuple(sorted((EXPERT_NAMES.keys() | KNOWLEDGE_OPERATIONS) - {"wait_parameters"}))
+            allowed = tuple(sorted({name for op, name in EXPERT_NAMES.items() if op != "wait_parameters"} | KNOWLEDGE_OPERATIONS))
             if standalone:
                 tools["worker"] = (Literal["temporary"], ...)
                 allowed = tuple(sorted(KNOWLEDGE_OPERATIONS))
-            node = create_model("AssignedPlanNode", __base__=PlanNode, **tools,
-                                required_operations=(list[Literal[allowed]], copy(PlanNode.model_fields["required_operations"])))
+            # PlanInput validates each worker after action_of translates the public names.
+            node = create_model("AssignedPlanNode", __base__=PlanNodeFields, **tools,
+                                required_operations=(list[Literal[allowed]], copy(PlanNodeFields.model_fields["required_operations"])))
             fields["nodes"] = (list[node], Field(min_length=1, max_length=12))
     if draft_kind and name == "create_draft":
         draft = create_model("AssignedDraft", __base__=fields["draft"][0], kind=(Literal[draft_kind], ...))

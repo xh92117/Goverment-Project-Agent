@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
-from test_ndt_corpus_review_fixes import NUMBER, PHRASE, lookup, migrated  # noqa: F401
+from test_ndt_corpus_review_fixes import NUMBER, PHRASE, lookup, migrated as migrated
 
 from app.gateway.routers import ndt_library
 from app.ndt.kb.corpus_import import DATABASE_NAME
@@ -89,6 +89,27 @@ def _migration_zip(tmp_path, library, seed_digest, *, updated=True):
     return digest, payload.getvalue()
 
 
+def _publish(client, digest, *, previous):
+    candidate = {"candidate_digest": digest}
+    diff = client.post(f"{PREFIX}/diff", json=candidate)
+    assert diff.status_code == 200, diff.text
+    expected = {**candidate, "expected_version": diff.json()["expected_version"]}
+    assert client.post(f"{PREFIX}/activate", json=expected, headers={"Idempotency-Key": f"early-{digest}"}).status_code == 403
+    index = client.post(f"{PREFIX}/index", json=candidate)
+    assert index.status_code == 200, index.text
+    assert index.json()["database_sha256"] == digest and index.json()["vectors"] > 0
+    accepted = client.post(f"{PREFIX}/accept",
+                           json={**expected, "preview_sha256": diff.json()["preview_id"]},
+                           headers={"Idempotency-Key": f"accept-{digest}"})
+    assert accepted.status_code == 200, accepted.text
+    assert client.get(f"{PREFIX}/versions").json()["active_digest"] == previous
+    published = client.post(f"{PREFIX}/activate", json={**expected, "expected_version": accepted.json()["revision"]},
+                            headers={"Idempotency-Key": f"activate-{digest}"})
+    assert published.status_code == 200, published.text
+    assert published.json()["active_digest"] == digest
+    return published
+
+
 def test_admin_updates_and_rolls_back_only_the_public_standard_version(migrated, tmp_path, monkeypatch):
     monkeypatch.setattr(ndt_library, "get_paths", lambda: Paths(migrated.root.parents[1]))
     seed_digest = os.environ[CORPUS_ENV]
@@ -100,6 +121,9 @@ def test_admin_updates_and_rolls_back_only_the_public_standard_version(migrated,
         original = client.post(f"{PREFIX}/stage?sha256={old_digest}", content=baseline, headers=ZIP_HEADERS)
         assert original.status_code == 200, original.text
         monkeypatch.setenv(CORPUS_ENV, old_digest)
+        assert client.get(f"{PREFIX}/versions").json()["active_digest"] is None
+        _publish(client, old_digest, previous=None)
+
         stage = client.post(target, content=package, headers=ZIP_HEADERS)
         assert stage.status_code == 200, stage.text
         assert stage.json()["database_sha256"] == new_digest
@@ -109,23 +133,7 @@ def test_admin_updates_and_rolls_back_only_the_public_standard_version(migrated,
         assert state["active_digest"] == old_digest and new_digest in state["staged"]
         assert "新版试验条件" not in lookup(migrated, query=PHRASE, standard_number=NUMBER)["results"][0]["content"]
 
-        candidate = {"candidate_digest": new_digest}
-        diff = client.post(f"{PREFIX}/diff", json=candidate)
-        assert diff.status_code == 200, diff.text
-        expected = {**candidate, "expected_version": diff.json()["expected_version"]}
-        assert client.post(f"{PREFIX}/activate", json=expected, headers={"Idempotency-Key": "early"}).status_code == 403
-        index = client.post(f"{PREFIX}/index", json=candidate)
-        assert index.status_code == 200, index.text
-        assert index.json()["database_sha256"] == new_digest and index.json()["vectors"] > 0
-        accepted = client.post(f"{PREFIX}/accept",
-                               json={**expected, "preview_sha256": diff.json()["preview_id"]},
-                               headers={"Idempotency-Key": "accept"})
-        assert accepted.status_code == 200, accepted.text
-        assert client.get(f"{PREFIX}/versions").json()["active_digest"] == old_digest
-        published = client.post(f"{PREFIX}/activate", json={**expected, "expected_version": accepted.json()["revision"]},
-                                headers={"Idempotency-Key": "activate"})
-        assert published.status_code == 200, published.text
-        assert published.json()["active_digest"] == new_digest
+        published = _publish(client, new_digest, previous=old_digest)
         assert lookup(migrated, query=PHRASE, standard_number=NUMBER)["results"][0]["reference"]["revision"] == new_digest
 
         for protected in (old_digest, new_digest):

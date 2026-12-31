@@ -24,16 +24,19 @@ def parse(path):
 
 @pytest.mark.parametrize("module", [
     "approvals", "message_inspect", "model_call", "experts", "worker_runner", "worker_context", "dynamic_context", "planning", "research", "delivery_goals", "report_review",
-    "goal_scope", "goal_dispatch", "goal_tables", "goal_types", "goal_clauses",
+    "goal_scope", "goal_dispatch", "goal_tables", "goal_types", "goal_clauses", "approval_schemas", "tools/schemas",
 ])
 def test_support_modules_do_not_import_orchestration(module):
     tree = parse(NDT / f"{module}.py")
+    package = ".".join(("app", "ndt", *Path(module).parent.parts))
     forbidden = {"app.ndt.agent", "app.ndt.orchestrator"}
-    if module == "message_inspect":
+    if module in {"message_inspect", "approval_schemas"}:
         forbidden.add("app.ndt.approvals")
+    if module == "tools/schemas":
+        forbidden.add("app.ndt.tools")
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
-            base = resolve_name("." * node.level + (node.module or ""), "app.ndt")
+            base = resolve_name("." * node.level + (node.module or ""), package)
             names = [f"{base}.{alias.name}" for alias in node.names]
         elif isinstance(node, ast.Import):
             names = [alias.name for alias in node.names]
@@ -290,8 +293,10 @@ async def test_report_review_charges_both_ledgers_once_per_page(ndt, tmp_path, m
 
 
 def test_every_native_tool_has_flat_arguments(ndt):
-    from app.ndt.roles import EXPERT_SKILLS
-    from deerflow.tools.ndt_protocol import EXPERT_TOOLS, LEAD_TOOLS
+    from app.ndt.kb.runtime import KNOWLEDGE_OPERATIONS
+    from app.ndt.roles import EXPERT_SKILLS, READ_ONLY_OPERATIONS
+    from app.ndt.tools.lead_tools import lead_tools
+    from deerflow.tools.ndt_protocol import EXPERT_NAMES, EXPERT_TOOLS, LEAD_TOOLS
 
     lead = ndt.lead_tools()
     experts = [tool for role in EXPERT_SKILLS for tool in ndt.expert_tools(role) if tool.name in EXPERT_TOOLS]
@@ -300,11 +305,43 @@ def test_every_native_tool_has_flat_arguments(ndt):
     for tool in [*lead, *experts]:
         properties = tool.args_schema.model_json_schema()["properties"]
         assert not {"operation", "action", "request"}.intersection(properties), tool.name
+    schemas = {tool.name: tool.tool_call_schema.model_json_schema() for tool in lead}
+    writes = set(schemas["delegate_expert"]["properties"]["write_operations"]["items"]["enum"])
+
+    def plan_operations(schema):
+        node = schema["properties"]["nodes"]["items"]["$ref"].split("/")[-1]
+        return set(schema["$defs"][node]["properties"]["required_operations"]["items"]["enum"])
+
+    required = plan_operations(schemas["create_plan"])
+    assert not (writes | required) & (EXPERT_NAMES.keys() - EXPERT_TOOLS.keys())
+    assert writes == {name for name, op in EXPERT_TOOLS.items() if op not in READ_ONLY_OPERATIONS}
+    assert required == (EXPERT_TOOLS.keys() - {"wait_parameters"}) | KNOWLEDGE_OPERATIONS
+    standalone = next(t for t in lead_tools(AsyncMock(), standalone=True) if t.name == "create_plan")
+    assert plan_operations(standalone.tool_call_schema.model_json_schema()) == KNOWLEDGE_OPERATIONS
+
+
+def test_tool_contracts_keep_the_same_types_for_runtime_and_replay():
+    from app.ndt import tools
+    from app.ndt.tools import schemas
+
+    for model in (*schemas.ACTION_TYPES, *schemas._REPLAY_TYPES, schemas.PlanNode, schemas.ActionInput, schemas.ActionToolInput):
+        assert getattr(tools, model.__name__) is model
+    assert tools._OPERATION_MODELS is schemas._OPERATION_MODELS
+    assert tools._REPLAY_TYPES is schemas._REPLAY_TYPES
+
+
+def test_approval_contracts_keep_the_same_types_and_helpers():
+    from app.ndt import approval_schemas, approvals
+
+    for name in ("StageProgress", "QualityStageProgress", "DocumentStageProgress", "PlainTextStageProgress",
+                 "CompleteDocumentStageProgress", "PreviewStageProgress", "DeliveryOnlyMiddleware", "policy_digest",
+                 "checkpoint_resume_input", "operation_of", "has_completed_evidence_report", "public_approval", "delivery_handoffs_settled"):
+        assert getattr(approvals, name) is getattr(approval_schemas, name)
 
 
 @pytest.mark.parametrize("module, limit", [
-    ("research.py", 2690), ("approvals.py", 2580), ("planning.py", 2230),
-    ("tools/__init__.py", 2080), ("worker_runner.py", 1560),
+    ("research.py", 2690), ("approvals.py", 2380), ("approval_schemas.py", 320), ("planning.py", 2230),
+    ("tools/__init__.py", 1600), ("tools/schemas.py", 650), ("worker_runner.py", 1560),
 ])
 def test_core_module_line_limits(module, limit):
     lines = len((NDT / module).read_text(encoding="utf-8").splitlines())
